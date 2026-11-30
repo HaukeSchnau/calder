@@ -10,8 +10,8 @@
     "@calder-ci/api": "workspace:*",
     "@calder-ci/core": "workspace:*",
     "@calder-ci/std": "workspace:*",
-    "@effect/platform-bun": "4.0.0",
-    "@effect/sql-sqlite-bun": "4.0.0",
-    "effect": "4.0.0"
+    "@effect/platform-bun": "4.1.7",
+    "@effect/sql-sqlite-bun": "4.1.7",
+    "effect": "4.1.7"
   }
 }
