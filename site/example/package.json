@@ -1,1 +1,1 @@
-{ "name": "acme", "private": true, "packageManager": "pnpm@11.27.0" }
+{ "name": "acme", "private": true, "packageManager": "pnpm@11.29.0" }

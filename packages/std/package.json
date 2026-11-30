@@ -9,6 +9,6 @@
   },
   "dependencies": {
     "@calder-ci/core": "workspace:*",
-    "effect": "4.0.0"
+    "effect": "4.1.7"
   }
 }
