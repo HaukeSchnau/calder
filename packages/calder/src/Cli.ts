@@ -1,6 +1,10 @@
 import { Domain } from "@calder-ci/api";
 import { Event } from "@calder-ci/core";
-import { Console, Effect, Option, Schema, Stream } from "effect";
+import * as Console from "effect/Console";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 /** Manual inputs as a JSON object, such as `{"release":"testflight"}`. */
 const manualInputs = Schema.decodeUnknownOption(Schema.fromJsonString(Event.Manual.fields.inputs));

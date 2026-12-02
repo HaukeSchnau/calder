@@ -1,7 +1,8 @@
 import { BunSocket } from "@effect/platform-bun";
 import { UiRpcs } from "@calder-ci/api";
-import { Layer } from "effect";
-import { RpcClient, RpcSerialization } from "effect/rpc";
+import * as Layer from "effect/Layer";
+import * as RpcClient from "effect/rpc/RpcClient";
+import * as RpcSerialization from "effect/rpc/RpcSerialization";
 
 /** A client of a controller's UI RPC, for `calder trigger` and friends. */
 export const client = RpcClient.make(UiRpcs);

@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as Vitest from "../src/Vitest.ts";
+import * as Vitest from "#/Vitest.ts";
 
 /** A repository whose package `pkg` has its own `vitest` and `prepare`, which record where and how they ran. */
 const repository = () => {

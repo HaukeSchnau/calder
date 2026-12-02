@@ -10,10 +10,12 @@ import {
   Sha,
   StorePath,
 } from "@calder-ci/core";
-import { Effect, Fiber, Layer } from "effect";
-import { HttpClient } from "effect/http";
-import { TestClock } from "effect/testing";
-import * as Release from "../src/Release.ts";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as HttpClient from "effect/http/HttpClient";
+import * as TestClock from "effect/testing/TestClock";
+import * as Release from "#/Release.ts";
 
 const revision = Sha.make("4b825dc642cb6eb9a060e54bf8d69288fbee4904");
 const release = StorePath.make("/nix/store/0000000000000000000000000000000a-release");

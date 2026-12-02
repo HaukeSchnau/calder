@@ -1,8 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Deferred, Effect, Fiber } from "effect";
-import { TestClock } from "effect/testing";
-import { sized, toBuild } from "../src/controller/Runs.ts";
-import * as Slots from "../src/controller/Slots.ts";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
+import { sized, toBuild } from "#/controller/Runs.ts";
+import * as Slots from "#/controller/Slots.ts";
 
 const minutes = (n: number) => n * 60_000;
 

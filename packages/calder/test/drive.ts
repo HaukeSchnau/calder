@@ -1,28 +1,36 @@
 // Drives one push run through the real workflow, with stub services around it.
 import type { Domain } from "@calder-ci/api";
-import { Effect, Fiber, Layer, PlatformError, Schedule, Sink, Stream, type Duration } from "effect";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { SqlClient } from "effect/sql";
-import { type AgentUsage, Agents, make as makeAgents } from "../src/controller/Agents.ts";
-import { Cache } from "../src/controller/Cache.ts";
-import { Comments } from "../src/controller/Comments.ts";
-import type { Config } from "../src/controller/Config.ts";
-import { Gitea } from "../src/controller/Gitea.ts";
-import { Jobs } from "../src/controller/Jobs.ts";
-import * as Live from "../src/controller/Live.ts";
-import { Mirror } from "../src/controller/Mirror.ts";
-import { type Project, Projects } from "../src/controller/Projects.ts";
-import * as Rows from "../src/controller/Rows.ts";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as PlatformError from "effect/PlatformError";
+import * as Schedule from "effect/Schedule";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import type * as Duration from "effect/Duration";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as SqlClient from "effect/sql/SqlClient";
+import { type AgentUsage, Agents, make as makeAgents } from "#/controller/Agents.ts";
+import { Cache } from "#/controller/Cache.ts";
+import { Comments } from "#/controller/Comments.ts";
+import type { Config } from "#/controller/Config.ts";
+import { Gitea } from "#/controller/Gitea.ts";
+import { Jobs } from "#/controller/Jobs.ts";
+import * as Live from "#/controller/Live.ts";
+import { Mirror } from "#/controller/Mirror.ts";
+import { type Project, Projects } from "#/controller/Projects.ts";
+import * as Rows from "#/controller/Rows.ts";
 import {
   InfrastructureRetries,
   layerCore,
   RouseAfterStart,
   type RunsCore,
   SpillEvery,
-} from "../src/controller/Runs.ts";
-import { Telemetry } from "../src/controller/Telemetry.ts";
-import * as Workflow from "../src/controller/Workflow.ts";
-import { taskKey } from "../src/Keys.ts";
+} from "#/controller/Runs.ts";
+import { Telemetry } from "#/controller/Telemetry.ts";
+import * as Workflow from "#/controller/Workflow.ts";
+import { taskKey } from "#/Keys.ts";
 import {
   compatibility,
   type Job,
@@ -30,7 +38,7 @@ import {
   type JobResult,
   type PlannedStep,
   type PlanSpec,
-} from "../src/Protocol.ts";
+} from "#/Protocol.ts";
 import { config } from "./config.ts";
 import { insertRun, insertStep, layer as sqlite } from "./sqlite.ts";
 

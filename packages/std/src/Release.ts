@@ -8,8 +8,12 @@ import {
   type StorePath,
   type Target,
 } from "@calder-ci/core";
-import { Effect, Schedule, Schema, type Duration } from "effect";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
+import type * as Duration from "effect/Duration";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 export class Live extends Calder.Result<Live>("@calder-ci/std/Release")("Live", {
   revision: Schema.String,
@@ -62,7 +66,9 @@ export class NoRelease extends Calder.Failure<NoRelease>("@calder-ci/std/Release
 }
 
 /** A project's release per Nix system, such as `{ "x86_64-linux": path, "aarch64-darwin": path }`. */
-export type Releases = { readonly [system: string]: StorePath };
+export interface Releases {
+  readonly [system: string]: StorePath;
+}
 
 const every = (interval: Duration.Input, deadline: Duration.Input) =>
   Schedule.spaced(interval).pipe(Schedule.upTo({ duration: deadline }));

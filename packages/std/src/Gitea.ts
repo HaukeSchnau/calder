@@ -1,5 +1,5 @@
 import { Gitea } from "@calder-ci/core";
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 
 /**
  * Starts Gitea Actions workflows for this revision, for jobs that still run on act_runner (the Apple

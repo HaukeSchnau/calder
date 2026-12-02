@@ -5,8 +5,10 @@
  * for their platform, and those call the same RPCs over a WebSocket.
  */
 import { Domain } from "@calder-ci/api";
-import { Effect, Schema } from "effect";
-import { Rpc, RpcGroup } from "effect/rpc";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import * as Rpc from "effect/rpc/Rpc";
+import * as RpcGroup from "effect/rpc/RpcGroup";
 
 export const Reuse = Schema.Literals(["all", "builds", "none"]);
 

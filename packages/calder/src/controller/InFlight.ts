@@ -1,4 +1,5 @@
-import { Deferred, Effect } from "effect";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
 
 /** A job that holds keys: `landed` completes when it ends, `raised` raises its claim (Slots `raised`). */
 interface Flight {

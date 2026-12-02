@@ -1,12 +1,13 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Layer } from "effect";
-import { SqlClient } from "effect/sql";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
-import { backoff, converge, tick } from "../src/controller/Delivery.ts";
-import { Gitea } from "../src/controller/Gitea.ts";
-import { Mirror } from "../src/controller/Mirror.ts";
-import { Projects } from "../src/controller/Projects.ts";
-import { Runs } from "../src/controller/Workflow.ts";
+import { backoff, converge, tick } from "#/controller/Delivery.ts";
+import { Gitea } from "#/controller/Gitea.ts";
+import { Mirror } from "#/controller/Mirror.ts";
+import { Projects } from "#/controller/Projects.ts";
+import { Runs } from "#/controller/Workflow.ts";
 import { config } from "./config.ts";
 import { insertRun, insertStep, layer } from "./sqlite.ts";
 
@@ -395,8 +396,9 @@ describe("converge", () => {
     },
   );
 
-  for (const tag of ["DeployFailed", "DeployRefused"])
-    it.effect(`leaves a host deploy that ended with ${tag} to people`, () => {
+  it.effect.each(["DeployFailed", "DeployRefused"])(
+    "leaves a host deploy that ended with %s to people",
+    (tag) => {
       const { reruns, services } = fakes();
 
       return Effect.gen(function* () {
@@ -404,7 +406,8 @@ describe("converge", () => {
         expect(yield* converge(project, 10 * hour)).toMatchObject({ stalled: true, retry: null });
         expect(reruns).toEqual([]);
       }).pipe(Effect.provide(Layer.merge(layer, services)));
-    });
+    },
+  );
 
   it.effect("counts a nightly that passed at the head as deployed only when it deploys", () => {
     const { services } = fakes();

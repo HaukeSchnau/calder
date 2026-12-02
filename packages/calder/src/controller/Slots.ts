@@ -1,5 +1,6 @@
-import type { Duration } from "effect";
-import { Deferred, Effect } from "effect";
+import type * as Duration from "effect/Duration";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
 import type { Pool } from "../Protocol.ts";
 
 /** What a step asks the pool for. */

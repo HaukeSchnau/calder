@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { globToRegExp, matcher } from "../src/Files.ts";
+import { globToRegExp, matcher } from "#/Files.ts";
 
 const matches = (pattern: string, paths: ReadonlyArray<string>) =>
   paths.filter((p) => globToRegExp(pattern).test(p));

@@ -1,6 +1,6 @@
-import { Effect } from "effect";
-import type { HttpServerRequest } from "effect/http";
-import { HttpServerResponse } from "effect/http";
+import * as Effect from "effect/Effect";
+import type * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Closes } from "./Closes.ts";
 import { Config } from "./Config.ts";

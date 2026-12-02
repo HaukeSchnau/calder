@@ -1,7 +1,7 @@
-import { Effect } from "effect";
-import type { HttpServerRequest } from "effect/http";
-import { HttpServerResponse } from "effect/http";
-import { SqlClient } from "effect/sql";
+import * as Effect from "effect/Effect";
+import type * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as SqlClient from "effect/sql/SqlClient";
 import { randomUUID } from "node:crypto";
 import {
   existsSync,

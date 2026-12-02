@@ -1,6 +1,6 @@
 import { BunCrypto, BunServices } from "@effect/platform-bun";
-import { Layer } from "effect";
-import { FetchHttpClient } from "effect/http";
+import * as Layer from "effect/Layer";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Agents from "./Agents.ts";
 import * as Cache from "./Cache.ts";
 import * as Catchup from "./Catchup.ts";

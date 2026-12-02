@@ -1,6 +1,10 @@
 import type { Domain } from "@calder-ci/api";
-import { Context, Effect, Layer, Schedule, Schema } from "effect";
-import { SqlClient } from "effect/sql";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Exec from "../Exec.ts";
 import { Gitea } from "./Gitea.ts";
 import { Mirror, type TrainHead } from "./Mirror.ts";

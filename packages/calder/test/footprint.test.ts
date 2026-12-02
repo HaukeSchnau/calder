@@ -4,13 +4,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Calder, cmd, Event, Files, Flake, Nix, On, Setup, Task } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Sink, Stream } from "effect";
-import { SqlClient } from "effect/sql";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as Effect from "effect/Effect";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { vi } from "vite-plus/test";
-import * as Rows from "../src/controller/Rows.ts";
-import { appAttr, type Records, type RunInfo } from "../src/Protocol.ts";
-import * as Footprint from "../src/worker/Footprint.ts";
+import * as Rows from "#/controller/Rows.ts";
+import { appAttr, type Records, type RunInfo } from "#/Protocol.ts";
+import * as Footprint from "#/worker/Footprint.ts";
 import {
   byDependencies,
   evaluationContext,
@@ -19,9 +22,9 @@ import {
   recorder,
   resolve,
   vetted,
-} from "../src/worker/Resolve.ts";
+} from "#/worker/Resolve.ts";
 import { drive, step } from "./drive.ts";
-import { memoryRepo } from "./memoryRepo.ts";
+import { memoryRepo } from "./memory-repo.ts";
 import { layer as sqlite } from "./sqlite.ts";
 import { askedAttrs, reportTag } from "./expression.ts";
 

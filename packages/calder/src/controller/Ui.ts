@@ -1,6 +1,7 @@
 import { Domain, NotFound, Refused, UiRpcs } from "@calder-ci/api";
-import { Effect, Stream } from "effect";
-import { SqlClient } from "effect/sql";
+import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 import { hostname } from "node:os";
 import type { Mismatch } from "../Protocol.ts";
 import { Agents } from "./Agents.ts";

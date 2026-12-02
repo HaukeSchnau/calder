@@ -1,7 +1,10 @@
-import { Effect, Pull, Stream } from "effect";
-import type { HttpServerRequest } from "effect/http";
-import { HttpServerResponse } from "effect/http";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as Effect from "effect/Effect";
+import * as Pull from "effect/Pull";
+import * as Stream from "effect/Stream";
+import type * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import * as Exec from "../Exec.ts";

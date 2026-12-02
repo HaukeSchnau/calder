@@ -1,7 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
 import type { Domain } from "@calder-ci/api";
-import { Effect, Fiber, Stream } from "effect";
-import * as Live from "../src/controller/Live.ts";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Stream from "effect/Stream";
+import * as Live from "#/controller/Live.ts";
 
 const line = (step: string, text: string, timestamp = 0): Domain.LogLine => ({
   step,

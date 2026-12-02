@@ -1,5 +1,8 @@
-import { Context, Effect, Layer, Semaphore } from "effect";
-import { HttpClient } from "effect/http";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Semaphore from "effect/Semaphore";
+import * as HttpClient from "effect/http/HttpClient";
 import * as Exec from "../Exec.ts";
 import { Config } from "./Config.ts";
 import { hostOf } from "./Fleet.ts";

@@ -3,9 +3,10 @@ import * as BunFileSystem from "@effect/platform-bun/BunFileSystem";
 import * as BunPath from "@effect/platform-bun/BunPath";
 import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
-import { Effect, Layer } from "effect";
-import { ChildProcessSpawner } from "effect/process";
-import { SqlClient } from "effect/sql";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as SqlClient from "effect/sql/SqlClient";
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
@@ -17,10 +18,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as Exec from "../src/Exec.ts";
-import * as Mirror from "../src/controller/Mirror.ts";
-import { Projects } from "../src/controller/Projects.ts";
-import * as Repo from "../src/worker/Repo.ts";
+import * as Exec from "#/Exec.ts";
+import * as Mirror from "#/controller/Mirror.ts";
+import { Projects } from "#/controller/Projects.ts";
+import * as Repo from "#/worker/Repo.ts";
 import { config } from "./config.ts";
 import { insertRun, layer as sqlite } from "./sqlite.ts";
 

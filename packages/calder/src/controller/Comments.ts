@@ -1,6 +1,8 @@
 import { Domain } from "@calder-ci/api";
-import { Context, Effect, Layer } from "effect";
-import { SqlClient } from "effect/sql";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import { took } from "../Cli.ts";
 import { Config } from "./Config.ts";
 import { Gitea } from "./Gitea.ts";

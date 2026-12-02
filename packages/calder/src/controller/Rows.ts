@@ -1,6 +1,7 @@
 import type { Domain } from "@calder-ci/api";
-import { Array as Arr, Effect } from "effect";
-import { SqlClient } from "effect/sql";
+import * as Arr from "effect/Array";
+import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
 import { Calder } from "@calder-ci/core";
 import { appAttr, type PlannedStep, type PlanSpec, type Records } from "../Protocol.ts";
 import * as Values from "../Values.ts";
@@ -740,6 +741,7 @@ export const failingTests = (runId: string, step: string) =>
     return rows.map((r) => testResult(r, false));
   }).pipe(Effect.orDie);
 
+// oxlint-disable-next-line typescript/consistent-type-definitions -- `sql.insert` takes a `Record<string, unknown>`, which an interface doesn't satisfy
 export type DeploymentRow = {
   readonly project: string;
   readonly host: string;

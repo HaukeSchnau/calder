@@ -1,5 +1,7 @@
-import { Cron, Effect, Layer } from "effect";
-import { SqlClient } from "effect/sql";
+import * as Cron from "effect/Cron";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import { Gitea } from "./Gitea.ts";
 import { Projects } from "./Projects.ts";
 import { Runs } from "./Workflow.ts";

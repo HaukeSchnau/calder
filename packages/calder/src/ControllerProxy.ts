@@ -1,5 +1,5 @@
 import type { ServerWebSocket } from "bun";
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 import { existsSync, rmSync } from "node:fs";
 
 /**

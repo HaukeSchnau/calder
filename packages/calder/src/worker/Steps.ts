@@ -15,9 +15,17 @@ import {
   Secret,
   Step,
 } from "@calder-ci/core";
-import { Cause, Context, Duration, Effect, Exit, Layer, Option, Redacted, Schema } from "effect";
-import { FetchHttpClient } from "effect/http";
-import { ChildProcessSpawner } from "effect/process";
+import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -263,13 +271,14 @@ export const evaluate = (job: StepJob, what: NonNullable<StepJob["evaluate"]>) =
       { recorder },
     ).pipe(
       // Loading the flake alone outgrew the memory: so would every build's.
-      Effect.catchTag("TooLarge", (e) =>
-        Effect.succeed({
-          derivations: new Map(),
-          errors: new Map(),
-          tooLarge: new Map(attrs.map((a) => [a, e])),
-        } as Resolve.Evaluated),
-      ),
+      Effect.catchTags({
+        TooLarge: (e) =>
+          Effect.succeed({
+            derivations: new Map(),
+            errors: new Map(),
+            tooLarge: new Map(attrs.map((a) => [a, e])),
+          } as Resolve.Evaluated),
+      }),
     );
 
     const derivation = (attr: string) => evaluated.derivations.get(attr) ?? null;
@@ -1204,7 +1213,10 @@ const inputsOf = (needs: Step.Needs, job: StepJob) =>
     }),
   );
 
-type SecretFile = { readonly value: string; readonly path: string };
+interface SecretFile {
+  readonly value: string;
+  readonly path: string;
+}
 
 /**
  * Writes the secrets a step was granted to files only the step can read, in a directory that goes
@@ -1275,7 +1287,7 @@ const services = (job: StepJob, project: Calder.Project, step: string, grants: S
       context = context.pipe(
         Context.add(Git, {
           head: (branch) =>
-            rpc(client.gitHead({ ...auth, branch })).pipe(Effect.map((s) => s as Calder.Sha)),
+            rpc(client.gitHead({ ...auth, branch })).pipe(Effect.map((s) => Calder.Sha.make(s))),
         }),
         Context.add(Gitea, {
           dispatch: (workflow, options) =>

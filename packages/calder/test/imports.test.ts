@@ -1,9 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect } from "effect";
-import { ChildProcessSpawner } from "effect/process";
-import * as Imports from "../src/worker/Imports.ts";
-import type { Repo } from "../src/worker/Repo.ts";
-import { memoryRepo } from "./memoryRepo.ts";
+import * as Effect from "effect/Effect";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Imports from "#/worker/Imports.ts";
+import type { Repo } from "#/worker/Repo.ts";
+import { memoryRepo } from "./memory-repo.ts";
 
 // The repository is in memory; nothing here runs git.
 const noProcesses = ChildProcessSpawner.make(() =>
@@ -29,7 +29,7 @@ const fixture = memoryRepo({
   "packages/contracts/src/settings.ts": `import type { Opts } from "./types"\nexport const s = 1`,
   "packages/contracts/src/types.d.ts": `export type Opts = {}`,
   "apps/server/package.json": JSON.stringify({ name: "server" }),
-  "apps/server/src/git.ts": `import { a } from "@t3/contracts"\nimport { s } from "@t3/contracts/settings"\nimport { Effect } from "effect"`,
+  "apps/server/src/git.ts": `import { a } from "@t3/contracts"\nimport { s } from "@t3/contracts/settings"\nimport * as Effect from "effect/Effect";`,
   "apps/server/src/git.test.ts": `import {\n  thing,\n} from "./git.ts"\nvi.mock("./mocked")\nconst fixtures = new URL("./fixtures/repo", import.meta.url)`,
   "apps/server/src/mocked/index.ts": `export {}`,
   "apps/server/src/fixtures/repo/HEAD": "ref: refs/heads/main",

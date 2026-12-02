@@ -12,12 +12,14 @@ import {
 } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
 import { Pnpm } from "@calder-ci/std";
-import { Effect, Fiber, PlatformError } from "effect";
-import { ChildProcessSpawner } from "effect/process";
-import { TestClock } from "effect/testing";
-import type { PlanSpec, RunInfo } from "../src/Protocol.ts";
-import { paths, resolve } from "../src/worker/Resolve.ts";
-import { memoryRepo } from "./memoryRepo.ts";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as PlatformError from "effect/PlatformError";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as TestClock from "effect/testing/TestClock";
+import type { PlanSpec, RunInfo } from "#/Protocol.ts";
+import { paths, resolve } from "#/worker/Resolve.ts";
+import { memoryRepo } from "./memory-repo.ts";
 
 const run = {
   id: "app-1",

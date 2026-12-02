@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { admit, type Session, sign, verify } from "../src/controller/Web.ts";
+import { admit, type Session, sign, verify } from "#/controller/Web.ts";
 
 const key = Buffer.alloc(32, 7);
 const now = 1_800_000_000_000;

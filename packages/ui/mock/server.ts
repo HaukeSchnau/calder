@@ -6,9 +6,13 @@
 
 import { BunHttpServer, BunRuntime } from "@effect/platform-bun";
 import { type Domain, NotFound, Refused, UiRpcs } from "@calder-ci/api";
-import { Effect, Layer, PubSub, Stream } from "effect";
-import { HttpRouter } from "effect/http";
-import { RpcSerialization, RpcServer } from "effect/rpc";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
+import * as Stream from "effect/Stream";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as RpcSerialization from "effect/rpc/RpcSerialization";
+import * as RpcServer from "effect/rpc/RpcServer";
 import {
   CONTROLLER,
   DARWIN,

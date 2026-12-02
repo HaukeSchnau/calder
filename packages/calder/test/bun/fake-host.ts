@@ -3,7 +3,7 @@
 // (under $FAKE_UNITS for a unit), and write what it found to $FAKE_OUT/<job>.json. Job 5709 runs until it
 // is stopped, job 0b0b until $FAKE_OUT/go exists, and job 0c0c finds nothing. A call listed in
 // $FAKE_OUT/fail fails once.
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";

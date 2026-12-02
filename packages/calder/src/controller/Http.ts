@@ -1,8 +1,12 @@
 import { BunHttpServer } from "@effect/platform-bun";
 import { UiRpcs } from "@calder-ci/api";
-import { Effect, Layer } from "effect";
-import { HttpRouter, HttpServerResponse, HttpStaticServer } from "effect/http";
-import { RpcSerialization, RpcServer } from "effect/rpc";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as HttpStaticServer from "effect/http/HttpStaticServer";
+import * as RpcSerialization from "effect/rpc/RpcSerialization";
+import * as RpcServer from "effect/rpc/RpcServer";
 import { AgentRpcs } from "../Protocol.ts";
 import { Config } from "./Config.ts";
 import * as Idle from "./Idle.ts";

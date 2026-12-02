@@ -11,7 +11,12 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Cmd, Event, Files, Flake, Calder, Step } from "@calder-ci/core";
-import { Context, Duration, Effect, Option, Schedule, Schema } from "effect";
+import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import { randomBytes } from "node:crypto";
 import * as Exec from "../Exec.ts";
 import { sha256 } from "../Keys.ts";
@@ -618,13 +623,14 @@ const derivationsOf = (
             cadence,
             options.recorder,
           ).pipe(
-            Effect.catchTag("CommandFailed", (e) =>
-              options.recorder === undefined
-                ? Effect.fail(e)
-                : log(
-                    `recording what Nix read failed, so this plan records nothing: ${e.stderr.trim().split("\n").slice(-3).join(" ")}`,
-                  ).pipe(Effect.andThen(evaluate(run.flake, missing, memory, log, cadence))),
-            ),
+            Effect.catchTags({
+              CommandFailed: (e) =>
+                options.recorder === undefined
+                  ? Effect.fail(e)
+                  : log(
+                      `recording what Nix read failed, so this plan records nothing: ${e.stderr.trim().split("\n").slice(-3).join(" ")}`,
+                    ).pipe(Effect.andThen(evaluate(run.flake, missing, memory, log, cadence))),
+            }),
           );
 
           const result: Evaluated = {
@@ -1022,12 +1028,12 @@ const evaluator = (
     // Only lines with this evaluator's tag report: the flake's own code can't know it, so can't forge one.
     const tag = randomBytes(8).toString("hex");
 
-    const paths = attrs.map((attr) => {
+    const paths = yield* Effect.forEach(attrs, (attr) => {
       const parts = Flake.components(attr);
 
-      if (parts === null) throw new Error(`${attr} is not an attribute path Calder evaluates`);
-
-      return parts;
+      return parts === null
+        ? Effect.die(new Error(`${attr} is not an attribute path Calder evaluates`))
+        : Effect.succeed(parts);
     });
 
     // Under the recorder, a lookup of a marker that doesn't exist follows each attribute, after its value.
@@ -1183,6 +1189,7 @@ const evaluator = (
           return Effect.void;
         }
 
+        case undefined:
         default:
           return Effect.void;
       }
@@ -2062,7 +2069,7 @@ export const lock = (path: string) =>
 
         return path;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") return yield* Effect.die(error);
       }
 
       // The holder can release between our create and this read.

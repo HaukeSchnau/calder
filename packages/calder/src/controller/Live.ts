@@ -1,5 +1,11 @@
 import { Domain } from "@calder-ci/api";
-import { type Cause, Context, Effect, Layer, PubSub, Queue, Stream } from "effect";
+import type * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
 
 const keep = 20_000;
 const excerptLines = 40;

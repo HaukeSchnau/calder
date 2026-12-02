@@ -1,4 +1,6 @@
-import { Effect, Layer, Schedule } from "effect";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
 import { Closes } from "./Closes.ts";
 import { Gitea } from "./Gitea.ts";
 import { Mirror } from "./Mirror.ts";

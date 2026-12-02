@@ -1,12 +1,13 @@
 import type { Domain } from "@calder-ci/api";
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { vi } from "vite-plus/test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ProjectConfig } from "../src/controller/Config.ts";
-import type { PlannedStep } from "../src/Protocol.ts";
+import { ProjectConfig } from "#/controller/Config.ts";
+import type { PlannedStep } from "#/Protocol.ts";
 import { drive, step } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -123,18 +124,14 @@ describe("a default-branch secret", () => {
     ["no branch", { _tag: "Manual", inputs: {} }],
   ];
 
-  for (const [what, event] of manual) {
-    it.live(`is refused to a manual run of ${what}`, () =>
-      Effect.gen(function* () {
-        const { handed, steps } = yield* granted(event, [
-          task("testflight", ["app-store-connect"]),
-        ]);
+  it.live.each(manual)("is refused to a manual run of %s", ([, event]) =>
+    Effect.gen(function* () {
+      const { handed, steps } = yield* granted(event, [task("testflight", ["app-store-connect"])]);
 
-        expect(handed.has("testflight")).toBe(false);
-        expect(steps.get("testflight")?.status).toBe("died");
-      }),
-    );
-  }
+      expect(handed.has("testflight")).toBe(false);
+      expect(steps.get("testflight")?.status).toBe("died");
+    }),
+  );
 
   it.live(
     "is refused to a same-repo pull request's preview, which gets the project's other secrets",

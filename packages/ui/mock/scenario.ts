@@ -911,12 +911,12 @@ export class World {
 /* ------------------------------------------------------------------ */
 /* State at an instant                                                 */
 
-type StepState = {
+interface StepState {
   status: Domain.StepStatus;
   queuedAt: number | null;
   startedAt: number | null;
   finishedAt: number | null;
-};
+}
 
 export function stepState(run: SimRun, s: SimStep, now: number): StepState {
   const cut =

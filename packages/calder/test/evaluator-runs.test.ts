@@ -1,8 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Deferred, Effect } from "effect";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
 import { vi } from "vite-plus/test";
-import { appAttr, type Job, type JobResult, type PlannedStep } from "../src/Protocol.ts";
-import { RunsCore } from "../src/controller/Runs.ts";
+import { appAttr, type Job, type JobResult, type PlannedStep } from "#/Protocol.ts";
+import { RunsCore } from "#/controller/Runs.ts";
 import { drive, step } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));

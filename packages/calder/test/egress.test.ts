@@ -3,8 +3,8 @@ import { execFile } from "node:child_process";
 import { createServer } from "node:net";
 import type { AddressInfo } from "node:net";
 import { promisify } from "node:util";
-import { admit, allowed, isPrivate } from "../src/controller/Egress.ts";
-import { environment } from "../src/worker/Egress.ts";
+import { admit, allowed, isPrivate } from "#/controller/Egress.ts";
+import { environment } from "#/worker/Egress.ts";
 
 describe("Egress", () => {
   it("refuses private, Tailnet and loopback addresses", () => {

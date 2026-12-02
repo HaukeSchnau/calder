@@ -3,7 +3,7 @@
 
 import { Domain } from "@calder-ci/api";
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BarChart, LineChart } from "./charts.tsx";
 import { Calder } from "./client.ts";

@@ -1,6 +1,8 @@
-import type { Effect } from "effect";
-import { Context, Schema, type Scope } from "effect";
-import type { HttpClient } from "effect/http";
+import type * as Effect from "effect/Effect";
+import * as Context from "effect/Context";
+import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
+import type * as HttpClient from "effect/http/HttpClient";
 import type { Event } from "./Event.ts";
 import { Failure, type Sha, type StorePath } from "./Calder.ts";
 import type { Secret } from "./Secret.ts";

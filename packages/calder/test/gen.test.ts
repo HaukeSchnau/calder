@@ -1,11 +1,11 @@
 import { Calder, Cmd, Event } from "@calder-ci/core";
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { describe, expect, it } from "vite-plus/test";
-import { link, pipeline, sdkPath, stableSdk, tsconfig } from "../src/Gen.ts";
+import { describe, expect, it } from "@effect/vitest";
+import { link, pipeline, sdkPath, stableSdk, tsconfig } from "#/Gen.ts";
 
 describe("stableSdk", () => {
   // A store path with the SDK and a profile that links its lib/, like /run/current-system/sw.
@@ -78,15 +78,13 @@ describe("the generated ci.ts", () => {
     link(join(calder, "node_modules"), sdkPath);
     writeFileSync(join(calder, "ci.ts"), pipeline(dir, { checks, devShells: ["ci"] }));
 
-    return Effect.runPromise(
-      Effect.gen(function* () {
-        const { default: project } = (yield* Effect.promise(
-          () => import(join(calder, "ci.ts")),
-        )) as { readonly default: Calder.Project };
+    return Effect.gen(function* () {
+      const { default: project } = (yield* Effect.promise(() => import(join(calder, "ci.ts")))) as {
+        readonly default: Calder.Project;
+      };
 
-        return yield* Calder.plan(project, Event.pullRequest({ number: 1 }));
-      }),
-    );
+      return yield* Calder.plan(project, Event.pullRequest({ number: 1 }));
+    });
   };
 
   const names = (plan: Calder.Plan) => plan.steps.map((step) => step.name).toSorted();
@@ -98,33 +96,46 @@ describe("the generated ci.ts", () => {
   };
 
   // The first import transforms @calder-ci/std, which takes seconds on a busy host.
-  it("turns on Vite+'s checks in a repository with a root vite.config.ts and vite-plus", async () => {
-    const pnpm = await plan({
-      "vite.config.ts": "",
-      "package.json": vitePlus,
-      "pnpm-lock.yaml": "",
-    });
+  it.live(
+    "turns on Vite+'s checks in a repository with a root vite.config.ts and vite-plus",
+    () =>
+      Effect.gen(function* () {
+        const pnpm = yield* plan({
+          "vite.config.ts": "",
+          "package.json": vitePlus,
+          "pnpm-lock.yaml": "",
+        });
 
-    expect(names(pnpm)).toEqual(["build", "check", "install", "test"]);
-    expect(installer(pnpm)).toBe("pnpm");
-    expect(
-      installer(await plan({ "vite.config.ts": "", "package.json": vitePlus, "bun.lock": "" })),
-    ).toBe("bun");
-  }, 30_000);
+        expect(names(pnpm)).toEqual(["build", "check", "install", "test"]);
+        expect(installer(pnpm)).toBe("pnpm");
+        expect(
+          installer(
+            yield* plan({ "vite.config.ts": "", "package.json": vitePlus, "bun.lock": "" }),
+          ),
+        ).toBe("bun");
+      }),
+    30_000,
+  );
 
-  it("is the plain standard pipeline without vite.config.ts or without vite-plus", async () => {
-    expect(names(await plan({ "package.json": vitePlus, "pnpm-lock.yaml": "" }))).toEqual([
-      "build",
-    ]);
-    const vite = JSON.stringify({ devDependencies: { vite: "8.0.0", vitest: "5.0.3" } });
-    expect(
-      names(await plan({ "vite.config.ts": "", "package.json": vite, "pnpm-lock.yaml": "" })),
-    ).toEqual(["build"]);
-  });
+  it.live("is the plain standard pipeline without vite.config.ts or without vite-plus", () =>
+    Effect.gen(function* () {
+      expect(names(yield* plan({ "package.json": vitePlus, "pnpm-lock.yaml": "" }))).toEqual([
+        "build",
+      ]);
+      const vite = JSON.stringify({ devDependencies: { vite: "8.0.0", vitest: "5.0.3" } });
+      expect(
+        names(yield* plan({ "vite.config.ts": "", "package.json": vite, "pnpm-lock.yaml": "" })),
+      ).toEqual(["build"]);
+    }),
+  );
 
-  it("is the plain standard pipeline when a flake check already takes the name of a step it adds", async () => {
-    const files = { "vite.config.ts": "", "package.json": vitePlus, "pnpm-lock.yaml": "" };
-    expect(names(await plan(files, ["test"]))).toEqual(["test"]);
-    expect(names(await plan(files, ["install"]))).toEqual(["install"]);
-  });
+  it.live(
+    "is the plain standard pipeline when a flake check already takes the name of a step it adds",
+    () =>
+      Effect.gen(function* () {
+        const files = { "vite.config.ts": "", "package.json": vitePlus, "pnpm-lock.yaml": "" };
+        expect(names(yield* plan(files, ["test"]))).toEqual(["test"]);
+        expect(names(yield* plan(files, ["install"]))).toEqual(["install"]);
+      }),
+  );
 });

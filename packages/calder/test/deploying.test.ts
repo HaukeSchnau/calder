@@ -1,9 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
 import { cmd, Flake, Nix, Task } from "@calder-ci/core";
-import { Effect } from "effect";
-import type { Job as JobSpec } from "../src/Protocol.ts";
-import type { Job } from "../src/worker/Client.ts";
-import { deploying } from "../src/worker/Steps.ts";
+import * as Effect from "effect/Effect";
+import type { Job as JobSpec } from "#/Protocol.ts";
+import type { Job } from "#/worker/Client.ts";
+import { deploying } from "#/worker/Steps.ts";
 
 const flake = Flake.make({ packages: ["bundle", "tool"], checks: [], devShells: [] });
 const bundle = Nix.build(flake.packages.bundle, { name: "bundle" });

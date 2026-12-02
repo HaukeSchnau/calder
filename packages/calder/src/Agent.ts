@@ -1,7 +1,14 @@
 import { BunSocket } from "@effect/platform-bun";
-import { Deferred, Effect, Layer, Schedule, Semaphore, Stream } from "effect";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { RpcClient, RpcSerialization } from "effect/rpc";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
+import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as RpcClient from "effect/rpc/RpcClient";
+import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import {
   chmodSync,
   chownSync,

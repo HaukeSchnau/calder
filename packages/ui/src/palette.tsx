@@ -3,7 +3,8 @@
 
 import type { Domain } from "@calder-ci/api";
 import { useAtomValue } from "@effect/atom-react";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { hasFailed, useRunCommands } from "./commands.ts";
 import { isActive, overviewAtom, runAtom } from "./data.ts";
@@ -166,8 +167,6 @@ export function Palette({
     c?.run();
   };
 
-  let group = "";
-
   return (
     <div
       className="palette-wrap"
@@ -213,8 +212,7 @@ export function Palette({
         />
         <ul id="plist" role="listbox" ref={list}>
           {shown.map((c, i) => {
-            const head = c.group !== group;
-            group = c.group;
+            const head = c.group !== shown[i - 1]?.group;
 
             return (
               <Fragment key={`${c.group}:${c.label}`}>

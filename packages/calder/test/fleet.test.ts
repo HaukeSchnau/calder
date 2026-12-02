@@ -1,11 +1,14 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Fiber, Layer } from "effect";
-import { HttpClient, HttpClientResponse } from "effect/http";
-import { TestClock } from "effect/testing";
-import { ChildProcessSpawner } from "effect/process";
-import * as Exec from "../src/Exec.ts";
-import * as Fleet from "../src/controller/Fleet.ts";
-import * as Telemetry from "../src/controller/Telemetry.ts";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as TestClock from "effect/testing/TestClock";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Exec from "#/Exec.ts";
+import * as Fleet from "#/controller/Fleet.ts";
+import * as Telemetry from "#/controller/Telemetry.ts";
 import { config } from "./config.ts";
 
 describe("Fleet", () => {

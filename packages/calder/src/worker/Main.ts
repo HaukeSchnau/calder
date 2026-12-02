@@ -1,5 +1,6 @@
 import { Flake, Calder } from "@calder-ci/core";
-import { Cause, Effect } from "effect";
+import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import * as Exec from "../Exec.ts";
@@ -214,9 +215,9 @@ export const step = (spec: Extract<JobSpec, { readonly _tag: "Step" }>) =>
         } satisfies JobResult;
     }
   }).pipe(
-    Effect.catchTag("LoadFailed", (e) =>
-      Effect.succeed({ _tag: "Died", message: e.message } satisfies JobResult),
-    ),
+    Effect.catchTags({
+      LoadFailed: (e) => Effect.succeed({ _tag: "Died", message: e.message } satisfies JobResult),
+    }),
   );
 
 /**

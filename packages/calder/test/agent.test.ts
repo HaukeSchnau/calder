@@ -1,11 +1,11 @@
 import { BunServices } from "@effect/platform-bun";
 import { describe, expect, it } from "@effect/vitest";
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as Agent from "../src/Agent.ts";
+import * as Agent from "#/Agent.ts";
 
 /** Starts a process in its own group, like the agent's workers, and returns its pid. */
 const start = (argv: ReadonlyArray<string>) => {

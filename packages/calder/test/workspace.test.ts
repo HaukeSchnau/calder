@@ -1,10 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect } from "effect";
-import { ChildProcessSpawner } from "effect/process";
+import * as Effect from "effect/Effect";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { existsSync, mkdirSync, mkdtempSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as Workspace from "../src/worker/Workspace.ts";
+import * as Workspace from "#/worker/Workspace.ts";
 
 // A plain directory as the slot and no snapshots: nothing here runs btrfs.
 const noProcesses = ChildProcessSpawner.make(() =>

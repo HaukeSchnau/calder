@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 import { spawn } from "node:child_process";
 import * as Exec from "../Exec.ts";
 

@@ -1,12 +1,14 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Cmd, Flake } from "@calder-ci/core";
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as Npm from "../src/Npm.ts";
-import * as Pnpm from "../src/Pnpm.ts";
+import * as Npm from "#/Npm.ts";
+import * as Pnpm from "#/Pnpm.ts";
+
+const decodeRelease = Schema.decodeUnknownSync(Npm.Release);
 
 const shell = Flake.make({ packages: [], checks: [], devShells: ["ci"] }).devShells.ci;
 
@@ -97,7 +99,7 @@ esac
     repo,
     calls: read("calls"),
     userconfig: read("userconfig"),
-    value: Schema.decodeUnknownSync(Npm.Release)(JSON.parse(read(step.def.value.path)!)),
+    value: decodeRelease(JSON.parse(read(step.def.value.path)!)),
   };
 };
 

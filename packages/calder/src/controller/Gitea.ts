@@ -1,5 +1,12 @@
-import { Context, Effect, Layer, Schedule, Schema } from "effect";
-import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { Config } from "./Config.ts";
 import * as Trust from "./Trust.ts";
 
@@ -182,7 +189,9 @@ export const layer = Layer.effect(Gitea)(
 
     const send = (method: "post" | "patch", path: string, body: unknown) =>
       client.execute(
-        HttpClientRequest[method](`${base}${path}`).pipe(HttpClientRequest.bodyJsonUnsafe(body)),
+        (method === "post" ? HttpClientRequest.post : HttpClientRequest.patch)(
+          `${base}${path}`,
+        ).pipe(HttpClientRequest.bodyJsonUnsafe(body)),
       );
 
     /** A request whose refusal matters: fails with Gitea's message instead of dying. */

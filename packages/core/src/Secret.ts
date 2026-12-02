@@ -1,4 +1,6 @@
-import { Context, Effect, type Redacted } from "effect";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import type * as Redacted from "effect/Redacted";
 
 declare const SecretTypeId: unique symbol;
 

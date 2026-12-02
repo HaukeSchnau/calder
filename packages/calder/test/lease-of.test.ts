@@ -1,10 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Fiber } from "effect";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import { vi } from "vite-plus/test";
-import * as Leases from "../src/controller/Leases.ts";
-import { leaseOf, pullRequestStale } from "../src/controller/WorkerServer.ts";
-import { branchOf } from "../src/controller/Workflow.ts";
-import type { RunInfo } from "../src/Protocol.ts";
+import * as Leases from "#/controller/Leases.ts";
+import { leaseOf, pullRequestStale } from "#/controller/WorkerServer.ts";
+import { branchOf } from "#/controller/Workflow.ts";
+import type { RunInfo } from "#/Protocol.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 

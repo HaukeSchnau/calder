@@ -126,7 +126,9 @@ export const includeless = (files: Files): ReadonlyArray<ReadonlyArray<string>> 
       return files.members.flatMap(includeless);
     case "Optional":
       return includeless(files.files);
-    default:
+    case "All":
+    case "Of":
+    case "Workspace":
       return [];
   }
 };

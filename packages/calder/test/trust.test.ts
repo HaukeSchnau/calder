@@ -1,6 +1,6 @@
 import type { Domain } from "@calder-ci/api";
 import { describe, expect, it } from "@effect/vitest";
-import { head, matcher, untrusted } from "../src/controller/Trust.ts";
+import { head, matcher, untrusted } from "#/controller/Trust.ts";
 
 describe("a rule of Gitea's branch protection", () => {
   // As Gitea v28.3.0 matches them (models/git/protected_branch.go `Match`).
@@ -40,27 +40,17 @@ describe("a rule of Gitea's branch protection", () => {
     ["release-1.0", "release-1x0", false],
   ];
 
-  for (const [rule, branch, matches] of cases) {
-    it(`${rule} ${matches ? "matches" : "doesn't match"} ${JSON.stringify(branch)}`, () => {
-      expect(matcher(rule)?.(branch)).toBe(matches);
-    });
-  }
+  it.for(cases)("%s against %j matches: %s", ([rule, branch, matches]) => {
+    expect(matcher(rule)?.(branch)).toBe(matches);
+  });
 
   // Gitea matches these literally, or as Go's regexp reads them, which a JavaScript regexp may not.
-  for (const rule of [
-    "renovate/[",
-    "{renovate/**",
-    "a\\",
-    "\\d",
-    "\\é",
-    "[[:alpha:]]",
-    "[]a]",
-    "[z-a]",
-  ]) {
-    it(`${rule} doesn't parse`, () => {
+  it.for(["renovate/[", "{renovate/**", "a\\", "\\d", "\\é", "[[:alpha:]]", "[]a]", "[z-a]"])(
+    "%s doesn't parse",
+    (rule) => {
       expect(matcher(rule)).toBeUndefined();
-    });
-  }
+    },
+  );
 
   it("doesn't parse beyond 255 characters, which Go's regexp may nest too deep to compile", () => {
     expect(matcher(`${"{".repeat(300)}a${"}".repeat(300)}`)).toBeUndefined();

@@ -4,7 +4,7 @@
 
 import type { Domain } from "@calder-ci/api";
 import { useAtomValue } from "@effect/atom-react";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { RunSpark } from "./charts.tsx";
 import {
   type AgentWait,

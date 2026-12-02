@@ -1,5 +1,8 @@
-import { Context, Effect, Layer, Semaphore } from "effect";
-import { SqlClient } from "effect/sql";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/sql/SqlClient";
 import { type Closing, Gitea } from "./Gitea.ts";
 import { Mirror } from "./Mirror.ts";
 import type { Project } from "./Projects.ts";

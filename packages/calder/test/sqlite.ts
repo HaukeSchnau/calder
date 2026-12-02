@@ -1,10 +1,16 @@
 import { Calder } from "@calder-ci/core";
-import { Effect, Layer, Semaphore, Stream } from "effect";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
 import * as Reactivity from "effect/reactivity/Reactivity";
-import { Migrator, SqlClient, SqlError, Statement } from "effect/sql";
+import * as Migrator from "effect/sql/Migrator";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlError from "effect/sql/SqlError";
+import * as Statement from "effect/sql/Statement";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { migrations } from "../src/controller/Db.ts";
-import * as Values from "../src/Values.ts";
+import { migrations } from "#/controller/Db.ts";
+import * as Values from "#/Values.ts";
 
 /**
  * A fresh in-memory database without a schema. Vitest runs on Node, so this goes through node:sqlite where

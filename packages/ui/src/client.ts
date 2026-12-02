@@ -1,8 +1,11 @@
 import { UiRpcs } from "@calder-ci/api";
-import { Effect, Layer } from "effect";
-import { Atom, AtomRpc } from "effect/reactivity";
-import { RpcClient, RpcSerialization } from "effect/rpc";
-import { Socket } from "effect/socket";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRpc from "effect/reactivity/AtomRpc";
+import * as RpcClient from "effect/rpc/RpcClient";
+import * as RpcSerialization from "effect/rpc/RpcSerialization";
+import * as Socket from "effect/socket/Socket";
 
 export type Connection = "connecting" | "live" | "offline";
 

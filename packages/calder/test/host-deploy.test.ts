@@ -1,6 +1,6 @@
 import { BunServices } from "@effect/platform-bun";
 import { describe, expect, it } from "@effect/vitest";
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 import {
   chmodSync,
   existsSync,
@@ -13,10 +13,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Job as JobSpec, JobResult } from "../src/Protocol.ts";
-import * as Values from "../src/Values.ts";
-import { Job } from "../src/worker/Client.ts";
-import * as Deploy from "../src/worker/Deploy.ts";
+import type { Job as JobSpec, JobResult } from "#/Protocol.ts";
+import * as Values from "#/Values.ts";
+import { Job } from "#/worker/Client.ts";
+import * as Deploy from "#/worker/Deploy.ts";
 
 const old = `/nix/store/${"a".repeat(32)}-nixos-system-tower-old`;
 const next = `/nix/store/${"b".repeat(32)}-nixos-system-tower-new`;

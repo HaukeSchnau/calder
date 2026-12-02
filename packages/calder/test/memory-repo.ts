@@ -1,6 +1,6 @@
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 import { createHash } from "node:crypto";
-import type { Repo } from "../src/worker/Repo.ts";
+import type { Repo } from "#/worker/Repo.ts";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 

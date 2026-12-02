@@ -1,6 +1,8 @@
 import { SqliteClient, SqliteMigrator } from "@effect/sql-sqlite-bun";
-import { Effect, Layer, Schedule } from "effect";
-import { SqlClient } from "effect/sql";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
+import * as SqlClient from "effect/sql/SqlClient";
 import { join } from "node:path";
 import { Config } from "./Config.ts";
 import * as Outputs from "./Outputs.ts";

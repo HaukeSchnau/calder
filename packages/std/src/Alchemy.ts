@@ -10,7 +10,7 @@ import {
   type Step,
   Task,
 } from "@calder-ci/core";
-import type { Schema } from "effect";
+import type * as Schema from "effect/Schema";
 import * as Release from "./Release.ts";
 
 /** How the repository's Alchemy stack deploys. */
@@ -57,7 +57,9 @@ export interface Stack<A = void> {
  * a deploy waits for them and nothing else unless told to, and it publishes them to the binary cache
  * first, for a host that substitutes them.
  */
-export type Artifacts = { readonly [env: string]: Step.Step<string, any, any, any> };
+export interface Artifacts {
+  readonly [env: string]: Step.Step<string, any, any, any>;
+}
 
 /**
  * A stage name: one word, since the CLI gets it as an argument, and not `pr-<number>`, the stages of

@@ -2,8 +2,16 @@
 import { BunRuntime, BunServices } from "@effect/platform-bun";
 import { Domain, NotFound, Refused } from "@calder-ci/api";
 import { Event, Calder } from "@calder-ci/core";
-import { Console, Effect, Layer, Option, Schema, Stream } from "effect";
-import { Argument, CliError, Command, Flag } from "effect/cli";
+import * as Console from "effect/Console";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as Argument from "effect/cli/Argument";
+import * as CliError from "effect/cli/CliError";
+import * as Command from "effect/cli/Command";
+import * as Flag from "effect/cli/Flag";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import * as Agent from "./Agent.ts";

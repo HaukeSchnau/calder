@@ -1,4 +1,4 @@
-import type { Schema } from "effect";
+import type * as Schema from "effect/Schema";
 import type { Step } from "./Step.ts";
 
 export const TypeId = "~@calder-ci/core/Rule" as const;

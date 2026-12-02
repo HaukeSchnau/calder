@@ -1,14 +1,12 @@
-import {
-  type Cause,
-  Clock,
-  Context,
-  Deferred,
-  Duration,
-  Effect,
-  Layer,
-  Queue,
-  Stream,
-} from "effect";
+import type * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
 import { readFileSync } from "node:fs";
 import * as Exec from "../Exec.ts";
 import {

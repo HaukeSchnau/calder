@@ -1,5 +1,8 @@
 import { Deploy } from "@calder-ci/core";
-import { Cause, Clock, Effect, Exit } from "effect";
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as Exec from "../Exec.ts";

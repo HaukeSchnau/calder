@@ -1,6 +1,6 @@
 import type { Domain } from "@calder-ci/api";
-import { AsyncResult } from "effect/reactivity";
-import { Cause } from "effect";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Cause from "effect/Cause";
 import { type ReactNode, useSyncExternalStore } from "react";
 import { glaze } from "./format.ts";
 

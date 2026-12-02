@@ -1,4 +1,5 @@
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { describe, type Event } from "./Event.ts";
 import type { Project } from "./Calder.ts";
 import * as Files from "./Files.ts";
@@ -86,6 +87,7 @@ const matches = (rule: Rule<any, any>, event: Event): boolean => {
     case "Schedule":
       return t._tag === "Schedule" && t.cron === event.cron;
     case "Manual":
+      // oxlint-disable-next-line schnau/no-inline-schema-compile -- the schema is the trigger's own inputs
       return t._tag === "Manual" && Schema.is(Schema.Struct(t.inputs))(event.inputs);
   }
 };

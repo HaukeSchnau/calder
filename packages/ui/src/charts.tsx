@@ -239,12 +239,14 @@ export function RunSpark({
       {history.map((h, i) => {
         const v = h.durationMs ?? max * 0.6;
         const bh = Math.max(3, (v / max) * (height - 2));
+        const tip = `${h.status}${h.durationMs !== null ? `, ${dur(h.durationMs)}` : ""}`;
 
         return (
           <a
             key={h.id}
             href={href({ page: "run", id: h.id, step: null })}
-            data-tip={`${h.status}${h.durationMs !== null ? `, ${dur(h.durationMs)}` : ""}`}
+            aria-label={tip}
+            data-tip={tip}
           >
             <rect
               className={`s-${h.status}`}

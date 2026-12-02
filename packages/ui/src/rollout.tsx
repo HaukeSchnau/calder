@@ -4,7 +4,7 @@
 
 import type { Domain } from "@calder-ci/api";
 import { useAtomValue } from "@effect/atom-react";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useLayoutEffect, useRef, useState } from "react";
 import {
   deployHistoryAtom,

@@ -1,5 +1,6 @@
 import { Calder, type Step } from "@calder-ci/core";
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { join } from "node:path";
 
 export class LoadFailed extends Schema.TaggedError<LoadFailed>("calder/LoadFailed")("LoadFailed", {

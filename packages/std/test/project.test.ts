@@ -12,10 +12,12 @@ import {
   Task,
   cmd,
 } from "@calder-ci/core";
-import { Effect, Layer, Schema } from "effect";
-import { HttpClient } from "effect/http";
-import * as Pnpm from "../src/Pnpm.ts";
-import * as Project from "../src/Project.ts";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import * as HttpClient from "effect/http/HttpClient";
+import * as Pnpm from "#/Pnpm.ts";
+import * as Project from "#/Project.ts";
 
 const flake = Flake.make({
   packages: ["projectRelease"],

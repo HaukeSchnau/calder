@@ -1,5 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Exit, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Schema from "effect/Schema";
 import {
   Action,
   Cmd,
@@ -14,7 +16,7 @@ import {
   Step,
   Task,
   cmd,
-} from "../src/index.ts";
+} from "#/index.ts";
 import { comment, flake, gate, preview, project, promote, qa, release, smoke } from "./fixtures.ts";
 
 const names = (plan: Calder.Plan) => plan.steps.map((s) => s.name);

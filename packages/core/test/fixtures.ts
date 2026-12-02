@@ -1,4 +1,7 @@
-import { Context, Effect, Layer, Schema } from "effect";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import {
   Action,
   Cache,
@@ -14,7 +17,7 @@ import {
   Step,
   Task,
   cmd,
-} from "../src/index.ts";
+} from "#/index.ts";
 
 export const flake = Flake.make({
   packages: ["projectRelease"],
@@ -30,7 +33,7 @@ export class Skipped extends Calder.Result<Skipped>("@test/Release")("Skipped", 
   reason: Schema.Literals(["Superseded"]),
 }) {}
 
-export const promoteRelease = Effect.fn("promote")(function* (release: string) {
+export const promoteRelease = Effect.fn("Fixtures.promoteRelease")(function* (release: string) {
   const run = yield* CurrentRun;
   const lease = yield* Fleet.deploying(run.project, { queue: "latest-wins" });
 

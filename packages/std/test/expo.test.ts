@@ -1,12 +1,13 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Calder, Cmd, Event, Files, Flake, On, Secret, Step } from "@calder-ci/core";
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as Expo from "../src/Expo.ts";
-import * as Pnpm from "../src/Pnpm.ts";
+import * as Expo from "#/Expo.ts";
+import * as Pnpm from "#/Pnpm.ts";
 
 const shell = Flake.make({ packages: [], checks: [], devShells: ["ci"] }).devShells.ci;
 const install = Pnpm.install({ shell });
@@ -232,6 +233,7 @@ describe("Expo.runtimeVersion", scripts, () => {
     expect(ran.status).toBe(0);
     expect(ran.calls[0]).toBe("expo-updates /apps/app runtimeversion:resolve --platform android");
     const value = task(step).value!;
+    // oxlint-disable-next-line schnau/no-inline-schema-compile -- the schema is the step's own
     expect(Schema.decodeUnknownSync(value.schema)(JSON.parse(ran.read(value.path)!))).toBe(
       "rv-android",
     );
@@ -295,6 +297,7 @@ describe("Expo.publishUpdate", scripts, () => {
     expect(ran.read(".fake/expo-token")).toBe("secret:expo-token");
     expect(ran.stderr).not.toContain("warning");
     const value = task(publish).value!;
+    // oxlint-disable-next-line schnau/no-inline-schema-compile -- the schema is the step's own
     expect(Schema.decodeUnknownSync(value.schema)(JSON.parse(ran.read(value.path)!))).toEqual([
       { id: "u-ios", group: "g-1", platform: "ios", runtimeVersion: "rv-ios" },
       { id: "u-android", group: "g-1", platform: "android", runtimeVersion: "rv-android" },
