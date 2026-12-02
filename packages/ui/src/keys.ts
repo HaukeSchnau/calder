@@ -1,4 +1,4 @@
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { useEffect, useEffectEvent, useSyncExternalStore } from "react";
 
 /**
  * Single-key shortcuts for the page, skipped while typing in a field or while a dialog is open.
@@ -8,22 +8,22 @@ export function useKeys(
   handler: (e: KeyboardEvent) => void,
   options: { readonly withModifiers?: boolean } = {},
 ) {
-  const ref = useRef(handler);
-  ref.current = handler;
+  const onKey = useEffectEvent((e: KeyboardEvent) => {
+    if (e.defaultPrevented || document.querySelector("[data-modal]")) return;
+
+    if (e.target instanceof HTMLElement && e.target.closest("input, textarea, select")) return;
+
+    if ((e.metaKey || e.ctrlKey || e.altKey) && !options.withModifiers) return;
+    handler(e);
+  });
+
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || document.querySelector("[data-modal]")) return;
+    const listener = (e: KeyboardEvent) => onKey(e);
 
-      if (e.target instanceof HTMLElement && e.target.closest("input, textarea, select")) return;
+    window.addEventListener("keydown", listener);
 
-      if ((e.metaKey || e.ctrlKey || e.altKey) && !options.withModifiers) return;
-      ref.current(e);
-    };
-
-    window.addEventListener("keydown", onKey);
-
-    return () => window.removeEventListener("keydown", onKey);
-  }, [options.withModifiers]);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
 }
 
 const phoneQuery = window.matchMedia("(max-width: 760px)");

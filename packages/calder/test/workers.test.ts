@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
-import type { ActiveJob } from "../src/controller/Jobs.ts";
-import { workersOf } from "../src/controller/Ui.ts";
+import type { ActiveJob } from "#/controller/Jobs.ts";
+import { workersOf } from "#/controller/Ui.ts";
 
 const job = (
   id: string,

@@ -1,6 +1,7 @@
 // Checked by tsrs, not run. Each @ts-expect-error is an error the API must produce.
-import { Effect, Schema } from "effect";
-import type { HttpClient } from "effect/http";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import type * as HttpClient from "effect/http/HttpClient";
 import {
   Action,
   Busy,
@@ -13,10 +14,10 @@ import {
   Task,
   cmd,
   type CurrentRun,
-} from "../src/index.ts";
-import type { TaskFailed, TimedOut } from "../src/Calder.ts";
-import type { Cmd } from "../src/Cmd.ts";
-import type { Blocked, Died, Failed, Passed } from "../src/Step.ts";
+} from "#/index.ts";
+import type { TaskFailed, TimedOut } from "#/Calder.ts";
+import type { Cmd } from "#/Cmd.ts";
+import type { Blocked, Died, Failed, Passed } from "#/Step.ts";
 import type { DevController, Live, project, Skipped } from "./fixtures.ts";
 import {
   DevControllerLive,

@@ -1,6 +1,7 @@
 import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { type Duration, Effect } from "effect";
+import type * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
 import * as Exec from "../Exec.ts";
 
 /**

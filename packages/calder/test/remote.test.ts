@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Stream } from "effect";
-import { cgi } from "../src/controller/Remote.ts";
+import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
+import { cgi } from "#/controller/Remote.ts";
 
 const bytes = (...parts: ReadonlyArray<string>) =>
   Stream.fromArray(parts.map((p) => new TextEncoder().encode(p)));

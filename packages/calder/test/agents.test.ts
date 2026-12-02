@@ -1,8 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
-import { type Duration, Effect, Fiber, Stream } from "effect";
-import { TestClock } from "effect/testing";
-import * as Agents from "../src/controller/Agents.ts";
-import type { AgentOrder, Pool } from "../src/Protocol.ts";
+import type * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+import * as Agents from "#/controller/Agents.ts";
+import type { AgentOrder, Pool } from "#/Protocol.ts";
 
 const auth = { token: "secret", name: "mac-a" };
 

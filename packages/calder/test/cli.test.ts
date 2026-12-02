@@ -1,10 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
 import type { Domain } from "@calder-ci/api";
 import { Event } from "@calder-ci/core";
-import { Effect, Stream } from "effect";
-import { TestConsole } from "effect/testing";
+import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
+import * as TestConsole from "effect/testing/TestConsole";
 import { spawnSync } from "node:child_process";
-import * as Cli from "../src/Cli.ts";
+import * as Cli from "#/Cli.ts";
 
 const queued: Domain.Run = {
   id: "calder-7",

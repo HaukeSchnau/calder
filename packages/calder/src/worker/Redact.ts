@@ -140,7 +140,9 @@ export const event = (redact: (text: string) => string, event: JobEvent): JobEve
           r.message === null ? r : { ...r, message: redact(r.message) },
         ),
       };
-    default:
+    case "Activity":
+    case "Attempt":
+    case "Key":
       return event;
   }
 };

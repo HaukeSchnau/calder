@@ -1,9 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Calder, Event, Flake, Nix, On, type Step, Task, cmd } from "@calder-ci/core";
-import { Effect, Schema } from "effect";
-import * as Alchemy from "../src/Alchemy.ts";
-import * as Environments from "../src/Environments.ts";
-import * as Pnpm from "../src/Pnpm.ts";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import * as Alchemy from "#/Alchemy.ts";
+import * as Environments from "#/Environments.ts";
+import * as Pnpm from "#/Pnpm.ts";
 
 const flake = Flake.make({ packages: ["bundle"], checks: ["serverSmoke"], devShells: ["ci"] });
 const shell = flake.devShells.ci;

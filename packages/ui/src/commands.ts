@@ -1,6 +1,7 @@
 import type { Domain } from "@calder-ci/api";
 import { useAtomSet } from "@effect/atom-react";
-import { Cause, type Exit } from "effect";
+import * as Cause from "effect/Cause";
+import type * as Exit from "effect/Exit";
 import { Calder } from "./client.ts";
 import { go } from "./route.ts";
 import { toast } from "./toast.ts";

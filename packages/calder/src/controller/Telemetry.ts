@@ -1,8 +1,13 @@
 import type { Domain } from "@calder-ci/api";
-import type { Cause } from "effect";
-import { Context, Effect, Exit, Layer, Schedule } from "effect";
-import type { HttpClientError } from "effect/http";
-import { HttpClient, HttpClientRequest } from "effect/http";
+import type * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
+import type * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import { randomBytes } from "node:crypto";
 import { Config } from "./Config.ts";
 

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Deferred, Effect, Fiber } from "effect";
-import * as InFlight from "../src/controller/InFlight.ts";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as InFlight from "#/controller/InFlight.ts";
 
 describe("InFlight", () => {
   it.effect("lets a run wait for keys another run's job is computing", () =>

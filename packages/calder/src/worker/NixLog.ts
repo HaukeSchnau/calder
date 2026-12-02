@@ -113,6 +113,7 @@ export const parser = () => {
         return [{ _tag: "Log", text, error: (msg.level ?? 3) <= 1 }];
       }
 
+      case undefined:
       default:
         return [];
     }

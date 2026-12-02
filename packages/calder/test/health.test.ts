@@ -1,15 +1,8 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect } from "effect";
-import { SqlClient } from "effect/sql";
+import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
-import {
-  anchored,
-  failing,
-  lastPassed,
-  load,
-  type Streak,
-  streaks,
-} from "../src/controller/Health.ts";
+import { anchored, failing, lastPassed, load, type Streak, streaks } from "#/controller/Health.ts";
 import { insertRun, insertStep, layer } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));

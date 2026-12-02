@@ -1,5 +1,5 @@
 import { cmd, type Flake, Secret, type Setup, type Step, Task } from "@calder-ci/core";
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 
 export interface PublishOptions {
   /** The dev shell with node, whose npm stages, and pnpm, which packs. */

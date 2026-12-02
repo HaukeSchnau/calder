@@ -4,7 +4,7 @@
 
 import { Domain } from "@calder-ci/api";
 import { useAtomValue } from "@effect/atom-react";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { isActive, overviewAtom, runAtom } from "./data.ts";
 import { hasFailed, useRunCommands } from "./commands.ts";
@@ -105,6 +105,7 @@ function RunView({
   const [height, setHeight] = useState(prefs.height);
 
   const setTab = (t: Tab) => {
+    // oxlint-disable-next-line react/immutability -- `prefs` outlives the view, so the next run opens on the same tab
     prefs.tab = t;
     setTabState(t);
     setOpen(true);
@@ -998,7 +999,7 @@ function Navigator({ current }: { readonly current: string }) {
           );
         })}
       </div>
-      <label className="navfilter">
+      <label className="navfilter" aria-label="Filter runs">
         <input
           type="search"
           placeholder="Filter runs"

@@ -1,7 +1,10 @@
 import { it as effect } from "@effect/vitest";
-import { Effect, Layer } from "effect";
-import { HttpPlatform, HttpServerRequest, HttpServerResponse } from "effect/http";
-import { SqlClient } from "effect/sql";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as HttpPlatform from "effect/http/HttpPlatform";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as SqlClient from "effect/sql/SqlClient";
 import {
   mkdirSync,
   mkdtempSync,
@@ -13,8 +16,8 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { below, serve } from "../src/controller/Outputs.ts";
-import { type Project, Projects } from "../src/controller/Projects.ts";
+import { below, serve } from "#/controller/Outputs.ts";
+import { type Project, Projects } from "#/controller/Projects.ts";
 import { insertRun, insertStep, layer as sqlite } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));

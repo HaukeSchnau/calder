@@ -1,5 +1,6 @@
 import type { Socket } from "bun";
-import { Effect, Layer } from "effect";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import { chmodSync, chownSync, existsSync, rmSync } from "node:fs";
 import { isIP } from "node:net";
 import { join } from "node:path";

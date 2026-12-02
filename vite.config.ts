@@ -1,23 +1,14 @@
-import { antipattern, correctness, style } from "@effect/tsgo/oxlint-presets";
+import { Preset } from "@schnau/oxlint";
 import { defineConfig } from "vite-plus";
-
-const errors = (rules: ReadonlyArray<string>) =>
-  Object.fromEntries(rules.map((rule): [string, "error"] => [rule, "error"]));
-
-const effectRules = [correctness, antipattern, style].flatMap((preset) =>
-  Object.keys(preset.rules ?? {}),
-);
-
-// Vendored as upstream wrote it, so the next re-vendor is a plain copy. Upstream lints and tests it.
-const antiSlop = "tools/oxlint/anti-slop/**";
 
 // A made-up repository the website shows verbatim (site/js/source.js), with its own lockfile.
 const example = "site/example/**";
 
+const tests = "packages/*/test/**";
+
 export default defineConfig({
   fmt: {
     ignorePatterns: [
-      antiSlop,
       example,
       // Written by site/scripts/plans.py.
       "site/js/plans.js",
@@ -34,146 +25,104 @@ export default defineConfig({
     include: ["packages/*/test/**/*.test.ts"],
   },
   lint: {
-    ignorePatterns: [
-      antiSlop,
-      example,
-      // Calder's own ci.ts, which compiles against sdk/tsconfig through the .calder/node_modules
-      // that `calder gen` links.
-      ".calder/**",
+    extends: [
+      Preset.base({ ownPackages: ["@calder-ci/"] }),
+      Preset.effect(),
+      Preset.react({ files: ["packages/ui/src/**"] }),
     ],
-    plugins: ["effecttsgo", "eslint", "oxc", "typescript", "unicorn"],
-    jsPlugins: [
-      { name: "anti-slop", specifier: "./tools/oxlint/anti-slop/index.ts" },
-      { name: "anti-slop-effect", specifier: "./tools/oxlint/anti-slop/effect/index.ts" },
-    ],
-    categories: {
-      correctness: "error",
-      perf: "error",
-      suspicious: "error",
-    },
-    options: {
-      typeAware: true,
-      typeCheck: true,
-    },
+    ignorePatterns: [...Preset.ignorePatterns, example],
     rules: {
-      ...errors(effectRules),
+      // The UI's fonts and stylesheet load by import.
+      "import/no-unassigned-import": ["error", { allow: ["**/*.css"] }],
 
-      "eslint/eqeqeq": "error",
-      "typescript/consistent-type-imports": "error",
-      "typescript/no-explicit-any": "error",
-      "unicorn/prefer-node-protocol": "error",
+      // Taking a field out by destructuring the rest (`({ tag: _, ...rest }) => rest`) is the point.
+      "eslint/no-unused-vars": ["error", { ignoreRestSiblings: true }],
 
-      "oxc/no-accumulating-spread": "error",
-      "anti-slop/no-reduce-accumulator-copy": "error",
-      "anti-slop/no-module-mocking": "error",
-      "anti-slop/no-reflect-apply": "error",
-      "anti-slop/no-reflect-get": "error",
-      "anti-slop/no-unknown-type-aliases": "error",
-      "anti-slop/no-widen-then-assert": "error",
-      "anti-slop/require-readable-spacing": "error",
-      "anti-slop-effect/no-service-constructor-imports": "error",
+      // Calder's modules are namespaces that index.ts re-exports and callers import with `* as`.
+      // Moving every module to the self-export form is a restructure of its own. 790 findings, 297
+      // in tests.
+      "schnau/module-shape": "off",
 
-      // Every Effect 4 module Calder builds on (rpc, http, sql, process, cli) is marked unstable.
-      // 755 findings.
-      // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/unstable-api-usage.md
-      "effecttsgo/unstable-api-usage": "off",
+      // Effect.fn opens a span and captures a stack trace on every call. Which of the 220 functions,
+      // 211 of them in the controller and worker, deserve that is a decision of its own.
+      // https://github.com/HaukeSchnau/nix-infra-modules/blob/main/packages/oxlint/src/rules/prefer-effect-fn.ts
+      "schnau/prefer-effect-fn": "off",
 
-      // Truthiness checks on optional strings, numbers and nodes, most of them in the UI (477) and
-      // the website (278). Rewriting each as an explicit comparison is a refactor of its own. 839
+      // The log lines name the project, run and commit they are about, and the alerts' runbooks
+      // grep the journal for them (nix/modules/alerts.nix). 67 findings.
+      // https://github.com/HaukeSchnau/nix-infra-modules/blob/main/packages/oxlint/src/rules/constant-log-message.ts
+      "schnau/constant-log-message": "off",
+
+      // The tags cross the worker protocol, the UI's RPC and the journal, and core's PlanError is
+      // the SDK's. Renaming them needs a compatibility bump (Protocol.ts). 17 findings.
+      // https://github.com/HaukeSchnau/nix-infra-modules/blob/main/packages/oxlint/src/rules/tagged-error-name.ts
+      "schnau/tagged-error-name": "off",
+
+      // 66 comments run past four lines: the controller's and worker's notes on scheduling, leases,
+      // footprints and the sandbox. Shortening each without losing its constraint is an edit of its
+      // own, which can drop the 41 section dividers and 6 PR numbers too.
+      // https://github.com/HaukeSchnau/nix-infra-modules/blob/main/packages/oxlint/src/rules/no-low-value-comments.ts
+      "schnau/no-low-value-comments": "off",
+
+      // Truthiness checks on optional strings, numbers and nodes, most of them in the UI (412) and
+      // the website (297). Rewriting each as an explicit comparison is a refactor of its own. 860
       // findings.
       // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/strict-boolean-expressions.md
       "effecttsgo/strict-boolean-expressions": "off",
 
-      // Effect's tagged unions and Calder's own plans, events and results expose `_tag`. 337 findings.
-      // https://oxc.rs/docs/guide/usage/linter/rules/eslint/no-underscore-dangle.html
-      "eslint/no-underscore-dangle": "off",
-
       // Calder's plans, events, results and reports are plain `_tag` data that crosses the worker
-      // protocol and the journal as JSON, not Schema or Data classes. 305 findings.
-      // https://github.com/dmmulroy/anti-slop/blob/63dbb09/src/effect/rules/no-manual-tagged-construction.ts
+      // protocol and the journal as JSON, not Schema or Data classes. 337 findings.
+      // https://github.com/dmmulroy/anti-slop/blob/13909c9/src/effect/rules/no-manual-tagged-construction.ts
       "anti-slop-effect/no-manual-tagged-construction": "off",
 
-      // A `switch` on `_tag` narrows each case, and `never` in its default makes it exhaustive
-      // without a runtime `Match` call. 274 and 20 findings.
-      // https://github.com/dmmulroy/anti-slop/blob/63dbb09/src/effect/rules/no-manual-tag-comparison.ts
-      "anti-slop-effect/no-manual-tag-comparison": "off",
-      // https://github.com/dmmulroy/anti-slop/blob/63dbb09/src/effect/rules/prefer-effect-match.ts
-      "anti-slop-effect/prefer-effect-match": "off",
-
-      // Index lookups, regex groups and map reads the code has already checked, 201 of them in src.
-      // Each needs a check or an Option in its place. 310 findings.
+      // Index lookups, regex groups and map reads the code has already checked, 211 of them in src.
+      // Each needs a check or an Option in its place. 322 findings.
       // https://oxc.rs/docs/guide/usage/linter/rules/typescript/no-non-null-assertion.html
       "typescript/no-non-null-assertion": "off",
 
       // The casts are decoded JSON, test fakes and the worker's step values. Replacing them with
-      // schemas or narrowing is a refactor of its own: 172 unsafe assertions, 49 chained through
-      // `unknown` (43 in tests), and 267 without a safety comment.
+      // schemas or narrowing is a refactor of its own: 187 unsafe assertions and 56 chained through
+      // `unknown` (50 in tests).
       // https://oxc.rs/docs/guide/usage/linter/rules/typescript/no-unsafe-type-assertion.html
       "typescript/no-unsafe-type-assertion": "off",
-      // https://github.com/dmmulroy/anti-slop/blob/63dbb09/src/rules/no-chained-type-assertions.ts
+      // https://github.com/dmmulroy/anti-slop/blob/13909c9/src/rules/no-chained-type-assertions.ts
       "anti-slop/no-chained-type-assertions": "off",
-      // https://github.com/dmmulroy/anti-slop/blob/63dbb09/src/rules/require-safety-comment-for-type-assertion.ts
-      "anti-slop/require-safety-comment-for-type-assertion": "off",
-
-      // It treats every exported fixed-arity function as an Effect-style `self` API and asks for
-      // dual overloads. 205 findings.
-      // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/missing-pipeable-signature.md
-      "effecttsgo/missing-pipeable-signature": "off",
-
-      // It can't tell an entry point or a test from library code. 146 findings, 132 in tests.
-      // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/strict-effect-provide.md
-      "effecttsgo/strict-effect-provide": "off",
 
       // `unknown` errors come from the platform's process, file and socket calls, and in tests from
-      // Effects that run as promises. Typing them needs an error of their own per call. 135
-      // findings, 116 in tests.
+      // Effects that run as promises. Typing them needs an error of their own per call. 160
+      // findings, 141 in tests.
       // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/any-unknown-in-error-context.md
       "effecttsgo/any-unknown-in-error-context": "off",
 
-      // Reusing a precise name in a nested callback reads better, and TypeScript resolves the scopes.
-      // 134 findings.
-      // https://oxc.rs/docs/guide/usage/linter/rules/eslint/no-shadow.html
-      "eslint/no-shadow": "off",
-
       // exactOptionalPropertyTypes (tsconfig.base.json) rejects an explicit `undefined`, so an
-      // optional field is spread in only when it is set. 130 findings.
-      // https://github.com/dmmulroy/anti-slop/blob/63dbb09/src/rules/no-conditional-empty-object-spread.ts
+      // optional field is spread in only when it is set. 152 findings.
+      // https://github.com/dmmulroy/anti-slop/blob/13909c9/src/rules/no-conditional-empty-object-spread.ts
       "anti-slop/no-conditional-empty-object-spread": "off",
 
       // Switching the API's and the journal's numbers to `Schema.Finite` changes what they decode,
-      // so it waits for a pass of its own. 114 findings.
+      // so it waits for a pass of its own. 121 findings.
       // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/schema-number.md
       "effecttsgo/schema-number": "off",
 
-      // A small helper beside its only caller reads better than one hoisted for a tiny allocation.
-      // 101 findings.
-      // https://oxc.rs/docs/guide/usage/linter/rules/unicorn/consistent-function-scoping.html
-      "unicorn/consistent-function-scoping": "off",
-
       // The worker's values, the CLI's arguments and the UI's JSON take strings, numbers or
-      // objects and tell them apart with `typeof`. 73 findings.
-      // https://github.com/dmmulroy/anti-slop/blob/63dbb09/src/rules/no-runtime-typeof.ts
+      // objects and tell them apart with `typeof`. 76 findings.
+      // https://github.com/dmmulroy/anti-slop/blob/13909c9/src/rules/no-runtime-typeof.ts
       "anti-slop/no-runtime-typeof": "off",
 
-      // It misreads Effect generators whose terminal branches yield errors; `noImplicitReturns`
-      // covers missing returns. 62 findings.
-      // https://oxc.rs/docs/guide/usage/linter/rules/typescript/consistent-return.html
-      "typescript/consistent-return": "off",
-
-      // A shape is part of the domain in the UI and the website: the outline of a step's part in
-      // the drawing (50 of 55 findings). `ConfigShape` is `Context.Service`'s shape.
-      // https://github.com/dmmulroy/anti-slop/blob/63dbb09/src/rules/no-shape-in-symbol-names.ts
+      // A shape is part of the domain in the UI: the outline of a step's part in the drawing (34 of
+      // 39 findings). `ConfigShape` is `Context.Service`'s shape.
+      // https://github.com/dmmulroy/anti-slop/blob/13909c9/src/rules/no-shape-in-symbol-names.ts
       "anti-slop/no-shape-in-symbol-names": "off",
 
       // The flagged values are boundaries: JSON a step returns or a worker reads, values encoded for
-      // the journal, and a decoder's input. 29, 23, 21 and 10 findings.
-      // https://github.com/dmmulroy/anti-slop/blob/63dbb09/src/rules/no-known-value-widening.ts
+      // the journal, and a decoder's input. 29, 22, 21 and 10 findings.
+      // https://github.com/dmmulroy/anti-slop/blob/13909c9/src/rules/no-known-value-widening.ts
       "anti-slop/no-known-value-widening": "off",
-      // https://github.com/dmmulroy/anti-slop/blob/63dbb09/src/rules/no-unsafe-dictionary-type.ts
+      // https://github.com/dmmulroy/anti-slop/blob/13909c9/src/rules/no-unsafe-dictionary-type.ts
       "anti-slop/no-unsafe-dictionary-type": "off",
-      // https://github.com/dmmulroy/anti-slop/blob/63dbb09/src/rules/no-unknown-parameters.ts
+      // https://github.com/dmmulroy/anti-slop/blob/13909c9/src/rules/no-unknown-parameters.ts
       "anti-slop/no-unknown-parameters": "off",
-      // https://github.com/dmmulroy/anti-slop/blob/63dbb09/src/rules/no-unknown-returns.ts
+      // https://github.com/dmmulroy/anti-slop/blob/13909c9/src/rules/no-unknown-returns.ts
       "anti-slop/no-unknown-returns": "off",
 
       // A service key is the string Effect looks a service up by. Renaming the 26 findings to the
@@ -181,16 +130,12 @@ export default defineConfig({
       // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/deterministic-keys.md
       "effecttsgo/deterministic-keys": "off",
 
-      // Small immutable updates read better as spreads than as mutation. 20 findings.
-      // https://oxc.rs/docs/guide/usage/linter/rules/oxc/no-map-spread.html
-      "oxc/no-map-spread": "off",
-
-      // 192 of the 213 findings are tests that hand a yielded value straight to `expect`.
+      // 226 of the 252 findings are tests that hand a yielded value straight to `expect`.
       // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/yield-in-call-argument.md
       "effecttsgo/yield-in-call-argument": "off",
 
       // Nested calls such as `Schema.optional(Schema.String)` read as well as their pipe form, and
-      // the rule has no autofix. 53 findings.
+      // the rule has no autofix. 60 findings.
       // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/missed-pipeable-opportunity.md
       "effecttsgo/missed-pipeable-opportunity": "off",
 
@@ -200,18 +145,13 @@ export default defineConfig({
       "effecttsgo/missing-concurrency-option": "off",
 
       // A cast it calls unnecessary still steers the inference of the generic call around it:
-      // removing all 32, as its autofix does, broke 76 type checks, most in the worker's Resolve.ts.
+      // removing the 32, as its autofix does, broke 76 type checks, most in the worker's Resolve.ts.
       // https://oxc.rs/docs/guide/usage/linter/rules/typescript/no-unnecessary-type-assertion.html
       "typescript/no-unnecessary-type-assertion": "off",
 
-      // The 14 calls are the controller's output roots and the worker's transfers, whose callers
-      // log the failure or let it die. A typed error for each is a pass of its own.
-      // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/effect-try-without-catch.md
-      "effecttsgo/effect-try-without-catch": "off",
-
       // Iterator helpers would fit, but each of the 32 chains needs its callbacks' index and array
       // arguments checked by hand.
-      // https://github.com/dmmulroy/anti-slop/blob/63dbb09/src/rules/no-array-filter-map.ts
+      // https://github.com/dmmulroy/anti-slop/blob/13909c9/src/rules/no-array-filter-map.ts
       "anti-slop/no-array-filter-map": "off",
 
       // The 6 regexes match terminal escapes and NUL bytes in logs and paths on purpose.
@@ -230,12 +170,12 @@ export default defineConfig({
 
       // Default sorts of `[key, value]` entries order what Calder hashes into task keys. A
       // comparator that orders any pair differently changes those keys and drops every cached
-      // result. 9 findings.
+      // result. 10 findings.
       // https://oxc.rs/docs/guide/usage/linter/rules/typescript/require-array-sort-compare.html
       "typescript/require-array-sort-compare": "off",
 
       // Fields of JSON lines from Nix and Bun, and errors in log messages, which `String()` and
-      // template literals print as they come. 7 and 4 findings.
+      // template literals print as they come. 8 and 8 findings.
       // https://oxc.rs/docs/guide/usage/linter/rules/typescript/no-base-to-string.html
       "typescript/no-base-to-string": "off",
       // https://oxc.rs/docs/guide/usage/linter/rules/typescript/restrict-template-expressions.html
@@ -246,11 +186,6 @@ export default defineConfig({
       // https://oxc.rs/docs/guide/usage/linter/rules/eslint/no-unmodified-loop-condition.html
       "eslint/no-unmodified-loop-condition": "off",
 
-      // Sequential awaits are deliberate: the egress proxy tries a host's addresses in turn, and a
-      // test host polls for a file. 2 findings.
-      // https://oxc.rs/docs/guide/usage/linter/rules/eslint/no-await-in-loop.html
-      "eslint/no-await-in-loop": "off",
-
       // Callbacks that Bun or a Worker calls outside any fiber log or reset state through
       // `Effect.runFork`. 2 findings.
       // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/run-effect-inside-effect.md
@@ -258,7 +193,7 @@ export default defineConfig({
 
       // The 4 catch errors whose tags and reasons span several error types at once, such as every
       // failure of a flake's evaluation but TooLarge, which `catchTag` can't name.
-      // https://github.com/dmmulroy/anti-slop/blob/63dbb09/src/effect/rules/no-manual-effect-error-tag.ts
+      // https://github.com/dmmulroy/anti-slop/blob/13909c9/src/effect/rules/no-manual-effect-error-tag.ts
       "anti-slop-effect/no-manual-effect-error-tag": "off",
 
       // Resolve.ts's nested generator returns early, so it can't be inlined. 1 finding, and 1 of
@@ -273,18 +208,14 @@ export default defineConfig({
       // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/unnecessary-pipe-chain.md
       "effecttsgo/unnecessary-pipe-chain": "off",
 
-      // `stopped` checks for a key across the union of a job's outcomes, and a test fixture prints
-      // whatever JSON it is given. 2 findings.
-      // https://github.com/dmmulroy/anti-slop/blob/63dbb09/src/rules/no-object-parameters.ts
+      // `stopped` checks for a key across the union of a job's outcomes, and test fixtures print
+      // whatever JSON they are given. 5 findings, 4 in tests.
+      // https://github.com/dmmulroy/anti-slop/blob/13909c9/src/rules/no-object-parameters.ts
       "anti-slop/no-object-parameters": "off",
 
       // It flags a Worker's `postMessage`, which takes no target origin. 1 finding.
       // https://oxc.rs/docs/guide/usage/linter/rules/unicorn/require-post-message-target-origin.html
       "unicorn/require-post-message-target-origin": "off",
-
-      // Taking a field out by destructuring the rest (`({ tag: _, ...rest }) => rest`) is the point.
-      // https://oxc.rs/docs/guide/usage/linter/rules/eslint/no-unused-vars.html
-      "eslint/no-unused-vars": ["error", { ignoreRestSiblings: true }],
 
       // `Web.verify` returns the payload its signature vouches for, typed by its caller
       // (`verify<Session>`), and `manual`'s overload keeps its inputs' literal type. 2 findings, and
@@ -298,18 +229,40 @@ export default defineConfig({
       "effecttsgo/return-effect-in-gen": "off",
 
       // A brand changes the error classes' types, and the worker protocol builds them from JSON.
-      // 13 findings.
+      // 15 findings.
       // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/schema-class-missing-brand.md
       "effecttsgo/schema-class-missing-brand": "off",
     },
     overrides: [
       {
         // `Step<any, any, any, any, any>` stands for every step, and conditional types `infer` one
-        // parameter against it. `unknown` or `never` there fails on the parameters' variance. 109
+        // parameter against it. `unknown` or `never` there fails on the parameters' variance. 115
         // findings.
         // https://oxc.rs/docs/guide/usage/linter/rules/typescript/no-explicit-any.html
         files: ["packages/core/src/**", "packages/std/src/**"],
         rules: { "typescript/no-explicit-any": "off" },
+      },
+      {
+        // Calder's sources run on Bun, which rejects the `#/` subpath imports that Node accepts (Bun
+        // 1.4.5 too). Once Bun resolves them, the 63 imports in src move to `#/` like the tests'.
+        // https://oxc.rs/docs/guide/usage/linter/rules/import/no-relative-parent-imports.html
+        files: ["packages/*/src/**", "packages/calder/test/bun/**"],
+        rules: { "import/no-relative-parent-imports": "off" },
+      },
+      {
+        // The worker hands its environment to Nix and git and sets variables for them, main.ts reads
+        // the variables its systemd units set, and tests set them for the processes they start. 94
+        // findings, 53 in tests.
+        // https://oxc.rs/docs/guide/usage/linter/rules/node/no-process-env.html
+        files: ["packages/calder/**", "packages/ui/mock/**", tests],
+        rules: { "node/no-process-env": "off" },
+      },
+      {
+        // `cmd` and Alchemy's options fail where a ci.ts defines its steps, outside any Effect, and
+        // the tests narrow a step's definition by throwing. 6 findings and 15 in tests.
+        // https://github.com/HaukeSchnau/nix-infra-modules/blob/main/packages/oxlint/src/rules/no-throwing-errors.ts
+        files: ["packages/core/src/Cmd.ts", "packages/std/src/Alchemy.ts", tests],
+        rules: { "schnau/no-throwing-errors": "off" },
       },
       {
         // The worker runs each project's own steps and layer, whose error and service types it
@@ -327,8 +280,61 @@ export default defineConfig({
         rules: { "unicorn/no-array-sort": "off", "unicorn/no-array-reverse": "off" },
       },
       {
-        files: ["packages/*/test/**"],
+        files: ["packages/ui/src/**"],
         rules: {
+          // The UI's components keep their own state and effects, 53 hook calls in all. Moving
+          // them into custom hooks restructures every view.
+          // https://github.com/HaukeSchnau/nix-infra-modules/blob/main/packages/oxlint/src/rules/no-ad-hoc-state-or-effects.ts
+          "schnau/no-ad-hoc-state-or-effects": "off",
+
+          // The command palette and the segmented controls follow ARIA's listbox, dialog and group
+          // patterns on styled divs and spans. Native elements change their layout, which needs a
+          // pass with screenshots. 7, 3, 3 and 2 findings.
+          // https://oxc.rs/docs/guide/usage/linter/rules/jsx_a11y/prefer-tag-over-role.html
+          "jsx-a11y/prefer-tag-over-role": "off",
+          // https://oxc.rs/docs/guide/usage/linter/rules/jsx_a11y/no-static-element-interactions.html
+          "jsx-a11y/no-static-element-interactions": "off",
+          // https://oxc.rs/docs/guide/usage/linter/rules/jsx_a11y/click-events-have-key-events.html
+          "jsx-a11y/click-events-have-key-events": "off",
+          // https://oxc.rs/docs/guide/usage/linter/rules/jsx_a11y/no-noninteractive-element-to-interactive-role.html
+          "jsx-a11y/no-noninteractive-element-to-interactive-role": "off",
+
+          // Effects that follow the end of a log list on purpose re-run when its length changes,
+          // and the graph's layout is memoized by its shape, not by each step's status. 6, 4 and 3
+          // findings.
+          // https://oxc.rs/docs/guide/usage/linter/rules/react/exhaustive-effect-dependencies.html
+          "react/exhaustive-effect-dependencies": "off",
+          // https://oxc.rs/docs/guide/usage/linter/rules/react/memo-dependencies.html
+          "react/memo-dependencies": "off",
+          // https://oxc.rs/docs/guide/usage/linter/rules/react/use-memo.html
+          "react/use-memo": "off",
+
+          // Log lines and chart bars have no id: the lists only grow, so the index is the identity.
+          // 5 findings.
+          // https://oxc.rs/docs/guide/usage/linter/rules/react/no-array-index-key.html
+          "react/no-array-index-key": "off",
+        },
+      },
+      {
+        // `Kv`'s rows are `[label, value]` pairs, which jsx-key reads as a list of elements. `Kv`
+        // keys each row by its label. 18 findings.
+        // https://oxc.rs/docs/guide/usage/linter/rules/react/jsx-key.html
+        files: ["packages/ui/src/run.tsx"],
+        rules: { "react/jsx-key": "off" },
+      },
+      {
+        files: [tests],
+        rules: {
+          // The controller's and worker's tests run real processes, sockets and SQLite on the real
+          // clock, poll for the state they wait for, and give the tests that run Nix more time.
+          // Moving them to the TestClock and events rewrites the harness. 30, 19 and 7 findings.
+          // https://github.com/HaukeSchnau/nix-infra-modules/blob/main/packages/oxlint/src/rules/no-real-time-wait-in-tests.ts
+          "schnau/no-real-time-wait-in-tests": "off",
+          // https://github.com/HaukeSchnau/nix-infra-modules/blob/main/packages/oxlint/src/rules/no-wall-clock-in-tests.ts
+          "schnau/no-wall-clock-in-tests": "off",
+          // https://github.com/HaukeSchnau/nix-infra-modules/blob/main/packages/oxlint/src/rules/no-test-timeout-or-unreasoned-skip.ts
+          "schnau/no-test-timeout-or-unreasoned-skip": "off",
+
           // An Action's body is a generator even when it yields nothing, and core/test/types.ts
           // holds statements that exist for the type errors they produce. 3 and 1 findings.
           // https://oxc.rs/docs/guide/usage/linter/rules/eslint/require-yield.html

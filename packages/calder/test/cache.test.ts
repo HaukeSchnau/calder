@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { hashOf, leavesHost } from "../src/controller/Cache.ts";
+import { hashOf, leavesHost } from "#/controller/Cache.ts";
 
 describe("cache", () => {
   it("names a store path's narinfo after its hash", () => {

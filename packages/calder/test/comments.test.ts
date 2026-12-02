@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import type { Domain } from "@calder-ci/api";
-import { render } from "../src/controller/Comments.ts";
+import { render } from "#/controller/Comments.ts";
 
 const at = 1_000_000;
 

@@ -1,5 +1,5 @@
 import { Calder, type Files, On, type Step } from "@calder-ci/core";
-import type { Schema } from "effect";
+import type * as Schema from "effect/Schema";
 import * as Alchemy from "./Alchemy.ts";
 
 /** What deploys an environment: pushes to a branch, or `calder trigger --inputs` with matching inputs. */

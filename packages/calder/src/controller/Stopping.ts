@@ -1,4 +1,5 @@
-import { Effect, Layer } from "effect";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 
 /** When each layer that is stopping right now began to. */
 const stopping = new Map<string, number>();

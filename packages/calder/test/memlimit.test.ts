@@ -2,7 +2,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
-import { goMemLimit } from "../src/worker/Steps.ts";
+import { goMemLimit } from "#/worker/Steps.ts";
 
 const cgroup = (files: Record<string, string>) => {
   const dir = mkdtempSync(join(tmpdir(), "calder-cgroup-"));

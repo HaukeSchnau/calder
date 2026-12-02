@@ -1,4 +1,6 @@
-import { Console, Effect, Schedule } from "effect";
+import * as Console from "effect/Console";
+import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import * as Check from "./Check.ts";

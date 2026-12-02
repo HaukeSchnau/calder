@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import * as Tests from "../src/controller/Tests.ts";
+import * as Tests from "#/controller/Tests.ts";
 
 const record = (
   name: string,

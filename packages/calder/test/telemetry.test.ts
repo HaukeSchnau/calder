@@ -1,8 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Layer, Logger } from "effect";
-import { HttpClient, HttpClientResponse } from "effect/http";
-import { TestClock } from "effect/testing";
-import * as Telemetry from "../src/controller/Telemetry.ts";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as TestClock from "effect/testing/TestClock";
+import * as Telemetry from "#/controller/Telemetry.ts";
 import { config } from "./config.ts";
 
 /** A collector that answers with `statuses` in turn, then with 200. */

@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 import type { Socket } from "bun";
 
 /** One side of a forwarded connection: its peer, and what the peer couldn't take yet. */

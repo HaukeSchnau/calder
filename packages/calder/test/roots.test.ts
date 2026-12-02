@@ -1,12 +1,12 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect } from "effect";
-import { ChildProcessSpawner } from "effect/process";
-import { SqlClient } from "effect/sql";
+import * as Effect from "effect/Effect";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as SqlClient from "effect/sql/SqlClient";
 import { mkdirSync, mkdtempSync, readdirSync, realpathSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { vi } from "vite-plus/test";
-import * as Outputs from "../src/controller/Outputs.ts";
+import * as Outputs from "#/controller/Outputs.ts";
 import { insertRun, insertStep, layer } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));

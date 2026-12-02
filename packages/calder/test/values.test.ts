@@ -1,7 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Calder } from "@calder-ci/core";
-import { Schema } from "effect";
-import * as Values from "../src/Values.ts";
+import * as Schema from "effect/Schema";
+import * as Values from "#/Values.ts";
 
 class Live extends Calder.Result<Live>("@test/values")("Live", {
   revision: Schema.String,

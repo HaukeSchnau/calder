@@ -1,7 +1,13 @@
 import type { Domain } from "@calder-ci/api";
 import { Event, Flake, On } from "@calder-ci/core";
-import { Context, Deferred, Duration, Effect, Exit, Layer, Option } from "effect";
-import { SqlClient } from "effect/sql";
+import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import * as Exec from "../Exec.ts";
@@ -975,7 +981,12 @@ export const layerCore = Layer.effect(RunsCore)(
           };
         case "died":
           return { _tag: "Died", message: row.error_message ?? "" };
-        default:
+        case "blocked":
+        case "cancelled":
+        case "pending":
+        case "queued":
+        case "running":
+        case "skipped":
           return { _tag: "Blocked" };
       }
     };
@@ -1026,7 +1037,10 @@ export const layerCore = Layer.effect(RunsCore)(
           return ["failure", "blocked by a failed step"];
         case "skipped":
           return ["warning", `skipped: ${s.error?.message.split("\n")[0] ?? ""}`];
-        default:
+        case "cancelled":
+        case "pending":
+        case "queued":
+        case "running":
           return ["error", s.status];
       }
     };
@@ -1273,7 +1287,9 @@ export const layerCore = Layer.effect(RunsCore)(
             usage,
             ...extra,
           };
-        default:
+        case "Evaluated":
+        case "PlanFailed":
+        case "Planned":
           return {
             status: "died",
             error: { tag: "Died", message: `unexpected ${result._tag}`, json: null },
@@ -2324,6 +2340,7 @@ export const layerCore = Layer.effect(RunsCore)(
           where run_id = ${run.id}`;
 
               const updated = steps.filter(
+                // oxlint-disable-next-line schnau/no-json-stringify-equality -- a step changed when the spec its row stores as JSON would
                 (s, i) => JSON.stringify(s) !== JSON.stringify(plan.steps[i]),
               );
 
@@ -2513,6 +2530,7 @@ export const layerCore = Layer.effect(RunsCore)(
           const changed = Object.entries(same.inputs).some(([n, outcome]) => {
             const was = steps.get(n);
 
+            // oxlint-disable-next-line schnau/no-json-stringify-equality -- `was` is the outcome the journal stored as JSON, which drops undefined fields
             return was === undefined || JSON.stringify(outcomeOf(was)) !== JSON.stringify(outcome);
           });
 

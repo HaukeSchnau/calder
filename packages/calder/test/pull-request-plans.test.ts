@@ -1,8 +1,8 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect } from "effect";
-import { SqlClient } from "effect/sql";
+import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
-import { appAttr, type PlannedStep } from "../src/Protocol.ts";
+import { appAttr, type PlannedStep } from "#/Protocol.ts";
 import { drive, step } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));

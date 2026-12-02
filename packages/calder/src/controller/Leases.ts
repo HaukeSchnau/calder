@@ -1,5 +1,10 @@
-import { Context, Deferred, Effect, Layer, Scope, Semaphore } from "effect";
-import { SqlClient } from "effect/sql";
+import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Counters from "./Counters.ts";
 import { Jobs, type Lease } from "./Jobs.ts";
 

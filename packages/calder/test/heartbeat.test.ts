@@ -2,17 +2,18 @@ import * as BunChildProcessSpawner from "@effect/platform-bun/BunChildProcessSpa
 import * as BunFileSystem from "@effect/platform-bun/BunFileSystem";
 import * as BunPath from "@effect/platform-bun/BunPath";
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Layer } from "effect";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as Exec from "../src/Exec.ts";
-import type { RunInfo } from "../src/Protocol.ts";
-import * as Footprint from "../src/worker/Footprint.ts";
-import * as Heartbeat from "../src/worker/Heartbeat.ts";
-import { derivations, jobMemory } from "../src/worker/Resolve.ts";
+import * as Exec from "#/Exec.ts";
+import type { RunInfo } from "#/Protocol.ts";
+import * as Footprint from "#/worker/Footprint.ts";
+import * as Heartbeat from "#/worker/Heartbeat.ts";
+import { derivations, jobMemory } from "#/worker/Resolve.ts";
 
 const GiB = 2 ** 30;
 const minutes = (n: number) => n * 60_000;

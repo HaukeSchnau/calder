@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import * as Rows from "../src/controller/Rows.ts";
+import * as Rows from "#/controller/Rows.ts";
 
 const task = (outputs: ReadonlyArray<string>, neverReuse = false) => ({
   neverReuse,

@@ -1,9 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Deferred, Effect } from "effect";
-import { SqlClient } from "effect/sql";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
-import { RunsCore } from "../src/controller/Runs.ts";
-import type { PlannedStep } from "../src/Protocol.ts";
+import { RunsCore } from "#/controller/Runs.ts";
+import type { PlannedStep } from "#/Protocol.ts";
 import { drive, step } from "./drive.ts";
 import { insertRun } from "./sqlite.ts";
 

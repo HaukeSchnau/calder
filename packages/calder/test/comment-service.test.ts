@@ -1,10 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Layer } from "effect";
-import { SqlClient } from "effect/sql";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
-import { Comments, layer as comments } from "../src/controller/Comments.ts";
-import { Gitea } from "../src/controller/Gitea.ts";
-import { Projects } from "../src/controller/Projects.ts";
+import { Comments, layer as comments } from "#/controller/Comments.ts";
+import { Gitea } from "#/controller/Gitea.ts";
+import { Projects } from "#/controller/Projects.ts";
 import { config } from "./config.ts";
 import { unused } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";

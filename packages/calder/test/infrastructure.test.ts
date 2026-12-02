@@ -1,15 +1,16 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Schedule } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
 import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { vi } from "vite-plus/test";
 import { Calder } from "@calder-ci/core";
-import { SqlClient } from "effect/sql";
-import type { JobResult, PlannedStep } from "../src/Protocol.ts";
-import * as Values from "../src/Values.ts";
-import { infrastructure } from "../src/worker/BuildFailure.ts";
-import * as Workflow from "../src/controller/Workflow.ts";
+import * as SqlClient from "effect/sql/SqlClient";
+import type { JobResult, PlannedStep } from "#/Protocol.ts";
+import * as Values from "#/Values.ts";
+import { infrastructure } from "#/worker/BuildFailure.ts";
+import * as Workflow from "#/controller/Workflow.ts";
 import { drive, step } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));

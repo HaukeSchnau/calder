@@ -1,13 +1,13 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Cmd, Files, Flake, Nix, Secret, Step } from "@calder-ci/core";
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as Alchemy from "../src/Alchemy.ts";
-import * as Bun from "../src/Bun.ts";
-import * as Pnpm from "../src/Pnpm.ts";
+import * as Alchemy from "#/Alchemy.ts";
+import * as Bun from "#/Bun.ts";
+import * as Pnpm from "#/Pnpm.ts";
 
 const shell = Flake.make({ packages: [], checks: [], devShells: ["ci"] }).devShells.ci;
 
@@ -194,6 +194,7 @@ describe("Alchemy.deploy", () => {
     if (step.def._tag !== "Task" || step.def.value === undefined)
       throw new Error("not a task with a value");
     const written: unknown = JSON.parse(readFileSync(join(root, step.def.value.path), "utf8"));
+    // oxlint-disable-next-line schnau/no-inline-schema-compile -- the schema is the step's own
     expect(Schema.decodeUnknownSync(step.def.value.schema)(written)).toEqual({
       url: "https://site.example",
     });

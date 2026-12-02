@@ -1,6 +1,15 @@
-import { Context, Deferred, Effect, Exit, Fiber, Layer, Option, Schedule, Scope } from "effect";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { SqlClient } from "effect/sql";
+import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schedule from "effect/Schedule";
+import * as Scope from "effect/Scope";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as SqlClient from "effect/sql/SqlClient";
 import { randomBytes } from "node:crypto";
 import {
   chmodSync,

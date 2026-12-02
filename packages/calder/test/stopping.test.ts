@@ -1,6 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect";
-import { named, report, tracked } from "../src/controller/Stopping.ts";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
+import { named, report, tracked } from "#/controller/Stopping.ts";
 
 describe("a stopping controller's report", () => {
   it.effect("names the layer whose finalizers still run, and only until they end", () =>

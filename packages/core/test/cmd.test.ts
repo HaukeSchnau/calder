@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Cmd, cmd, Secret } from "../src/index.ts";
+import { Cmd, cmd, Secret } from "#/index.ts";
 import { release } from "./fixtures.ts";
 
 describe("cmd", () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 import {
   existsSync,
   lstatSync,
@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { freshTmp, shellRoots } from "../src/worker/Steps.ts";
+import { freshTmp, shellRoots } from "#/worker/Steps.ts";
 
 describe("freshTmp", () => {
   const root = mkdtempSync(join(tmpdir(), "calder-tmp-"));

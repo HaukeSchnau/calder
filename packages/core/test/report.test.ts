@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Report } from "../src/index.ts";
+import { Report } from "#/index.ts";
 
 describe("Report", () => {
   it("parses JUnit", () => {

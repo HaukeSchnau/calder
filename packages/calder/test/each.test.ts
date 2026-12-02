@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import * as Each from "../src/controller/Each.ts";
+import * as Each from "#/controller/Each.ts";
 
 describe("Each", () => {
   it("splits files longest first onto the least loaded job", () => {

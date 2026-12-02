@@ -1,4 +1,7 @@
-import { Duration, Pipeable, type Effect, type Schema } from "effect";
+import * as Duration from "effect/Duration";
+import * as Pipeable from "effect/Pipeable";
+import type * as Effect from "effect/Effect";
+import type * as Schema from "effect/Schema";
 import type { Cmd } from "./Cmd.ts";
 import type { Files } from "./Files.ts";
 import type { FlakeRef } from "./Flake.ts";
@@ -54,7 +57,9 @@ export declare namespace Step {
 
   type Need = Any | Exit<any, any, any> | Exits<ReadonlyArray<Any>>;
 
-  type Needs = { readonly [key: string]: Need };
+  interface Needs {
+    readonly [key: string]: Need;
+  }
 
   type InputOf<N> =
     N extends Exit<infer A, infer E, any>
@@ -101,10 +106,10 @@ export interface Blocked {
 
 export type Outcome<A, E> = Passed<A> | Failed<E> | Died | Blocked;
 
-export type Grants = {
+export interface Grants {
   readonly deploy?: true;
   readonly secrets?: ReadonlyArray<string>;
-};
+}
 
 export type Policy =
   | { readonly _tag: "Retry"; readonly options: Effect.Retry.Options<any> }

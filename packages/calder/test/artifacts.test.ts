@@ -1,10 +1,14 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Fiber, Sink, Stream } from "effect";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { TestClock } from "effect/testing";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as TestClock from "effect/testing/TestClock";
 import { realpathSync } from "node:fs";
-import type { Job } from "../src/worker/Client.ts";
-import * as Steps from "../src/worker/Steps.ts";
+import type { Job } from "#/worker/Client.ts";
+import * as Steps from "#/worker/Steps.ts";
 
 const bundle = "/nix/store/0pnbk1rns4wk6azih0kcz7136aid5x6f-studienbuch-bundle";
 

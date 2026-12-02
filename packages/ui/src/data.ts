@@ -1,18 +1,30 @@
 import type { Domain } from "@calder-ci/api";
-import { type Duration, Effect, PubSub, Stream } from "effect";
-import { AsyncResult, Atom } from "effect/reactivity";
-import { RpcClientError } from "effect/rpc/RpcClientError";
+import type * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as PubSub from "effect/PubSub";
+import * as Stream from "effect/Stream";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as RpcClientError from "effect/rpc/RpcClientError";
 import { Calder } from "./client.ts";
 
 const refresh = Symbol("refresh");
 
 /** Re-subscribes after the socket drops. Other failures, such as `NotFound`, reach the view. */
 const retryWhileOffline = <A, E, R>(
-  self: Stream.Stream<A, E | RpcClientError, R>,
-): Stream.Stream<A, Exclude<E, RpcClientError>, R> =>
-  Stream.catchIf<A, E | RpcClientError, R, RpcClientError, A, Exclude<E, RpcClientError>, R>(
+  self: Stream.Stream<A, E | RpcClientError.RpcClientError, R>,
+): Stream.Stream<A, Exclude<E, RpcClientError.RpcClientError>, R> =>
+  Stream.catchIf<
+    A,
+    E | RpcClientError.RpcClientError,
+    R,
+    RpcClientError.RpcClientError,
+    A,
+    Exclude<E, RpcClientError.RpcClientError>,
+    R
+  >(
     self,
-    (e): e is RpcClientError => e instanceof RpcClientError,
+    (e): e is RpcClientError.RpcClientError => e instanceof RpcClientError.RpcClientError,
     () =>
       Stream.fromEffect(Effect.sleep("1500 millis")).pipe(
         Stream.flatMap(() => retryWhileOffline(self)),
@@ -57,14 +69,14 @@ const withSeq = <A extends { readonly seq: number }>(value: A): Snapshot<A> => (
 function live<A, E>(
   get: Atom.AtomContext,
   options: {
-    readonly load: Effect.Effect<Snapshot<A>, E | RpcClientError, Calder>;
+    readonly load: Effect.Effect<Snapshot<A>, E | RpcClientError.RpcClientError, Calder>;
     readonly apply: (current: A, change: Domain.Change) => A;
     readonly refresh?: {
       readonly every: Duration.Input;
       readonly merge: (current: A, fresh: A) => A;
     };
   },
-): Stream.Stream<A, Exclude<E, RpcClientError>, Calder> {
+): Stream.Stream<A, Exclude<E, RpcClientError.RpcClientError>, Calder> {
   const { load, apply, refresh: timer } = options;
 
   const step = (state: Snapshot<A>, change: Domain.Change): Snapshot<A> => ({
@@ -124,9 +136,9 @@ function live<A, E>(
 }
 
 function poll<A, E>(
-  load: Effect.Effect<A, E | RpcClientError, Calder>,
+  load: Effect.Effect<A, E | RpcClientError.RpcClientError, Calder>,
   every: Duration.Input | null,
-): Stream.Stream<A, Exclude<E, RpcClientError>, Calder> {
+): Stream.Stream<A, Exclude<E, RpcClientError.RpcClientError>, Calder> {
   const stream =
     every === null
       ? Stream.fromEffect(load)

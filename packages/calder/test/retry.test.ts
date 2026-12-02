@@ -1,13 +1,15 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Fiber, Schedule } from "effect";
-import { SqlClient } from "effect/sql";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Schedule from "effect/Schedule";
+import * as SqlClient from "effect/sql/SqlClient";
 import { mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { vi } from "vite-plus/test";
-import { retryable, RunsCore } from "../src/controller/Runs.ts";
-import * as Workflow from "../src/controller/Workflow.ts";
-import type { JobResult, PlannedStep } from "../src/Protocol.ts";
+import { retryable, RunsCore } from "#/controller/Runs.ts";
+import * as Workflow from "#/controller/Workflow.ts";
+import type { JobResult, PlannedStep } from "#/Protocol.ts";
 import { drive, step } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));

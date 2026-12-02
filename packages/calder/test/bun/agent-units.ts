@@ -2,7 +2,8 @@
 // runs jobs through Agent.runInUnit, with fake-host.ts first on PATH as systemctl and as a host's sandbox
 // command, and prints what happened.
 import { BunServices } from "@effect/platform-bun";
-import { Effect, Fiber } from "effect";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import {
   chmodSync,
   existsSync,

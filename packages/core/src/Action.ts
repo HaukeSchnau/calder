@@ -1,4 +1,5 @@
-import type { Effect, Scope } from "effect";
+import type * as Effect from "effect/Effect";
+import type * as Scope from "effect/Scope";
 import type { FailureOf, Result } from "./Calder.ts";
 import type { Granted } from "./Services.ts";
 import { make as makeStep, type Grants, type Step } from "./Step.ts";

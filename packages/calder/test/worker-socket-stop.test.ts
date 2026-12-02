@@ -1,13 +1,21 @@
 import { BunSocketServer } from "@effect/platform-bun";
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Exit, Fiber, Layer, Schema, Scope } from "effect";
-import { Rpc, RpcGroup, RpcSerialization, RpcServer } from "effect/rpc";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
+import * as Rpc from "effect/rpc/Rpc";
+import * as RpcGroup from "effect/rpc/RpcGroup";
+import * as RpcSerialization from "effect/rpc/RpcSerialization";
+import * as RpcServer from "effect/rpc/RpcServer";
 import { mkdtempSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { named, report } from "../src/controller/Stopping.ts";
-import { protocol } from "../src/controller/WorkerServer.ts";
+import { named, report } from "#/controller/Stopping.ts";
+import { protocol } from "#/controller/WorkerServer.ts";
 
 class Rpcs extends RpcGroup.make(Rpc.make("job", { success: Schema.String })) {}
 

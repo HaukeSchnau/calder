@@ -2,7 +2,7 @@
 
 import type { Domain } from "@calder-ci/api";
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useState } from "react";
 import { Calder } from "./client.ts";
 import { useRunCommands } from "./commands.ts";
@@ -369,12 +369,14 @@ function StepRow({ project, step }: { readonly project: string; readonly step: s
       <svg className="rspark" width={w} height={20} viewBox={`0 0 ${w} 20`} aria-hidden="true">
         {samples.map((s, i) => {
           const h = s.durationMs === null ? 2 : Math.max(2, (s.durationMs / max) * 18);
+          const tip = `${s.reused ? "reused" : s.status}${s.durationMs !== null ? `, ${dur(s.durationMs)}` : ""}${s.queueMs !== null ? `, waited ${(s.queueMs / 1000).toFixed(1)} s` : ""}`;
 
           return (
             <a
               key={`${s.runId}-${i}`}
               href={href({ page: "run", id: s.runId, step })}
-              data-tip={`${s.reused ? "reused" : s.status}${s.durationMs !== null ? `, ${dur(s.durationMs)}` : ""}${s.queueMs !== null ? `, waited ${(s.queueMs / 1000).toFixed(1)} s` : ""}`}
+              aria-label={tip}
+              data-tip={tip}
             >
               <rect
                 className={s.reused ? "s-reused" : `s-${s.status}`}

@@ -13,11 +13,11 @@ export interface FlakeRef<out K extends Output = Output> {
 
 export type Output = "packages" | "checks" | "devShells" | "attr";
 
-export type Outputs = {
+export interface Outputs {
   readonly packages?: ReadonlyArray<string>;
   readonly checks?: ReadonlyArray<string>;
   readonly devShells?: ReadonlyArray<string>;
-};
+}
 
 type Refs<T extends Outputs, K extends keyof Outputs> =
   T[K] extends ReadonlyArray<infer N extends string> ? { readonly [Name in N]: FlakeRef<K> } : {};

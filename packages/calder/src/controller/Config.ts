@@ -1,4 +1,7 @@
-import { Context, Effect, Layer, Schema } from "effect";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import { readFileSync } from "node:fs";
 
 /** Overrides for a project; every repository of an allowed owner is a project without any. */
@@ -184,12 +187,12 @@ export class Config extends Context.Service<
 
 const readSecret = (path: string) => readFileSync(path, "utf8").trim();
 
+const decodeConfig = Schema.decodeUnknownEffect(ConfigSchema);
+
 export const fromFile = (path: string) =>
   Layer.effect(Config)(
     Effect.gen(function* () {
-      const config = yield* Schema.decodeUnknownEffect(ConfigSchema)(
-        JSON.parse(readFileSync(path, "utf8")),
-      );
+      const config = yield* decodeConfig(JSON.parse(readFileSync(path, "utf8")));
 
       return {
         ...config,

@@ -1,8 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Exit, Fiber } from "effect";
-import { TestClock } from "effect/testing";
-import * as Jobs from "../src/controller/Jobs.ts";
-import { startUnit } from "../src/controller/Jobs.ts";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
+import * as Jobs from "#/controller/Jobs.ts";
+import { startUnit } from "#/controller/Jobs.ts";
 
 const timedOut = {
   exitCode: 1,

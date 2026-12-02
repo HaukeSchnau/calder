@@ -1,4 +1,6 @@
-import { Schema, type Cause, type Layer } from "effect";
+import * as Schema from "effect/Schema";
+import type * as Cause from "effect/Cause";
+import type * as Layer from "effect/Layer";
 import type { Files } from "./Files.ts";
 import type { Rule } from "./On.ts";
 import type { Base, PrBase } from "./Services.ts";

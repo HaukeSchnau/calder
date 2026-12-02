@@ -3,13 +3,14 @@ import * as BunFileSystem from "@effect/platform-bun/BunFileSystem";
 import * as BunPath from "@effect/platform-bun/BunPath";
 import { Event, Flake, Nix } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Layer } from "effect";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Job as JobSpec } from "../src/Protocol.ts";
-import { Job } from "../src/worker/Client.ts";
-import * as Steps from "../src/worker/Steps.ts";
+import type { Job as JobSpec } from "#/Protocol.ts";
+import { Job } from "#/worker/Client.ts";
+import * as Steps from "#/worker/Steps.ts";
 
 const processes = BunChildProcessSpawner.layer.pipe(
   Layer.provide([BunFileSystem.layer, BunPath.layer]),

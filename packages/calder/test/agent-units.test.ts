@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
-import { forwarded, withoutHopByHop } from "../src/ControllerProxy.ts";
+import { forwarded, withoutHopByHop } from "#/ControllerProxy.ts";
 
 const hasBun = spawnSync("bun", ["--version"]).status === 0;
 

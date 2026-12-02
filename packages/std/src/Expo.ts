@@ -1,5 +1,5 @@
 import { cmd, Files, type Flake, Secret, type Setup, type Step, Task } from "@calder-ci/core";
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 
 /**
  * Releases of an Expo app: its runtime versions, over-the-air updates through EAS Update, TestFlight

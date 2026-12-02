@@ -1,16 +1,21 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Deferred, Effect, Layer, Sink, Stream } from "effect";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { SqlClient } from "effect/sql";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as SqlClient from "effect/sql/SqlClient";
 import { mkdtempSync, rmSync } from "node:fs";
 import type * as NodeFs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { vi } from "vite-plus/test";
-import { Agents } from "../src/controller/Agents.ts";
-import { busy } from "../src/controller/Idle.ts";
-import { Jobs, layer as jobs } from "../src/controller/Jobs.ts";
-import type { Job } from "../src/Protocol.ts";
+import { Agents } from "#/controller/Agents.ts";
+import { busy } from "#/controller/Idle.ts";
+import { Jobs, layer as jobs } from "#/controller/Jobs.ts";
+import type { Job } from "#/Protocol.ts";
 import { config } from "./config.ts";
 import { layer as sqlite } from "./sqlite.ts";
 

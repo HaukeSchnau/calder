@@ -1,5 +1,5 @@
 import { Files } from "@calder-ci/core";
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 import { posix } from "node:path";
 import type { Repo } from "./Repo.ts";
 

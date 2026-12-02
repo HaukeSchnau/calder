@@ -1,5 +1,5 @@
-import { Layer } from "effect";
-import { Config } from "../src/controller/Config.ts";
+import * as Layer from "effect/Layer";
+import { Config } from "#/controller/Config.ts";
 
 /** A controller configuration in which nothing a test doesn't set is reachable. */
 export const config = (overrides: Partial<Config["Service"]> = {}) =>

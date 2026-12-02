@@ -1,7 +1,14 @@
 import { Domain } from "@calder-ci/api";
 import { Event } from "@calder-ci/core";
-import { Context, Deferred, Effect, FiberMap, FiberSet, Layer, Schema, Semaphore } from "effect";
-import { SqlClient } from "effect/sql";
+import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as FiberMap from "effect/FiberMap";
+import * as FiberSet from "effect/FiberSet";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/sql/SqlClient";
 import { Config } from "./Config.ts";
 import * as Counters from "./Counters.ts";
 import { Gitea } from "./Gitea.ts";

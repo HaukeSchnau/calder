@@ -1,5 +1,5 @@
 import type { Calder } from "@calder-ci/core";
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

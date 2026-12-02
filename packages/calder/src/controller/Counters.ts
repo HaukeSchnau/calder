@@ -1,5 +1,5 @@
-import { Effect } from "effect";
-import { SqlClient } from "effect/sql";
+import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
 
 /** Increments and returns a named counter. */
 export const next = (name: string) =>

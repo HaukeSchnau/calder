@@ -1,8 +1,8 @@
 import { Calder } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
-import type { JobResult } from "../src/Protocol.ts";
-import * as Redact from "../src/worker/Redact.ts";
-import { lastWords } from "../src/worker/Steps.ts";
+import type { JobResult } from "#/Protocol.ts";
+import * as Redact from "#/worker/Redact.ts";
+import { lastWords } from "#/worker/Steps.ts";
 
 const token = "ghp_0123456789abcdefghijklmnopqrstuvwxyzABCD";
 

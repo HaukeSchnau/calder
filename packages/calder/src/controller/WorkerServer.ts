@@ -1,8 +1,14 @@
 import { BunSocketServer } from "@effect/platform-bun";
 import type { Domain } from "@calder-ci/api";
-import { Deferred, Effect, Layer, References, Scope } from "effect";
-import { RpcMiddleware, RpcSerialization, RpcServer } from "effect/rpc";
-import { SqlClient } from "effect/sql";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as References from "effect/References";
+import * as Scope from "effect/Scope";
+import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
+import * as RpcSerialization from "effect/rpc/RpcSerialization";
+import * as RpcServer from "effect/rpc/RpcServer";
+import * as SqlClient from "effect/sql/SqlClient";
 import { chmodSync, chownSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import * as Exec from "../Exec.ts";

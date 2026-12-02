@@ -1,15 +1,17 @@
 import { Domain } from "@calder-ci/api";
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Exit, Schedule } from "effect";
-import { SqlClient } from "effect/sql";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Schedule from "effect/Schedule";
+import * as SqlClient from "effect/sql/SqlClient";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { vi } from "vite-plus/test";
-import type { AgentUsage } from "../src/controller/Agents.ts";
-import * as Rows from "../src/controller/Rows.ts";
-import { Runs } from "../src/controller/Workflow.ts";
-import { compatibility, type PlannedStep } from "../src/Protocol.ts";
+import type { AgentUsage } from "#/controller/Agents.ts";
+import * as Rows from "#/controller/Rows.ts";
+import { Runs } from "#/controller/Workflow.ts";
+import { compatibility, type PlannedStep } from "#/Protocol.ts";
 import { drive, step } from "./drive.ts";
 import { insertStep } from "./sqlite.ts";
 
@@ -150,8 +152,9 @@ describe("a push to the default branch", () => {
   );
 
   // 64 hex digits are a branch name in a SHA-1 repository, which git resolves as one.
-  for (const ref of ["refs/heads/main", "d".repeat(64)]) {
-    it.live(`that names ${ref.slice(0, 16)}, not a commit, which could move, starts no run`, () =>
+  it.live.each(["refs/heads/main", "d".repeat(64)])(
+    "that names %s, not a commit, which could move, starts no run",
+    (ref) =>
       Effect.gen(function* () {
         const { started, jobs } = yield* pushed(ref);
 
@@ -160,8 +163,7 @@ describe("a push to the default branch", () => {
         });
         expect(jobs).toEqual([]);
       }),
-    );
-  }
+  );
 });
 
 describe("a run of the default branch that didn't pass through the check", () => {

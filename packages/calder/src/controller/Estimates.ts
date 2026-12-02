@@ -1,5 +1,8 @@
-import { Context, Effect, Layer } from "effect";
-import { SqlClient, type SqlError } from "effect/sql";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 import type { StepRow } from "./Rows.ts";
 
 /** What we assume for a step that never ran: long enough not to jump ahead of known short ones. */

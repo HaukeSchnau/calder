@@ -1,4 +1,4 @@
-import type { Schema } from "effect";
+import type * as Schema from "effect/Schema";
 import type { Cmd } from "./Cmd.ts";
 import * as Files from "./Files.ts";
 import type { FlakeRef } from "./Flake.ts";

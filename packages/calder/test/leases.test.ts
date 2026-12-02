@@ -1,7 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Deferred, Effect, Fiber } from "effect";
-import { TestClock } from "effect/testing";
-import * as Leases from "../src/controller/Leases.ts";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
+import * as Leases from "#/controller/Leases.ts";
 
 /** A store in memory; `saved` is what a restarted controller reads, with every holder's worker adopted. */
 const memory = () => {

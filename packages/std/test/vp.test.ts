@@ -1,9 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Calder, Cmd, Event, Files, Flake, type Step } from "@calder-ci/core";
-import { Effect } from "effect";
-import * as Pnpm from "../src/Pnpm.ts";
-import * as Project from "../src/Project.ts";
-import * as Vp from "../src/Vp.ts";
+import * as Effect from "effect/Effect";
+import * as Pnpm from "#/Pnpm.ts";
+import * as Project from "#/Project.ts";
+import * as Vp from "#/Vp.ts";
 
 const flake = Flake.make({ packages: ["projectRelease"], checks: ["artifact"], devShells: ["ci"] });
 const shell = flake.devShells.ci;

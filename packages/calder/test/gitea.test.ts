@@ -1,7 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Layer } from "effect";
-import { HttpClient, HttpClientResponse } from "effect/http";
-import { Gitea, layer } from "../src/controller/Gitea.ts";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import { Gitea, layer } from "#/controller/Gitea.ts";
 import { config } from "./config.ts";
 
 /** A Gitea that answers edits with `status` and posts with a new comment, recording each request. */

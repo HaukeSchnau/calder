@@ -2,19 +2,25 @@ import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "@effect/vitest";
-import { Deferred, Effect, Option, PlatformError, Sink, Stream } from "effect";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { sha256 } from "../src/Keys.ts";
-import type { RunInfo } from "../src/Protocol.ts";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as PlatformError from "effect/PlatformError";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { sha256 } from "#/Keys.ts";
+import type { RunInfo } from "#/Protocol.ts";
 import { askedAttrs, reportTag } from "./expression.ts";
-import * as Footprint from "../src/worker/Footprint.ts";
+import * as Footprint from "#/worker/Footprint.ts";
 import {
   type Derivation,
   derivations,
   fromEarlier,
   jobMemory,
   type Memory,
-} from "../src/worker/Resolve.ts";
+} from "#/worker/Resolve.ts";
 
 const run = (flake: string) => ({ flake }) as RunInfo;
 

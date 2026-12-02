@@ -1,10 +1,12 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Layer } from "effect";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Reactivity from "effect/reactivity/Reactivity";
-import { Migrator, SqlClient } from "effect/sql";
+import * as Migrator from "effect/sql/Migrator";
+import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
-import { migrations } from "../src/controller/Db.ts";
-import * as Rows from "../src/controller/Rows.ts";
+import { migrations } from "#/controller/Db.ts";
+import * as Rows from "#/controller/Rows.ts";
 import { client } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));

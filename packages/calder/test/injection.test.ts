@@ -1,19 +1,19 @@
 import { Flake } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 import * as BunChildProcessSpawner from "@effect/platform-bun/BunChildProcessSpawner";
 import * as BunFileSystem from "@effect/platform-bun/BunFileSystem";
 import * as BunPath from "@effect/platform-bun/BunPath";
-import { Layer } from "effect";
+import * as Layer from "effect/Layer";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { RunInfo } from "../src/Protocol.ts";
-import { only } from "../src/StorePaths.ts";
-import { derivations, nixString, recorder, withOwnNix } from "../src/worker/Resolve.ts";
-import { memoryRepo } from "./memoryRepo.ts";
+import type { RunInfo } from "#/Protocol.ts";
+import { only } from "#/StorePaths.ts";
+import { derivations, nixString, recorder, withOwnNix } from "#/worker/Resolve.ts";
+import { memoryRepo } from "./memory-repo.ts";
 
 const processes = BunChildProcessSpawner.layer.pipe(
   Layer.provide([BunFileSystem.layer, BunPath.layer]),

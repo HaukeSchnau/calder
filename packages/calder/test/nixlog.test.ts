@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import * as NixLog from "../src/worker/NixLog.ts";
+import * as NixLog from "#/worker/NixLog.ts";
 
 describe("NixLog", () => {
   it("turns internal-json into build activities and log lines", () => {

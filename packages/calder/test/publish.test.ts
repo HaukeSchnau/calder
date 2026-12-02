@@ -1,8 +1,8 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 import { vi } from "vite-plus/test";
-import { CommandFailed } from "../src/Exec.ts";
-import type { PlannedStep } from "../src/Protocol.ts";
+import { CommandFailed } from "#/Exec.ts";
+import type { PlannedStep } from "#/Protocol.ts";
 import { drive, step } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));

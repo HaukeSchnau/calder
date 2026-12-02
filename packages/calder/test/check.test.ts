@@ -3,7 +3,8 @@ import * as BunFileSystem from "@effect/platform-bun/BunFileSystem";
 import * as BunPath from "@effect/platform-bun/BunPath";
 import { describe, expect, it } from "@effect/vitest";
 import { cmd, Files, Calder, On, Task } from "@calder-ci/core";
-import { Effect, Layer } from "effect";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,8 +19,8 @@ import {
   submit,
   target,
   workingCopy,
-} from "../src/Check.ts";
-import * as Exec from "../src/Exec.ts";
+} from "#/Check.ts";
+import * as Exec from "#/Exec.ts";
 
 const processes = BunChildProcessSpawner.layer.pipe(
   Layer.provide([BunFileSystem.layer, BunPath.layer]),
