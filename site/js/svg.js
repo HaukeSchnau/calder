@@ -36,25 +36,6 @@ export const esc = (t) =>
 let uid = 0;
 export const nextId = (p) => `${p}-${++uid}`;
 
-/** A hatch pattern: 1 px lines at `angle`, `gap` apart, in user space. */
-export const hatch = (defs, id, angle, gap, cls) => {
-  const p = s(
-    "pattern",
-    {
-      id,
-      patternUnits: "userSpaceOnUse",
-      width: gap,
-      height: gap,
-      patternTransform: `rotate(${angle})`,
-    },
-    defs,
-  );
-
-  s("line", { x1: 0, y1: 0, x2: 0, y2: gap, class: cls }, p);
-
-  return p;
-};
-
 /** A filled arrowhead with its tip at (x, y), pointing along (dx, dy). */
 export const arrowHead = (parent, x, y, dx, dy, length, cls) => {
   const l = Math.hypot(dx, dy);
@@ -73,9 +54,13 @@ export const arrowHead = (parent, x, y, dx, dy, length, cls) => {
 
 const canvas = document.createElement("canvas").getContext("2d");
 
-/** Width of `text` in a CSS font shorthand, for laying labels out before they exist. */
+/**
+ * Width of `text` in a CSS font shorthand, for laying labels out before they exist. Martian Mono is
+ * set at its condensed width (wdth 75), which canvas takes as a separate property.
+ */
 export const measure = (text, font) => {
-  canvas.font = font;
+  canvas.font = font.replace(" condensed", "");
+  canvas.fontStretch = font.includes(" condensed") ? "condensed" : "normal";
 
   return canvas.measureText(text).width;
 };
@@ -101,12 +86,13 @@ export const wrap = (text, font, width) => {
 };
 
 export const FONT = {
-  label: '500 13px "Overpass", system-ui, sans-serif',
-  note: '400 13px "Overpass", system-ui, sans-serif',
-  mono: '600 13px "Overpass Mono", ui-monospace, monospace',
-  name: '600 15px "Overpass Mono", ui-monospace, monospace',
-  item: '500 12px "Overpass Mono", ui-monospace, monospace',
-  callout: '600 14px "Overpass", system-ui, sans-serif',
+  label: '500 13px "Barlow", system-ui, sans-serif',
+  note: '400 13px "Barlow", system-ui, sans-serif',
+  mono: '600 condensed 13px "Martian Mono", ui-monospace, monospace',
+  monoLight: '400 condensed 13px "Martian Mono", ui-monospace, monospace',
+  name: '600 condensed 13px "Martian Mono", ui-monospace, monospace',
+  item: '500 condensed 13px "Martian Mono", ui-monospace, monospace',
+  callout: '600 14px "Barlow", system-ui, sans-serif',
 };
 
 export const reduced = () => matchMedia("(prefers-reduced-motion: reduce)").matches;

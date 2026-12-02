@@ -311,6 +311,7 @@ export function setupHero() {
 
     for (const p of v.L.plates) {
       p.el.classList.toggle("is-off", !planned.has("install"));
+      p.textEl.classList.toggle("is-off", !planned.has("install"));
       p.textEl.dataset.link = "f:plate";
     }
 
@@ -342,6 +343,7 @@ export function setupHero() {
       );
       g.setAttribute("aria-pressed", String(carry?.name === name));
       g.classList.toggle("is-carried", carry?.name === name);
+      v.textEls[name]?.classList.toggle("is-carried", carry?.name === name);
     }
 
     for (const rule of ["pr", "push"])
@@ -584,12 +586,16 @@ export function setupHero() {
         drag.moved = true;
         carry = null;
         g.classList.add("is-carried");
+        view.textEls[name].classList.add("is-carried");
         g.closest("svg").classList.add("is-dragging");
         // The place it came from stays drawn in phantom lines, as an alternate position.
         const ghost = g.cloneNode(true);
         ghost.classList.add("is-ghost");
         ghost.removeAttribute("tabindex");
         ghost.removeAttribute("data-link");
+
+        // Its clip paths keep their ids on the part itself; the ghost's references find the same shapes.
+        for (const e of ghost.querySelectorAll("[id]")) e.removeAttribute("id");
 
         for (const e of ghost.querySelectorAll("[data-link]")) e.removeAttribute("data-link");
         g.before(ghost);
@@ -771,9 +777,9 @@ export function setupHero() {
   renderAll({ flip: false });
 
   /**
-   * The derivation on load: a scan reads ci.ts; each part is drawn as the line that declares it is
-   * read, rails are hatched at lines 34 and 35 and their parts settle onto them, then the plan for
-   * pull request #7 is applied. About two seconds. Off under reduced motion; any input ends it.
+   * The derivation on load: a scan reads ci.ts; each part arrives as the line that declares it is
+   * read, the trays at lines 34 and 35 and their parts settle onto them, then the plan for pull
+   * request #7 is applied. About two seconds. Off under reduced motion; any input ends it.
    */
   function derive() {
     const box = dwgRoot.getBoundingClientRect();
@@ -807,40 +813,11 @@ export function setupHero() {
     for (const p of Object.values(L.pos))
       view.partEls[p.name].style.transform = `translate(${p.x}px, ${p.yTop - lift}px)`;
 
+    // A part, plate, tray or link arrives: it fades in where it is, lifted until its tray settles it.
     const draw = (g, dur = 440) => {
       if (!g) return;
       g.style.opacity = "";
-
-      for (const p of g.querySelectorAll(
-        ".outline, .rail-edge, .plate-body, .value-edge, .bit, .after-line",
-      )) {
-        p.setAttribute("pathLength", "1");
-
-        const a = p.animate(
-          [
-            { strokeDasharray: "1 1", strokeDashoffset: 1 },
-            { strokeDasharray: "1 1", strokeDashoffset: 0 },
-          ],
-          { duration: dur, easing: ease },
-        );
-
-        a.finished.then(
-          () => p.removeAttribute("pathLength"),
-          () => p.removeAttribute("pathLength"),
-        );
-        anims.push(a);
-      }
-
-      for (const f of g.querySelectorAll(
-        ".body, .rail-fill, .tenon-wash, .pin, .after-head, .after-dot",
-      )) {
-        anims.push(
-          f.animate([{ opacity: 0 }, { opacity: 0, offset: 0.55 }, { opacity: 1 }], {
-            duration: dur + 120,
-            easing: ease,
-          }),
-        );
-      }
+      anims.push(g.animate([{ opacity: 0 }, { opacity: 1 }], { duration: dur, easing: ease }));
     };
 
     const fade = (e, dur = 260) => {
@@ -945,7 +922,6 @@ export function setupHero() {
       for (const p of Object.values(L.pos))
         view.partEls[p.name].style.transform = `translate(${p.x}px, ${p.yTop}px)`;
 
-      for (const p of svg.querySelectorAll("[pathLength]")) p.removeAttribute("pathLength");
       svg.classList.remove("is-deriving");
       scope.removeEventListener("pointerdown", finish, true);
       scope.removeEventListener("keydown", finish, true);

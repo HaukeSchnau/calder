@@ -7,17 +7,23 @@ import {
   contactMarks,
   eyelet,
   fit,
-  offsetOutline,
   pinOutline,
   pinX,
-  plateOutline,
   railSection,
   socketEdge,
   tenonEdge,
   tenonOutline,
   toPath,
 } from "./geometry.js";
-import { FONT, arrowHead, hatch, measure, nextId, s, wrap } from "./svg.js";
+import {
+  drawPart,
+  drawPlate,
+  drawRailSteel,
+  drawSeat,
+  drawTray,
+  trayOutline,
+} from "./materials.js";
+import { FONT, arrowHead, measure, nextId, s, wrap } from "./svg.js";
 
 // The steps of example/.calder/ci.ts as parts: what their types cut into them, and their lines.
 export const PARTS = {
@@ -247,7 +253,7 @@ export const widestGroup = (() => {
 export function wrapRows(
   L,
   budget,
-  { labelBand = 0, extra = [], after = true, rise = DIM.after.rise } = {},
+  { labelBand = 0, extra = [], after = true, rise = DIM.after.rise, topPad = 0 } = {},
 ) {
   const { lipW, pad, t } = DIM.rail;
   const rows = [];
@@ -318,7 +324,8 @@ export function wrapRows(
       ? Math.min(-L.H, ...names.map((n) => L.pos[n].yTop))
       : -DIM.rail.lipH - 8;
 
-    const band = levels[r] ? rise + DIM.after.step * (levels[r] - 1) + (labelled ? 20 : 6) : 12;
+    const band =
+      (levels[r] ? rise + DIM.after.step * (levels[r] - 1) + (labelled ? 20 : 6) : 12) + topPad;
 
     if (r > 0) y += t + labelBand + (extra[r - 1] ?? 0) + band - partsTop;
     row.sx = lipW + pad - row.left;
@@ -468,94 +475,40 @@ const roundPath = (pts, R) => {
   return `${d}L${lx} ${ly}`;
 };
 
-/** A rail section as drawn: hatched material with a thick outline. */
-export function drawRail(parent, sec, fillId, cls = "rail") {
-  const g = s("g", { class: cls }, parent);
-
-  for (const p of sec.polys)
-    s("path", { d: toPath(p), class: "rail-fill", fill: `url(#${fillId})` }, g);
-
-  for (const p of sec.polys) s("path", { d: toPath(p), class: "rail-edge" }, g);
-
-  return g;
-}
-
 /**
- * A part's shapes in part coordinates: ring, body, value profile, pins, bit, eyelet, outline, and red
- * marks where a feature stands on a rail it doesn't fit. `spec` may override pins and bit.
+ * A part as a line drawing, for the drawings that stay lines (the exploded view of deploy): body,
+ * the value profile, pins, bit and eyelet, in part coordinates.
  */
-export function drawPartShape(g, spec, { W, H, contacts = [], owner = null }) {
+export function drawPartLines(g, spec, { W, H }) {
   const outline = bodyOutline({ W, H, tenon: spec.tenon, socket: spec.socket });
-  s("path", { d: toPath(offsetOutline(outline, 4)), class: "ring" }, g);
   s("path", { d: toPath(outline), class: "body" }, g);
-  // A chamfered top edge leaves a line in elevation: the part reads as machined, not as a box.
-  s("path", { d: `M${DIM.corner} ${DIM.chamfer}H${W - DIM.corner}`, class: "face" }, g);
 
-  if (spec.tenon)
-    s(
-      "path",
-      {
-        d: toPath(tenonOutline({ W, H })),
-        class: "tenon-wash",
-        "data-link": "f:tenon",
-        "data-owner": owner,
-      },
-      g,
-    );
+  if (spec.tenon) s("path", { d: toPath(tenonOutline({ W, H })), class: "tenon-wash" }, g);
 
-  for (const sv of spec.pins ?? [])
-    s(
-      "path",
-      {
-        d: toPath(pinOutline(sv, H)),
-        class: `pin${sv.startsWith("Secret") ? " is-secret" : ""}`,
-        "data-link": "f:pin",
-        "data-owner": owner,
-      },
-      g,
-    );
+  for (const sv of spec.pins ?? []) s("path", { d: toPath(pinOutline(sv, H)), class: "pin" }, g);
 
-  if (spec.bit)
-    s(
-      "path",
-      { d: toPath(bitOutline(W, H)), class: "bit", "data-link": "f:bit", "data-owner": owner },
-      g,
-    );
+  if (spec.bit) s("path", { d: toPath(bitOutline(W, H)), class: "bit" }, g);
   s("path", { d: toPath(outline), class: "outline" }, g);
 
   if (spec.after) {
     const e = eyelet(W);
-    const eg = s("g", { class: "eyelet", "data-link": "f:after", "data-owner": owner }, g);
+    const eg = s("g", { class: "eyelet" }, g);
     s("circle", { cx: e.x, cy: e.y, r: e.r, class: "eyelet-body" }, eg);
     s("circle", { cx: e.x, cy: e.y, r: e.hole, class: "eyelet-hole" }, eg);
   }
 
-  if (spec.socket)
-    s(
-      "path",
-      {
-        d: toPath(socketEdge({ H }), false),
-        class: "value-edge",
-        "data-link": "f:socket",
-        "data-owner": owner,
-      },
-      g,
-    );
+  // Each value edge twice: inked in the value's colour, and wide and clear for pointing at.
+  if (spec.socket) {
+    const d = toPath(socketEdge({ H }), false);
+    s("path", { d, class: "value-ink" }, g);
+    s("path", { d, class: "value-edge" }, g);
+  }
 
-  if (spec.tenon)
-    s(
-      "path",
-      {
-        d: toPath(tenonEdge({ W, H }), false),
-        class: "value-edge",
-        "data-link": "f:tenon",
-        "data-owner": owner,
-      },
-      g,
-    );
-
-  for (const m of contactMarks({ ...spec, W }, H, contacts))
-    s("path", { d: `M${m.x0} ${m.y + 1}H${m.x1}`, class: "contact" }, g);
+  if (spec.tenon) {
+    const d = toPath(tenonEdge({ W, H }), false);
+    s("path", { d, class: "value-ink" }, g);
+    s("path", { d, class: "value-edge" }, g);
+  }
 
   return g;
 }
@@ -572,10 +525,26 @@ export const socketList = (rule) => {
 const railNote = (rule) =>
   `Sockets ${socketList(rule)}. ${RULES[rule].floor === "closed" ? "Closed floor, no grants." : "Open floor, any grant."}`;
 
+// Screen px: the tray above the after links, the tray's base under the rail (it carries the rule's
+// engraved name), and the room under a tray for its note.
+const TOP_PAD = 10;
+const BASE = 26;
+const NOTE = 28;
+
+const HAIR = { "vector-effect": "non-scaling-stroke" };
+
+/** The size engraved socket numbers can have at this scale: the type floor, unless the pitch is less. */
+export function socketFigure(k) {
+  const floor = matchMedia("(min-width: 768px)").matches ? 13 : 12;
+  const pitch = DIM.pin.pitch * k;
+
+  // Martian Mono at wdth 75 advances 0.6 em; neighbours keep a pixel between them.
+  return Math.min(floor, Math.max(10, Math.floor((pitch - 1) / 0.6)));
+}
+
 /**
- * Draws an assembly into `root` (an element the SVG fills). Wide roots get one row of rails at 1:1,
- * scaled down below the width four parts need; roots narrower than `rowsBelow` get the rails in rows.
- * `options.small` draws the compact views further down the page.
+ * Draws an assembly into `root` (an element the SVG fills). Wide roots get one row of trays at 1:1,
+ * scaled down below the width four parts need; roots narrower than `rowsBelow` get the trays in rows.
  */
 export class AssemblyView {
   constructor(root, options = {}) {
@@ -589,18 +558,10 @@ export class AssemblyView {
     };
     this.svg = s(
       "svg",
-      {
-        class: `dwg${options.small ? " is-small" : ""}`,
-        "aria-hidden": options.interactive ? null : "true",
-      },
+      { class: "dwg is-bench", "aria-hidden": options.interactive ? null : "true" },
       root,
     );
-    this.ids = {
-      prLive: nextId("h"),
-      pushLive: nextId("h"),
-      prOff: nextId("h"),
-      pushOff: nextId("h"),
-    };
+    this.ids = { trays: nextId("tr"), bench: nextId("bn") };
     this.lastWidth = 0;
     this.ro = new ResizeObserver(() => {
       if (this.contentWidth() !== this.lastWidth) this.render();
@@ -623,7 +584,7 @@ export class AssemblyView {
   }
 
   /**
-   * Part size and drawing scale. One row draws at 1:1 and fits the part width to the sheet; below
+   * Part size and drawing scale. One row draws at 1:1 and fits the part width to the bench; below
    * the width four parts need, the whole drawing is scaled down. In rows, the scale is the one at
    * which the widest group of any arrangement fills a row, so moving a part never rescales.
    */
@@ -647,8 +608,8 @@ export class AssemblyView {
   }
 
   /**
-   * Draws, then checks that every row's captions end above the next row; where one doesn't, that
-   * row's caption band grows by the difference and the drawing is drawn again.
+   * Draws, then checks that every row's notes end above the next row; where one doesn't, that row's
+   * band grows by the difference and the drawing is drawn again.
    */
   render() {
     const extra = [];
@@ -656,9 +617,11 @@ export class AssemblyView {
     for (let pass = 0; pass < 3; pass++) {
       const over = this.renderOnce(extra);
 
-      if (!over?.some((d) => d > 0)) return;
+      if (!over?.some((d) => d > 0)) break;
       over.forEach((d, r) => (extra[r] = (extra[r] ?? 0) + Math.max(0, d) / this.k));
     }
+
+    this.check();
   }
 
   renderOnce(extra) {
@@ -669,39 +632,27 @@ export class AssemblyView {
     const rise = rows ? 16 : DIM.after.rise;
     const noAfter = !!this.options.noAfter;
     const labels = !this.options.noRailLabels;
+    const base = (labels ? BASE : 10) / k;
     const L = layout(this.state, W, H, rows || this.options.noFill ? 0 : (width - 2) / k);
     wrapRows(L, rows ? (width - 2) / k : Infinity, {
-      labelBand: labels ? 58 / k : 24 / k,
+      labelBand: base + (labels ? NOTE : 14) / k,
       extra,
       after: !noAfter,
       rise,
+      topPad: TOP_PAD / k,
     });
     this.L = L;
     this.k = k;
+    this.base = base;
     this.rowsMode = rows;
     this.inRows = L.rows.length > 1;
     const svg = this.svg;
     svg.replaceChildren();
     svg.classList.toggle("is-scaled", k !== 1);
     const defs = s("defs", {}, svg);
-
-    // Hatching keeps a 5 px pitch and a 1 px line at any drawing scale.
-    const hatchK = (id, angle, gap, cls) =>
-      hatch(defs, id, angle, gap / k, cls).firstChild.setAttribute(
-        "style",
-        `stroke-width:${1 / k}px`,
-      );
-
-    hatchK(this.ids.prLive, 45, 5, "hatch-line");
-    hatchK(this.ids.pushLive, -45, 5, "hatch-line");
-    hatchK(this.ids.prOff, 45, 5, "hatch-line is-off");
-    hatchK(this.ids.pushOff, -45, 5, "hatch-line is-off");
-    this.ids.plate ??= nextId("h");
-    hatchK(this.ids.plate, 60, 6, "hatch-line is-plate");
-
     const routes = noAfter ? [] : afterRoutes(L, rise);
     const top = L.top;
-    const labelBelow = labels ? 52 : 8;
+    const labelBelow = base * k + (labels ? NOTE : 6);
     const pad = this.options.pad ?? { l: 1, t: 1 };
     const map = (x, y) => ({ X: x * k + pad.l, Y: (y - top) * k + pad.t });
     this.map = map;
@@ -717,21 +668,32 @@ export class AssemblyView {
     this.text = text;
     const live = this.state.plan?.live;
 
-    // Rails, in section, a segment per row; the sockets numbered under each seat.
+    // Where the after links run on a tray, and where they leave it for the bench.
+    const onTrays = s("clipPath", { id: this.ids.trays }, defs);
+
+    const offTrays = s(
+      "mask",
+      {
+        id: this.ids.bench,
+        maskUnits: "userSpaceOnUse",
+        x: -1e4,
+        y: -1e4,
+        width: 2e4,
+        height: 2e4,
+      },
+      defs,
+    );
+
+    s("rect", { x: -1e4, y: -1e4, width: 2e4, height: 2e4, fill: "#fff" }, offTrays);
+
+    // Trays: one per rail and row, each with a seat for every part, the steel rail drilled for the
+    // services its rule supplies, and the rule's name engraved in its base.
     this.railEls = {};
     this.sockets = [];
     const { t, socket: sd } = DIM.rail;
 
     for (const rule of ["pr", "push"]) {
       const on = !this.state.plan || live === rule;
-
-      const fillId = on
-        ? rule === "pr"
-          ? this.ids.prLive
-          : this.ids.pushLive
-        : rule === "pr"
-          ? this.ids.prOff
-          : this.ids.pushOff;
 
       const g = s(
         "g",
@@ -740,54 +702,62 @@ export class AssemblyView {
       );
 
       for (const seg of L.segments.filter((sg) => sg.rule === rule)) {
-        const seats = seg.seats.filter((q) => !q.empty);
+        const row = L.rows[seg.row];
+        const others = L.segments.filter((o) => o !== seg && o.row === seg.row);
 
-        const sec = railSection({
-          rule,
-          x0: seg.x0,
-          x1: seg.x1,
-          seats,
-          lipStart: seg.lipStart,
-          lipEnd: seg.lipEnd,
-          cutStart: seg.cutStart,
-          cutEnd: seg.cutEnd,
+        const poly = trayOutline(seg.x0, seg.x1, row.top - seg.y, t + base, {
+          roundL: !others.some((o) => Math.abs(o.x1 - seg.x0) < 0.5),
+          roundR: !others.some((o) => Math.abs(o.x0 - seg.x1) < 0.5),
+          cutL: seg.cutStart,
+          cutR: seg.cutEnd,
+          R: 8,
         });
 
-        const sg = s("g", { transform: `translate(0 ${seg.y})` }, g);
-        drawRail(sg, sec, fillId, "rail-seg");
+        const sg = s("g", { transform: `translate(0 ${seg.y})`, class: "rail-seg" }, g);
+        const tray = drawTray(sg, poly, { k });
+        const tf = `translate(0 ${seg.y})`;
+        s("path", { d: toPath(poly), transform: tf }, onTrays);
+        s("path", { d: toPath(poly), transform: tf, fill: "#000" }, offTrays);
+        const seats = seg.seats.filter((q) => !q.empty);
+
+        for (const seat of seats) {
+          const plated = seat.name && PARTS[seat.name].setup;
+          drawSeat(tray.g, seat.x, -(H + (plated ? DIM.plate.t : 0)), 0, seat.W, {
+            k,
+            clip: tray.clip,
+          });
+        }
+
+        const sec = railSection({ rule, x0: seg.x0, x1: seg.x1, seats });
+
+        drawRailSteel(tray.g, {
+          x0: seg.x0,
+          x1: seg.x1,
+          holes: sec.holes,
+          slots: sec.slots,
+          k,
+          clip: tray.clip,
+        });
 
         for (const seat of seats) {
           const holes = sec.holes.filter((h) => h.x0 >= seat.x && h.x1 <= seat.x + seat.W);
-
-          if (!holes.length) continue;
-          s(
-            "rect",
-            {
-              x: holes[0].x0 - 1.5,
-              y: sd + 1.5,
-              width: holes[holes.length - 1].x1 - holes[0].x0 + 3,
-              height: t - sd - 3.5,
-              class: "sock-clear",
-            },
-            sg,
-          );
 
           for (const h of holes) {
             const n = SERVICES.indexOf(h.service) + 1;
             s(
               "path",
-              { d: `M${h.x0} 0V${sd}H${h.x1}V0`, class: "sock-edge", "data-link": `socket:${n}` },
+              {
+                d: `M${h.x0} 0V${sd}H${h.x1}V0`,
+                class: "sock-edge",
+                "data-link": `socket:${n}`,
+                ...HAIR,
+              },
               sg,
             );
-            this.sockets.push({
-              rule,
-              n,
-              x: (h.x0 + h.x1) / 2,
-              y: seg.y + sd + 1.5 + (t - sd - 3.5) / 2,
-            });
+            this.sockets.push({ rule, n, x: (h.x0 + h.x1) / 2, y: seg.y + sd + (t - sd) / 2 });
           }
 
-          // Where this rule supplies nothing, the rail is solid: drawn only while that socket is lit.
+          // Where this rule supplies nothing, the rail is solid: outlined only while that socket is lit.
           for (const sv of SERVICES.slice(0, 6)) {
             if (RULES[rule].supplies.includes(sv)) continue;
             const hx = seat.x + pinX(sv) - DIM.pin.clear;
@@ -797,6 +767,7 @@ export class AssemblyView {
                 d: `M${hx} 0V${sd}H${hx + DIM.pin.w + 2 * DIM.pin.clear}V0`,
                 class: "sock-ghost",
                 "data-link": `socket:${SERVICES.indexOf(sv) + 1}`,
+                ...HAIR,
               },
               sg,
             );
@@ -816,12 +787,14 @@ export class AssemblyView {
               sg,
             );
         }
+
+        s("path", { d: tray.ring, class: "tray-ring", ...HAIR }, sg);
       }
 
       this.railEls[rule] = g;
     }
 
-    // Plates, in section: the base the tasks stand on.
+    // Plates: steel, under the tasks that start from them.
     for (const p of L.plates) {
       const g = s(
         "g",
@@ -833,20 +806,11 @@ export class AssemblyView {
         geo,
       );
 
-      s(
-        "path",
-        {
-          d: toPath(plateOutline(p.x0, p.x1)),
-          class: "plate-fill",
-          fill: `url(#${this.ids.plate})`,
-        },
-        g,
-      );
-      s("path", { d: toPath(plateOutline(p.x0, p.x1)), class: "plate-body" }, g);
+      drawPlate(g, p.x0, p.x1, { k });
       p.el = g;
     }
 
-    // After links.
+    // After links: light dashed lines, on the trays and, between rows, on the bench beside them.
     this.afterEls = [];
 
     for (const r of routes) {
@@ -856,10 +820,12 @@ export class AssemblyView {
       const end = pts[pts.length - 1];
       const tip = end[1] - 1;
       end[1] = tip - DIM.after.head;
-      s("path", { d: roundPath(pts, 5), class: "after-line" }, g);
+      const d = roundPath(pts, 5);
+      s("path", { d, class: "after-line", "clip-path": `url(#${this.ids.trays})`, ...HAIR }, g);
+      s("path", { d, class: "after-line is-bench", mask: `url(#${this.ids.bench})`, ...HAIR }, g);
       s(
         "circle",
-        { cx: Math.round(pts[0][0]) + 0.5, cy: pts[0][1] - 0.5, r: 2.5, class: "after-dot" },
+        { cx: Math.round(pts[0][0]) + 0.5, cy: pts[0][1] - 0.5, r: 2.5 / k, class: "after-dot" },
         g,
       );
       arrowHead(g, Math.round(end[0]) + 0.5, tip, 0, 1, DIM.after.head, "after-head");
@@ -885,7 +851,13 @@ export class AssemblyView {
 
       // Positioned by CSS, so drags and slides can move it without losing its place.
       g.style.transform = `translate(${p.x}px, ${p.yTop}px)`;
-      drawPartShape(g, spec, { W, H, contacts: p.contacts, owner: `part:${p.name}` });
+      drawPart(g, spec, {
+        W,
+        H,
+        k,
+        contacts: contactMarks({ ...spec, W }, H, p.contacts),
+        owner: `part:${p.name}`,
+      });
 
       if (planned) g.classList.toggle("is-off", !planned.has(p.name));
       this.partEls[p.name] = g;
@@ -894,18 +866,19 @@ export class AssemblyView {
     if (L.pos.install === undefined && planned)
       for (const p of L.plates) p.el.classList.toggle("is-off", !planned.has("install"));
 
-    // Labels in screen space.
+    // Lettering in screen space: engraved on the parts and trays, notes on the bench.
     this.textEls = {};
 
     for (const p of Object.values(L.pos)) this.textEls[p.name] = this.partText(p, text);
 
     for (const p of L.plates) this.plateText(p, text);
 
-    if (L.joint && !this.options.small) {
+    // The joint carries a StorePath: engraved on the tray above it, ending short of the seam.
+    if (L.joint) {
       const j = map(L.joint.x, L.joint.top);
       s(
         "text",
-        { x: j.X, y: j.Y - 9, class: "t-joint", "text-anchor": "middle", "data-link": "f:socket" },
+        { x: j.X - 6, y: j.Y - 9, class: "t-joint", "text-anchor": "end", "data-link": "f:socket" },
         text,
       ).textContent = "StorePath";
     }
@@ -951,12 +924,11 @@ export class AssemblyView {
     this.size = { w, h: hgt };
     this.options.onRender?.(this);
 
-    // How far each row's captions reach into the row below (the joint's label sits above its band).
+    // How far each row's notes reach into the row below.
     return L.rows.slice(0, -1).map((_, r) => {
       const next = L.rows[r + 1];
-      const jointHere = L.joint && L.pos.site.row === r + 1;
 
-      return (this.captionBottoms?.[r] ?? 0) + 6 - (map(0, next.top).Y - (jointHere ? 8 : 0));
+      return (this.captionBottoms?.[r] ?? 0) + 6 - map(0, next.top).Y;
     });
   }
 
@@ -974,30 +946,29 @@ export class AssemblyView {
     const x = box.left + 12 + socketInset;
     const y = box.top + 12;
     const g = s("g", { class: "part-text", "data-name": p.name }, parent);
-    const small = this.options.small;
     // A face narrower than a name at full size takes the name a size down.
     const tight = box.right - x - 8 < measure(p.name, FONT.name);
-    s(
-      "text",
-      { x, y: y + (small ? 12 : 13), class: `t-name${tight ? " is-tight" : ""}` },
-      g,
-    ).textContent = p.name;
+    s("text", { x, y: y + 12, class: `t-name${tight ? " is-tight" : ""}` }, g).textContent = p.name;
     const files = this.options.files?.(p.name);
 
     if (files) {
-      // A task with a key per file: each file is a cartridge in it, drawn at full weight when it runs
-      // and in thin lines when its result is reused. Narrow faces use the files' short names.
+      // A task with a key per file: each file is a cartridge in it, dark where it runs and outlined
+      // where its result is reused. Narrow faces use the files' short names.
       const narrow = box.right - box.left < 150;
       const cw = box.right - box.left - 24;
+      // Two cartridges under the name; on a short face they close up.
+      const room = box.bottom - 6 - (y + 22);
+      const ch = Math.max(16, Math.min(20, Math.floor((room - 3) / 2)));
+      const step = Math.min(25, room - ch);
       files.forEach(([file, state], i) => {
-        const ty = y + 24 + i * 25;
+        const ty = y + 22 + i * step;
         s(
           "rect",
           {
             x: x + 0.5,
             y: ty + 0.5,
             width: Math.round(cw),
-            height: 20,
+            height: ch,
             rx: 2,
             class: `cart${state === "runs" ? " is-runs" : ""}`,
           },
@@ -1005,12 +976,12 @@ export class AssemblyView {
         );
         s(
           "text",
-          { x: x + 8, y: ty + 15, class: `t-file${state === "runs" ? " is-runs" : ""}` },
+          { x: x + 8, y: ty + ch / 2 + 4.5, class: `t-file${state === "runs" ? " is-runs" : ""}` },
           g,
         ).textContent = narrow ? file.replace(".test.ts", "") : file;
       });
     } else {
-      const kind = s("text", { x, y: y + (small ? 29 : 31), class: "t-kind" }, g);
+      const kind = s("text", { x, y: y + 30, class: "t-kind" }, g);
       kind.textContent = spec.kind;
       const note = this.options.note?.(p.name);
 
@@ -1020,12 +991,12 @@ export class AssemblyView {
       }
     }
 
-    if (!small && !files) {
+    if (!files) {
       const r = DIM.item.r;
       const cx = box.right - DIM.item.inset - r - 0.5;
       const cy = box.bottom - DIM.item.inset - r - 0.5;
       s("circle", { cx, cy, r, class: "item" }, g);
-      s("text", { x: cx, y: cy + 4, class: "t-item", "text-anchor": "middle" }, g).textContent =
+      s("text", { x: cx, y: cy + 4.5, class: "t-item", "text-anchor": "middle" }, g).textContent =
         String(spec.line);
     }
 
@@ -1039,20 +1010,17 @@ export class AssemblyView {
     const note = !p.phantom ? this.options.plateNote?.() : null;
     const tx = a.X + 12;
     const ty = a.Y + (b.Y - a.Y) / 2 + 4.5;
-    // Hatching stops where the plate's name is lettered, as on a drawing.
-    const w = measure("install", FONT.mono) + (note ? measure(`, ${note}`, FONT.note) : 0);
-    s("rect", { x: tx - 4, y: ty - 13, width: w + 8, height: 17, class: "clear" }, g);
     const t = s("text", { x: tx, y: ty, class: "t-plate" }, g);
     t.textContent = "install";
 
     if (note) s("tspan", { class: "t-note" }, t).textContent = `, ${note}`;
 
-    if (!p.phantom && !this.options.small) {
+    if (!p.phantom) {
       const r = 9;
       const cx = b.X - 8 - r - 0.5;
       const cy = ty - 4.5;
       s("circle", { cx, cy, r, class: "item" }, g);
-      s("text", { x: cx, y: cy + 4, class: "t-item", "text-anchor": "middle" }, g).textContent =
+      s("text", { x: cx, y: cy + 4.5, class: "t-item", "text-anchor": "middle" }, g).textContent =
         "7";
     }
 
@@ -1061,11 +1029,10 @@ export class AssemblyView {
     return g;
   }
 
-  /** Each socket's number, lettered in the rail under it, on ground cleared of hatching. */
+  /** Each socket's number, engraved in the steel rail under it. */
   socketNumbers(parent) {
-    // 11 px wherever the rails are one row, down to the 0.6 scale that allows; 10 px in the rows on
-    // phones, which the cleared ground holds at their smallest scale.
-    const size = this.rowsMode ? Math.max(10, Math.min(11, Math.round(11 * this.k))) : 11;
+    const size = socketFigure(this.k);
+    this.socketSize = size;
     this.sockTextEls = {
       pr: s("g", { class: "socknums" }, parent),
       push: s("g", { class: "socknums" }, parent),
@@ -1090,14 +1057,15 @@ export class AssemblyView {
   }
 
   /**
-   * Each rule's caption goes under its first segment, starting where that rail starts, and a rail
-   * that goes on from the row above is named again under its continuation. Captions in a row never
-   * overlap, so no caption ever sits under another rule's rail.
+   * Each rule's name is engraved in the base of its tray, with the line that declares it, and again
+   * in the base of a tray that goes on from the row above. Its note goes under its first tray, on
+   * the bench, up to the next note's start or the drawing's edge.
    */
   railLabels(L, parent) {
     const live = this.state.plan?.live;
-    const { lipW, t } = DIM.rail;
+    const { t } = DIM.rail;
     const limit = this.lastWidth - 4;
+    const k = this.k;
     this.railLabelEls = {};
 
     for (const rule of ["pr", "push"]) {
@@ -1117,76 +1085,154 @@ export class AssemblyView {
         .filter((sg) => sg.row === r && (sg === firstOf(sg.rule) || sg.cutStart))
         .sort((p, q) => p.x0 - q.x0);
 
-      const startX = (seg) => this.map(seg.x0 + (seg.lipStart ? lipW : 6), seg.y + t).X;
-      let cursor = -Infinity;
-      named.forEach((seg, i) => {
+      const noted = named.filter((sg) => sg === firstOf(sg.rule));
+      const box = (x0, x1, yb) => this.captionBoxes[r].push({ x0, x1, y0: yb - 12, y1: yb + 4 });
+
+      for (const seg of named) {
         const spec = RULES[seg.rule];
-        const note = seg === firstOf(seg.rule) ? railNote(seg.rule) : null;
-        const labelW = measure(spec.label, FONT.mono);
-        const x = Math.max(startX(seg), cursor);
-        // A caption keeps under its own rail: up to the next caption's start, or the drawing's edge.
-        const next = named[i + 1];
-        const avail = (next ? startX(next) - 12 : limit) - x;
-        // Number and name; the name alone where both don't fit; the number alone where neither does,
-        // since the rule's full caption carries the same number.
-        const form = labelW + 28 <= avail ? "full" : labelW <= avail ? "name" : "number";
         const g = this.railLabelEls[seg.rule];
-        const y = this.map(0, seg.y + t).Y + 22;
-        const box = (x0, x1, yb) => this.captionBoxes[r].push({ x0, x1, y0: yb - 12, y1: yb + 4 });
+        const x = this.map(seg.x0, 0).X + 12;
+        const avail = this.map(seg.x1, 0).X - 12 - x;
+        const y = this.map(0, seg.y + t).Y + Math.round((this.base * k) / 2) + 4.5;
+        const labelW = measure(spec.label, FONT.mono);
+        // Line and name; the name alone where both don't fit; the line alone where neither does.
+        const form = labelW + 26 <= avail ? "full" : labelW <= avail ? "name" : "number";
 
         if (form !== "name") {
-          s("circle", { cx: x + 10, cy: y - 4.5, r: 10, class: "item" }, g);
-          s(
-            "text",
-            { x: x + 10, y: y - 0.5, class: "t-item", "text-anchor": "middle" },
-            g,
-          ).textContent = String(spec.line);
+          s("circle", { cx: x + 9, cy: y - 4.5, r: 9, class: "item" }, g);
+          s("text", { x: x + 9, y: y, class: "t-item", "text-anchor": "middle" }, g).textContent =
+            String(spec.line);
         }
 
-        const lx = form === "full" ? x + 28 : x;
+        if (form !== "number")
+          s("text", { x: form === "full" ? x + 26 : x, y, class: "t-rule" }, g).textContent =
+            spec.label;
+      }
 
-        if (form !== "number") s("text", { x: lx, y, class: "t-rule" }, g).textContent = spec.label;
-        let right = form === "number" ? x + 20 : lx + labelW;
-        box(x, right, y);
-        let ly = y;
+      noted.forEach((seg, i) => {
+        const g = this.railLabelEls[seg.rule];
+        const x = this.map(seg.x0, 0).X + 2;
+        const next = noted[i + 1];
+        const avail = (next ? this.map(next.x0, 0).X - 12 : limit) - x;
+        let ly = this.map(0, seg.y + t).Y + this.base * k + 18;
+        let bottom = ly;
 
-        for (const [j, line] of (note
-          ? wrap(note, FONT.note, Math.max(60, avail))
-          : []
+        for (const [j, line] of wrap(
+          railNote(seg.rule),
+          FONT.note,
+          Math.max(60, avail),
         ).entries()) {
-          ly += j ? 17 : 20;
+          if (j) ly += 17;
           s("text", { x, y: ly, class: "t-railnote" }, g).textContent = line;
-          const lw = measure(line, FONT.note);
-          right = Math.max(right, x + lw);
-          box(x, x + lw, ly);
+          box(x, x + measure(line, FONT.note), ly);
+          bottom = ly;
         }
 
-        cursor = right + 16;
-        this.captionBottoms[r] = Math.max(this.captionBottoms[r], ly + 5);
+        this.captionBottoms[r] = Math.max(this.captionBottoms[r], bottom + 5);
       });
     });
   }
 
   /**
-   * "after", beside the lane the links between rows run up: on the first caption line of the row
-   * the lane passes that is free at the lane's edge.
+   * "after", beside the lane the links between rows run up: under the tray of the row the lane
+   * starts from, on the first line free at the lane's edge.
    */
   laneLabel(L, lane, parent) {
     const r0 = Math.min(L.pos[lane.from].row, L.pos.deploy.row);
     const X = this.map(lane.pts[2][0], 0).X - 6;
     const w = measure("after", FONT.label);
-    let y = this.map(0, L.rows[r0].y + DIM.rail.t).Y + 22;
+    let y = this.map(0, L.rows[r0].y + DIM.rail.t).Y + this.base * this.k + 18;
     const boxes = this.captionBoxes?.[r0] ?? [];
 
     while (boxes.some((b) => b.x1 > X - w - 6 && b.x0 < X && b.y1 > y - 12 && b.y0 < y + 4))
       y += 17;
     s(
       "text",
-      { x: X, y, class: "t-after", "text-anchor": "end", "data-link": "f:after" },
+      { x: X, y, class: "t-after is-bench", "text-anchor": "end", "data-link": "f:after" },
       parent,
     ).textContent = "after";
 
     if (this.captionBottoms) this.captionBottoms[r0] = Math.max(this.captionBottoms[r0], y + 5);
+  }
+
+  /**
+   * The drawing checks itself after every render: lettering against lettering, engraved lettering
+   * against the edges of what it is engraved on, part faces against each other, and anything leaving
+   * the drawing. Findings go to window.__benchIssues under the root's id.
+   */
+  check() {
+    if (!this.L) return;
+    const issues = [];
+    const o = this.svg.getBoundingClientRect();
+
+    const rel = (el) => {
+      const r = el.getBoundingClientRect();
+
+      return { x: r.left - o.left, y: r.top - o.top, w: r.width, h: r.height };
+    };
+
+    const hit = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+    const texts = [...this.text.querySelectorAll("text")].filter((t) => t.textContent);
+    const boxes = texts.map((t) => ({ id: t.textContent, el: t, ...rel(t) }));
+
+    for (let i = 0; i < boxes.length; i++) {
+      const a = boxes[i];
+
+      if (a.x < -1 || a.x + a.w > this.size.w + 1) issues.push(`${a.id} leaves the drawing`);
+
+      for (let j = i + 1; j < boxes.length; j++) {
+        const b = boxes[j];
+
+        // A line number sits inside its ring; tspans are measured with their text.
+        if (
+          a.el.closest("g") === b.el.closest("g") &&
+          (a.el.classList.contains("t-item") || b.el.classList.contains("t-item"))
+        )
+          continue;
+
+        if (hit({ ...a, x: a.x + 1, w: a.w - 2 }, { ...b, x: b.x + 1, w: b.w - 2 }))
+          issues.push(`${a.id} overlaps ${b.id}`);
+      }
+    }
+
+    const faces = Object.values(this.L.pos).map((p) => {
+      const f = this.faceBox(p);
+
+      return { id: p.name, x: f.left, y: f.top, w: f.right - f.left, h: f.bottom - f.top };
+    });
+
+    for (let i = 0; i < faces.length; i++)
+      for (let j = i + 1; j < faces.length; j++)
+        if (hit(faces[i], faces[j])) issues.push(`${faces[i].id} overlaps ${faces[j].id}`);
+
+    // Lettering engraved on a part stays on its face, clear of its socket. A part in the hand is
+    // somewhere else than its face box until it lands.
+    for (const [name, g] of Object.entries(this.textEls)) {
+      if (this.partEls[name]?.classList.contains("is-carried")) continue;
+      const f = faces.find((q) => q.id === name);
+
+      for (const t of g.querySelectorAll("text")) {
+        const b = rel(t);
+
+        if (b.x < f.x + 2 || b.x + b.w > f.x + f.w - 2 || b.y < f.y || b.y + b.h > f.y + f.h)
+          issues.push(`${t.textContent} leaves ${name}'s face`);
+      }
+    }
+
+    // Lettering not engraved on a part or plate stays off the parts' faces.
+    const own = new Set([...Object.values(this.textEls), ...this.L.plates.map((p) => p.textEl)]);
+
+    for (const b of boxes) {
+      if ([...own].some((g) => g?.contains(b.el))) continue;
+
+      for (const f of faces) if (hit(b, f)) issues.push(`${b.id} overlaps ${f.id}`);
+    }
+
+    this.issues = issues;
+    (window.__benchIssues ??= {})[this.root.id || this.options.name || "dwg"] = issues;
+
+    if (issues.length)
+      console.warn("[dwg]", this.root.id || this.options.name, this.lastWidth, this.k, issues);
   }
 }
 
