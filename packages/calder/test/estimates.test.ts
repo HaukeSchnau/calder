@@ -55,6 +55,7 @@ describe("Estimates", () => {
         status: "passed" as const,
         started_at: 400_000,
         finished_at: 460_000,
+        memory_peak: null,
       };
 
       yield* estimates.stepSettled("p", { ...settled, status: "running", finished_at: null });
@@ -78,6 +79,97 @@ describe("Estimates", () => {
 
       // Three shards each of 1 s, 2 s and 3 s, and four of 60 s.
       expect((yield* estimates.shards("p")).get("shard")).toBe(3000);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "takes the most memory of a step's last ten measured jobs, and no measure from a peak of 0",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+
+        for (const i of [1, 2, 3]) {
+          yield* insertRun(`p-${i}`, { at: i * 100_000 });
+          yield* insertStep(`p-${i}`, "test", {
+            started: i * 100_000,
+            finished: i * 100_000 + 1000,
+          });
+          // Shards that ran on agents before workers reported their peaks.
+          yield* insertStep(`p-${i}`, "remote", {
+            started: i * 100_000,
+            finished: i * 100_000 + 1000,
+          });
+          yield* sql`update steps set memory_peak = ${i * 1000} where run_id = ${`p-${i}`} and name = 'test'`;
+          yield* sql`update steps set memory_peak = 0 where run_id = ${`p-${i}`} and name = 'remote'`;
+        }
+
+        const estimates = yield* Estimates.Estimates;
+        const memory = yield* estimates.memory("p");
+        expect(memory.get("test")).toBe(3000);
+        expect(memory.has("remote")).toBe(false);
+
+        yield* estimates.shardSettled("p", {
+          run: "p-4",
+          step: "remote",
+          index: 1,
+          startedAt: 400_000,
+          finishedAt: 401_000,
+          memoryPeak: 0,
+        });
+        expect((yield* estimates.memory("p")).has("remote")).toBe(false);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("counts a sharded step's shards, not the step's own peak, which is their largest", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* insertRun("p-1", { at: 100_000 });
+      yield* insertStep("p-1", "test", { started: 100_000, finished: 112_000 });
+      yield* sql`update steps set memory_peak = 8000 where run_id = 'p-1' and name = 'test'`;
+
+      // The first shard held 8000, the ten after it 1000 each; the step settles after all of them.
+      for (const shard of Array.from({ length: 11 }, (_, i) => i + 1)) {
+        yield* sql`insert into shards (run_id, step, shard, key, status, started_at, finished_at, memory_peak)
+        values ('p-1', 'test', ${shard}, 'k', 'passed', 100_000, ${100_000 + shard * 1000}, ${shard === 1 ? 8000 : 1000})`;
+      }
+
+      const estimates = yield* Estimates.Estimates;
+      expect((yield* estimates.memory("p")).get("test")).toBe(1000);
+
+      for (const index of Array.from({ length: 11 }, (_, i) => i + 1)) {
+        yield* sql`insert into shards (run_id, step, shard, key, status, started_at, finished_at, memory_peak)
+        values ('p-2', 'test', ${index}, 'k', 'passed', 200_000, ${200_000 + index * 1000}, ${index === 1 ? 8000 : 1000})`;
+        yield* estimates.shardSettled("p", {
+          run: "p-2",
+          step: "test",
+          index,
+          startedAt: 200_000,
+          finishedAt: 200_000 + index * 1000,
+          memoryPeak: index === 1 ? 8000 : 1000,
+        });
+      }
+
+      // Ten shards of a later run settle before the step: none of p-2's stays in the window.
+      for (const index of Array.from({ length: 10 }, (_, i) => i + 1)) {
+        yield* estimates.shardSettled("p", {
+          run: "p-3",
+          step: "test",
+          index,
+          startedAt: 300_000,
+          finishedAt: 300_000 + index * 1000,
+          memoryPeak: 1000,
+        });
+      }
+
+      yield* estimates.stepSettled("p", {
+        run_id: "p-2",
+        name: "test",
+        status: "passed",
+        started_at: 200_000,
+        finished_at: 312_000,
+        memory_peak: 8000,
+      });
+      expect((yield* estimates.memory("p")).get("test")).toBe(1000);
     }).pipe(Effect.provide(layer)),
   );
 });

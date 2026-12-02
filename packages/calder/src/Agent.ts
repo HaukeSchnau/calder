@@ -32,6 +32,10 @@ export interface Options {
    * It replaces `slots`; a file that can't be read offers none.
    */
   readonly slotsFile: string | null;
+  /** Bytes its jobs may hold together, which the controller fills by each job's expected peak (`work`'s `memory`). */
+  readonly memory: number | null;
+  /** Bytes a job without a recorded peak reserves (`work`'s `each`). */
+  readonly each: number | null;
   /** Where workers keep their task slots and extracted `.calder/` directories. */
   readonly workspaces: string;
   /** argv that starts this calder, before `worker <job>`. */
@@ -554,6 +558,8 @@ export const run = (options: Options) =>
           portableOnly: options.portableOnly,
           pools,
           deploys: options.deploys?.host ?? null,
+          memory: options.memory,
+          each: options.each,
         })
         .pipe(Stream.runForEach(obey));
     }).pipe(

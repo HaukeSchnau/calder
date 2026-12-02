@@ -34,6 +34,10 @@ interface Connection {
   readonly pools: ReadonlyArray<Pool>;
   /** The host whose deploys it runs (`calder agent --deploys`). */
   readonly deploys: string | null;
+  /** Bytes its jobs may hold together (`calder agent --memory`); null where only `slots` count. */
+  readonly memory: number | null;
+  /** Bytes a job without an expected peak reserves. */
+  readonly each: number | null;
   readonly orders: Queue.Queue<AgentOrder, Cause.Done>;
 }
 
@@ -44,6 +48,8 @@ interface Placed {
   readonly at: number;
   /** A host deploy, which takes none of the agent's slots. */
   readonly deploy: boolean;
+  /** Bytes of the agent's `memory` the job holds a place for. */
+  readonly reserves: number;
   /**
    * The controller wants the worker gone: it stopped the job, or never knew it (the worker ran across
    * a restart). Its workspace may belong to another job already, so its agent gets no new jobs until
@@ -65,6 +71,10 @@ interface Waiter {
   readonly evaluation: boolean;
   /** A host deploy, which only the agent that deploys this host takes. */
   readonly host: string | null;
+  /** Bytes it is expected to hold at most, or null when its step has no recorded peak. */
+  readonly memory: number | null;
+  /** Agents that go first among those that may take it. */
+  readonly prefer: ReadonlyArray<string>;
   readonly placed: Deferred.Deferred<Placed>;
   /** Completes when the job stops waiting without an agent: the last evaluator agent left. */
   readonly abandoned: Deferred.Deferred<void>;
@@ -103,6 +113,8 @@ const wakeCheck = "15 seconds";
  */
 export const awayBeforeWake = "1 minute";
 
+const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+
 export interface AgentUsage {
   readonly name: string;
   readonly platform: string;
@@ -121,9 +133,35 @@ export interface AgentUsage {
   readonly pools: ReadonlyArray<Pool>;
   /** The host whose deploys it runs (`calder agent --deploys`). */
   readonly deploys: string | null;
+  /** Bytes its jobs may hold together (`calder agent --memory`), or null where only `slots` count. */
+  readonly memory: number | null;
+  /** Bytes a job without an expected peak reserves there. */
+  readonly each: number | null;
   /** How many jobs it would take right now: none while it is away, behind or stopping a worker. */
   readonly free: number;
+  /** Bytes of `memory` its running jobs leave, or null without `memory`. */
+  readonly room: number | null;
 }
+
+/**
+ * Bytes a job holds a place for on an agent with `memory`: its expected peak, or without one the agent's
+ * `each`, or its memory over the slots it offers now, at most all of its memory, so a job larger than every
+ * agent's still runs there alone.
+ */
+export const reservation = (
+  agent: { readonly memory: number | null; readonly each: number | null; readonly slots: number },
+  expected: number | null,
+) =>
+  agent.memory === null
+    ? 0
+    : Math.min(
+        agent.memory,
+        expected ?? agent.each ?? Math.max(1, Math.floor(agent.memory / Math.max(1, agent.slots))),
+      );
+
+/** A size in bytes an agent or a worker sent, or null when it isn't one. */
+const bytes = (value: number | null | undefined) =>
+  value !== null && value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : null;
 
 /** How long an evaluator's job counts as progress for the evaluations waiting behind it: 3x infra's 5 minutes. */
 export const evaluationCap = "15 minutes";
@@ -180,6 +218,13 @@ export class Agents extends Context.Service<
          * that agent is away the job waits without waking its host.
          */
         readonly host?: string;
+        /**
+         * Bytes the job is expected to hold at most: an agent with `memory` takes it only while that fits
+         * beside its running jobs' (`reservation`). Null for a step without a recorded peak.
+         */
+        readonly memory?: number | null;
+        /** Agents that go first among those that may take it, such as the one with its prepared workspace. */
+        readonly prefer?: ReadonlyArray<string>;
       },
     ) => Effect.Effect<number>;
     readonly stop: (job: string) => Effect.Effect<void>;
@@ -195,6 +240,8 @@ export class Agents extends Context.Service<
         readonly portableOnly?: boolean;
         readonly pools?: ReadonlyArray<Pool>;
         readonly deploys?: string | null;
+        readonly memory?: number | null;
+        readonly each?: number | null;
       },
     ) => Stream.Stream<AgentOrder, Unauthorized>;
     readonly exited: (
@@ -251,6 +298,8 @@ export const make = (
       readonly portableOnly: boolean;
       readonly pools: ReadonlyArray<Pool>;
       readonly deploys: string | null;
+      readonly memory: number | null;
+      readonly each: number | null;
     }
   >();
 
@@ -287,9 +336,18 @@ export const make = (
   /** The jobs that take the agent's slots: all but deploys. */
   const slotted = (agent: string) => on(agent).filter((p) => !p.deploy);
 
+  /** Bytes of the agent's `memory` its running jobs hold places for. */
+  const reserved = (agent: string) => slotted(agent).reduce((sum, p) => sum + p.reserves, 0);
+
+  /** Whether a job expected to hold `expected` bytes fits beside the agent's running jobs. */
+  const fits = (
+    c: Pick<Connection, "name" | "memory" | "each" | "slots">,
+    expected: number | null,
+  ) => c.memory === null || reserved(c.name) + reservation(c, expected) <= c.memory;
+
   const takes = (
     c: Connection,
-    waiter: Pick<Waiter, "platform" | "also" | "evaluation" | "pool" | "host">,
+    waiter: Pick<Waiter, "platform" | "also" | "evaluation" | "pool" | "host" | "memory">,
   ) => {
     const jobs = on(c.name);
 
@@ -308,18 +366,31 @@ export const make = (
       kind &&
       c.compatibility === version &&
       slotted(c.name).length < c.slots &&
+      (waiter.evaluation || fits(c, waiter.memory)) &&
       !jobs.some((p) => p.stopping)
     );
   };
 
   const assign = Effect.gen(function* () {
+    // Read once, so nothing runs between seeing an agent's room and taking it.
+    const now = yield* Clock.currentTimeMillis;
+
     // A copy, since assigning a waiter takes it out of the list.
     for (const waiter of waiters.slice()) {
-      // An agent that takes only other systems' tasks goes first, since other jobs can't use its slot, then
-      // one of the job's own platform.
-      const candidates = [...connections.values()].filter((c) => takes(c, waiter));
+      // An agent with room for the whole of the job's expected peak goes before one it would run on alone
+      // for lack of it. Among those, one the job prefers goes first, such as the one that holds its prepared
+      // workspace. Then an agent that takes only other systems' tasks, since other jobs can't use its slot,
+      // then one of the job's own platform.
+      const able = [...connections.values()].filter((c) => takes(c, waiter));
+
+      const whole = able.filter(
+        (c) => c.memory === null || waiter.memory === null || waiter.memory <= c.memory,
+      );
+
+      const candidates = whole.length > 0 ? whole : able;
 
       const agent =
+        candidates.find((c) => waiter.prefer.includes(c.name)) ??
         candidates.find((c) => c.portableOnly) ??
         candidates.find((c) => c.platform === waiter.platform) ??
         candidates[0];
@@ -331,8 +402,10 @@ export const make = (
       const p: Placed = {
         agent: agent.name,
         exited: Deferred.makeUnsafe<number>(),
-        at: yield* Clock.currentTimeMillis,
+        at: now,
         deploy: waiter.host !== null,
+        reserves:
+          waiter.host === null && !waiter.evaluation ? reservation(agent, waiter.memory) : 0,
         stopping: false,
       };
 
@@ -475,6 +548,8 @@ export const make = (
           assigned: options?.assigned ?? (() => {}),
           evaluation: options?.evaluation === true,
           host: options?.host ?? null,
+          memory: options?.memory ?? null,
+          prefer: options?.prefer ?? [],
           placed: Deferred.makeUnsafe<Placed>(),
           abandoned: Deferred.makeUnsafe<void>(),
           onWaiting: options?.onWaiting ?? (() => Effect.void),
@@ -599,6 +674,9 @@ export const make = (
                   `agent ${auth.name} says it deploys ${announced}, which the controller's config gives ${deployers[announced] ?? "no agent"}: it gets none of its deploys`,
                 );
 
+              const memory = bytes(agent.memory);
+              const each = bytes(agent.each);
+
               const connection: Connection = {
                 name: auth.name,
                 platform: agent.platform,
@@ -608,6 +686,8 @@ export const make = (
                 portableOnly,
                 pools,
                 deploys,
+                memory,
+                each,
                 orders,
               };
 
@@ -623,6 +703,8 @@ export const make = (
                 portableOnly,
                 pools,
                 deploys,
+                memory,
+                each,
               });
               const unknown = agent.running.filter((job) => !placed.has(job));
 
@@ -632,6 +714,8 @@ export const make = (
                   exited: Deferred.makeUnsafe<number>(),
                   at: 0,
                   deploy: false,
+                  // Its size is unknown, and no job goes to the agent until it stopped.
+                  reserves: 0,
                   stopping: true,
                 });
 
@@ -645,7 +729,7 @@ export const make = (
               }
 
               yield* Effect.logInfo(
-                `agent ${auth.name} (${agent.platform}, ${agent.slots} slots${evaluator ? ", evaluations only" : portableOnly ? ", other systems' tasks only" : ""}${
+                `agent ${auth.name} (${agent.platform}, ${agent.slots} slots${memory === null ? "" : ` in ${gib(memory)}`}${evaluator ? ", evaluations only" : portableOnly ? ", other systems' tasks only" : ""}${
                   pools.some(sandboxed) ? ", pull requests sandboxed" : ""
                 }${deploys === null ? "" : `, deploys ${deploys}`}) connected`,
               );
@@ -755,6 +839,7 @@ export const make = (
           connected: connections.has(name),
           current: a.compatibility === version,
           free: taking ? Math.max(0, a.slots - slots.length) : 0,
+          room: a.memory === null ? null : taking ? Math.max(0, a.memory - reserved(name)) : 0,
         };
       }),
     agentOf: (job) => placed.get(job)?.agent,

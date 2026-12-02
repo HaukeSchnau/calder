@@ -13,12 +13,17 @@ interface Execution {
   /** Its run, and for a shard its index, so an execution counts once. */
   readonly id: string;
   readonly finishedAt: number;
-  readonly ms: number;
+  /** What it measured: its duration in ms, or the most memory it held in bytes. */
+  readonly value: number;
 }
 
-/** The last `window` durations of each name in a project: read once, then kept current as executions finish. */
+/**
+ * The last `window` values of each name in a project, summed up by `of`: read once, then kept current as
+ * executions finish.
+ */
 const recent = (
   window: number,
+  of: (values: ReadonlyArray<number>) => number,
   read: (project: string) => Effect.Effect<ReadonlyArray<Execution>, SqlError.SqlError>,
 ) => {
   const projects = new Map<string, Map<string, Array<Execution>>>();
@@ -52,12 +57,12 @@ const recent = (
     });
 
   return {
-    medians: (project: string): Effect.Effect<ReadonlyMap<string, number>> =>
+    summed: (project: string): Effect.Effect<ReadonlyMap<string, number>> =>
       Effect.map(
         load(project),
         (byName) =>
           new Map(
-            [...byName].map(([name, executions]) => [name, median(executions.map((e) => e.ms))]),
+            [...byName].map(([name, executions]) => [name, of(executions.map((e) => e.value))]),
           ),
       ),
     add: (project: string, execution: Execution) =>
@@ -73,10 +78,18 @@ export class Estimates extends Context.Service<
     readonly steps: (project: string) => Effect.Effect<ReadonlyMap<string, number>>;
     /** Median duration of one shard of each sharded step, over its last thirty shards. */
     readonly shards: (project: string) => Effect.Effect<ReadonlyMap<string, number>>;
+    /**
+     * The most memory in bytes one job of each step held over its last ten measured jobs, a shard's for a
+     * sharded step: what an agent keeps room for when it takes another (Agents `reservation`).
+     */
+    readonly memory: (project: string) => Effect.Effect<ReadonlyMap<string, number>>;
     /** Counts a step once it passed or failed. */
     readonly stepSettled: (
       project: string,
-      step: Pick<StepRow, "run_id" | "name" | "status" | "started_at" | "finished_at">,
+      step: Pick<
+        StepRow,
+        "run_id" | "name" | "status" | "started_at" | "finished_at" | "memory_peak"
+      >,
     ) => Effect.Effect<void>;
     /** Counts a shard that passed or failed. */
     readonly shardSettled: (
@@ -87,6 +100,7 @@ export class Estimates extends Context.Service<
         readonly index: number;
         readonly startedAt: number;
         readonly finishedAt: number;
+        readonly memoryPeak?: number | null;
       },
     ) => Effect.Effect<void>;
   }
@@ -98,8 +112,9 @@ export const layer = Layer.effect(Estimates)(
 
     const steps = recent(
       10,
+      median,
       (project) =>
-        sql<Execution>`select name, run_id as id, finished_at as finishedAt, ms from (
+        sql<Execution>`select name, run_id as id, finished_at as finishedAt, ms as value from (
         select steps.name, steps.run_id, steps.finished_at, steps.finished_at - steps.started_at as ms,
           row_number() over (partition by steps.name order by steps.finished_at desc) as n
         from steps join runs on runs.id = steps.run_id
@@ -109,8 +124,9 @@ export const layer = Layer.effect(Estimates)(
 
     const shards = recent(
       30,
+      median,
       (project) =>
-        sql<Execution>`select name, id, finished_at as finishedAt, ms from (
+        sql<Execution>`select name, id, finished_at as finishedAt, ms as value from (
         select shards.step as name, shards.run_id || '/' || shards.shard as id, shards.finished_at,
           shards.finished_at - shards.started_at as ms,
           row_number() over (partition by shards.step order by shards.finished_at desc) as n
@@ -120,27 +136,89 @@ export const layer = Layer.effect(Estimates)(
       ) where n <= 30`,
     );
 
+    // One sample per job: a sharded step's row holds its largest shard's peak and settles after its
+    // shards, so it would outlast the shard it came from in the window. A peak of 0 is a step whose jobs
+    // nothing measured, such as one whose shards all ran on agents before workers reported theirs.
+    const memory = recent(
+      10,
+      (peaks) => Math.max(...peaks),
+      (project) =>
+        sql<Execution>`select name, id, finished_at as finishedAt, peak as value from (
+        select name, id, finished_at, peak,
+          row_number() over (partition by name order by finished_at desc) as n
+        from (
+          select steps.name, steps.run_id as id, steps.finished_at, steps.memory_peak as peak
+          from steps join runs on runs.id = steps.run_id
+          where runs.project = ${project} and steps.status in ('passed', 'failed')
+            and steps.memory_peak > 0 and steps.finished_at is not null
+            and not exists (select 1 from shards where shards.run_id = steps.run_id and shards.step = steps.name)
+          union all
+          select shards.step, shards.run_id || '/' || shards.shard, shards.finished_at, shards.memory_peak
+          from shards join runs on runs.id = shards.run_id
+          where runs.project = ${project} and shards.status in ('passed', 'failed')
+            and shards.memory_peak > 0 and shards.finished_at is not null
+        )
+      ) where n <= 10`,
+    );
+
     return {
-      steps: steps.medians,
-      shards: shards.medians,
+      steps: steps.summed,
+      shards: shards.summed,
+      memory: memory.summed,
       stepSettled: (project, step) =>
         (step.status === "passed" || step.status === "failed") &&
         step.started_at !== null &&
         step.finished_at !== null
-          ? steps.add(project, {
-              name: step.name,
-              id: step.run_id,
-              finishedAt: step.finished_at,
-              ms: step.finished_at - step.started_at,
-            })
+          ? steps
+              .add(project, {
+                name: step.name,
+                id: step.run_id,
+                finishedAt: step.finished_at,
+                value: step.finished_at - step.started_at,
+              })
+              .pipe(
+                Effect.andThen(
+                  step.memory_peak === null || step.memory_peak <= 0
+                    ? Effect.void
+                    : Effect.gen(function* () {
+                        // Its shards counted already (`shardSettled`), and may have left the window.
+                        const sharded = yield* sql<{
+                          readonly one: number;
+                        }>`select 1 as one from shards where run_id = ${step.run_id} and step = ${step.name} limit 1`.pipe(
+                          Effect.orDie,
+                        );
+
+                        if (sharded.length === 0)
+                          yield* memory.add(project, {
+                            name: step.name,
+                            id: step.run_id,
+                            finishedAt: step.finished_at!,
+                            value: step.memory_peak!,
+                          });
+                      }),
+                ),
+              )
           : Effect.void,
       shardSettled: (project, shard) =>
-        shards.add(project, {
-          name: shard.step,
-          id: `${shard.run}/${shard.index}`,
-          finishedAt: shard.finishedAt,
-          ms: shard.finishedAt - shard.startedAt,
-        }),
+        shards
+          .add(project, {
+            name: shard.step,
+            id: `${shard.run}/${shard.index}`,
+            finishedAt: shard.finishedAt,
+            value: shard.finishedAt - shard.startedAt,
+          })
+          .pipe(
+            Effect.andThen(
+              shard.memoryPeak === null || shard.memoryPeak === undefined || shard.memoryPeak <= 0
+                ? Effect.void
+                : memory.add(project, {
+                    name: shard.step,
+                    id: `${shard.run}/${shard.index}`,
+                    finishedAt: shard.finishedAt,
+                    value: shard.memoryPeak,
+                  }),
+            ),
+          ),
     };
   }),
 );

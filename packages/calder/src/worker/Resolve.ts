@@ -2400,6 +2400,19 @@ export const resolve = (
       ),
     );
 
+    /**
+     * The other systems whose agents may run a portable task. A shell of another system's attribute may
+     * still build for the run's, which that system can't enter.
+     */
+    const systemsOf = (p: (typeof plan.steps)[number]) =>
+      others.length === 0 || portableShells(p).length === 0
+        ? undefined
+        : others.filter((s) =>
+            portableShells(p).every(
+              (shell) => evaluated.get(Flake.attrPath(shell, s))?.system === s,
+            ),
+          );
+
     const steps = yield* Effect.forEach(
       plan.steps,
       (p) =>
@@ -2436,12 +2449,29 @@ export const resolve = (
               };
             }
 
-            case "Setup":
+            case "Setup": {
+              // Where its tasks may go, it may go too: it prepares the workspace there.
+              const systems = [
+                ...new Set(
+                  plan.steps.flatMap((t) =>
+                    t.step.def._tag === "Task" && t.step.def.setup?.name === p.name
+                      ? (systemsOf(t) ?? [])
+                      : [],
+                  ),
+                ),
+              ];
+
               return {
                 ...base,
                 detail: Cmd.show(def.run),
-                setup: { deps: setupKeys.get(p.name)!, platform: def.platform ?? null },
+                setup: {
+                  deps: setupKeys.get(p.name)!,
+                  platform: def.platform ?? null,
+                  ...(systems.length === 0 ? {} : { systems }),
+                },
               };
+            }
+
             case "Output":
               return {
                 ...base,
@@ -2546,16 +2576,7 @@ export const resolve = (
                   secrets: [...Step.taskSecrets(def)],
                   platform: def.platform ?? null,
                   offload: def.offload !== false,
-                  ...(others.length === 0 || portableShells(p).length === 0
-                    ? {}
-                    : {
-                        // A shell of another system's attribute may still build for the run's, which that system can't enter.
-                        systems: others.filter((s) =>
-                          portableShells(p).every(
-                            (shell) => evaluated.get(Flake.attrPath(shell, s))?.system === s,
-                          ),
-                        ),
-                      }),
+                  ...(systemsOf(p) === undefined ? {} : { systems: systemsOf(p)! }),
                   preview: p.preview,
                   lease: def.lease ?? false,
                   ...(def.noRetryCode === undefined ? {} : { noRetryCode: def.noRetryCode }),

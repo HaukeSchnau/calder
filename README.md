@@ -80,6 +80,10 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   with another shell, needs its own `name`. With `dir` they install a directory with its own lockfile
   instead of the root, and put its `node_modules/.bin` on PATH. A setup and its tasks run on one platform, so tasks for
   another platform's agents name an install with that `platform` (`Pnpm.install({ platform: "x86_64-linux", name: ... })`).
+  A setup without a `platform` whose tasks may run on another Linux system's agents may go there too, like
+  those tasks: to such an agent with room when it starts, or to the first that frees up while it waits for
+  the controller's slot. The agent keeps the prepared workspace, and the setup's tasks go to it first. A
+  task that runs elsewhere sets up its own workspace when it finds none prepared for its key.
 - **task** (`Task.make`): a command in a dev shell, run in a persistent workspace of the repository.
   The worker enters the dev shell from the derivation the plan evaluated, the one the task's key names,
   so `nix develop` doesn't fetch and evaluate the flake again. Bash still comes from the flake's own
@@ -660,6 +664,7 @@ calder audit <project>                 # evaluates the default branch head afres
 calder controller --config <file>      # the service
 calder worker <job>                    # started by the controller in a systemd unit, or by an agent
 calder agent --url <controller> --token-file <f> --name <n> --workspaces <dir> [--slots n] [--admission cmd]
+  [--memory <bytes> [--each <bytes>]]  # takes a job only while its expected peak fits beside the running jobs'
   [--evaluator <store>]              # with --evaluator, evaluates builds for the controller instead
   [--units <dir> [--sandbox <cmd>] [--pools pr,trusted]]  # also pull requests' jobs, sandboxed
   [--deploys <host> --switch <cmd>]  # also this host's deploys (Deploy.host); --slots 0 only deploys
@@ -667,6 +672,14 @@ calder agent --url <controller> --token-file <f> --name <n> --workspaces <dir> [
 ```
 
 `calder <command> --help` describes each argument and flag.
+
+An agent with `--memory` takes jobs by memory as well as by `--slots`: the controller gives it a job only
+while the job's expected peak fits beside what its running jobs reserved. A job's expected peak is the most
+its step held in its last ten measured jobs (a shard's for a sharded step), which workers in a
+`calder-job-<pool>@` unit report when they finish, or for a step never measured the most any step of its
+project held, or `--each` for a project never measured. A job expected to hold more than `--memory` runs
+there alone. So `--slots` can follow the size most jobs have rather than the largest: with 10 GiB and room
+for two jobs at their 4.5 GiB worst case, an agent left its cores idle while half its jobs held under 2 GiB.
 
 An evaluator agent (`calder agent --evaluator <store>`) takes the controller's build evaluations, the job
 the first build a plan left unevaluated starts, and nothing else: no task or setup of its platform. Evaluation

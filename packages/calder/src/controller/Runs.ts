@@ -21,7 +21,7 @@ import type {
   RunInfo,
 } from "../Protocol.ts";
 import { sandboxed } from "../Protocol.ts";
-import { Agents } from "./Agents.ts";
+import { Agents, type AgentUsage, reservation } from "./Agents.ts";
 import { Cache, hashOf } from "./Cache.ts";
 import { Comments } from "./Comments.ts";
 import { Config } from "./Config.ts";
@@ -1311,6 +1311,44 @@ export const layerCore = Layer.effect(RunsCore)(
     /** Agents that take load off this host: connected, current, and not only for evaluations. */
     const helpers = () => agents.usage().filter((a) => a.connected && a.current && !a.evaluator);
 
+    /** Whether a job expected to hold `memory` bytes fits into what the agent's running jobs leave. */
+    const roomFor = (a: AgentUsage, memory: number | null) =>
+      a.room === null || reservation(a, memory) <= a.room;
+
+    /**
+     * The most memory a job of the step is expected to hold: its own last peaks, or for a step never
+     * measured, the most any of the project's steps held, so a new step doesn't crowd an agent.
+     */
+    const expectedMemory = (run: Rows.RunRow, step: string) =>
+      Effect.map(estimates.memory(run.project), (peaks) => {
+        const own = peaks.get(step);
+
+        return own ?? (peaks.size === 0 ? null : Math.max(...peaks.values()));
+      });
+
+    /** Agents that ran a setup of `deps` for the project's pool, newest last: they keep its prepared workspace. */
+    const preparedOn = new Map<string, Array<string>>();
+    const preparedKey = (run: Rows.RunRow, deps: string) => `${poolOf(run)}/${run.project}/${deps}`;
+
+    const preferred = (run: Rows.RunRow, deps: string | null) =>
+      deps === null ? [] : (preparedOn.get(preparedKey(run, deps)) ?? []);
+
+    /** Records that `agent` holds the workspace of `deps` once a job that starts from it passed there. */
+    const prepares = (run: Rows.RunRow, deps: string | null) => (agent: string) =>
+      Effect.sync(() => {
+        if (deps === null) return;
+        const key = preparedKey(run, deps);
+        const known = (preparedOn.get(key) ?? []).filter((a) => a !== agent);
+        preparedOn.delete(key);
+        // A Map keeps insertion order: the oldest keys go first once it holds too many.
+        preparedOn.set(key, [...known, agent]);
+
+        for (const old of preparedOn.keys()) {
+          if (preparedOn.size <= 500) break;
+          preparedOn.delete(old);
+        }
+      });
+
     /**
      * Where a job runs: here, or on an agent, whose workers fetch what local ones read from disk. A job
      * of another platform needs an agent of it. Other jobs go to a connected agent with a free slot that
@@ -1325,6 +1363,7 @@ export const layerCore = Layer.effect(RunsCore)(
       here = false,
       systems: ReadonlyArray<string> = [],
       offloads = true,
+      memory: number | null = null,
     ) => {
       const foreign = platform !== null && platform !== config.system;
       const spills = !foreign && !here;
@@ -1338,7 +1377,8 @@ export const layerCore = Layer.effect(RunsCore)(
           (a) =>
             a.pools.includes(pool) &&
             (a.portableOnly ? systems : to).includes(a.platform) &&
-            a.free > 0,
+            a.free > 0 &&
+            roomFor(a, memory),
         );
 
       const remote = foreign || offload;
@@ -1361,7 +1401,11 @@ export const layerCore = Layer.effect(RunsCore)(
         where,
         platform: remote ? system : platform,
         systems: offload ? systems : [],
-        spill: spills && !offload ? { to, pool, signal: Deferred.makeUnsafe<void>() } : undefined,
+        memory,
+        spill:
+          spills && !offload
+            ? { to, pool, signal: Deferred.makeUnsafe<void>(), memory }
+            : undefined,
       };
     };
 
@@ -1397,7 +1441,8 @@ export const layerCore = Layer.effect(RunsCore)(
       } = {},
     ) =>
       Effect.gen(function* () {
-        let placement = place(run, info, platform, options.here, options.systems);
+        const memory = yield* expectedMemory(run, row.name);
+        let placement = place(run, info, platform, options.here, options.systems, true, memory);
         let first = yield* attempt(placement);
 
         // An agent took it from the queue here: it runs there now. Or no agent took it when it was offloaded,
@@ -1405,7 +1450,15 @@ export const layerCore = Layer.effect(RunsCore)(
         // frees up may still take it. Running only here, t3code-1299's tasks waited up to 79 minutes for
         // this host's two slots while the agents stood idle.
         while ("spilled" in first || refused(placement, first)) {
-          placement = place(run, info, platform, options.here, options.systems, "spilled" in first);
+          placement = place(
+            run,
+            info,
+            platform,
+            options.here,
+            options.systems,
+            "spilled" in first,
+            memory,
+          );
           first = yield* attempt(placement);
         }
 
@@ -1437,7 +1490,7 @@ export const layerCore = Layer.effect(RunsCore)(
           });
         }
 
-        return yield* attempt(place(run, info, platform, true));
+        return yield* attempt(place(run, info, platform, true, [], true, memory));
       });
 
     const agentsRefuse = (run: Rows.RunRow, platform: string | null): Settled => ({
@@ -1544,6 +1597,12 @@ export const layerCore = Layer.effect(RunsCore)(
         readonly systems?: ReadonlyArray<string>;
         /** While it waits here for a slot, an agent may take it instead (Slots `spill`). */
         readonly spill?: Slots.Claim["spill"];
+        /** Bytes the job is expected to hold at most, which an agent keeps room for (Agents `reservation`). */
+        readonly memory?: number | null;
+        /** Agents that go first among those that may take it, such as the one with its prepared workspace. */
+        readonly prefer?: ReadonlyArray<string>;
+        /** Hears the agent that ran it once it passed there, which then holds its prepared workspace. */
+        readonly prepared?: (agent: string) => Effect.Effect<void>;
         /** Completes once another run's work waits for this background run's job (Slots `raised`). */
         readonly raised?: Deferred.Deferred<void>;
         /** Completing it takes the job out of the queue if it hasn't started; a started job runs on. */
@@ -1651,6 +1710,8 @@ export const layerCore = Layer.effect(RunsCore)(
               ? (yield* workspace(pool, run.project, options.remote === true)).path
               : null;
 
+            let agent: string | undefined;
+
             const done = yield* jobs.run(job(ws), {
               pool,
               onEvent,
@@ -1668,9 +1729,15 @@ export const layerCore = Layer.effect(RunsCore)(
               systems: options.systems ?? [],
               evaluation: options.evaluation === true,
               ...(options.host === undefined ? {} : { host: options.host }),
+              memory: options.memory ?? null,
+              prefer: options.prefer ?? [],
+              onAgent: (name) => Effect.sync(() => (agent = name)),
               adoptable: !options.action,
               onWaiting: (reason) => waiting(run.id, row.name, reason),
             });
+
+            if (agent !== undefined && done.result._tag === "Passed")
+              yield* options.prepared?.(agent) ?? Effect.void;
 
             return { ...done, startedAt };
           }),
@@ -2821,22 +2888,26 @@ export const layerCore = Layer.effect(RunsCore)(
         }
 
         if (spec.setup !== null) {
-          const { deps, platform } = spec.setup;
+          const { deps, platform, systems = [] } = spec.setup;
 
           if (refuses(run, platform)) return yield* settle(run, row, agentsRefuse(run, platform));
 
-          const executed = yield* placed(
+          // A portable setup goes where its tasks may go, like them (`placed`): to an agent with room, or
+          // to the first that frees up while it waits here. Its tasks then prefer that agent, which keeps
+          // the prepared workspace; elsewhere a task prepares its own. Waiting for this host's two task
+          // slots alone, a pnpm install waited 36 minutes on average to run for one.
+          const executed = yield* once(
+            `${poolOf(run)}/${run.project}/${platform ?? config.system}/${deps}`,
             run,
-            row,
-            info,
-            platform,
-            null,
-            (p) =>
-              once(
-                `${p.remote ? "agent" : "local"}/${poolOf(run)}/${run.project}/${p.platform ?? config.system}/${deps}`,
+            name,
+            (raised) =>
+              placed(
                 run,
-                name,
-                (raised) =>
+                row,
+                info,
+                platform,
+                null,
+                (p) =>
                   execute(
                     run,
                     row,
@@ -2852,13 +2923,18 @@ export const layerCore = Layer.effect(RunsCore)(
                       platform: p.platform,
                       remote: p.remote,
                       offload: p.offload,
+                      systems: p.systems,
+                      spill: p.spill,
+                      memory: p.memory,
+                      prefer: preferred(run, deps),
+                      prepared: prepares(run, deps),
                       raised,
                     },
                     collect,
                   ),
-              ).pipe(Effect.map(({ executed, reused }) => ({ ...executed, reused }))),
-            { setup: true },
-          );
+                { setup: true, systems },
+              ),
+          ).pipe(Effect.map(({ executed, reused }) => ({ ...executed, reused })));
 
           const { reused } = executed;
 
@@ -3197,6 +3273,9 @@ export const layerCore = Layer.effect(RunsCore)(
                         offload: p.offload,
                         systems: p.systems,
                         spill: p.spill,
+                        memory: p.memory,
+                        prefer: preferred(run, task.deps),
+                        prepared: prepares(run, task.deps),
                         withdraw,
                         raised,
                       },
@@ -3221,6 +3300,7 @@ export const layerCore = Layer.effect(RunsCore)(
                   index,
                   startedAt: r.startedAt,
                   finishedAt: now,
+                  memoryPeak: r.usage.memoryPeakBytes,
                 });
 
               if (r.result._tag === "Passed") {
@@ -3470,6 +3550,9 @@ export const layerCore = Layer.effect(RunsCore)(
                       offload: p.offload,
                       systems: p.systems,
                       spill: p.spill,
+                      memory: p.memory,
+                      prefer: preferred(run, task.deps),
+                      prepared: prepares(run, task.deps),
                       raised,
                     },
                     mine,
@@ -4127,11 +4210,20 @@ export const layerCore = Layer.effect(RunsCore)(
     // doesn't run their pool's jobs.
     yield* Effect.gen(function* () {
       for (const agent of helpers()) {
-        for (
-          let free = agent.free;
-          free > 0 && slots.tasks.spill(agent.platform, agent.portableOnly, agent.pools);
-          free--
-        );
+        let room = agent.room;
+
+        for (let free = agent.free; free > 0; free--) {
+          const took = slots.tasks.spill(
+            agent.platform,
+            agent.portableOnly,
+            agent.pools,
+            (memory) => room === null || reservation(agent, memory) <= room,
+          );
+
+          if (took === null) break;
+
+          if (room !== null) room -= reservation(agent, took.memory);
+        }
       }
 
       const known = agents.usage().filter((a) => !a.evaluator);

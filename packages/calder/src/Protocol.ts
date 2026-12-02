@@ -58,7 +58,12 @@ export const PlannedStep = Schema.Struct({
   ),
   /** A setup: the key its prepared workspace is kept under, and where it runs. */
   setup: Schema.NullOr(
-    Schema.Struct({ deps: Schema.String, platform: Schema.NullOr(Schema.String) }),
+    Schema.Struct({
+      deps: Schema.String,
+      platform: Schema.NullOr(Schema.String),
+      /** Other systems whose agents may run it: those its tasks may run on (`task.systems`). Older plans lack it. */
+      systems: Schema.optional(Schema.Array(Schema.String)),
+    }),
   ),
   task: Schema.NullOr(
     Schema.Struct({
@@ -427,7 +432,15 @@ export class WorkerRpcs extends RpcGroup.make(
     payload: { ...auth, events: Schema.Array(JobEvent), batch: Schema.optional(Schema.Number) },
     error: Unauthorized,
   }),
-  Rpc.make("finish", { payload: { ...auth, result: JobResult }, error: Unauthorized }),
+  Rpc.make("finish", {
+    payload: {
+      ...auth,
+      result: JobResult,
+      /** The most memory the job's cgroup held, where the worker can read it; agents' jobs have no other measure. Older workers send none. */
+      memoryPeakBytes: Schema.optional(Schema.Number),
+    },
+    error: Unauthorized,
+  }),
   Rpc.make("gitHead", {
     payload: { ...auth, branch: Schema.String },
     success: Schema.String,
@@ -569,6 +582,17 @@ export class AgentRpcs extends RpcGroup.make(
        */
       deploys: Schema.NullOr(Schema.String).pipe(
         Schema.withDecodingDefaultKey(Effect.succeed<string | null>(null)),
+      ),
+      /**
+       * Bytes its jobs may hold together (`calder agent --memory`): it takes a job only while the job's
+       * expected peak fits beside what its running jobs reserved. Without it, only `slots` count.
+       */
+      memory: Schema.NullOr(Schema.Number).pipe(
+        Schema.withDecodingDefaultKey(Effect.succeed<number | null>(null)),
+      ),
+      /** Bytes a job reserves whose step has no recorded peak (`calder agent --each`); `memory / slots` without it. */
+      each: Schema.NullOr(Schema.Number).pipe(
+        Schema.withDecodingDefaultKey(Effect.succeed<number | null>(null)),
       ),
     },
     success: AgentOrder,

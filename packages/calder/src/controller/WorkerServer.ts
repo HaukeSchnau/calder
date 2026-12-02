@@ -217,9 +217,17 @@ export const handlers = WorkerRpcs.toLayer(
             }),
           );
         }),
-      finish: ({ job, token, result }) =>
+      finish: ({ job, token, result, memoryPeakBytes }) =>
         Effect.gen(function* () {
           const active = yield* jobs.authorize(job, token);
+
+          // A job's own code shares its worker's unit, so it may send anything; only a size counts.
+          if (
+            memoryPeakBytes !== undefined &&
+            Number.isSafeInteger(memoryPeakBytes) &&
+            memoryPeakBytes > 0
+          )
+            active.memoryPeak = memoryPeakBytes;
           yield* Deferred.succeed(active.result, result);
         }),
       gitHead: ({ job, token, branch }) =>
