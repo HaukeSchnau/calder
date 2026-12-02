@@ -1,0 +1,102 @@
+# Unit tests for the modules' Python helpers, plain Python on any system, and a VM that switches
+# through calder-switch (switch.nix) as an agent does.
+{ lib, pkgs }:
+# x86_64-linux only, on a builder with KVM (.calder/ci.ts).
+lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+  # The agent's user switches to a specialisation and back, a switch that leaves a unit failed exits 4
+  # and keeps the system, the unit refuses a store path that isn't one of the host's systems, and
+  # polkit refuses every other user.
+  calder-switch = pkgs.testers.runNixOSTest {
+    name = "calder-switch";
+    nodes.machine = {
+      imports = [ ./switch.nix ];
+      services.calder.switch.users = [ "agent" ];
+      # A switch installs the boot loader, which the test VM's disk can't take.
+      boot.loader.grub.enable = false;
+      users.users.agent = {
+        isSystemUser = true;
+        group = "agent";
+      };
+      users.groups.agent = { };
+      users.users.other = {
+        isSystemUser = true;
+        group = "other";
+      };
+      users.groups.other = { };
+      environment.systemPackages = [ pkgs.hello ];
+      environment.etc.generation.text = "first";
+      specialisation.second.configuration.environment.etc.generation.text = lib.mkForce "second";
+      specialisation.failing.configuration.systemd.services.broken = {
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = "${pkgs.coreutils}/bin/false";
+        };
+      };
+    };
+
+    testScript = { nodes, ... }: ''
+      switch = "${lib.getExe nodes.machine.services.calder.switch.command}"
+      machine.wait_for_unit("multi-user.target")
+      first = machine.succeed("readlink -f /run/current-system").strip()
+      second = first + "/specialisation/second"
+      second = machine.succeed(f"readlink -f {second}").strip()
+      failing = machine.succeed(f"readlink -f {first}/specialisation/failing").strip()
+
+      def as_agent(command, user="agent"):
+          return machine.execute(f"runuser -u {user} -- {command} 2>&1")
+
+      status, output = as_agent(f"{switch} {second}")
+      print(output)
+      assert status == 0, f"switching to the specialisation exited {status}"
+      assert "activating the configuration" in output, "the client didn't print the switch's output"
+      machine.succeed("grep -qx second /etc/generation")
+      assert machine.succeed("readlink -f /run/current-system").strip() == second
+      assert machine.succeed("readlink -f /nix/var/nix/profiles/system").strip() == second
+
+      status, output = as_agent(f"{switch} {failing}")
+      print(output)
+      assert status == 4, f"a switch that left a unit failed exited {status}, not 4"
+      assert "broken.service" in output
+      assert machine.succeed("readlink -f /run/current-system").strip() == failing
+
+      status, output = as_agent(f"{switch} {first}")
+      assert status == 0, f"switching back exited {status}: {output}"
+      machine.succeed("grep -qx first /etc/generation")
+
+      status, output = as_agent(f"{switch} ${pkgs.hello}")
+      assert status == 1 and "is not one of machine's NixOS systems" in output, output
+      assert machine.succeed("readlink -f /run/current-system").strip() == first
+
+      status, output = as_agent(f"{switch} {second}", user="other")
+      assert status == 1 and "could not start" in output, output
+      assert machine.succeed("readlink -f /run/current-system").strip() == first
+    '';
+  };
+}
+// {
+  calder-linux-vm =
+    pkgs.runCommand "calder-linux-vm-tests" { nativeBuildInputs = [ pkgs.python3 ]; }
+      ''
+        cp ${./linux-vm-governor.py} linux-vm-governor.py
+        cp ${./test_linux_vm_governor.py} test_linux_vm_governor.py
+        python3 -m unittest test_linux_vm_governor
+        touch "$out"
+      '';
+  calder-agent-slots =
+    pkgs.runCommand "calder-agent-slots-tests" { nativeBuildInputs = [ pkgs.python3 ]; }
+      ''
+        cp ${./agent-slots.py} agent-slots.py
+        cp ${./test_agent_slots.py} test_agent_slots.py
+        python3 -B -m unittest test_agent_slots
+        touch "$out"
+      '';
+  calder-workspace-retention =
+    pkgs.runCommand "calder-workspace-retention-tests" { nativeBuildInputs = [ pkgs.python3 ]; }
+      ''
+        cp ${./workspace-retention.py} workspace-retention.py
+        cp ${./test_workspace_retention.py} test_workspace_retention.py
+        python3 -B -m unittest test_workspace_retention
+        touch "$out"
+      '';
+}

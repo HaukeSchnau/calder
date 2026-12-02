@@ -1,0 +1,619 @@
+# The Calder controller and its worker units. The controller holds every secret; planning, tasks and
+# actions run as calder-pr, calder-fork, calder-trusted or calder-default-branch in template units the
+# controller may only start and stop (polkit), so it can't run code as any other user.
+{ self }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.services.calder.controller;
+  # The workers share the jobs' slice of this host's Calder agent (agent.nix) when it has one, whose
+  # slice holds all of CI on the host.
+  jobsSlice = "${config.services.calder.agent.slice or "calder"}-jobs";
+  stateDir = "/var/lib/calder";
+  runtimeDir = "/run/calder";
+  credentials = "/run/credentials/calder.service";
+  # Forks' pull requests have a pool of their own, so nothing a fork's job writes reaches a same-repo
+  # pull request's job, whose plan the default branch may take. So do runs of the default branch, the
+  # only ones that get its secrets (defaultBranchSecrets): nothing another branch's trusted job or a
+  # pull request's preview writes reaches them.
+  pools = [
+    "pr"
+    "fork"
+    "trusted"
+    "default-branch"
+  ];
+  sandboxed =
+    pool:
+    builtins.elem pool [
+      "pr"
+      "fork"
+    ];
+  sandboxedPools = lib.filter sandboxed pools;
+  idOf = name: cfg.ids.${name} or { };
+  projectSecrets = lib.unique (
+    lib.concatMap (p: lib.attrValues p.secrets ++ lib.attrValues p.defaultBranchSecrets) (
+      lib.attrValues cfg.projects
+    )
+  );
+  credentialName = secret: "secret-" + lib.replaceStrings [ "/" ] [ "-" ] secret;
+  # Exits 0 while restarting the controller cuts nothing off, and prints what it would cut off otherwise.
+  idle = pkgs.writeShellScript "calder-idle" ''
+    exec ${lib.getExe pkgs.curl} -sS --fail-with-body --max-time 10 http://127.0.0.1:${toString cfg.port}/idle
+  '';
+  # What agents run: this controller's Calder for each platform. Only the paths, so building them
+  # isn't part of the host's system.
+  agentCalders = lib.mapAttrs (
+    _: calder: builtins.unsafeDiscardStringContext "${calder}"
+  ) cfg.agentPackages;
+  # Agents follow the controller that runs, so the controller writes their list when it starts. A switch
+  # that leaves the controller running must not move agents to a build of another compatibility version
+  # (Protocol.ts), which would get no jobs from it.
+  agentsDir = "/run/calder-agents";
+  configFile = pkgs.writeText "calder-config.json" (
+    builtins.toJSON {
+      listen = {
+        host = "0.0.0.0";
+        inherit (cfg) port;
+      };
+      inherit (cfg) url publicUrl;
+      web = {
+        listen = {
+          host = "127.0.0.1";
+          port = cfg.web.port;
+        };
+        oauth = {
+          clientId = cfg.web.oauthClientId;
+          clientSecretFile = "${credentials}/oauth-client-secret";
+        };
+        inherit (cfg.web) users;
+      };
+      inherit stateDir runtimeDir;
+      sdk = cfg.package.sdk;
+      ui = cfg.package.ui;
+      workerCommand = [ (lib.getExe cfg.package) ];
+      system = pkgs.stdenv.hostPlatform.system;
+      gitea = {
+        inherit (cfg.gitea) url;
+        tokenFile = "${credentials}/gitea-token";
+        webhookSecretFile = "${credentials}/webhook-secret";
+      };
+      promotion.tokenFile = "${credentials}/promotion-token";
+      placementKeyFile = if cfg.placementKeyFile == null then null else "${credentials}/placement-key";
+      agents = {
+        tokenFile = "${credentials}/agent-token";
+        wake = cfg.agentWake;
+        deploys = cfg.agentDeploys;
+      };
+      cache = {
+        inherit (cfg.cache) url publish;
+      };
+      inherit (cfg) host egress telemetry;
+      jobs = {
+        mode = "systemd";
+        inherit (cfg) slots;
+      };
+      inherit (cfg) owners untrustedBranches;
+      fleet = map (e: if builtins.isString e then e else lib.filterAttrs (_: v: v != null) e) cfg.fleet;
+      projects = lib.mapAttrs (
+        _: p:
+        lib.filterAttrs (_: v: v != null) {
+          inherit (p) repo defaultBranch targets;
+          secrets = lib.mapAttrs (_: secret: "${credentials}/${credentialName secret}") p.secrets;
+          defaultBranchSecrets =
+            if p.defaultBranchSecrets == { } then
+              null
+            else
+              lib.mapAttrs (_: secret: "${credentials}/${credentialName secret}") p.defaultBranchSecrets;
+          largeEvaluations = if p.largeEvaluations then true else null;
+          retryDeploys = if p.retryDeploys then null else false;
+        }
+      ) cfg.projects;
+    }
+  );
+  tools = with pkgs; [
+    config.nix.package
+    config.systemd.package
+    bash
+    btrfs-progs
+    coreutils
+    diffutils
+    findutils
+    gawk
+    git
+    gnugrep
+    gnused
+    gnutar
+    gzip
+    which
+    xz
+  ];
+  workerUnit = pool: {
+    description = "Calder ${pool} worker %i";
+    # A host switch must not stop running jobs; new jobs pick up the new template.
+    restartIfChanged = false;
+    stopIfChanged = false;
+    path = tools;
+    environment = {
+      CALDER_SOCKET = "${runtimeDir}/worker.sock";
+      CALDER_TOKEN_FILE = "${runtimeDir}/jobs/%i.token";
+      HOME = "${stateDir}/home/${pool}";
+    }
+    // lib.optionalAttrs (sandboxed pool) { CALDER_EGRESS = "${runtimeDir}/egress.sock"; };
+    serviceConfig =
+      import ./worker-sandbox.nix {
+        inherit pool;
+        slice = "${jobsSlice}.slice";
+        writable = [
+          "${stateDir}/workspaces/${pool}"
+          "${stateDir}/home/${pool}"
+        ];
+      }
+      // {
+        Type = "exec";
+        # Effect's runtime exits with 130 when a signal stops it: a clean stop, not a failure.
+        SuccessExitStatus = [ 130 ];
+        SupplementaryGroups = [ "calder-workers" ];
+        ExecStart =
+          lib.optionalString cfg.retention.enable "${pkgs.util-linux}/bin/flock --shared --no-fork /run/lock/calder-workspaces.lock "
+          + "${lib.getExe cfg.package} worker %i";
+        WorkingDirectory = "${stateDir}/home/${pool}";
+      };
+  };
+
+  projectType = lib.types.submodule {
+    options = {
+      repo = lib.mkOption {
+        type = lib.types.str;
+        description = "Gitea repository as owner/name.";
+      };
+      defaultBranch = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Branch whose head schedules and manual runs use, instead of the repository's default.";
+      };
+      targets = lib.mkOption {
+        type = lib.types.nullOr (lib.types.listOf lib.types.str);
+        default = null;
+        description = "Promotion endpoints in deploy order, instead of the fleet hosts that run the app.";
+      };
+      secrets = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = { };
+        description = "Secrets steps may be granted: the name in ci.ts to the name of a secret in `secretFiles`.";
+      };
+      defaultBranchSecrets = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = { };
+        description = "Secrets only runs of the default branch (its pushes, schedules and manual runs) get, like secrets otherwise. A name in both counts as this one's. Needs defaultBranch.";
+      };
+      largeEvaluations = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Pull requests' plans and build evaluations run in calder-job-pr-large@ (forks' in calder-job-fork-large@), with the trusted pool's memory.";
+      };
+      retryDeploys = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Calder reruns the default branch head's run that failed on a deploy's critical path, with backoff, until the head is deployed.";
+      };
+    };
+  };
+  idsType = lib.types.attrsOf (
+    lib.types.submodule {
+      options = {
+        uid = lib.mkOption {
+          type = lib.types.nullOr lib.types.int;
+          default = null;
+        };
+        gid = lib.mkOption {
+          type = lib.types.nullOr lib.types.int;
+          default = null;
+        };
+      };
+    }
+  );
+in
+{
+  key = toString ./controller.nix;
+  _file = ./controller.nix;
+
+  imports = [ ./retention.nix ];
+
+  options.services.calder.controller = {
+    enable = lib.mkEnableOption "the Calder CI/CD controller";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.calder;
+      defaultText = lib.literalExpression "calder.packages.\${pkgs.stdenv.hostPlatform.system}.calder";
+      description = "The calder package (controller, worker, CLI, SDK and UI).";
+    };
+
+    agentPackages = lib.mkOption {
+      type = lib.types.attrsOf lib.types.package;
+      default = { };
+      example = lib.literalExpression ''lib.genAttrs [ "aarch64-linux" "aarch64-darwin" ] (system: calder.packages.''${system}.calder)'';
+      description = "The same Calder as `package` for each agent platform, by system. The controller lists their store paths in `${agentsDir}/agents.json` when it starts, and agents run them (agent-follow.nix).";
+    };
+
+    agentsDir = lib.mkOption {
+      type = lib.types.str;
+      default = agentsDir;
+      readOnly = true;
+      description = "Where the controller writes agents.json, which agents fetch to follow it; serve it at the URL agents' `agentsUrl` names.";
+    };
+
+    idle = lib.mkOption {
+      type = lib.types.package;
+      default = idle;
+      readOnly = true;
+      description = "Exits 0 while restarting the controller would cut off no plan, action, agent's job or deploy, and prints what it would cut off otherwise. A switch restarts the controller; run this first to restart it only when idle.";
+    };
+
+    port = lib.mkOption {
+      type = lib.types.port;
+      description = "The port of the UI, its RPC, the forge's webhook and what agents call. The controller listens on every address; open it only where agents and workers reach it.";
+    };
+
+    url = lib.mkOption {
+      type = lib.types.str;
+      description = "Where agents, their workers, the CLI and the UI without a sign-in reach the controller.";
+    };
+
+    publicUrl = lib.mkOption {
+      type = lib.types.str;
+      description = "Where the web app (`web`) is reachable, behind the forge's sign-in.";
+    };
+
+    web = {
+      port = lib.mkOption {
+        type = lib.types.port;
+        description = "The port of the app for the web, on 127.0.0.1, for a proxy on this host.";
+      };
+      oauthClientId = lib.mkOption {
+        type = lib.types.str;
+        description = "Calder's OAuth2 application in the forge, which redirects to `<publicUrl>/auth/callback`.";
+      };
+      oauthClientSecretFile = lib.mkOption {
+        type = lib.types.str;
+        description = "File with that application's client secret, loaded as a systemd credential.";
+      };
+      users = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        description = "Forge users who may sign in to the app.";
+      };
+    };
+
+    gitea = {
+      url = lib.mkOption {
+        type = lib.types.str;
+        description = "The Gitea instance whose repositories Calder runs.";
+      };
+      tokenFile = lib.mkOption {
+        type = lib.types.str;
+        description = "File with the token of Calder's Gitea user.";
+      };
+      webhookSecretFile = lib.mkOption {
+        type = lib.types.str;
+        description = "File with the HMAC secret of Gitea's system webhook.";
+      };
+    };
+
+    promotionTokenFile = lib.mkOption {
+      type = lib.types.str;
+      description = "File with the promotion endpoints' bearer token.";
+    };
+
+    placementKeyFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "File with the key Calder derives each project's placement token (its secret placement-token) with.";
+    };
+
+    agentTokenFile = lib.mkOption {
+      type = lib.types.str;
+      description = "File with the token agents on other hosts (calder agent) authenticate with.";
+    };
+
+    secretFiles = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      description = "The file of each secret that `projects` name, by its name. The controller loads each as a systemd credential and reads it once, when it starts.";
+    };
+
+    owners = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      description = "Forge owners whose repositories become projects once they carry .calder/ci.ts.";
+    };
+
+    egress = {
+      allow = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Hosts pull-request workers may reach through the egress proxy, on public addresses only; `*.example.org` for subdomains.";
+      };
+      allowPrivate = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Each exact `host:port` pull-request workers may reach on any address, such as the forge on a private network.";
+      };
+    };
+
+    slots = lib.mkOption {
+      type = lib.types.submodule {
+        options = lib.genAttrs [ "plans" "builds" "tasks" "actions" ] (
+          kind:
+          lib.mkOption {
+            type = lib.types.ints.positive;
+            description = "How many ${kind} run at once on this host.";
+          }
+        );
+      };
+      description = "How many workers of each kind run at once on this host. Agents take what else they can.";
+    };
+
+    telemetry = {
+      otlp = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "http://127.0.0.1:4318";
+        description = "The OpenTelemetry collector the controller sends its traces to.";
+      };
+      victoriaLogs = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "http://logs.example.org:9428";
+        description = "The VictoriaLogs the controller reads job logs back from.";
+      };
+      tempo = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "http://traces.example.org:3200";
+        description = "The Tempo the controller reads traces back from.";
+      };
+    };
+
+    cache = {
+      url = lib.mkOption {
+        type = lib.types.str;
+        description = "The binary cache agents and hosts substitute builds from; a narinfo there means the path was built before.";
+      };
+      publish = lib.mkOption {
+        type = lib.types.nullOr (lib.types.listOf lib.types.str);
+        default = null;
+        description = "argv that publishes a store path, which the controller appends, to the cache.";
+      };
+    };
+
+    host = lib.mkOption {
+      type = lib.types.str;
+      default = config.networking.hostName;
+      defaultText = lib.literalExpression "config.networking.hostName";
+      description = "The controller's host, as the UI names it.";
+    };
+
+    agentDeploys = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options = {
+            agent = lib.mkOption {
+              type = lib.types.str;
+              description = "The agent that deploys the host (`calder agent --name`), which only it may.";
+            };
+            projects = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              description = "The projects whose default branch may deploy the host.";
+            };
+          };
+        }
+      );
+      default = { };
+      description = "Hosts that Calder's Deploy.host steps deploy through their own agent, by the name pipelines give each (Calder's `agents.deploys`).";
+    };
+
+    agentWake = lib.mkOption {
+      type = lib.types.listOf (
+        lib.types.submodule {
+          options = {
+            name = lib.mkOption {
+              type = lib.types.str;
+              description = "The agent's name (`calder agent --name`).";
+            };
+            platform = lib.mkOption {
+              type = lib.types.str;
+              description = "The agent's platform, such as x86_64-linux.";
+            };
+            command = lib.mkOption {
+              type = lib.types.nonEmptyListOf lib.types.str;
+              description = "argv that wakes the agent's host, run as the controller's user, such as systemctl start of a unit polkit lets it start.";
+            };
+          };
+        }
+      );
+      default = [ ];
+      description = "Agents whose hosts sleep while idle. While a job waits for an agent's platform and no connected agent of it has a free slot, the controller runs its `command`, at most once per two minutes.";
+    };
+
+    fleet = lib.mkOption {
+      type = lib.types.listOf (
+        lib.types.either lib.types.str (
+          lib.types.submodule {
+            options = {
+              url = lib.mkOption { type = lib.types.str; };
+              wake = lib.mkOption {
+                type = lib.types.nullOr (lib.types.nonEmptyListOf lib.types.str);
+                default = null;
+                description = "Command that wakes the host when its endpoint doesn't answer.";
+              };
+              optional = lib.mkOption {
+                type = lib.types.bool;
+                default = false;
+                description = "Leave the host out of a promotion while it doesn't answer, instead of failing it.";
+              };
+            };
+          }
+        )
+      );
+      default = [ ];
+      description = "Promotion endpoints in deploy order. A release goes to every one whose /health lists the app, built for the system it reports.";
+    };
+
+    untrustedBranches = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "renovate/**" ];
+      description = "Branches a bot pushes, in the syntax of Gitea's branch protection rules. Their runs run like a fork's pull request: no secrets, no deploy, no previews. Calder trusts every other branch, so Gitea's branch protection must let the bot push only these, and only trusted users push the rest.";
+    };
+
+    projects = lib.mkOption {
+      type = lib.types.attrsOf projectType;
+      default = { };
+      description = "Overrides by project name, such as a name other than the repository's or secrets.";
+    };
+
+    ids = lib.mkOption {
+      type = idsType;
+      default = { };
+      example = {
+        calder = {
+          uid = 980;
+          gid = 974;
+        };
+        calder-workers.gid = 971;
+      };
+      description = "Fixed uids and gids of calder, calder-workers and the pools' calder-<pool>, so that the state under ${stateDir} keeps its owners on a new system.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    # Calder refuses to start otherwise; this fails the build instead of the deploy.
+    assertions =
+      lib.mapAttrsToList (name: p: {
+        assertion = p.defaultBranchSecrets == { } || p.defaultBranch != null;
+        message = "services.calder.controller.projects.${name} has defaultBranchSecrets, so it needs defaultBranch";
+      }) cfg.projects
+      ++ map (secret: {
+        assertion = cfg.secretFiles ? ${secret};
+        message = "services.calder.controller.secretFiles has no file for the secret ${secret}, which projects name";
+      }) projectSecrets;
+    users.groups = {
+      calder.gid = (idOf "calder").gid or null;
+      calder-workers.gid = (idOf "calder-workers").gid or null;
+    }
+    // lib.genAttrs (map (pool: "calder-${pool}") pools) (name: {
+      gid = (idOf name).gid or null;
+    });
+    users.users = {
+      calder = {
+        uid = (idOf "calder").uid or null;
+        isSystemUser = true;
+        group = "calder";
+        home = stateDir;
+        extraGroups = [ "calder-workers" ] ++ map (pool: "calder-${pool}") pools;
+      };
+    }
+    // lib.genAttrs (map (pool: "calder-${pool}") pools) (name: {
+      uid = (idOf name).uid or null;
+      isSystemUser = true;
+      group = name;
+      home = "${stateDir}/home/${lib.removePrefix "calder-" name}";
+      extraGroups = [ "calder-workers" ];
+    });
+
+    systemd.tmpfiles.rules = [
+      "d ${agentsDir} 0755 root root -"
+      "d ${stateDir} 0750 calder calder-workers -"
+      "d ${stateDir}/mirrors 2750 calder calder-workers -"
+      "d ${stateDir}/revs 2750 calder calder-workers -"
+      "d ${stateDir}/home 0751 calder calder-workers -"
+      "d ${stateDir}/workspaces 0751 calder calder-workers -"
+    ]
+    ++ lib.concatMap (pool: [
+      "d ${stateDir}/home/${pool} 0700 calder-${pool} calder-${pool} -"
+      "d ${stateDir}/workspaces/${pool} 0700 calder-${pool} calder-${pool} -"
+    ]) pools;
+
+    # With the limits the agent gives its jobs' slice, also where it runs no jobs itself.
+    systemd.slices.${jobsSlice}.sliceConfig = {
+      MemoryAccounting = true;
+    }
+    // (config.services.calder.agent.jobs or { });
+
+    systemd.services = {
+      calder = {
+        description = "Calder CI/CD controller";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "network-online.target" ];
+        wants = [ "network-online.target" ];
+        path = tools;
+        environment.HOME = stateDir;
+        serviceConfig = {
+          Type = "exec";
+          SuccessExitStatus = [ 130 ];
+          User = "calder";
+          Group = "calder";
+          SupplementaryGroups = [ "calder-workers" ] ++ map (pool: "calder-${pool}") pools;
+          ExecStartPre = [
+            "+${pkgs.coreutils}/bin/install -m 0644 ${pkgs.writeText "agents.json" (builtins.toJSON agentCalders)} ${agentsDir}/agents.json"
+          ];
+          ExecStart = "${lib.getExe cfg.package} controller --config ${configFile}";
+          RuntimeDirectory = "calder";
+          RuntimeDirectoryMode = "0750";
+          UMask = "0027";
+          Restart = "always";
+          RestartSec = 5;
+          # Running actions finish what they started; give them time on restart.
+          TimeoutStopSec = 120;
+          LoadCredential = [
+            "gitea-token:${cfg.gitea.tokenFile}"
+            "webhook-secret:${cfg.gitea.webhookSecretFile}"
+            "promotion-token:${cfg.promotionTokenFile}"
+            "agent-token:${cfg.agentTokenFile}"
+            "oauth-client-secret:${cfg.web.oauthClientSecretFile}"
+          ]
+          ++ lib.optionals (cfg.placementKeyFile != null) [
+            "placement-key:${cfg.placementKeyFile}"
+          ]
+          ++ map (secret: "${credentialName secret}:${cfg.secretFiles.${secret}}") projectSecrets;
+        };
+      };
+    }
+    // lib.listToAttrs (map (pool: lib.nameValuePair "calder-job-${pool}@" (workerUnit pool)) pools)
+    # Pull requests' plans and build evaluations of projects with largeEvaluations: the pull-request
+    # sandbox with the trusted pool's memory. Calder evaluates one flake per project at a time.
+    // lib.listToAttrs (
+      map (
+        pool:
+        lib.nameValuePair "calder-job-${pool}-large@" (
+          lib.recursiveUpdate (workerUnit pool) {
+            description = "Calder ${pool} worker %i with more memory";
+            serviceConfig = {
+              MemoryHigh = "7G";
+              MemoryMax = "8G";
+            };
+          }
+        )
+      ) sandboxedPools
+    );
+
+    # The controller may start and stop worker units, nothing else.
+    security.polkit.enable = true;
+    security.polkit.extraConfig = ''
+      polkit.addRule(function (action, subject) {
+        if (action.id === "org.freedesktop.systemd1.manage-units" && subject.user === "calder") {
+          var unit = action.lookup("unit");
+          var verb = action.lookup("verb");
+          if (unit && /^calder-job-(pr|pr-large|fork|fork-large|trusted|default-branch)@[0-9a-f]+\.service$/.test(unit) && (verb === "start" || verb === "stop")) {
+            return polkit.Result.YES;
+          }
+        }
+      });
+    '';
+
+    environment.systemPackages = [ cfg.package ];
+  };
+}
