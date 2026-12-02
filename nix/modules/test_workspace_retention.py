@@ -1,0 +1,332 @@
+import fcntl
+import fnmatch
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+
+spec = importlib.util.spec_from_file_location(
+    "retention", Path(__file__).with_name("workspace-retention.py")
+)
+retention = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(retention)
+
+OLD = time.time() - 8 * 86400
+
+
+class RetentionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name)
+        self.lock = self.state / "workspaces.lock"
+        self.lock.touch()
+        self.project = self.state / "workspaces/pr/t3code"
+        self.project.mkdir(parents=True)
+        self.deleted = []
+        self.subvolumes = set()
+        self.units = ""
+        self.interrupt_rm = False
+        self.interrupted_path = None
+
+    def slot(self, index, at=OLD):
+        path = self.project / f"slot-{index}"
+        (path / "src/.git").mkdir(parents=True)
+        (path / "cache").mkdir()
+        (path / "src/result").write_text("generated output")
+        os.utime(path, (at, at))
+        return path
+
+    def snapshot(self, number, at=OLD):
+        key = f"{number:064x}"
+        path = self.project / ".deps" / key
+        (path / "src/.git").mkdir(parents=True)
+        (path / "cache").mkdir()
+        (path / "deps").write_text(key + "\n")
+        os.utime(path, (at, at))
+        self.subvolumes.add(path)
+        return path
+
+    def used(self, path):
+        now = time.time()
+        os.utime(path, (now, now))
+
+    def commands(self, argv, **kwargs):
+        if argv[0] == "systemctl":
+            patterns = [a for a in argv if a.endswith(".service")]
+            listed = [
+                line
+                for line in self.units.splitlines(keepends=True)
+                if any(fnmatch.fnmatch(line.split()[0], p) for p in patterns)
+            ]
+            return subprocess.CompletedProcess(argv, 0, "".join(listed), "")
+        if argv[:3] == ["btrfs", "subvolume", "show"]:
+            return subprocess.CompletedProcess(
+                argv, 0 if Path(argv[-1]) in self.subvolumes else 1, "", ""
+            )
+        if argv[:3] == ["btrfs", "subvolume", "list"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:3] == ["btrfs", "subvolume", "delete"]:
+            path = Path(argv[-1])
+            self.assertIn(path, self.subvolumes)
+            # A worker cannot acquire its shared lease during deletion.
+            with self.lock.open() as lease:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            self.deleted.append(path)
+            shutil.rmtree(path)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(f"unexpected simulated command: {argv}")
+
+    def cleanup(self):
+        actual_run = subprocess.run
+
+        def run(argv, **kwargs):
+            if argv[0] in {"btrfs", "systemctl"}:
+                return self.commands(argv, **kwargs)
+            if argv[0] == "rm" and self.interrupt_rm:
+                self.interrupt_rm = False
+                self.interrupted_path = Path(argv[-1])
+                shutil.rmtree(self.interrupted_path / "src")
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            return actual_run(argv, **kwargs)
+
+        with patch.object(subprocess, "run", side_effect=run):
+            return retention.cleanup(self.state, self.lock)
+
+    def test_shared_worker_lease_prevents_cleanup(self):
+        slot = self.slot(0)
+        with self.lock.open() as lease:
+            fcntl.flock(lease, fcntl.LOCK_SH)
+            self.assertEqual(self.cleanup(), [])
+        self.assertTrue(slot.exists())
+
+    def test_legacy_active_workers_prevent_cleanup(self):
+        slot = self.slot(0)
+        for state in ["active", "activating", "deactivating"]:
+            self.units = f"calder-job-pr@abcdef.service loaded {state} running Calder worker\n"
+            self.assertEqual(self.cleanup(), [])
+            self.assertTrue(slot.exists())
+
+    def test_active_workers_of_every_pool_prevent_cleanup(self):
+        slot = self.slot(0)
+        for unit in ["pr", "pr-large", "fork", "fork-large", "trusted", "default-branch"]:
+            self.units = f"calder-job-{unit}@abcdef.service loaded active running Calder worker\n"
+            self.assertEqual(self.cleanup(), [])
+            self.assertTrue(slot.exists())
+
+    def fork_project(self):
+        self.project = self.state / "workspaces/fork/t3code"
+        self.project.mkdir(parents=True)
+
+    def test_cleanup_removes_forks_slots_unused_for_a_week(self):
+        self.fork_project()
+        eligible = self.slot(0)
+        recent = self.slot(1)
+        self.used(recent)
+        self.cleanup()
+        self.assertFalse(eligible.exists())
+        self.assertTrue(recent.exists())
+
+    def test_cleanup_removes_generated_slots_unused_for_a_week(self):
+        eligible = self.slot(0)
+        self.subvolumes.add(eligible)
+        recent = self.slot(1)
+        self.used(recent)
+        unusual = self.slot(3)
+        (unusual / "personal-files").write_text("preserve me")
+        os.utime(unusual, (OLD, OLD))
+        outside = self.state / "outside"
+        outside.mkdir()
+        (self.project / "slot-4").symlink_to(outside, target_is_directory=True)
+        self.cleanup()
+        self.assertEqual(self.deleted, [eligible])
+        for path in [recent, unusual, outside]:
+            self.assertTrue(path.exists())
+
+    def test_snapshots_keep_latest_two_and_recent_sets(self):
+        old = self.snapshot(1, OLD - 10)
+        older_keep = self.snapshot(2, OLD)
+        recent_keep = self.snapshot(3, time.time())
+        unfinished = self.project / ".deps" / ("f" * 64 + ".123")
+        unfinished.mkdir()
+        invalid = self.snapshot(4, OLD - 20)
+        (invalid / "deps").write_text("unexpected key\n")
+        self.cleanup()
+        self.assertEqual(self.deleted, [old])
+        for path in [older_keep, recent_keep, unfinished, invalid]:
+            self.assertTrue(path.exists())
+
+    def test_a_current_slot_preserves_its_older_dependency_snapshot(self):
+        current = self.snapshot(1, OLD - 10)
+        self.snapshot(2, OLD)
+        self.snapshot(3, OLD + 10)
+        slot = self.slot(0)
+        (slot / "deps").write_text(current.name + "\n")
+        self.used(slot)
+        self.cleanup()
+        self.assertTrue(current.exists())
+
+    def test_fifo_dependency_metadata_does_not_block_the_exclusive_lease(self):
+        slot = self.slot(0)
+        os.mkfifo(slot / "deps")
+        script = (
+            "import importlib.util, pathlib, sys\n"
+            "spec = importlib.util.spec_from_file_location('retention', sys.argv[1])\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(module)\n"
+            "with module.lease(pathlib.Path(sys.argv[2]), exclusive=True):\n"
+            "    print(module.generated(pathlib.Path(sys.argv[3])))\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", script, retention.__file__, str(self.lock), str(slot)],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=True,
+        )
+        self.assertEqual(result.stdout.strip(), "False")
+        with self.lock.open() as lease:
+            fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+    def interrupt_directory_removal(self):
+        slot = self.slot(0)
+        (slot / "cache/remaining").write_text("unfinished generated cache")
+        self.interrupt_rm = True
+        self.cleanup()
+        return slot, self.interrupted_path
+
+    def test_interrupted_directory_removal_resumes_without_removing_a_new_slot(self):
+        slot, residue = self.interrupt_directory_removal()
+        self.assertFalse(slot.exists())
+        self.assertTrue(residue.is_relative_to(self.state / "retention"))
+        self.assertFalse((residue / "src/.git").exists())
+        self.assertTrue((residue / "cache/remaining").exists())
+        manifests = list((self.state / "retention/pending").glob("*.json"))
+        self.assertEqual(len(manifests), 1)
+        evidence = json.loads(manifests[0].read_text())
+        self.assertEqual(evidence["workspace"], "pr/t3code/slot-0")
+        self.assertEqual(
+            (evidence["device"], evidence["inode"]), (residue.stat().st_dev, residue.stat().st_ino)
+        )
+        self.assertEqual(manifests[0].stat().st_uid, os.geteuid())
+        self.assertEqual(manifests[0].stat().st_mode & 0o777, 0o600)
+        new_slot = self.slot(0, time.time())
+        self.used(new_slot)
+        self.cleanup()
+        self.assertFalse(residue.exists())
+        self.assertTrue((new_slot / "src/.git").exists())
+        self.assertEqual(list((self.state / "retention/pending").iterdir()), [])
+
+    def test_interrupted_removal_of_a_forks_slot_resumes(self):
+        self.fork_project()
+        slot, residue = self.interrupt_directory_removal()
+        self.assertFalse(slot.exists())
+        (manifest,) = (self.state / "retention/pending").glob("*.json")
+        self.assertEqual(json.loads(manifest.read_text())["workspace"], "fork/t3code/slot-0")
+        self.cleanup()
+        self.assertFalse(residue.exists())
+        self.assertEqual(list((self.state / "retention/pending").iterdir()), [])
+
+    def test_resume_preserves_replaced_pending_paths_and_rejects_path_traversal(self):
+        slot, residue = self.interrupt_directory_removal()
+        self.assertFalse(slot.exists())
+        (manifest,) = (self.state / "retention/pending").glob("*.json")
+        evidence = json.loads(manifest.read_text())
+        outside = self.state / "outside"
+        outside.mkdir()
+        (outside / "preserve").write_text("unrelated data")
+        manifest.write_text(json.dumps({**evidence, "workspace": "../../outside"}))
+        with self.assertRaises(ValueError):
+            self.cleanup()
+        self.assertEqual((outside / "preserve").read_text(), "unrelated data")
+        manifest.write_text(json.dumps(evidence))
+        residue.rename(self.state / "saved-residue")
+        residue.mkdir()
+        (residue / "preserve").write_text("replacement data")
+        with self.assertRaises(ValueError):
+            self.cleanup()
+        self.assertEqual((residue / "preserve").read_text(), "replacement data")
+
+    def test_abandoned_detachment_preserves_a_slot_used_since_approval(self):
+        slot = self.slot(0)
+        rename = os.rename
+
+        def interrupt(source, *args, **kwargs):
+            if Path(source) == slot:
+                raise InterruptedError("stopped before detachment")
+            return rename(source, *args, **kwargs)
+
+        with patch.object(os, "rename", side_effect=interrupt):
+            with self.assertRaises(InterruptedError):
+                self.cleanup()
+        self.assertTrue((slot / "src/.git").exists())
+        self.assertEqual(len(list((self.state / "retention/pending").glob("*.json"))), 1)
+        self.used(slot)
+        self.cleanup()
+        self.assertTrue((slot / "src/.git").exists())
+        self.assertEqual(list((self.state / "retention/pending").iterdir()), [])
+
+    def test_a_deletion_child_keeps_the_lease_after_its_parent_is_stopped(self):
+        endpoint = self.state / "child.sock"
+        child = (
+            "import socket, sys; "
+            "connection = socket.socket(socket.AF_UNIX); "
+            "connection.settimeout(3); "
+            "connection.connect(sys.argv[1]); "
+            "connection.sendall(b'ready'); "
+            "connection.recv(4)"
+        )
+        parent = (
+            "import importlib.util, pathlib, sys, time\n"
+            "spec = importlib.util.spec_from_file_location('retention', sys.argv[1])\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(module)\n"
+            "with module.lease(pathlib.Path(sys.argv[2]), exclusive=True) as fd:\n"
+            "    module.command([sys.executable, '-c', sys.argv[3], sys.argv[4]], "
+            "time.monotonic() + 5, fd)\n"
+        )
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(endpoint))
+            listener.listen(1)
+            listener.settimeout(3)
+            with subprocess.Popen(
+                [
+                    sys.executable,
+                    "-B",
+                    "-c",
+                    parent,
+                    str(Path(retention.__file__)),
+                    str(self.lock),
+                    child,
+                    str(endpoint),
+                ]
+            ) as helper:
+                try:
+                    connection, _ = listener.accept()
+                    with connection:
+                        self.assertEqual(connection.recv(5), b"ready")
+                        helper.terminate()
+                        helper.wait(timeout=3)
+                        with self.lock.open() as lease:
+                            with self.assertRaises(BlockingIOError):
+                                fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                            connection.sendall(b"done")
+                            fcntl.flock(lease, fcntl.LOCK_SH)
+                finally:
+                    if helper.poll() is None:
+                        helper.kill()
+                        helper.wait(timeout=3)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -41,9 +41,36 @@
         };
       });
 
-      checks = forAll (pkgs: {
-        package = self.packages.${pkgs.stdenv.hostPlatform.system}.calder;
-        site = self.packages.${pkgs.stdenv.hostPlatform.system}.site;
-      });
+      # Modules that run Calder on NixOS and macOS (nix/modules/README.md). A host's own settings,
+      # such as its addresses and secrets, go in their options.
+      nixosModules = {
+        controller = import ./nix/modules/controller.nix { inherit self; };
+        agent = import ./nix/modules/agent.nix { inherit self; };
+        switch = ./nix/modules/switch.nix;
+        rollbackDrill = ./nix/modules/rollback-drill.nix;
+      };
+      darwinModules = {
+        deployAgent = import ./nix/modules/darwin-agent.nix { inherit self; };
+        switch = ./nix/modules/darwin-switch.nix;
+        linuxVm = import ./nix/modules/linux-vm.nix { inherit self nixpkgs; };
+      };
+      lib = {
+        # `calder-agent-follow`, which starts an agent on the controller's Calder (agent-follow.nix).
+        agentFollow = import ./nix/modules/agent-follow.nix;
+        # The alert rules, as vmalert rule groups (alerts.nix).
+        alerts = import ./nix/modules/alerts.nix;
+      };
+
+      checks = forAll (
+        pkgs:
+        {
+          package = self.packages.${pkgs.stdenv.hostPlatform.system}.calder;
+          site = self.packages.${pkgs.stdenv.hostPlatform.system}.site;
+        }
+        // import ./nix/modules/checks.nix {
+          inherit pkgs;
+          inherit (nixpkgs) lib;
+        }
+      );
     };
 }

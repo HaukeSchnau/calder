@@ -1,0 +1,541 @@
+# A Calder agent on a NixOS host that isn't the controller's (`calder agent --units`): it takes the
+# controller's jobs and starts each in this host's unit of the job's pool, sandboxed like the
+# controller's (worker-sandbox.nix). Pull requests' jobs run as calder-pr or calder-fork without a
+# network, reaching the controller and the egress allowlist only through sockets the agent serves in
+# the job's directory; trusted jobs run as calder-trusted. Trusted jobs include manual triggers (whose
+# RPC needs no sign-in), so neither trusted workers nor the agent may reach the host's LAN.
+#
+# With `deploys`, it also switches this host for Calder's Deploy.host steps, as its own user through
+# calder-switch@ (switch.nix). With `slots = 0` it does nothing else: no job units, pool users or
+# firewall rules, for hosts that run no CI jobs.
+#
+# The agent runs the controller's Calder (agent-follow.nix); `package` is the fallback.
+{ self }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.services.calder.agent;
+  state = "/var/lib/${cfg.service}";
+  # The units' homes and workspaces, a pool's own each.
+  jobsState = "/var/lib/calder-jobs";
+  # Each job's directory, with its token and sockets (`calder agent --units`).
+  jobsRuntime = "/run/${cfg.service}/jobs";
+  # Below `slice`: systemd nests a slice by the dashes in its name.
+  jobsSlice = "${cfg.slice}-jobs";
+  # A slice's directory under /sys/fs/cgroup: calder-jobs is calder.slice/calder-jobs.slice.
+  cgroupOf =
+    unit:
+    let
+      parts = lib.splitString "-" unit;
+    in
+    lib.concatMapStringsSep "/" (n: "${lib.concatStringsSep "-" (lib.take n parts)}.slice") (
+      lib.range 1 (lib.length parts)
+    );
+  pools = [
+    "pr"
+    "fork"
+    "trusted"
+    "default-branch"
+  ];
+  sandboxed =
+    pool:
+    builtins.elem pool [
+      "pr"
+      "fork"
+    ];
+  idOf = pool: cfg.poolIds.${pool} or { };
+  systemctl = "${config.systemd.package}/bin/systemctl";
+  runsJobs = cfg.slots > 0;
+  # Its jobs' units, and the workers it runs as its own user: deploys. A systemctl that fails counts as busy.
+  busy = "! jobs=$(${systemctl} list-units --state=active,activating --no-legend --plain 'calder-job-*@*.service') || [[ -n $jobs ]] || ${pkgs.procps}/bin/pgrep -u ${cfg.user} -f 'main.ts worker'";
+  follow = import ./agent-follow.nix {
+    inherit lib pkgs busy;
+    inherit (cfg) agentsUrl;
+    system = pkgs.stdenv.hostPlatform.system;
+    fallback = cfg.package;
+    root = "${state}/calder";
+    restart = "${systemctl} restart ${cfg.service}.service";
+  };
+  tools = with pkgs; [
+    config.nix.package
+    bash
+    coreutils
+    curl
+    diffutils
+    findutils
+    gawk
+    git
+    gnugrep
+    gnused
+    gnutar
+    gzip
+    which
+    xz
+  ];
+  workerUnit = pool: {
+    description = "Calder ${pool} worker %i";
+    # A host switch must not stop running jobs; new jobs pick up the new template.
+    restartIfChanged = false;
+    stopIfChanged = false;
+    # Steps may call `calder`, such as a stack's `calder plan`: the agent's, the controller's build.
+    path = tools ++ [ "${state}/calder" ];
+    environment = {
+      CALDER_CONTROLLER = "${jobsRuntime}/%i/controller.sock";
+      CALDER_TOKEN_FILE = "${jobsRuntime}/%i/token";
+      CALDER_WORKSPACES = "${jobsState}/workspaces/${pool}";
+      HOME = "${jobsState}/home/${pool}";
+    }
+    # Prebuilt binaries that steps fetch, such as React Native's hermesc, Gradle's aapt2 and
+    # Playwright's browsers, run through nix-ld where the host enables it, whose variables NixOS sets
+    # for sessions only.
+    // builtins.intersectAttrs {
+      NIX_LD = null;
+      NIX_LD_LIBRARY_PATH = null;
+    } config.environment.sessionVariables
+    // lib.optionalAttrs (sandboxed pool) { CALDER_EGRESS = "${jobsRuntime}/%i/egress.sock"; };
+    # The agent reads only `systemctl start --wait`'s exit; a stopped or failed job leaves no unit.
+    unitConfig.CollectMode = "inactive-or-failed";
+    serviceConfig =
+      import ./worker-sandbox.nix {
+        inherit pool;
+        slice = "${jobsSlice}.slice";
+        writable = [
+          "${jobsState}/workspaces/${pool}"
+          "${jobsState}/home/${pool}"
+        ];
+      }
+      // {
+        Type = "exec";
+        # Effect's runtime exits with 130 when a signal stops it: a clean stop, not a failure.
+        SuccessExitStatus = [ 130 ];
+        # The agent's Calder (agent-follow), so the worker matches the agent and the controller.
+        ExecStart = "${state}/calder/bin/calder worker %i";
+        WorkingDirectory = "${jobsState}/home/${pool}";
+        # Only the job's own directory: its pool's group may enter those of the pool's other jobs, and
+        # read their tokens.
+        TemporaryFileSystem = "${jobsRuntime}:ro";
+        BindReadOnlyPaths = "${jobsRuntime}/%i";
+      };
+  };
+  # Kept off the host itself: fixed-output builds run as nixbld in the host's network, and any job,
+  # a pull request's too, may ask the daemon for one.
+  hostless = [
+    "--uid-owner ${cfg.user}"
+    "--gid-owner nixbld"
+  ];
+  # Kept off the LAN too. Trusted and default-branch jobs share the host's network, and with it their
+  # own test servers on loopback, as on the controller's host.
+  owners = hostless ++ [
+    "--uid-owner calder-trusted"
+    "--uid-owner calder-default-branch"
+  ];
+  quoted = lib.concatMapStringsSep " " (o: ''"${o}"'');
+  # Written by agent-slots.py while `memoryGate` is set; the agent reads it instead of `slots`.
+  slotsFile = "/run/${cfg.service}-slots/slots";
+  agentSlots = pkgs.writers.writePython3 "calder-agent-slots" {
+    flakeIgnore = [ "E501" ];
+  } (builtins.readFile ./agent-slots.py);
+in
+{
+  key = toString ./agent.nix;
+  _file = ./agent.nix;
+
+  imports = [ ./switch.nix ];
+
+  options.services.calder.agent = {
+    enable = lib.mkEnableOption "a Calder agent that runs the controller's jobs in this host's sandboxed units";
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.calder;
+      defaultText = lib.literalExpression "calder.packages.\${pkgs.stdenv.hostPlatform.system}.calder";
+      description = "The Calder the agent starts while it can't fetch the controller's (agent-follow.nix).";
+    };
+    name = lib.mkOption {
+      type = lib.types.str;
+      description = "The name the agent registers under.";
+    };
+    url = lib.mkOption {
+      type = lib.types.str;
+      description = "Where the agent reaches the controller (`calder agent --url`).";
+    };
+    agentsUrl = lib.mkOption {
+      type = lib.types.str;
+      description = "Where the controller's agents.json is served, which names the Calder the agent runs.";
+    };
+    tokenFile = lib.mkOption {
+      type = lib.types.str;
+      description = "File with the token agents authenticate with, loaded as a systemd credential.";
+    };
+    service = lib.mkOption {
+      type = lib.types.str;
+      default = "calder-agent";
+      description = "The agent's unit, which also names its state and runtime directories.";
+    };
+    user = lib.mkOption {
+      type = lib.types.str;
+      default = cfg.service;
+      defaultText = lib.literalExpression "config.services.calder.agent.service";
+      description = "The user the agent runs as; not the controller's `calder` on its host.";
+    };
+    slots = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      description = "How many jobs it runs at once; 0 for an agent that only deploys this host.";
+    };
+    memoryGate = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.submodule {
+          options = {
+            reserve = lib.mkOption {
+              type = lib.types.ints.positive;
+              description = "GiB the host keeps for its own work, such as interactive agents.";
+            };
+            perJob = lib.mkOption {
+              type = lib.types.ints.positive;
+              description = "GiB a job may grow to.";
+            };
+          };
+        }
+      );
+      default = null;
+      description = "Offers only as many of `slots` as jobs of `perJob` GiB fit into the memory available beyond `reserve` (agent-slots.py).";
+    };
+    portableOnly = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Takes only other systems' tasks that may run here, none of this platform's own jobs (`--portable-only`).";
+    };
+    slice = lib.mkOption {
+      type = lib.types.str;
+      default = "calder";
+      description = "The slice, without `.slice`, that holds, as `<slice>-jobs`, every job's unit. The agent runs in system.slice.";
+    };
+    jobs = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.oneOf [
+          lib.types.str
+          lib.types.int
+        ]
+      );
+      default = { };
+      description = "Limits of the jobs' slice (`<slice>-jobs`), which every job's unit shares, such as MemoryMax and CPUWeight.";
+    };
+    deploys = {
+      enable = lib.mkEnableOption "deploys of this host through the agent (Calder's Deploy.host)";
+      host = lib.mkOption {
+        type = lib.types.str;
+        default = cfg.name;
+        defaultText = lib.literalExpression "config.services.calder.agent.name";
+        description = "The name pipelines' Deploy.host steps give this host.";
+      };
+    };
+    budget = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.oneOf [
+          lib.types.str
+          lib.types.int
+        ]
+      );
+      default = { };
+      description = "Limits of `slice`, which holds the jobs' slice and the host's other Calder work: one budget for all of CI on the host, such as MemoryMax and MemorySwapMax. A MemoryHigh here stalls whatever else runs in it with the jobs.";
+    };
+    firewall = {
+      interfaces = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Interfaces they may not reach either, such as a VPN whose addresses aren't private ones.";
+      };
+      allowedIPv6Networks = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "fd7a:115c:a1e0::/48" ];
+        description = "IPv6 networks they may reach besides loopback, such as an overlay network's. LAN devices also have global and ULA addresses, so the rest of IPv6 stays closed to them.";
+      };
+    };
+    poolIds = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options = {
+            uid = lib.mkOption { type = lib.types.int; };
+            gid = lib.mkOption { type = lib.types.int; };
+          };
+        }
+      );
+      default = { };
+      example = {
+        pr = {
+          uid = 979;
+          gid = 973;
+        };
+      };
+      description = "Fixed ids of each pool's calder-<pool> user and group, by pool, such as the controller's, so the files they leave keep their owners.";
+    };
+    idle = lib.mkOption {
+      type = lib.types.package;
+      readOnly = true;
+      default = pkgs.writeShellScript "${cfg.service}-idle" "! { ${busy}; } >/dev/null";
+      defaultText = lib.literalMD "a script";
+      description = "Exits 0 while the agent runs no job, a deploy's included. A switch leaves the agent running: it applies new memory limits at once, but a new slice, OOM setting, slot count or flag only once the agent restarts, which this says is safe.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable (
+    lib.mkMerge [
+      {
+        assertions = [
+          {
+            assertion = runsJobs || cfg.deploys.enable;
+            message = "a Calder agent without slots only deploys: enable services.calder.agent.deploys";
+          }
+          {
+            # Only the iptables firewall loads the rules below, which keep jobs off the host and its LAN.
+            assertion =
+              !runsJobs
+              || (config.networking.firewall.enable && config.networking.firewall.backend == "iptables");
+            message = "a Calder agent that runs jobs keeps them off the host's LAN with iptables rules in networking.firewall.extraCommands: enable networking.firewall with its iptables backend";
+          }
+        ];
+
+        services.calder.switch.users = lib.mkIf cfg.deploys.enable [ cfg.user ];
+
+        users.users.${cfg.user} = {
+          isSystemUser = true;
+          group = cfg.user;
+          home = "${state}/home";
+        };
+        users.groups.${cfg.user} = { };
+
+        systemd.slices.${cfg.slice}.sliceConfig = {
+          MemoryAccounting = true;
+        }
+        // cfg.budget;
+
+        systemd.services.${cfg.service} = {
+          description = "Calder agent";
+          wantedBy = [ "multi-user.target" ];
+          wants = [ "network-online.target" ];
+          after = [ "network-online.target" ];
+          # A host switch must not stop running jobs. agent-follow moves the agent onto a new Calder once
+          # it is idle.
+          restartIfChanged = false;
+          # The agent's own Calder too, which jobs it starts outside a unit inherit.
+          path = [
+            config.nix.package
+            config.systemd.package
+            "${state}/calder"
+          ];
+          environment.HOME = "${state}/home";
+          serviceConfig = {
+            User = cfg.user;
+            Group = cfg.user;
+            StateDirectory = [
+              cfg.service
+              "${cfg.service}/home"
+              "${cfg.service}/workspaces"
+            ];
+            RuntimeDirectory = cfg.service;
+            LoadCredential = "agent-token:${cfg.tokenFile}";
+            ExecStart = lib.escapeShellArgs (
+              [
+                (lib.getExe follow)
+                "run"
+                "agent"
+                "--url"
+                cfg.url
+                "--token-file"
+                "%d/agent-token"
+                "--name"
+                cfg.name
+              ]
+              ++ (
+                if cfg.memoryGate == null then
+                  [
+                    "--slots"
+                    (toString cfg.slots)
+                  ]
+                else
+                  [
+                    "--slots-file"
+                    slotsFile
+                  ]
+              )
+              ++ [
+                "--workspaces"
+                "${state}/workspaces"
+              ]
+              ++ lib.optionals runsJobs [
+                "--units"
+                jobsRuntime
+              ]
+              ++ lib.optional cfg.portableOnly "--portable-only"
+              ++ lib.optionals cfg.deploys.enable [
+                "--deploys"
+                cfg.deploys.host
+                "--switch"
+                (lib.getExe config.services.calder.switch.command)
+              ]
+            );
+            Restart = "always";
+            RestartSec = 10;
+            LimitNOFILE = 65536;
+            CPUWeight = 50;
+            IOWeight = 50;
+            # In system.slice, apart from its jobs: it holds the controller's connection, its jobs' sockets
+            # and this host's deploys, and a MemoryHigh over the jobs stalled it until the controller lost
+            # it. Unlike its jobs it keeps the default OOMScoreAdjust: every running job loses its sockets
+            # with it.
+            NoNewPrivileges = true;
+            ProtectHome = true;
+            ProtectSystem = "strict";
+            PrivateTmp = true;
+          };
+        };
+
+        # Moves the agent onto the controller's Calder when that changes.
+        systemd.services."${cfg.service}-follow" = {
+          path = [ config.nix.package ];
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = "${lib.getExe follow} check";
+          };
+        };
+        systemd.timers."${cfg.service}-follow" = {
+          wantedBy = [ "timers.target" ];
+          timerConfig = {
+            OnBootSec = "1min";
+            OnUnitInactiveSec = "30s";
+          };
+        };
+
+      }
+      (lib.mkIf runsJobs {
+        # The agent runs unprivileged and apart from the host's users' homes. It shares each pool's
+        # group, which gives a job's unit its directory.
+        users.users = {
+          ${cfg.user}.extraGroups = map (pool: "calder-${pool}") pools;
+        }
+        // lib.genAttrs (map (pool: "calder-${pool}") pools) (name: {
+          uid = (idOf (lib.removePrefix "calder-" name)).uid or null;
+          isSystemUser = true;
+          group = name;
+          home = "${jobsState}/home/${lib.removePrefix "calder-" name}";
+        });
+        users.groups = lib.listToAttrs (
+          map (pool: lib.nameValuePair "calder-${pool}" { gid = (idOf pool).gid or null; }) pools
+        );
+
+        systemd.tmpfiles.rules = [
+          "d ${jobsState} 0755 root root -"
+          "d ${jobsState}/home 0755 root root -"
+          "d ${jobsState}/workspaces 0755 root root -"
+        ]
+        ++ lib.concatMap (pool: [
+          "d ${jobsState}/home/${pool} 0700 calder-${pool} calder-${pool} -"
+          "d ${jobsState}/workspaces/${pool} 0700 calder-${pool} calder-${pool} -"
+        ]) pools;
+
+        systemd.slices.${jobsSlice}.sliceConfig = {
+          MemoryAccounting = true;
+        }
+        // cfg.jobs;
+        # The agent may start and stop its jobs' units, nothing else.
+        security.polkit.enable = true;
+        security.polkit.extraConfig = ''
+          polkit.addRule(function (action, subject) {
+            if (action.id === "org.freedesktop.systemd1.manage-units" && subject.user === "${cfg.user}") {
+              var unit = action.lookup("unit");
+              var verb = action.lookup("verb");
+              if (unit && /^calder-job-(pr|fork|trusted|default-branch)@[0-9a-f]+\.service$/.test(unit) && (verb === "start" || verb === "stop")) {
+                return polkit.Result.YES;
+              }
+            }
+          });
+        '';
+
+        systemd.services."${cfg.service}-slots" = lib.mkIf (cfg.memoryGate != null) {
+          description = "How many jobs ${cfg.service} offers, by the memory the host has to spare";
+          wantedBy = [ "${cfg.service}.service" ];
+          before = [ "${cfg.service}.service" ];
+          serviceConfig = {
+            ExecStart = lib.escapeShellArgs [
+              agentSlots
+              "--slots"
+              (toString cfg.slots)
+              "--reserve"
+              (toString cfg.memoryGate.reserve)
+              "--per-job"
+              (toString cfg.memoryGate.perJob)
+              "--jobs-cgroup"
+              "/sys/fs/cgroup/${cgroupOf jobsSlice}"
+              "--out"
+              slotsFile
+            ];
+            DynamicUser = true;
+            RuntimeDirectory = "${cfg.service}-slots";
+            RuntimeDirectoryMode = "0755";
+            Restart = "always";
+            RestartSec = 5;
+          };
+        };
+
+        systemd.services."calder-job-pr@" = workerUnit "pr";
+        systemd.services."calder-job-fork@" = workerUnit "fork";
+        systemd.services."calder-job-trusted@" = workerUnit "trusted";
+        systemd.services."calder-job-default-branch@" = workerUnit "default-branch";
+
+        # `hostless` may not reach the host itself, through loopback or its own addresses, where the
+        # host's own services listen, except its DNS stub. None of `owners` may reach private and
+        # link-local networks, such as a home LAN and a router's emergency address 169.254.1.1, nor
+        # `firewall.interfaces`. Other networks, such as 100.64.0.0/10, stay open. Over IPv6 only
+        # loopback and `firewall.allowedIPv6Networks`: LAN devices also have global and ULA addresses,
+        # and jobs fall back to IPv4.
+        networking.firewall = {
+          extraCommands = ''
+            for tables in iptables ip6tables; do
+              $tables -w -N calder-lan 2>/dev/null || $tables -w -F calder-lan
+              $tables -w -C OUTPUT -j calder-lan 2>/dev/null || $tables -w -A OUTPUT -j calder-lan
+            done
+            for owner in ${quoted hostless}; do
+              for protocol in udp tcp; do
+                iptables -w -A calder-lan -o lo -d 127.0.0.53 -p $protocol --dport 53 -m owner $owner -j RETURN
+              done
+              for tables in iptables ip6tables; do
+                $tables -w -A calder-lan -o lo -m owner $owner -j REJECT
+              done
+            done
+            iptables -w -A calder-lan -o lo -j RETURN
+            for owner in ${quoted owners}; do
+          ''
+          + lib.concatMapStrings (
+            interface: "  iptables -w -A calder-lan -o ${interface} -m owner $owner -j REJECT\n"
+          ) cfg.firewall.interfaces
+          + ''
+              for network in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16; do
+                iptables -w -A calder-lan -d $network -m owner $owner -j REJECT
+              done
+            done
+            ip6tables -w -A calder-lan -o lo -j RETURN
+          ''
+          + lib.concatMapStrings (
+            network: "ip6tables -w -A calder-lan -d ${network} -j RETURN\n"
+          ) cfg.firewall.allowedIPv6Networks
+          + ''
+            for owner in ${quoted owners}; do
+              ip6tables -w -A calder-lan -m owner $owner -j REJECT
+            done
+          '';
+          extraStopCommands = ''
+            for tables in iptables ip6tables; do
+              $tables -w -D OUTPUT -j calder-lan 2>/dev/null || true
+              $tables -w -F calder-lan 2>/dev/null || true
+              $tables -w -X calder-lan 2>/dev/null || true
+            done
+          '';
+        };
+      })
+    ]
+  );
+}

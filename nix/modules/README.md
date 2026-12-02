@@ -1,0 +1,86 @@
+# NixOS and darwin modules
+
+Calder's flake exports what runs Calder on a host. Your own settings, such as addresses, secrets'
+files, slot counts and ids, go in the modules' options; nothing in them names a particular fleet.
+
+| Output | Option | Runs |
+| --- | --- | --- |
+| `nixosModules.controller` | `services.calder.controller` | The controller (`calder.service`), its worker template units `calder-job-<pool>@`, their users, polkit rule and state under `/var/lib/calder`; with `retention.enable`, the daily workspace retention |
+| `nixosModules.agent` | `services.calder.agent` | An agent (`calder agent --units`) that starts each job in this host's `calder-job-<pool>@` unit, sandboxed like the controller's, and with `deploys` switches this host for Deploy.host |
+| `nixosModules.switch` | `services.calder.switch` | `calder-switch <system>`, which a deploying agent passes as `--switch`; the agent module imports it |
+| `nixosModules.rollbackDrill` | | A unit that fails, for a drill system whose deploy must go back |
+| `darwinModules.deployAgent` | `services.calder.deployAgent` | An agent that only deploys this Mac, in the primary user's launchd domain |
+| `darwinModules.switch` | `services.calder.switch` | The Mac's `calder-switch`: a root launchd daemon takes the system from a queue only `user` may write |
+| `darwinModules.linuxVm` | `services.calder.linuxVm` | An aarch64-linux NixOS guest whose agent takes the controller's Linux jobs while the Mac has room (linux-vm-governor.py) |
+| `lib.agentFollow` | | `calder-agent-follow`, which starts an agent on the controller's Calder (below) |
+| `lib.alerts` | | vmalert rule groups: `logs` for VictoriaLogs, `metrics` for the controller's gauges |
+
+## Controller
+
+The controller holds every secret and runs no user code. Planning, tasks and actions run as
+`calder-pr` (same-repo pull requests), `calder-fork`, `calder-trusted` (pushes, schedules, manual
+runs) or `calder-default-branch` in template units, and polkit lets `calder` start and stop those
+units only. Pull-request workers run with `PrivateNetwork=yes` and reach the network only through
+the controller's egress proxy, which allows `egress.allow` on public addresses and
+`egress.allowPrivate` on any.
+
+```nix
+{
+  imports = [ calder.nixosModules.controller ];
+  services.calder.controller = {
+    enable = true;
+    port = 18110;
+    url = "https://ci.example.org";
+    publicUrl = "https://calder.example.org/app";
+    web = { port = 18111; oauthClientId = "…"; oauthClientSecretFile = "/run/secrets/oauth"; users = [ "alice" ]; };
+    gitea = { url = "https://git.example.org"; tokenFile = "/run/secrets/gitea-token"; webhookSecretFile = "/run/secrets/webhook"; };
+    promotionTokenFile = "/run/secrets/promotion-token";
+    agentTokenFile = "/run/secrets/agent-token";
+    owners = [ "alice" ];
+    cache.url = "https://cache.example.org";
+    slots = { plans = 2; builds = 2; tasks = 2; actions = 4; };
+    projects.app = { repo = "alice/app"; secrets.cloudflare = "cloudflare-env"; };
+    secretFiles.cloudflare-env = "/run/secrets/cloudflare-env";
+  };
+}
+```
+
+The module opens no port and serves no website: put a proxy in front of `web.port` at `publicUrl`,
+let agents reach `port`, and serve `agentsDir` (below). A switch restarts the controller, which
+starts its plans and actions over; `idle` exits 0 while a restart would cut nothing off, so a host
+can hold the restart until then. `ids` fixes the users' and groups' ids, so the state keeps its
+owners on a new system.
+
+Workers take a shared lease (`flock --shared /run/lock/calder-workspaces.lock`) while retention is
+on. Retention removes generated slots and dependency snapshots unused for seven days, by their
+modification time, which the worker sets whenever a job opens a slot. It takes the exclusive lease
+without waiting and skips while workers are busy.
+
+## Agents follow the controller
+
+Agents run the controller's Calder, not their own host's, since a worker evaluates `ci.ts` with its
+agent's SDK. The controller writes `agentsDir/agents.json`, the store paths of `agentPackages` by
+system, when it starts; serve it at the URL agents' `agentsUrl` names, and publish those paths to a
+binary cache agents substitute from. An agent starts through `calder-agent-follow run`, which
+fetches its platform's path, or starts `package` while it can't. Every 30 seconds
+`calder-agent-follow check` restarts the agent onto a new build once no job runs.
+
+## Agents and deploys
+
+A NixOS agent with `slots > 0` creates the pools' users (`poolIds` fixes their ids, such as the
+controller's), runs each job in its pool's unit below `<slice>-jobs`, and keeps the agent, Nix's
+build users and trusted jobs off the host's own addresses and private networks with iptables, apart
+from `firewall.allowedIPv6Networks`. `memoryGate` offers only the slots whose jobs fit beside a
+reserve (agent-slots.py). With `slots = 0` and `deploys.enable` it only deploys the host.
+
+A deploy takes the host's deploy lease, realises the system, switches through `calder-switch` and
+goes back to the system the host ran unless the step's probes pass. A switch leaves a NixOS agent
+running (`restartIfChanged = false`); `idle` says when restarting it onto new settings cuts off no
+job. On a Mac the agent's plist names a fixed start script, so a switch leaves it running too; its
+`start`, `started` and `idle` say when it runs an outdated script and may restart.
+
+## Checks
+
+`checks.<system>.calder-agent-slots`, `calder-linux-vm` and `calder-workspace-retention` run the
+helpers' unit tests. `checks.x86_64-linux.calder-switch` boots a VM whose agent user switches through
+`calder-switch` and back, and needs KVM.

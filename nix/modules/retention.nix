@@ -1,0 +1,59 @@
+# Daily retention of the controller's task workspaces by modification time (workspace-retention.py),
+# and the lease workers share with it.
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.services.calder.controller;
+  helper = pkgs.writers.writePython3 "calder-workspace-retention" {
+    flakeIgnore = [
+      "E501"
+      "W503"
+    ];
+  } (builtins.readFile ./workspace-retention.py);
+in
+{
+  options.services.calder.controller.retention.enable =
+    lib.mkEnableOption "daily retention of leased Calder workspaces";
+
+  config = lib.mkIf (cfg.enable && cfg.retention.enable) {
+    systemd.tmpfiles.rules = [
+      "f /run/lock/calder-workspaces.lock 0660 root calder-workers -"
+      "d /var/lib/calder/retention 0700 root root -"
+    ];
+
+    systemd.services.calder-workspace-retention = {
+      description = "Remove unused generated Calder slots and dependency snapshots";
+      restartIfChanged = false;
+      path = [
+        pkgs.btrfs-progs
+        pkgs.coreutils
+        pkgs.systemd
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${helper}";
+        Nice = 19;
+        IOSchedulingClass = "idle";
+        MemoryMax = "256M";
+        MemorySwapMax = "0";
+        UMask = "0077";
+        TimeoutStartSec = "30s";
+        TimeoutStopSec = "30s";
+      };
+    };
+
+    systemd.timers.calder-workspace-retention = {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = "*-*-* 04:15:00";
+        RandomizedDelaySec = "15m";
+        Persistent = true;
+        Unit = lib.mkDefault "calder-workspace-retention.service";
+      };
+    };
+  };
+}
