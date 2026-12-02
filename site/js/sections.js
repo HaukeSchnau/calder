@@ -1,19 +1,27 @@
-import { AssemblyView, PARTS, drawPartShape, drawRail } from "./assembly.js";
+import { AssemblyView, PARTS, drawPartLines } from "./assembly.js";
 import {
   DIM,
   RULES,
   SERVICES,
   bitOutline,
   bitX,
-  bodyOutline,
+  contactMarks,
   fit,
   partWidth,
   pinOutline,
   pinX,
-  plateOutline,
   railSection,
   toPath,
 } from "./geometry.js";
+import {
+  drawPart,
+  drawPlate,
+  drawRailSteel,
+  drawSeat,
+  drawTray,
+  face,
+  trayOutline,
+} from "./materials.js";
 import { ARRANGEMENTS } from "./plans.js";
 import {
   CI_TS,
@@ -29,16 +37,16 @@ import {
   parsePlan,
   renderCode,
 } from "./source.js";
-import { FONT, arrowHead, h, hatch, measure, nextId, s } from "./svg.js";
+import { FONT, arrowHead, h, measure, nextId, s } from "./svg.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
-/** A drawing sheet: an SVG with the two hatch patterns. */
-function sheet(parent, w, hgt, label, k = 1) {
+/** A drawing: an SVG `w` by `hgt` with its own defs. */
+function sheet(parent, w, hgt, label, cls = "") {
   const svg = s(
     "svg",
     {
-      class: "dwg",
+      class: `dwg${cls ? ` ${cls}` : ""}`,
       width: w,
       height: hgt,
       viewBox: `0 0 ${w} ${hgt}`,
@@ -49,20 +57,9 @@ function sheet(parent, w, hgt, label, k = 1) {
     parent,
   );
 
-  const defs = s("defs", {}, svg);
-  const ids = { pr: nextId("h"), push: nextId("h") };
+  s("defs", {}, svg);
 
-  // Hatching keeps its 5 px pitch and 1 px line at any drawing scale.
-  for (const [id, angle] of [
-    [ids.pr, 45],
-    [ids.push, -45],
-  ])
-    hatch(defs, id, angle, 5 / k, "hatch-line").firstChild.setAttribute(
-      "style",
-      `stroke-width:${1 / k}px`,
-    );
-
-  return { svg, ids };
+  return { svg };
 }
 
 /** Redraws `draw(width)` whenever the element's width changes. */
@@ -112,7 +109,7 @@ const callout = (parent, { x, y, lx, ly, fx, fy, words, err = false }) => {
   const g = s("g", { class: `callout${err ? " is-err" : ""}` }, parent);
   text(g, x, y, words, "t-callout");
   s("path", { d: `M${lx} ${ly}L${fx} ${fy}`, class: "leader" }, g);
-  s("circle", { cx: fx, cy: fy, r: 2, class: "leader-dot" }, g);
+  s("circle", { cx: fx, cy: fy, r: 2.5, class: "leader-dot" }, g);
 };
 
 /**
@@ -140,19 +137,6 @@ const placeCallout = (
   if (avoid && lx >= avoid[0] - 6 && lx <= avoid[1] + 6) lx = x + tw - 8;
   const above = alt < fy;
   callout(parent, { x, y: alt, lx, ly: above ? alt + 5 : alt - 15, fx, fy, words, err });
-};
-
-/** A break line: the conventional zigzag where a partial view stops. */
-const breakLine = (parent, x0, x1, y) => {
-  const m = (x0 + x1) / 2;
-  s(
-    "path",
-    {
-      d: `M${x0 - 6} ${y}H${m - 6}L${m - 2} ${y - 6}L${m + 2} ${y + 6}L${m + 6} ${y}H${x1 + 6}`,
-      class: "leader",
-    },
-    parent,
-  );
 };
 
 // Steps are typed values: deploy taken apart, with its parts list and the declaration emit.
@@ -317,7 +301,7 @@ function drawExploded(root, caption) {
       w,
       hgt,
       "deploy taken apart from site. Its socket, output edge, pin, grant bit, data plate and eyelet are numbered 1 to 6, as in the parts list.",
-      k,
+      "is-line",
     );
 
     const defs = svg.querySelector("defs");
@@ -336,14 +320,14 @@ function drawExploded(root, caption) {
     );
     const siteG = s("g", { "clip-path": `url(#${clip})` }, geo);
     const site = s("g", { class: "part is-phantom", transform: `translate(${sx} 0)` }, siteG);
-    drawPartShape(site, PARTS.site, { W, H });
+    drawPartLines(site, PARTS.site, { W, H });
     const tenon = feat("socket", site);
 
-    for (const e of site.querySelectorAll(".tenon-wash, .value-edge")) tenon.append(e);
+    for (const e of site.querySelectorAll(".tenon-wash, .value-ink, .value-edge")) tenon.append(e);
 
     // deploy, whole, without the features that are pulled off it.
     const dep = s("g", { class: "part k-action" }, geo);
-    drawPartShape(dep, { ...PARTS.deploy, pins: [], bit: false }, { W, H });
+    drawPartLines(dep, { ...PARTS.deploy, pins: [], bit: false }, { W, H });
     dep.querySelector(".value-edge").setAttribute("data-feat", "socket");
     dep.querySelector(".eyelet").setAttribute("data-feat", "eyelet");
     s(
@@ -574,7 +558,13 @@ const diagHTML = (lines) =>
 /** The largest whole scale at which `units` fit `avail` px, between 2:1 and 4:1. */
 const scaleFor = (avail, units) => Math.max(2, Math.min(4, Math.floor(avail / units)));
 
-/** The needs joint, as large as the column allows, framed as a detail: the dovetail is the subject. */
+/** A group whose lettering is engraved: dark, with a light lip under it. */
+const engraved = (parent) => s("g", { class: "engraved" }, parent);
+
+/**
+ * The needs joint at up to 4:1, as large as the column allows: the two parts in their tray, the
+ * dovetail in its socket the subject.
+ */
 function jointDetail(parent, wrong) {
   const avail = parent.clientWidth || 600;
   const k = scaleFor(avail, 150);
@@ -602,9 +592,11 @@ function jointDetail(parent, wrong) {
     wrong
       ? "typecheck's flat end against deploy's socket, which it can't fill"
       : "site's StorePath profile seated in deploy's socket",
-    k,
+    "is-detail",
   );
 
+  // The tray behind the joint: it shows where the parts don't meet.
+  drawTray(svg, trayOutline(1, w - 1, top, top + vh * k, { R: 8 }), { k: 1 });
   const clip = nextId("c");
   s(
     "rect",
@@ -613,20 +605,25 @@ function jointDetail(parent, wrong) {
   );
   const g = s("g", { transform: `translate(${1 - x0 * k} ${top - y0 * k}) scale(${k})` }, svg);
   const c = s("g", { "clip-path": `url(#${clip})` }, g);
-  drawPartShape(s("g", { class: "part" }, c), wrong ? PARTS.typecheck : PARTS.site, { W, H });
+  drawPart(s("g", { class: "part" }, c), wrong ? PARTS.typecheck : PARTS.site, {
+    W,
+    H,
+    k,
+    ring: false,
+  });
   const dep = s("g", { class: "part k-action", transform: `translate(${W + DIM.c} 0)` }, c);
-  drawPartShape(dep, { ...PARTS.deploy, pins: [], bit: false }, { W: 184, H });
+  drawPart(
+    dep,
+    { ...PARTS.deploy, pins: [], bit: false, after: false },
+    { W: 184, H, k, ring: false },
+  );
 
   if (wrong) dep.querySelector(".value-edge").classList.add("is-empty");
-
-  for (const p of svg.querySelectorAll("path"))
-    p.setAttribute("vector-effect", "non-scaling-stroke");
-  // The detail's frame: the parts go on beyond it.
-  s("rect", { x: 1.5, y: top + 0.5, width: w - 3, height: vh * k - 1, class: "detail-frame" }, svg);
-  text(svg, X(W) - 16, Y(y0) + 26, wrong ? "typecheck" : "site", "t-name", "end");
-  text(svg, X(W) - 16, Y(y0) + 44, wrong ? "task" : "build", "t-kind", "end");
-  text(svg, dx, Y(y0) + 26, "deploy", "t-name");
-  text(svg, dx, Y(y0) + 44, "action", "t-kind");
+  const e = engraved(svg);
+  text(e, X(W) - 16, Y(y0) + 26, wrong ? "typecheck" : "site", "t-name", "end");
+  text(e, X(W) - 16, Y(y0) + 44, wrong ? "task" : "build", "t-kind", "end");
+  text(e, dx, Y(y0) + 26, "deploy", "t-name");
+  text(e, dx, Y(y0) + 44, "action", "t-kind");
   const jx = X(jx0);
 
   if (wrong) {
@@ -661,68 +658,108 @@ function jointDetail(parent, wrong) {
   return k;
 }
 
+/** A break line from x0 to x1 about y: where a view of a tray is broken off. Drawing units. */
+const breakEdge = (x0, x1, y, k) => {
+  const step = 18 / k;
+  const n = Math.max(2, Math.round((x1 - x0) / step));
+  const amp = 2.5 / k;
+
+  return Array.from({ length: n + 1 }, (_, i) => ({
+    x: x0 + ((x1 - x0) * i) / n,
+    y: y + (i % 2 ? amp : -amp),
+    r: 0,
+  }));
+};
+
 /**
- * A part's underside over a rail, as large as the column allows: where a pin or bit fit is decided.
- * Sockets are numbered and named under the rail.
+ * A part's underside in its tray, as large as the column allows: where a pin or bit fit is decided.
+ * The view is broken off above, where the part and tray go on. Sockets are numbered and named under the
+ * tray.
  */
 function railDetail(parent, { part, rule, label, name }) {
   const avail = parent.clientWidth || 600;
   const W = DIM.minW;
+  const H = DIM.H;
   const k = scaleFor(avail, W + 16);
   const span = Math.floor((avail - 4) / k);
   const showH = 26;
   const f = fit(part, rule);
   const top = 24;
   const railTop = showH + DIM.bit.depth + 6;
-  const names = k >= 3 ? 3 * 18 + 8 : 4 * 16 + 8;
-  const hgt = (railTop + DIM.rail.t) * k + top + 24 + names + 26;
+  const { t } = DIM.rail;
+  const base = 6;
+  const fs = matchMedia("(min-width: 768px)").matches ? 13 : 12;
+  const staggered = k >= 3;
+  const step = fs + 5;
+  const names = staggered ? 3 * step + 8 : 4 * step + 8;
+  const hgt = (railTop + t + base) * k + top + 24 + names + 26;
   const w = span * k + 4;
-  const { svg, ids } = sheet(parent, w, hgt, label, k);
+  const { svg } = sheet(parent, w, hgt, label, "is-detail");
+  const defs = svg.querySelector("defs");
   const g = s("g", { transform: `translate(2 ${top}) scale(${k})` }, svg);
   const seatX = Math.round((span - W) / 2);
+  const py = railTop - H - f.rest;
+  const cut = py + H - showH;
 
-  const sec = railSection({
-    rule,
+  // Above, the view is broken off along one jagged line through the tray and the part.
+  const brk = breakEdge(0, span, cut, k);
+  const view = s("g", {}, g);
+  const rg = s("g", { transform: `translate(0 ${railTop})`, class: "rail is-live" }, view);
+
+  const tray = drawTray(
+    rg,
+    [
+      ...brk.map((p) => ({ x: p.x, y: p.y - railTop, r: 0 })),
+      { x: span, y: t + base, r: 8 },
+      { x: 0, y: t + base, r: 8 },
+    ],
+    { k },
+  );
+
+  drawSeat(tray.g, seatX, -H, 0, W, { k, clip: tray.clip });
+  const sec = railSection({ rule, x0: 0, x1: span, seats: [{ x: seatX, W }] });
+  drawRailSteel(tray.g, {
     x0: 0,
     x1: span,
-    seats: [{ x: seatX, W }],
-    lipStart: true,
-    lipEnd: true,
+    holes: sec.holes,
+    slots: sec.slots,
+    k,
+    below: base,
+    clip: tray.clip,
   });
-
-  drawRail(
-    s("g", { transform: `translate(0 ${railTop})` }, g),
-    sec,
-    rule === "pr" ? ids.pr : ids.push,
-    "rail is-live",
-  );
-  const H = DIM.H;
-  const py = railTop - H - f.rest;
 
   const pg = s(
     "g",
     { class: `part${part.bit ? " k-action" : ""}`, transform: `translate(${seatX} ${py})` },
-    g,
+    view,
   );
 
   const clip = nextId("c");
   s(
-    "rect",
-    { x: -20, y: H - showH, width: W + 40, height: showH + 60 },
-    s("clipPath", { id: clip }, svg.querySelector("defs")),
+    "path",
+    {
+      d: toPath([
+        ...brk.map((p) => ({ x: p.x - seatX, y: p.y - py })),
+        { x: span - seatX, y: H + 200 },
+        { x: -seatX, y: H + 200 },
+      ]),
+    },
+    s("clipPath", { id: clip }, defs),
   );
   pg.setAttribute("clip-path", `url(#${clip})`);
-  drawPartShape(pg, part, { W, H, contacts: f.contacts });
+  drawPart(pg, part, {
+    W,
+    H,
+    k,
+    ring: false,
+    contacts: contactMarks({ ...part, W }, H, f.contacts),
+  });
 
-  for (const p of svg.querySelectorAll("path"))
-    p.setAttribute("vector-effect", "non-scaling-stroke");
-  const by = top + (py + H - showH) * k;
-  breakLine(svg, 2 + seatX * k, 2 + (seatX + W) * k, by + 0.5);
-  text(svg, 2 + (seatX + 12) * k, by + 28, name, "t-name");
+  const by = top + cut * k;
+  text(engraved(svg), 2 + (seatX + 12) * k, by + 30, name, "t-name");
   // Socket numbers, and the service each position stands for: staggered under their sockets where
   // the pitch leaves room, else listed in two columns under the numbers.
-  const ny = top + (railTop + DIM.rail.t) * k + 20;
-  const staggered = k >= 3;
+  const ny = top + (railTop + t + base) * k + 20;
   SERVICES.forEach((sv, i) => {
     const has = RULES[rule].supplies.includes(sv);
     const cls = has ? "" : " is-none";
@@ -730,34 +767,32 @@ function railDetail(parent, { part, rule, label, name }) {
     text(svg, x, ny, String(i + 1), "t-pinno" + cls, "middle");
 
     if (staggered) {
-      const ly = ny + 20 + (i % 3) * 18;
-      s("path", { d: `M${Math.round(x) + 0.5} ${ny + 5}V${ly - 12}`, class: "leader" }, svg);
+      const ly = ny + 20 + (i % 3) * step;
+      s("path", { d: `M${Math.round(x) + 0.5} ${ny + 5}V${ly - fs}`, class: "leader" }, svg);
       const last = i === SERVICES.length - 1;
       text(svg, last ? x - 6 : x, ly, sv, "t-svcname" + cls, last ? "start" : "middle");
     } else {
       const col2 = Math.min(
         Math.round(w / 2),
-        Math.floor(
-          w - 4 - 18 - measure('Secret<"deploy-token">', '400 12px "Overpass Mono", monospace'),
-        ),
+        Math.floor(w - 4 - 18 - measure('Secret<"deploy-token">', FONT.monoLight)),
       );
 
       const lx = 2 + (i < 4 ? 0 : col2);
-      const ly = ny + 20 + (i % 4) * 16;
+      const ly = ny + 20 + (i % 4) * step;
       text(svg, lx, ly, String(i + 1), "t-pinno" + cls);
       text(svg, lx + 18, ly, sv, "t-svcname" + cls);
     }
   });
-  text(svg, 2, ny + 20 + (staggered ? 3 * 18 + 6 : 4 * 16 + 6), RULES[rule].label, "t-rule");
+  text(svg, 2, ny + 20 + (staggered ? 3 * step + 6 : 4 * step + 6), RULES[rule].label, "t-rule");
   const P = (x, y) => ({ X: 2 + x * k, Y: top + y * k });
 
   // In the part's face, low, beside the feature, or above the drawing: what decides this fit.
   const at = (fx, fy, words, err) => {
-    const f = P(fx, fy);
+    const ft = P(fx, fy);
     const nx = 2 + (seatX + 12) * k;
     placeCallout(svg, {
-      fx: f.X,
-      fy: f.Y,
+      fx: ft.X,
+      fy: ft.Y,
       w,
       band: [by + 40, P(0, py + H).Y],
       alt: top - 8,
@@ -1224,9 +1259,10 @@ function fitMissing(root) {
     setStatus(it.status, typo ? locOf(TSC.typo) : null);
     it.dwg.replaceChildren();
     const H = DIM.H;
-    const W = 120;
-    const dw = W + 28;
     const avail = it.dwg.clientWidth || 600;
+    // Narrow columns take narrower parts, so the lettering stays at its size.
+    const W = avail < 340 ? 104 : 120;
+    const dw = W + 28;
     // On a phone the gap narrows and the build's label goes a line up, so both labels fit.
     const narrow = avail < 420;
     const gap = narrow ? 36 : 56;
@@ -1243,15 +1279,18 @@ function fitMissing(root) {
       typo
         ? "flake.packages.sit: an empty outline; the flake's only package is site"
         : "flake.packages.site, built as the part site",
-      k,
+      "is-detail",
     );
 
     const g = s("g", { transform: `translate(4 ${oy}) scale(${k})` }, svg);
-    // The flake's packages, as calder gen typed them: a drawer with one part in it.
-    s("rect", { x: 0, y: 0, width: dw, height: H + 32, class: "drawer" }, g);
-    drawPartShape(s("g", { class: "part k-build", transform: "translate(12 16)" }, g), PARTS.site, {
+    // The flake's packages, as calder gen typed them: a tray with one part in it.
+    const drawer = drawTray(g, trayOutline(0, dw, 0, H + 32, { R: 8 }), { k });
+    drawSeat(drawer.g, 12, 16, 16 + H, W - 28, { k, clip: drawer.clip });
+    drawPart(s("g", { class: "part k-build", transform: "translate(12 16)" }, g), PARTS.site, {
       W: W - 28,
       H,
+      k,
+      ring: false,
     });
 
     const part = s(
@@ -1260,28 +1299,32 @@ function fitMissing(root) {
       g,
     );
 
-    drawPartShape(part, PARTS.site, { W, H });
+    drawPart(part, PARTS.site, { W, H, k, ring: false });
     s(
       "path",
-      { d: `M${12 + W - 28 + DIM.tenon.depth + 6} ${16 + H / 2}H${px - 6}`, class: "centre" },
+      {
+        d: `M${12 + W - 28 + DIM.tenon.depth + 6} ${16 + H / 2}H${px - 6}`,
+        class: "centre",
+        "vector-effect": "non-scaling-stroke",
+      },
       g,
     );
 
-    for (const e of svg.querySelectorAll("path, rect"))
-      e.setAttribute("vector-effect", "non-scaling-stroke");
     const tx = s("g", {}, svg);
     const pa = P(12, 16);
     text(tx, P(0, 0).X, P(0, 0).Y - 12, "flake.packages", "t-callmono");
-    text(tx, pa.X + 14, pa.Y + 28, "site", "t-name");
-    text(tx, pa.X + 14, pa.Y + 47, "package", "t-kind");
+    const e = engraved(tx);
+    text(e, pa.X + 14, pa.Y + 28, "site", "t-name");
+    text(e, pa.X + 14, pa.Y + 47, "package", "t-kind");
     const pb = P(px, 16);
     const call = typo ? "Nix.build(flake.packages.sit)" : "Nix.build(flake.packages.site)";
 
     if (narrow) text(tx, P(unitsW, 0).X - 2, P(0, 0).Y - 30, call, "t-callmono", "end");
     else text(tx, pb.X, P(0, 0).Y - 12, call, "t-callmono");
-    text(tx, pb.X + 14, pb.Y + 28, word, typo ? "t-name is-err" : "t-name");
+    const built = typo ? tx : engraved(tx);
+    text(built, pb.X + 14, pb.Y + 28, word, typo ? "t-name is-err" : "t-name");
     text(
-      tx,
+      built,
       pb.X + 14,
       pb.Y + 47,
       typo ? "no such output" : "build",
@@ -1331,49 +1374,40 @@ function setupFits() {
 
 // A plan is a function: one drawing, tabulated by event.
 
+/** A chip of tray, from (x0, y0) to (x1, y1) in screen px, for a part shown on its own. */
+const chip = (parent, x0, y0, x1, y1, R = 5) =>
+  drawTray(parent, trayOutline(x0, x1, y0, y1, { R }), { k: 1, cls: "tray is-chip" });
+
 function silhouette(name, state) {
-  // The real parts at 0.36, cropped to their features.
+  // The real parts at 0.36, each on a chip of tray as the bench has it.
   const k = 0.36;
   const W = 150;
   const H = DIM.H;
-  const vw = Math.ceil((W + DIM.tenon.depth) * k) + 4;
-  const vh = Math.ceil((H + DIM.bit.depth) * k) + 6;
+  const m = 6;
+  const vw = Math.ceil((W + DIM.tenon.depth) * k) + 2 * m;
+  const vh = Math.ceil((H + DIM.bit.depth + DIM.eyelet.r) * k) + 2 * m;
 
   const svg = s("svg", {
-    class: "dwg sil is-scaled",
+    class: "dwg sil",
     width: vw,
     height: vh,
-    viewBox: `-2 -4 ${vw} ${vh}`,
+    viewBox: `0 0 ${vw} ${vh}`,
     "aria-hidden": "true",
   });
 
-  if (name === "install") {
-    const pl = s(
-      "g",
-      { class: `plate${state === "off" ? " is-off" : ""}`, transform: `scale(${k})` },
-      svg,
-    );
+  chip(svg, 0, 0, vw, vh);
+  const g = s("g", { transform: `translate(${m} ${m + DIM.eyelet.r * k}) scale(${k})` }, svg);
+  const off = state === "off" ? " is-off" : "";
 
-    s(
-      "path",
-      { d: toPath(plateOutline(0, W).map((p) => ({ ...p, y: p.y + H }))), class: "plate-body" },
-      pl,
-    );
-  } else {
-    const g = s(
-      "g",
-      {
-        class: `part k-${PARTS[name].kind}${state === "off" ? " is-off" : ""}`,
-        transform: `scale(${k})`,
-      },
-      svg,
-    );
-
-    drawPartShape(g, PARTS[name], { W, H });
-  }
-
-  for (const p of svg.querySelectorAll("path"))
-    p.setAttribute("vector-effect", "non-scaling-stroke");
+  if (name === "install")
+    drawPlate(s("g", { class: `plate${off}`, transform: `translate(0 ${H})` }, g), 0, W, { k });
+  else
+    drawPart(s("g", { class: `part k-${PARTS[name].kind}${off}` }, g), PARTS[name], {
+      W,
+      H,
+      k,
+      ring: false,
+    });
 
   return svg;
 }
@@ -1409,7 +1443,7 @@ function setupPlans() {
 
   const names = ["install", "typecheck", "test", "site", "deploy"];
   const t = h("table", { class: "tab" }, root);
-  t.innerHTML = `<caption>One drawing, tabulated. What <code>Calder.plan</code> returns for each event, from the real plans of the example</caption><thead><tr><th scope="col">event</th><th scope="col">live rail</th>${names.map((n) => `<th scope="col"><code>${n}</code></th>`).join("")}</tr></thead>`;
+  t.innerHTML = `<caption>One bench, tabulated. What <code>Calder.plan</code> returns for each event, from the real plans of the example</caption><thead><tr><th scope="col">event</th><th scope="col">live rail</th>${names.map((n) => `<th scope="col"><code>${n}</code></th>`).join("")}</tr></thead>`;
   const body = h("tbody", {}, t);
 
   for (const r of rows) {
@@ -1530,6 +1564,7 @@ function setupReuse() {
   }
 
   const view = new AssemblyView(scope.querySelector("[data-reuse]"), {
+    name: "reuse",
     partWidth,
     rowsBelow: 560,
     noFill: false,
@@ -1541,15 +1576,18 @@ function setupReuse() {
 
       for (const [n, g] of Object.entries(v.partEls)) {
         const st = n === "deploy" ? "none" : e.states[n];
-        g.classList.toggle("is-reused", st === "reused");
-        g.classList.toggle("is-off", st === "none");
-        v.textEls[n].classList.toggle("is-off", st === "none");
+
+        for (const el of [g, v.textEls[n]]) {
+          el.classList.toggle("is-reused", st === "reused");
+          el.classList.toggle("is-off", st === "none");
+        }
       }
 
-      for (const p of v.L.plates) {
-        p.el.classList.toggle("is-off", e.states.install === "none");
-        p.el.classList.toggle("is-reused", e.states.install === "reused");
-      }
+      for (const p of v.L.plates)
+        for (const el of [p.el, p.textEl]) {
+          el.classList.toggle("is-off", e.states.install === "none");
+          el.classList.toggle("is-reused", e.states.install === "reused");
+        }
 
       for (const a of v.afterEls) a.classList.add("is-off");
     },
@@ -1579,7 +1617,7 @@ function setupReuse() {
         return `<li><span class="who">${n}</span><span class="what${quiet ? " quiet" : ""}">${esc(state)}</span><span class="because">${esc(e.why[n])}</span></li>`;
       })
       .join("");
-    caption.innerHTML = `Pull request #7 after an edit to <code>${esc(e.file)}</code>. Full weight runs, thin lines are reused, phantom lines are not needed or not in this plan. Each test file is a cartridge in <code>test</code> with a key of its own.`;
+    caption.innerHTML = `Pull request #7 after an edit to <code>${esc(e.file)}</code>. Solid aluminium runs, outlines are reused, phantom lines are not needed or not in this plan. Each test file is a cartridge in <code>test</code> with a key of its own.`;
   };
 
   update(pick);
@@ -1607,10 +1645,12 @@ function setupCheck() {
     const W = 136;
     const H = 64;
     const gap = 80;
-    const narrow = avail < 3 * W + 2 * gap + 8;
-    const w = narrow ? Math.min(avail, 340) : 3 * W + 2 * gap + 8;
-    const rowH = H + 40;
-    const hgt = narrow ? 3 * rowH + 2 * 24 : H + 64;
+    const m = 8;
+    const py = 52;
+    const narrow = avail < 3 * W + 2 * gap + 2 * m + 8;
+    const w = narrow ? Math.min(avail, 340) : 3 * W + 2 * gap + 2 * m + 8;
+    const rowH = py + H + m + 4;
+    const hgt = narrow ? 3 * rowH + 2 * 24 : rowH;
 
     const { svg } = sheet(
       root,
@@ -1620,47 +1660,72 @@ function setupCheck() {
     );
 
     stops.forEach(([head, sub, state], i) => {
-      const x = narrow ? 4 : 4 + i * (W + gap);
+      const x = narrow ? 4 + m : 4 + m + i * (W + gap);
       const y = narrow ? i * (rowH + 24) : 0;
-      text(svg, x, y + 14, head, "t-callmono");
-      text(svg, x, y + 32, sub, "t-kind");
-
-      const g = s(
-        "g",
+      const reused = state === "reused" ? " is-reused" : "";
+      text(svg, x - m, y + 14, head, "t-callmono");
+      text(svg, x - m, y + 32, sub, "t-kind");
+      chip(svg, x - m, y + py - m, x + W + m, y + py + H + m);
+      drawPart(
+        s("g", { class: `part${reused}`, transform: `translate(${x} ${y + py})` }, svg),
+        PARTS.typecheck,
         {
-          class: `part${state === "reused" ? " is-reused" : ""}`,
-          transform: `translate(${x} ${y + 44})`,
+          W,
+          H,
+          ring: false,
         },
-        svg,
       );
-
-      drawPartShape(g, PARTS.typecheck, { W, H });
-      text(svg, x + 12, y + 44 + 25, "typecheck", "t-name");
-      text(svg, x + 12, y + 44 + 43, state, state === "runs" ? "t-kind is-strong" : "t-kind");
+      const e = s("g", { class: `part-text${reused}` }, svg);
+      text(e, x + 12, y + py + 25, "typecheck", "t-name");
+      text(e, x + 12, y + py + 43, state, state === "runs" ? "t-kind is-strong" : "t-kind");
 
       if (!i) return;
       const a = s("g", {}, svg);
 
       if (narrow) {
-        const ax = x + W + 32.5;
-        s(
-          "path",
-          { d: `M${ax} ${y - rowH - 24 + 44 + H / 2}V${y + 44 + H / 2 - 6}`, class: "leader" },
-          a,
-        );
-        arrowHead(a, ax, y + 44 + H / 2, 0, 1, 6, "leader-dot");
-        text(svg, ax + 8, y + 44 - 24 + 4, "same key", "t-kind");
+        const ax = x + W + m + 24.5;
+        const from = y - rowH - 24 + py + H / 2;
+        s("path", { d: `M${ax} ${from}V${y + py + H / 2 - 6}`, class: "leader" }, a);
+        arrowHead(a, ax, y + py + H / 2, 0, 1, 6, "leader-dot");
+        text(svg, ax + 8, y + py / 2 + 4, "same key", "t-kind");
       } else {
-        const ay = 44 + H / 2 + 0.5;
-        s("path", { d: `M${x - gap + 8} ${ay}H${x - 9}`, class: "leader" }, a);
-        arrowHead(a, x - 4, ay, 1, 0, 6, "leader-dot");
+        const ay = py + H / 2 + 0.5;
+        s("path", { d: `M${x - gap + m + 6} ${ay}H${x - m - 10}`, class: "leader" }, a);
+        arrowHead(a, x - m - 5, ay, 1, 0, 6, "leader-dot");
         text(svg, x - gap / 2, ay - 8, "same key", "t-kind", "middle");
       }
     });
   });
 }
 
-// Libraries are functions: a catalogue.
+// Libraries are functions: a catalogue, each part on a chip of tray as the bench has it.
+
+/** A riveted steel plate with lettering engraved in it, at (x, y), w by h, in screen px. */
+function riveted(parent, x, y, w, h, lines) {
+  const g = s("g", { class: "dplate-steel" }, parent);
+  face(
+    g,
+    toPath([
+      { x, y, r: 2 },
+      { x: x + w, y, r: 2 },
+      { x: x + w, y: y + h, r: 2 },
+      { x, y: y + h, r: 2 },
+    ]),
+    { fill: "url(#m-steel)", shade: "#454c52", rim: 0.75, grained: false },
+  );
+
+  for (const [cx, cy] of [
+    [x + 5, y + 5],
+    [x + w - 5, y + 5],
+    [x + 5, y + h - 5],
+    [x + w - 5, y + h - 5],
+  ])
+    s("circle", { cx, cy, r: 1.6, class: "rivet" }, g);
+  const e = engraved(g);
+  lines.forEach((l, i) => text(e, x + 14, y + 22 + i * 17, l, "t-plateline"));
+
+  return g;
+}
 
 function catDrawing(parent, kind) {
   const H = DIM.H;
@@ -1668,93 +1733,99 @@ function catDrawing(parent, kind) {
   if (kind === "setup") {
     // A setup is the plate tasks start from: shown with two tasks standing on it, in phantom.
     const W = 96;
-    const { svg } = sheet(parent, 2 * W + 48, H + DIM.plate.t + 8);
-    const g = s("g", { transform: `translate(2 ${H + 2})` }, svg);
+    const w = 2 * W + 60;
+    const hgt = 12 + (H - 8) + DIM.plate.t + 12;
+    const { svg } = sheet(parent, w, hgt);
+    chip(svg, 0, 0, w, hgt);
+    const pt = 12 + H - 8;
 
-    for (const x of [12, W + 28]) {
-      const pg = s("g", { class: "part is-off", transform: `translate(${x} ${-H})` }, g);
-      s(
-        "path",
-        {
-          d: toPath(bodyOutline({ W, H: H - 8 }).map((p) => ({ ...p, y: p.y + 8 }))),
-          class: "outline",
-        },
-        pg,
-      );
+    for (const x of [18, 30 + W]) {
+      const pg = s("g", { class: "part is-off", transform: `translate(${x} 12)` }, svg);
+      drawPart(pg, {}, { W, H: H - 8, ring: false });
     }
 
-    s(
-      "path",
-      {
-        d: toPath(plateOutline(0, 2 * W + 40).map((p) => ({ ...p, y: p.y + DIM.plate.t }))),
-        class: "plate-body",
-      },
-      s("g", { class: "plate" }, g),
+    drawPlate(
+      s("g", { class: "plate", transform: `translate(0 ${pt + DIM.plate.t})` }, svg),
+      10,
+      w - 10,
     );
-    text(svg, 14, H + 2 + 17, "install", "t-plate");
-    text(svg, 26, 40, "a task", "t-kind");
-    text(svg, W + 42, 40, "a task", "t-kind");
+    text(engraved(svg), 22, pt + 18.5, "install", "t-plate");
+    const ph = s("g", { class: "part-text is-off" }, svg);
+    text(ph, 30, 36, "a task", "t-kind");
+    text(ph, 42 + W, 36, "a task", "t-kind");
 
     return svg;
   }
 
   if (kind === "task") {
     const W = 196;
-    const { svg } = sheet(parent, W + 8, H + 6);
-    const g = s("g", { class: "part", transform: "translate(2 2)" }, svg);
-    drawPartShape(g, PARTS.test, { W, H });
-    text(svg, 14, 27, "test", "t-name");
+    const { svg } = sheet(parent, W + 20, H + 20);
+    chip(svg, 0, 0, W + 20, H + 20);
+    drawPart(s("g", { class: "part", transform: "translate(10 10)" }, svg), PARTS.test, {
+      W,
+      H,
+      ring: false,
+    });
+    const e = engraved(svg);
+    text(e, 22, 35, "test", "t-name");
     // Each test file is a cartridge in the task, with a key of its own.
     ["price.test.ts", "health.test.ts"].forEach((file, i) => {
-      const y = 38 + i * 25;
-      s("rect", { x: 14.5, y: y + 0.5, width: W - 28, height: 20, rx: 2, class: "cart" }, svg);
-      text(svg, 22, y + 15, file, "t-file");
-      text(svg, W - 22, y + 15, "a key", "t-filestate", "end");
+      const y = 46 + i * 25;
+      s("rect", { x: 22.5, y: y + 0.5, width: W - 24, height: 20, rx: 2, class: "cart" }, svg);
+      text(e, 30, y + 14.5, file, "t-file");
+      text(e, W - 2, y + 14.5, "a key", "t-filestate", "end");
     });
 
     return svg;
   }
 
   if (kind === "project") {
-    const W = 56;
+    // Two trays side by side, the pull-request rule's and the push rule's, parts standing in them.
+    const w = Math.min(300, parent.clientWidth || 300);
+    const W = w < 300 ? 50 : 56;
     const PH = 36;
-    const { svg, ids } = sheet(parent, 300, PH + 54);
-    const g = s("g", { transform: "translate(2 4)" }, svg);
+    const seam = Math.min(150, 2 * W + 40);
+    const rail = 8 + PH;
+    const hgt = rail + 12 + 26;
+    const { svg } = sheet(parent, w, hgt);
 
     for (const [rule, x0, x1, n] of [
-      ["pr", 0, 150, 2],
-      ["push", 150, 296, 1],
+      ["pr", 0, seam, 2],
+      ["push", seam, w, 1],
     ]) {
-      const seats = Array.from({ length: n }, (_, i) => ({ x: x0 + 16 + i * (W + 12), W }));
-
-      const sec = railSection({
-        rule,
-        x0,
-        x1,
-        seats: [],
-        lipStart: rule === "pr",
-        lipEnd: rule === "push",
-      });
-
-      drawRail(
-        s("g", { transform: `translate(0 ${PH})` }, g),
-        { ...sec, polys: sec.polys.map((p) => p.map((q) => ({ ...q, y: Math.min(q.y, 12) }))) },
-        rule === "pr" ? ids.pr : ids.push,
-        "rail is-live",
+      const tray = drawTray(
+        svg,
+        trayOutline(x0, x1, 0, hgt, { R: 6, roundL: rule === "pr", roundR: rule === "push" }),
+        { cls: `tray rail-${rule}` },
       );
 
-      for (const st of seats) {
-        const pg = s("g", { class: "part is-generic", transform: `translate(${st.x} 0)` }, g);
-        s("path", { d: toPath(bodyOutline({ W, H: PH })), class: "body" }, pg);
-        s("path", { d: toPath(bodyOutline({ W, H: PH })), class: "outline" }, pg);
+      face(
+        tray.g,
+        toPath([
+          { x: x0, y: rail },
+          { x: x1, y: rail },
+          { x: x1, y: rail + 12 },
+          { x: x0, y: rail + 12 },
+        ]),
+        { fill: "url(#m-rail)", rim: 0.5, shade: "#4f575d", grained: false },
+      );
+
+      for (let i = 0; i < n; i++) {
+        const x = x0 + 16 + i * (W + 12);
+        drawSeat(tray.g, x, 8, rail, W, { clip: tray.clip });
+        drawPart(
+          s("g", { class: "part", transform: `translate(${x} 8)` }, svg),
+          {},
+          { W, H: PH, ring: false },
+        );
       }
 
       text(
         svg,
-        x0 + (rule === "pr" ? 8 : 18),
-        PH + 4 + 12 + 20,
+        x0 + 12,
+        rail + 12 + 18,
         RULES[rule].label.replace('("main")', ""),
-        "t-rule",
+        "t-rule is-tray",
       );
     }
 
@@ -1764,24 +1835,15 @@ function catDrawing(parent, kind) {
   if (kind === "policy") {
     // A policy is no part of its own: it goes on the step's data plate, as on deploy's.
     const W = 176;
-    const { svg } = sheet(parent, W + 8, H + 6);
-    const g = s("g", { class: "part is-phantom", transform: "translate(2 2)" }, svg);
-    drawPartShape(g, { kind: "action" }, { W, H });
-    text(svg, 14, 27, "a step", "t-kind");
-    const pw = 84;
-    const ph = 34;
-    const px = Math.round(2 + W - 12 - pw) + 0.5;
-    const py = Math.round(2 + H - 12 - ph) + 0.5;
-    s("rect", { x: px, y: py, width: pw, height: ph, class: "dplate-body" }, svg);
-
-    for (const [cx, cy] of [
-      [px + 5, py + 5],
-      [px + pw - 5, py + 5],
-      [px + 5, py + ph - 5],
-      [px + pw - 5, py + ph - 5],
-    ])
-      s("circle", { cx, cy, r: 1.5, class: "rivet" }, svg);
-    text(svg, px + 14, py + 22, "retry 2", "t-plateline");
+    const { svg } = sheet(parent, W + 20, H + 20);
+    chip(svg, 0, 0, W + 20, H + 20);
+    drawPart(
+      s("g", { class: "part is-off", transform: "translate(10 10)" }, svg),
+      { kind: "action" },
+      { W, H, ring: false },
+    );
+    text(s("g", { class: "part-text is-off" }, svg), 22, 35, "a step", "t-kind");
+    riveted(svg, 10 + W - 12 - 84, 10 + H - 12 - 34, 84, 34, ["retry 2"]);
 
     return svg;
   }
@@ -1789,24 +1851,26 @@ function catDrawing(parent, kind) {
   if (kind === "effect") {
     // An Effect, not a step: it takes the StorePath and needs two services, and has no grant.
     const W = 176;
-    const ny = H + DIM.pin.len + 18;
-    const { svg } = sheet(parent, W + 8, ny + 6);
-    const g = s("g", { class: "part", transform: "translate(2 2)" }, svg);
-    drawPartShape(g, { socket: true, pins: ["HttpClient", 'Secret<"deploy-token">'] }, { W, H });
-
-    for (const p of svg.querySelectorAll("path"))
-      p.setAttribute("vector-effect", "non-scaling-stroke");
-    const x0 = 2 + DIM.tenon.depth + DIM.c + 12;
-    text(svg, x0, 27, "publish", "t-name");
-    text(svg, x0, 45, "an Effect", "t-kind");
+    const ny = 10 + H + DIM.pin.len + 20;
+    const { svg } = sheet(parent, W + 20, ny + 10);
+    chip(svg, 0, 0, W + 20, ny + 10);
+    drawPart(
+      s("g", { class: "part", transform: "translate(10 10)" }, svg),
+      { socket: true, pins: ["HttpClient", 'Secret<"deploy-token">'] },
+      { W, H, ring: false },
+    );
+    const x0 = 10 + DIM.tenon.depth + DIM.c + 12;
+    const e = engraved(svg);
+    text(e, x0, 35, "publish", "t-name");
+    text(e, x0, 53, "an Effect", "t-kind");
 
     for (const sv of ["HttpClient", 'Secret<"deploy-token">'])
       text(
         svg,
-        2 + pinX(sv) + DIM.pin.w / 2,
+        10 + pinX(sv) + DIM.pin.w / 2,
         ny,
         String(SERVICES.indexOf(sv) + 1),
-        "t-pinno",
+        "t-chipno",
         "middle",
       );
 

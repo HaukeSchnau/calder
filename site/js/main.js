@@ -1,55 +1,51 @@
-import {
-  DIM,
-  bitOutline,
-  bitX,
-  bodyOutline,
-  pinOutline,
-  pinX,
-  socketEdge,
-  tenonEdge,
-  tenonOutline,
-  toPath,
-} from "./geometry.js";
+import { DIM, bitX, pinX } from "./geometry.js";
+import { drawPart, face, installMaterials } from "./materials.js";
 import { arrowHead, h, s } from "./svg.js";
 import { setupHero } from "./hero.js";
 
-// The mark: site's tenon seated in deploy's socket. Real profiles at 1:2, on two short bodies.
+/**
+ * The mark: on a small tray, site's dovetail seated in deploy's socket, the joint that makes a
+ * pipeline; site in aluminium, deploy in steel so the joint shows, the dovetail and the socket's edge
+ * in the value's blue. The same shapes as favicon.svg and the 404 page, in 64 units.
+ */
+const MARK = {
+  site: "M9 13.5Q9 11.5 11 11.5H29V25L39 20V44L29 39V48.5H11Q9 48.5 9 46.5Z",
+  deploy: "M31 11.5H53Q55 11.5 55 13.5V46.5Q55 48.5 53 48.5H31V39.9L39.9 44.9V19.1L31 24.1Z",
+  tenon: "M29 25L39 20V44L29 39Z",
+  edges: "M29 25L39 20V44L29 39M31 39.9L39.9 44.9V19.1L31 24.1",
+};
+
 function drawMark() {
   const svg = document.querySelector("[data-mark]");
-  const W = 30;
-  const H = 60;
-  const k = 0.36;
-  const w = (2 * W + DIM.c) * k + 2;
-  const hgt = H * k + 2;
-  svg.setAttribute("viewBox", `0 0 ${w} ${hgt}`);
-  svg.setAttribute("width", w);
-  svg.setAttribute("height", hgt);
-  const g = s("g", { transform: `translate(1 1) scale(${k})` }, svg);
-  const ns = { "vector-effect": "non-scaling-stroke" };
-  s("path", { d: toPath(bodyOutline({ W, H, tenon: true })), class: "m-body", ...ns }, g);
-  s("path", { d: toPath(tenonOutline({ W, H })), class: "m-tenon" }, g);
-  const r = s("g", { transform: `translate(${W + DIM.c} 0)` }, g);
-  s("path", { d: toPath(bodyOutline({ W, H, socket: true })), class: "m-body", ...ns }, r);
-  s("path", { d: toPath(socketEdge({ H }), false), class: "m-edge", ...ns }, r);
-  s("path", { d: toPath(tenonEdge({ W, H }), false), class: "m-edge", ...ns }, g);
+  const size = 24;
+  const k = size / 64;
+  svg.setAttribute("viewBox", "0 0 64 64");
+  svg.setAttribute("width", size);
+  svg.setAttribute("height", size);
+  s("rect", { x: 1, y: 1, width: 62, height: 62, rx: 11, fill: "url(#m-tray)" }, svg);
+  face(svg, MARK.site, { fill: "url(#m-alu)", k, grained: false });
+  face(svg, MARK.deploy, { fill: "url(#m-steel)", k, shade: "#454c52", rim: 0.75, grained: false });
+  face(svg, MARK.tenon, { fill: "url(#m-value)", k, shade: "#1e3c6b", rim: 0.6, grained: false });
+  s("path", { d: MARK.edges, class: "value-ink", "vector-effect": "non-scaling-stroke" }, svg);
 }
 
-// The key to the drawing: crops of real parts at 1:1, so it can't drift from what it explains.
+/**
+ * The key: crops of real parts at 0.6, in their materials, each on a chip of tray as they appear on
+ * the bench, so it can't drift from what it explains.
+ */
 function drawLegend() {
   const ul = document.querySelector("[data-legend]");
   const H = DIM.H;
   const W = 160;
   const k = 0.6;
 
-  // Glyphs are crops of real parts at 0.6, so the key can't drift from what it explains. Phones
-  // show the short label, so the key fits in one wrapping row above the code.
   const item = (label, draw, [x, y, w, hgt], short) => {
     const li = h("li", {}, ul);
 
     const svg = s(
       "svg",
       {
-        class: "dwg glyph is-scaled",
+        class: "dwg glyph",
         width: Math.round(w * k),
         height: Math.round(hgt * k),
         viewBox: `${x} ${y} ${w} ${hgt}`,
@@ -58,79 +54,52 @@ function drawLegend() {
       li,
     );
 
-    const g = s("g", { class: "geo" }, svg);
-    draw(s("g", { class: "part" }, g));
+    s("rect", { x, y, width: w, height: hgt, rx: 4 / k, fill: "url(#m-tray)" }, svg);
+    draw(s("g", {}, svg));
     h("span", { class: "lg-long", html: label }, li);
     h("span", { class: "lg-short", "aria-hidden": "true", html: short }, li);
   };
 
   item(
     "a value, here <code>StorePath</code> (A)",
-    (g) => {
-      s("path", { d: toPath(bodyOutline({ W, H, tenon: true })), class: "body" }, g);
-      s("path", { d: toPath(tenonOutline({ W, H })), class: "tenon-wash" }, g);
-      s("path", { d: toPath(bodyOutline({ W, H, tenon: true })), class: "outline" }, g);
-      s("path", { d: toPath(tenonEdge({ W, H }), false), class: "value-edge" }, g);
-    },
-    [W - 12, H / 2 - 26, DIM.tenon.depth + 16, 52],
+    (g) => drawPart(s("g", { class: "part" }, g), { tenon: true }, { W, H, k, ring: false }),
+    [W - 14, H / 2 - 28, DIM.tenon.depth + 20, 56],
     "value (A)",
   );
   item(
     "a service it needs (R)",
-    (g) => {
-      s("path", { d: toPath(pinOutline("HttpClient", H)), class: "pin" }, g);
-      s(
-        "path",
-        { d: `M${pinX("HttpClient") - 14} ${H}H${pinX("HttpClient") + 20}`, class: "outline" },
-        g,
-      );
-    },
-    [pinX("HttpClient") - 14, H - 6, 34, DIM.pin.len + 10],
+    (g) =>
+      drawPart(s("g", { class: "part" }, g), { pins: ["HttpClient"] }, { W, H, k, ring: false }),
+    [pinX("HttpClient") - 14, H - 10, 34, DIM.pin.len + 16],
     "service (R)",
   );
   item(
     "a grant it declares (G)",
-    (g) => {
-      s("path", { d: toPath(bitOutline(W, H)), class: "bit" }, g);
-      s("path", { d: `M${bitX(W) - 6} ${H}H${bitX(W) + DIM.bit.w + 6}`, class: "outline" }, g);
-    },
-    [bitX(W) - 6, H - 6, DIM.bit.w + 12, DIM.bit.depth + 10],
+    (g) => drawPart(s("g", { class: "part" }, g), { bit: true }, { W, H, k, ring: false }),
+    [bitX(W) - 8, H - 10, DIM.bit.w + 16, DIM.bit.depth + 16],
     "grant (G)",
   );
   item(
     "<code>after</code>: orders only",
     (g) => {
       const a = s("g", { class: "after" }, g);
-      s("path", { d: "M0.5 10.5H38", class: "after-line" }, a);
-      arrowHead(a, 48, 10.5, 1, 0, 9, "after-head");
+      s("path", { d: "M8 17.5H46", class: "after-line", "vector-effect": "non-scaling-stroke" }, a);
+      s("circle", { cx: 8, cy: 17.5, r: 2.5 / k, class: "after-dot" }, a);
+      arrowHead(a, 58, 17.5, 1, 0, 10, "after-head");
     },
-    [0, 0, 50, 21],
+    [0, 0, 66, 35],
     "<code>after</code>",
   );
   item(
     "not in this plan",
-    (g) => {
-      g.classList.add("is-off");
-      s(
-        "path",
-        {
-          d: toPath([
-            { x: 1, y: 1, r: 4 },
-            { x: 70, y: 1, r: 0 },
-            { x: 70, y: 40, r: 0 },
-            { x: 1, y: 40, r: 4 },
-          ]),
-          class: "outline",
-        },
-        g,
-      );
-    },
-    [0, 0, 50, 26],
+    (g) => drawPart(s("g", { class: "part is-off" }, g), {}, { W: 80, H: 60, k, ring: false }),
+    [-14, -12, 60, 40],
     "not in this plan",
   );
 }
 
 async function main() {
+  installMaterials();
   drawMark();
   await document.fonts.ready;
   drawLegend();
