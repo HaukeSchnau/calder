@@ -67,6 +67,8 @@ export interface ActiveJob {
   said?: number;
   /** A local worker that hasn't started yet, such as one whose unit waits to start again. */
   starting?: boolean;
+  /** What the worker said its unit held at most, when it finished (`finish`'s `memoryPeakBytes`). */
+  memoryPeak?: number;
 }
 
 export interface Usage {
@@ -137,6 +139,12 @@ export class Jobs extends Context.Service<
         readonly host?: string;
         /** Hears what a job that waits for an agent waits for, whenever that changes. */
         readonly onWaiting?: (reason: string) => Effect.Effect<void>;
+        /** Bytes the job is expected to hold at most on an agent, which reserves it there (Agents `memory`). */
+        readonly memory?: number | null;
+        /** Agents that go first among those that may take it, such as the one with its prepared workspace. */
+        readonly prefer?: ReadonlyArray<string>;
+        /** Hears the agent that took it. */
+        readonly onAgent?: (agent: string) => Effect.Effect<void>;
         /** A local step that may outlive a restart of the controller, which adopts it instead of stopping it. */
         readonly adoptable?: boolean;
       },
@@ -672,10 +680,13 @@ export const layer = Layer.effect(Jobs)(
               },
               evaluation: options.evaluation === true,
               ...(options.host === undefined ? {} : { host: options.host }),
+              memory: options.memory ?? null,
+              prefer: options.prefer ?? [],
               // The controller evaluates what no evaluator agent takes soon, as it did without one.
               ...(options.evaluation === true ? { within: evaluatorWait } : {}),
               onPlaced: (agent) =>
                 Effect.sync(() => (job.running = true)).pipe(
+                  Effect.andThen(options.onAgent?.(agent) ?? Effect.void),
                   Effect.andThen(
                     options.host !== undefined
                       ? log(`deploying through ${agent}`)
@@ -715,6 +726,7 @@ export const layer = Layer.effect(Jobs)(
 
           const value = yield* Deferred.await(result);
           yield* Fiber.interrupt(exited);
+          usage = { cpuSeconds: null, memoryPeakBytes: job.memoryPeak ?? null };
 
           return value;
         });

@@ -15,6 +15,30 @@ import { FetchEnv, lock as lockFile, resolve, withOwnNix } from "./Resolve.ts";
 import * as Steps from "./Steps.ts";
 import * as Tunnel from "../Tunnel.ts";
 
+/**
+ * The most memory the job's unit held (`calder-job-<pool>@<id>`), which an agent's worker runs in: what the
+ * controller sizes the step's later jobs by on agents (Agents `memory`). Null for a worker outside such a
+ * unit, whose cgroup holds more than the job, and where there is no cgroup v2 to read, as on macOS.
+ */
+const memoryPeak = () => {
+  try {
+    const own = readFileSync("/proc/self/cgroup", "utf8")
+      .split("\n")
+      .find((line) => line.startsWith("0::"));
+
+    if (own === undefined || !/\/calder-job-[^/]+@[^/]+\.service$/.test(own.trim())) return null;
+
+    const peak = Number.parseInt(
+      readFileSync(join("/sys/fs/cgroup", own.slice(3).trim(), "memory.peak"), "utf8"),
+      10,
+    );
+
+    return Number.isSafeInteger(peak) && peak > 0 ? peak : null;
+  } catch {
+    return null;
+  }
+};
+
 export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
   Effect.gen(function* () {
     const project = yield* Load.project(spec.run.pipelineDir);
@@ -288,7 +312,13 @@ const job = (id: string, token: string, remote: Client.Remote | null, bridged: b
     );
 
     yield* job.flush;
+    const memoryPeakBytes = memoryPeak();
     yield* Client.reconnecting(
-      job.client.finish({ job: id, token, result: Redact.result(redact, result) }),
+      job.client.finish({
+        job: id,
+        token,
+        result: Redact.result(redact, result),
+        ...(memoryPeakBytes === null ? {} : { memoryPeakBytes }),
+      }),
     );
   }).pipe(Effect.scoped);

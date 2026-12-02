@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Calder, cmd, Event, Flake, Nix, On, Task } from "@calder-ci/core";
+import { Calder, cmd, Event, Files, Flake, Nix, On, Setup, Task } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
 import { Effect, Sink, Stream } from "effect";
 import { SqlClient } from "effect/sql";
@@ -520,7 +520,25 @@ describe("a plan of tasks that may run on another Linux system", () => {
       );
 
       const flake = Flake.make({ devShells: ["ci"] });
-      const qa = Task.make("qa", { shell: flake.devShells.ci, run: cmd`just qa` });
+
+      const install = Setup.make("install", {
+        shell: flake.devShells.ci,
+        inputs: Files.of("flake.nix"),
+        run: cmd`pnpm install`,
+      });
+
+      const qa = Task.make("qa", {
+        shell: flake.devShells.ci,
+        setup: install,
+        run: cmd`just qa`,
+      });
+
+      // Its only task stays here, and so does it.
+      const local = Setup.make("local", {
+        shell: flake.devShells.ci,
+        inputs: Files.of("flake.nix"),
+        run: cmd`pnpm install --dir local`,
+      });
 
       const bundle = Task.make("bundle", {
         shell: flake.devShells.ci,
@@ -530,6 +548,7 @@ describe("a plan of tasks that may run on another Linux system", () => {
 
       const here = Task.make("here", {
         shell: flake.devShells.ci,
+        setup: local,
         run: cmd`just here`,
         offload: false,
       });
@@ -569,7 +588,13 @@ describe("a plan of tasks that may run on another Linux system", () => {
       ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 
       return Object.fromEntries(
-        spec.steps.flatMap((s) => (s.task === null ? [] : [[s.name, s.task.systems]])),
+        spec.steps.flatMap((s) =>
+          s.task !== null
+            ? [[s.name, s.task.systems]]
+            : s.setup !== null
+              ? [[s.name, s.setup.systems]]
+              : [],
+        ),
       );
     });
 
@@ -578,6 +603,9 @@ describe("a plan of tasks that may run on another Linux system", () => {
     () =>
       Effect.gen(function* () {
         expect(yield* plan("own")).toEqual({
+          // A setup goes where its tasks may go.
+          install: ["aarch64-linux"],
+          local: undefined,
           qa: ["aarch64-linux"],
           bundle: undefined,
           here: undefined,
@@ -592,6 +620,8 @@ describe("a plan of tasks that may run on another Linux system", () => {
     () =>
       Effect.gen(function* () {
         expect(yield* plan("none")).toEqual({
+          install: undefined,
+          local: undefined,
           qa: [],
           bundle: undefined,
           here: undefined,
@@ -600,6 +630,8 @@ describe("a plan of tasks that may run on another Linux system", () => {
         });
         // Such as a flake whose aarch64-linux shell takes the x86_64-linux packages.
         expect(yield* plan("x86_64-linux")).toEqual({
+          install: undefined,
+          local: undefined,
           qa: [],
           bundle: undefined,
           here: undefined,

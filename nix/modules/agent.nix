@@ -185,6 +185,18 @@ in
       type = lib.types.ints.unsigned;
       description = "How many jobs it runs at once; 0 for an agent that only deploys this host.";
     };
+    memory = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      example = 10737418240;
+      description = "Bytes its jobs may hold together, such as the jobs' slice's MemoryMax (`--memory`). The controller then gives it a job only while the job's expected peak, its step's largest of its last ten, fits beside what the running jobs reserved; `slots` still caps how many run. Null counts only `slots`.";
+    };
+    each = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      example = 2684354560;
+      description = "Bytes a job reserves with `memory` when the controller knows no peak of its project's steps (`--each`); `memory / slots` when null.";
+    };
     memoryGate = lib.mkOption {
       type = lib.types.nullOr (
         lib.types.submodule {
@@ -362,6 +374,14 @@ in
                     slotsFile
                   ]
               )
+              ++ lib.optionals (cfg.memory != null) [
+                "--memory"
+                (toString cfg.memory)
+              ]
+              ++ lib.optionals (cfg.each != null) [
+                "--each"
+                (toString cfg.each)
+              ]
               ++ [
                 "--workspaces"
                 "${state}/workspaces"

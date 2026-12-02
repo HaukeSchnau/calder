@@ -70,7 +70,9 @@ fetches its platform's path, or starts `package` while it can't. Every 30 second
 A NixOS agent with `slots > 0` creates the pools' users (`poolIds` fixes their ids, such as the
 controller's), runs each job in its pool's unit below `<slice>-jobs`, and keeps the agent, Nix's
 build users and trusted jobs off the host's own addresses and private networks with iptables, apart
-from `firewall.allowedIPv6Networks`. `memoryGate` offers only the slots whose jobs fit beside a
+from `firewall.allowedIPv6Networks`. With `memory`, the controller gives it a job only while the job's
+expected peak fits beside the running jobs' (`each` for a job it knows nothing of), so `slots` can be
+higher than the largest jobs would allow. `memoryGate` offers only the slots whose jobs fit beside a
 reserve (agent-slots.py). With `slots = 0` and `deploys.enable` it only deploys the host.
 
 A deploy takes the host's deploy lease, realises the system, switches through `calder-switch` and

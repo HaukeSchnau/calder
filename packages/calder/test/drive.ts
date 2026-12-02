@@ -292,6 +292,9 @@ export const drive = ({
     /** The jobs that went to an evaluator agent (Jobs `evaluation`). */
     const evaluations: Array<string> = [];
 
+    /** The agents each step's last job preferred (Jobs `prefer`). */
+    const prefers = new Map<string, ReadonlyArray<string>>();
+
     /** Where each step's last job went: to an agent, and which other systems' agents could take it. */
     const placements = new Map<
       string,
@@ -363,6 +366,9 @@ export const drive = ({
                   pools: ["trusted" as const],
                   deploys: null,
                   free: 2,
+                  memory: null,
+                  each: null,
+                  room: null,
                 },
               ]
             : []),
@@ -558,6 +564,10 @@ export const drive = ({
                 systems: options.systems ?? [],
                 ...(options.host === undefined ? {} : { host: options.host, deploy: job.deploy }),
               });
+              prefers.set(job.step, options.prefer ?? []);
+
+              // Every job that goes to an agent goes to the same one.
+              if (options.agent === true) yield* options.onAgent?.("agent") ?? Effect.void;
             }
 
             if (options.large === true) large.push(jobs.at(-1) ?? "plan");
@@ -654,6 +664,7 @@ export const drive = ({
       large,
       evaluations,
       placements,
+      prefers,
       roused,
       records,
       trusted,

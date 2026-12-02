@@ -53,6 +53,9 @@ const agent = (
   pools,
   deploys: null,
   free: slots,
+  memory: null,
+  each: null,
+  room: null,
 });
 
 const until = (done: () => boolean) =>
@@ -391,5 +394,53 @@ describe("a pull request's task", () => {
           },
         });
       }),
+  );
+});
+
+describe("a setup whose tasks may run on another Linux system", () => {
+  const install: PlannedStep = {
+    ...step,
+    name: "install",
+    kind: "setup",
+    needs: [],
+    target: false,
+    detail: "pnpm install",
+    setup: { deps: "deps", platform: null, systems: ["aarch64-linux"] },
+  };
+
+  const value = (name: string) => (name === "install" ? { fresh: true } : null);
+
+  it.live("goes to a free agent of that system, and its tasks prefer that agent", () =>
+    Effect.gen(function* () {
+      const { status, placements, prefers } = yield* drive({
+        steps: [install, { ...task("test", ["aarch64-linux"]), needs: ["install"] }],
+        agents: () => [agent("m1-linux", "aarch64-linux", 2, true)],
+        value,
+      });
+
+      expect(status).toBe("passed");
+      expect(placements.get("install")).toEqual({
+        remote: true,
+        offload: true,
+        systems: ["aarch64-linux"],
+      });
+      expect(prefers.get("test")).toEqual(["agent"]);
+    }),
+  );
+
+  it.live("of an older plan, without systems, stays here", () =>
+    Effect.gen(function* () {
+      const { status, placements } = yield* drive({
+        steps: [
+          { ...install, setup: { deps: "deps", platform: null } },
+          { ...task("test", ["aarch64-linux"]), needs: ["install"] },
+        ],
+        agents: () => [agent("m1-linux", "aarch64-linux", 2, true)],
+        value,
+      });
+
+      expect(status).toBe("passed");
+      expect(placements.get("install")).toEqual({ remote: false, offload: false, systems: [] });
+    }),
   );
 });

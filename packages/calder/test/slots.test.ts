@@ -531,12 +531,12 @@ describe("a build's expected time", () => {
         yield* Effect.yieldNow;
         expect(slots.usage().waiting).toBe(4);
 
-        expect(slots.spill("aarch64-linux")).toBe(true);
+        expect(slots.spill("aarch64-linux")).not.toBeNull();
         expect(Deferred.isDoneUnsafe(short.signal)).toBe(true);
-        expect(slots.spill("aarch64-linux")).toBe(true);
+        expect(slots.spill("aarch64-linux")).not.toBeNull();
         expect(Deferred.isDoneUnsafe(long.signal)).toBe(true);
         // The Mac's claim and the one without a spill stay for an agent that may take them, or for a slot here.
-        expect(slots.spill("aarch64-linux")).toBe(false);
+        expect(slots.spill("aarch64-linux")).toBeNull();
         expect(Deferred.isDoneUnsafe(darwin.signal)).toBe(false);
         expect(slots.usage().waiting).toBe(2);
 
@@ -545,6 +545,38 @@ describe("a build's expected time", () => {
         yield* Fiber.join(stays);
         expect(order).toEqual(["running", "mac", "stays"]);
       }),
+  );
+
+  it.effect("spills only a claim whose expected memory fits the agent's room", () =>
+    Effect.gen(function* () {
+      const slots = Slots.make({ capacity: 1 });
+      const { hold, job } = yield* harness(slots);
+
+      const spill = (memory: number | null) => ({
+        to: ["x86_64-linux"],
+        pool: "trusted" as const,
+        signal: Deferred.makeUnsafe<void>(),
+        memory,
+      });
+
+      const running = yield* job("running", { project: "a", expected: 0, run: 0 });
+      const big = spill(4);
+      const small = spill(1);
+      yield* job("big", { project: "a", expected: minutes(1), run: 0, spill: big });
+      yield* job("small", { project: "a", expected: minutes(2), run: 0, spill: small });
+      yield* Effect.yieldNow;
+
+      // The big one goes first in the queue, but only the small one fits into 2.
+      expect(slots.spill("x86_64-linux", false, ["trusted"], (m) => (m ?? 0) <= 2)).toEqual({
+        memory: 1,
+      });
+      expect(Deferred.isDoneUnsafe(small.signal)).toBe(true);
+      expect(Deferred.isDoneUnsafe(big.signal)).toBe(false);
+      expect(slots.spill("x86_64-linux", false, ["trusted"], (m) => (m ?? 0) <= 2)).toBeNull();
+
+      yield* Deferred.succeed(hold, undefined);
+      yield* Fiber.join(running);
+    }),
   );
 
   it.effect(
@@ -572,10 +604,10 @@ describe("a build's expected time", () => {
         ]);
 
         // An agent that runs its workers itself takes only the push's, though the pull request's goes first.
-        expect(slots.spill("x86_64-linux", false, ["trusted"])).toBe(true);
+        expect(slots.spill("x86_64-linux", false, ["trusted"])).not.toBeNull();
         expect(Deferred.isDoneUnsafe(push.signal)).toBe(true);
-        expect(slots.spill("x86_64-linux", false, ["trusted"])).toBe(false);
-        expect(slots.spill("x86_64-linux", false, ["pr", "fork", "trusted"])).toBe(true);
+        expect(slots.spill("x86_64-linux", false, ["trusted"])).toBeNull();
+        expect(slots.spill("x86_64-linux", false, ["pr", "fork", "trusted"])).not.toBeNull();
         expect(Deferred.isDoneUnsafe(pr.signal)).toBe(true);
         expect(slots.spilling()).toEqual([]);
 

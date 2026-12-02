@@ -35,6 +35,8 @@ export interface Claim {
     readonly to: ReadonlyArray<string>;
     readonly pool: Pool;
     readonly signal: Deferred.Deferred<void>;
+    /** Bytes the job is expected to hold at most, which the agent needs room for (Agents `reservation`). */
+    readonly memory?: number | null;
   };
 }
 
@@ -337,19 +339,25 @@ export const make = (options: {
     },
     /**
      * Gives the waiting claim that goes first among those an agent of `platform` that runs `pools`' jobs may
-     * take (`Claim.spill`) to that agent: takes it out of the queue and completes its signal. False when no
-     * such claim waits. An agent that takes only other systems' jobs (`othersOnly`) takes none whose own
-     * platform it has.
+     * take (`Claim.spill`), and whose expected memory `fits` it, to that agent: takes it out of the queue and
+     * completes its signal. Returns the claim's expected memory, or null when no such claim waits. An agent
+     * that takes only other systems' jobs (`othersOnly`) takes none whose own platform it has.
      */
-    spill: (platform: string, othersOnly = false, pools: ReadonlyArray<Pool> = ["trusted"]) => {
+    spill: (
+      platform: string,
+      othersOnly = false,
+      pools: ReadonlyArray<Pool> = ["trusted"],
+      fits: (memory: number | null) => boolean = () => true,
+    ): { readonly memory: number | null } | null => {
       const takers = waiters.filter(
         (w) =>
           w.spill !== undefined &&
           pools.includes(w.spill.pool) &&
-          (othersOnly ? w.spill.to.slice(1) : w.spill.to).includes(platform),
+          (othersOnly ? w.spill.to.slice(1) : w.spill.to).includes(platform) &&
+          fits(w.spill.memory ?? null),
       );
 
-      if (takers.length === 0) return false;
+      if (takers.length === 0) return null;
       const at = now();
 
       const next = takers.reduce((best, w) =>
@@ -367,7 +375,7 @@ export const make = (options: {
       // Background work may have waited only for this claim.
       grant();
 
-      return true;
+      return { memory: next.spill!.memory ?? null };
     },
     /** Where and for whom the claims waiting right now may spill (`Claim.spill`). */
     spilling: (): ReadonlyArray<{ readonly to: ReadonlyArray<string>; readonly pool: Pool }> =>

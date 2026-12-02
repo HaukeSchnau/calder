@@ -99,6 +99,18 @@ const agent = Command.make(
       ),
       Flag.optional,
     ),
+    memory: Flag.Int("memory").pipe(
+      Flag.withDescription(
+        "Bytes its jobs may hold together: it takes a job only while the job's expected peak fits beside the running jobs'",
+      ),
+      Flag.optional,
+    ),
+    each: Flag.Int("each").pipe(
+      Flag.withDescription(
+        "Bytes a job reserves whose step has no recorded peak, with --memory (default: memory / slots)",
+      ),
+      Flag.optional,
+    ),
     workspaces: Flag.String("workspaces").pipe(
       Flag.withDescription("Where workers keep task slots and extracted .calder/ directories"),
     ),
@@ -171,6 +183,8 @@ const agent = Command.make(
                 platform: system,
                 calder: [process.argv[0]!, process.argv[1]!],
                 slotsFile: Option.getOrNull(flags.slotsFile),
+                memory: Option.getOrNull(flags.memory),
+                each: Option.getOrNull(flags.each),
                 admission: Option.getOrNull(flags.admission),
                 evaluator: Option.getOrNull(flags.evaluator),
                 units: Option.getOrNull(flags.units),
