@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 import * as HttpClient from "effect/http/HttpClient";
-import * as Exec from "../Exec.ts";
+import * as Exec from "#/Exec.ts";
 import { Config } from "./Config.ts";
 import { hostOf } from "./Fleet.ts";
 

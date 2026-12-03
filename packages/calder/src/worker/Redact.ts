@@ -1,4 +1,4 @@
-import type { JobEvent, JobResult } from "../Protocol.ts";
+import type { JobEvent, JobResult } from "#/Protocol.ts";
 
 /** What stands in for a secret. */
 export const mask = "***";

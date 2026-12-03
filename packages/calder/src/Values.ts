@@ -15,7 +15,6 @@ export const encode = (value: unknown): unknown => {
 
   for (const [id, entry] of Calder.registry) {
     if (value instanceof (entry.schema as unknown as abstract new (...args: never) => unknown)) {
-      // oxlint-disable-next-line schnau/no-inline-schema-compile -- each registered class brings its own schema
       const encoded = Schema.encodeUnknownSync(entry.schema as Schema.Codec<unknown, unknown>)(
         value,
       );
@@ -37,7 +36,6 @@ export const decode = (json: unknown): unknown => {
     const entry = Calder.registry.get(record.$calder);
 
     if (entry !== undefined)
-      // oxlint-disable-next-line schnau/no-inline-schema-compile -- each registered class brings its own schema
       return Schema.decodeUnknownSync(entry.schema as Schema.Codec<unknown, unknown>)(record.value);
 
     return record.value;

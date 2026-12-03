@@ -1,4 +1,4 @@
-import { sha256 } from "../Keys.ts";
+import { sha256 } from "#/Keys.ts";
 
 /**
  * What an evaluation read of its flake's source: a footprint. A pure evaluation's result depends only on

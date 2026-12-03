@@ -3,9 +3,9 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import * as Exec from "../Exec.ts";
-import { link, sdkPath } from "../Gen.ts";
-import type { Job as JobSpec, JobResult, PlanSpec } from "../Protocol.ts";
+import * as Exec from "#/Exec.ts";
+import { link, sdkPath } from "#/Gen.ts";
+import type { Job as JobSpec, JobResult, PlanSpec } from "#/Protocol.ts";
 import * as Client from "./Client.ts";
 import * as Deploy from "./Deploy.ts";
 import * as Egress from "./Egress.ts";
@@ -14,7 +14,7 @@ import * as Redact from "./Redact.ts";
 import * as Repo from "./Repo.ts";
 import { FetchEnv, lock as lockFile, resolve, withOwnNix } from "./Resolve.ts";
 import * as Steps from "./Steps.ts";
-import * as Tunnel from "../Tunnel.ts";
+import * as Tunnel from "#/Tunnel.ts";
 
 /**
  * The most memory the job's unit held (`calder-job-<pool>@<id>`), which an agent's worker runs in: what the

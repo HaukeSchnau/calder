@@ -7,7 +7,7 @@ import * as Effect from "effect/Effect";
 import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
-import * as Tunnel from "../../src/Tunnel.ts";
+import * as Tunnel from "#/Tunnel.ts";
 
 const [verb, ...rest] = process.argv.slice(2);
 const out = process.env.FAKE_OUT!;

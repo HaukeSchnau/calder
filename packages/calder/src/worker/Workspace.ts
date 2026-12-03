@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import * as Exec from "../Exec.ts";
+import * as Exec from "#/Exec.ts";
 
 const btrfsMagic = 0x9123683e;
 

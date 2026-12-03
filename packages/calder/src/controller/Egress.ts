@@ -4,8 +4,8 @@ import * as Layer from "effect/Layer";
 import { chmodSync, chownSync, existsSync, rmSync } from "node:fs";
 import { isIP } from "node:net";
 import { join } from "node:path";
-import type { EgressPolicy } from "../Protocol.ts";
-import * as Tunnel from "../Tunnel.ts";
+import type { EgressPolicy } from "#/Protocol.ts";
+import * as Tunnel from "#/Tunnel.ts";
 import { Config } from "./Config.ts";
 import { workersGroup } from "./Jobs.ts";
 

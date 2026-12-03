@@ -1,6 +1,6 @@
 import * as Effect from "effect/Effect";
 import { spawn } from "node:child_process";
-import * as Exec from "../Exec.ts";
+import * as Exec from "#/Exec.ts";
 
 /** Git environment that reads the controller's mirror, which another user owns. */
 export const gitEnv = {

@@ -2,7 +2,7 @@ import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs"
 import { basename, dirname, join } from "node:path";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Exec from "../Exec.ts";
+import * as Exec from "#/Exec.ts";
 
 /**
  * A line in a plan's log while `nix eval` runs, saying what it does, for an evaluation that takes long:
