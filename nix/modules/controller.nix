@@ -44,11 +44,11 @@ let
   idle = pkgs.writeShellScript "calder-idle" ''
     exec ${lib.getExe pkgs.curl} -sS --fail-with-body --max-time 10 http://127.0.0.1:${toString cfg.port}/idle
   '';
-  # What agents run: this controller's Calder for each platform. Only the paths, so building them
-  # isn't part of the host's system.
-  agentCalders = lib.mapAttrs (
-    _: calder: builtins.unsafeDiscardStringContext "${calder}"
-  ) cfg.agentPackages;
+  # What agents run: this controller's Calder for each platform, its own system's included, which its
+  # local workers run too. Only the paths, so building them isn't part of the host's system.
+  agentCalders = lib.mapAttrs (_: calder: builtins.unsafeDiscardStringContext "${calder}") (
+    { ${pkgs.stdenv.hostPlatform.system} = cfg.package; } // cfg.agentPackages
+  );
   # Agents follow the controller that runs, so the controller writes their list when it starts. A switch
   # that leaves the controller running must not move agents to a build of another compatibility version
   # (Protocol.ts), which would get no jobs from it.
@@ -131,6 +131,15 @@ let
     which
     xz
   ];
+  # A worker runs the Calder of the controller that runs, as agents do (agent-follow.nix): a switch
+  # leaves the controller running until it is idle, and a newer worker beside it read the older
+  # controller's pipeline SDK with another copy of effect, whose schemas decoded a task's value to
+  # nothing (beetkompass-214). The running controller wrote agents.json when it started.
+  worker = pkgs.writeShellScript "calder-worker" ''
+    calder=$(${lib.getExe pkgs.jq} -r --arg system ${pkgs.stdenv.hostPlatform.system} '.[$system] // empty' ${agentsDir}/agents.json 2>/dev/null || true)
+    [[ -n $calder && -x $calder/bin/calder ]] || calder=${cfg.package}
+    exec "$calder/bin/calder" worker "$1"
+  '';
   workerUnit = pool: {
     description = "Calder ${pool} worker %i";
     # A host switch must not stop running jobs; new jobs pick up the new template.
@@ -159,7 +168,7 @@ let
         SupplementaryGroups = [ "calder-workers" ];
         ExecStart =
           lib.optionalString cfg.retention.enable "${pkgs.util-linux}/bin/flock --shared --no-fork /run/lock/calder-workspaces.lock "
-          + "${lib.getExe cfg.package} worker %i";
+          + "${worker} %i";
         WorkingDirectory = "${stateDir}/home/${pool}";
       };
   };
@@ -237,7 +246,7 @@ in
       type = lib.types.attrsOf lib.types.package;
       default = { };
       example = lib.literalExpression ''lib.genAttrs [ "aarch64-linux" "aarch64-darwin" ] (system: calder.packages.''${system}.calder)'';
-      description = "The same Calder as `package` for each agent platform, by system. The controller lists their store paths in `${agentsDir}/agents.json` when it starts, and agents run them (agent-follow.nix).";
+      description = "The same Calder as `package` for each agent platform, by system. The controller lists their store paths in `${agentsDir}/agents.json` when it starts, `package` for its own system unless this names one, and agents run them (agent-follow.nix), as do its own workers.";
     };
 
     agentsDir = lib.mkOption {
