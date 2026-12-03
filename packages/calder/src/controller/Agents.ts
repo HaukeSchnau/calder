@@ -6,6 +6,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { readFileSync } from "node:fs";
 import * as Exec from "../Exec.ts";
@@ -78,6 +79,19 @@ interface Waiter {
   readonly abandoned: Deferred.Deferred<void>;
   readonly onWaiting: (reason: string) => Effect.Effect<void>;
   readonly onLog: (text: string) => Effect.Effect<void>;
+}
+
+/** Memory held on an agent for work outside its jobs (`hold`). */
+interface Hold {
+  readonly agent: string;
+  readonly bytes: number;
+  readonly label: string;
+  readonly granted: Deferred.Deferred<void>;
+  /** Whether it holds its memory; one that waits only keeps jobs from taking it. */
+  held: boolean;
+  readonly onWaiting: (reason: string) => Effect.Effect<void>;
+  /** The reason it last heard, so it hears only changes. */
+  told: string | null;
 }
 
 /** An agent whose host sleeps while idle. `wake` wakes the host, and the agent connects once the host is up. */
@@ -225,6 +239,24 @@ export class Agents extends Context.Service<
         readonly prefer?: ReadonlyArray<string>;
       },
     ) => Effect.Effect<number>;
+    /**
+     * Holds `bytes` of an agent's `memory` until the scope closes, for work outside its jobs that runs on
+     * its host, such as a build Nix sends there: the agent takes only jobs that fit beside it. Waits until
+     * it fits beside the agent's running jobs and earlier holds; while it waits, the agent takes no job
+     * that would leave too little for it. Like a job's reservation, it is at most all of the agent's
+     * memory, and an agent without `memory` grants it at once. `running` takes it at once, fitting or
+     * not, for work that already runs, such as a build the controller adopted after a restart.
+     * `onWaiting` hears what it waits for whenever that changes, `label` names it to others that wait.
+     */
+    readonly hold: (
+      agent: string,
+      bytes: number,
+      options?: {
+        readonly label?: string;
+        readonly running?: boolean;
+        readonly onWaiting?: (reason: string) => Effect.Effect<void>;
+      },
+    ) => Effect.Effect<void, never, Scope.Scope>;
     readonly stop: (job: string) => Effect.Effect<void>;
     readonly connect: (
       auth: { readonly token: string; readonly name: string },
@@ -278,6 +310,8 @@ export const make = (
   const connections = new Map<string, Connection>();
   const placed = new Map<string, Placed>();
   const waiters: Array<Waiter> = [];
+  /** Granted and waiting holds, in the order they asked. */
+  const holds: Array<Hold> = [];
   const wakes = new Map<string, Wake>();
   /** When each agent last disconnected. */
   const leftAt = new Map<string, number>();
@@ -334,14 +368,92 @@ export const make = (
   /** The jobs that take the agent's slots: all but deploys. */
   const slotted = (agent: string) => on(agent).filter((p) => !p.deploy);
 
-  /** Bytes of the agent's `memory` its running jobs hold places for. */
-  const reserved = (agent: string) => slotted(agent).reduce((sum, p) => sum + p.reserves, 0);
+  /**
+   * Bytes a hold takes of its agent's `memory` as the agent says it is now: like a job's reservation, at
+   * most all of it, none of an agent without `memory`, and all it asked of one not seen since the start.
+   */
+  const holdSize = (h: Hold) => {
+    const memory = seen.get(h.agent)?.memory;
 
-  /** Whether a job expected to hold `expected` bytes fits beside the agent's running jobs. */
+    return memory === undefined ? h.bytes : memory === null ? 0 : Math.min(memory, h.bytes);
+  };
+
+  /** Bytes of the agent's holds that hold their memory, or with `held` false, of those that wait. */
+  const holding = (agent: string, held: boolean) =>
+    holds.reduce((sum, h) => sum + (h.agent === agent && h.held === held ? holdSize(h) : 0), 0);
+
+  /** Bytes of the agent's `memory` its running jobs and granted holds hold places for. */
+  const reserved = (agent: string) =>
+    slotted(agent).reduce((sum, p) => sum + p.reserves, 0) + holding(agent, true);
+
+  /** Bytes the holds that wait for the agent will take, which no job may take from them meanwhile. */
+  const awaited = (agent: string) => holding(agent, false);
+
+  /** Whether a job expected to hold `expected` bytes fits beside the agent's running jobs and holds. */
   const fits = (
     c: Pick<Connection, "name" | "memory" | "each" | "slots">,
     expected: number | null,
-  ) => c.memory === null || reserved(c.name) + reservation(c, expected) <= c.memory;
+  ) =>
+    c.memory === null || reserved(c.name) + awaited(c.name) + reservation(c, expected) <= c.memory;
+
+  const grant = (h: Hold) => {
+    h.held = true;
+    Deferred.doneUnsafe(h.granted, Effect.void);
+  };
+
+  /** What a waiting hold waits for: room beside the agent's jobs and granted holds, and earlier holds. */
+  const holdReason = (h: Hold, memory: number) => {
+    const jobs = slotted(h.agent).length;
+
+    const by = [
+      ...holds.filter((o) => o.agent === h.agent && o.held && holdSize(o) > 0).map((o) => o.label),
+      ...(jobs === 0 ? [] : [`${jobs} ${jobs === 1 ? "job" : "jobs"}`]),
+    ];
+
+    const ahead = holds.slice(0, holds.indexOf(h)).filter((o) => o.agent === h.agent && !o.held);
+
+    return [
+      `${gib(holdSize(h))} of ${h.agent}'s memory: ${gib(reserved(h.agent))} of ${gib(memory)} held`,
+      ...(by.length === 0 ? [] : [` by ${by.join(", ")}`]),
+      ...(ahead.length === 0 ? [] : [`; after ${ahead.map((o) => o.label).join(", ")}`]),
+    ].join("");
+  };
+
+  /** Grants the waiting holds that fit now, in the order they asked, and tells the others what they wait for. */
+  const grantHolds = Effect.gen(function* () {
+    // Agents with an earlier hold that still waits: a later one doesn't overtake it.
+    const behind = new Set<string>();
+
+    for (const h of holds.slice()) {
+      if (h.held) continue;
+      const memory = connections.get(h.agent)?.memory;
+      let reason: string;
+
+      // Only a connected agent has said which workers it runs: one away for its grace lost its jobs here,
+      // but their workers may still hold its memory.
+      if (memory === undefined) reason = `${h.agent} to connect`;
+      // A worker it runs that the controller doesn't know, or stopped, holds memory nobody counts.
+      else if (on(h.agent).some((p) => p.stopping)) reason = `${h.agent} to stop a worker`;
+      else if (memory === null) {
+        grant(h);
+        continue;
+      } else {
+        if (!behind.has(h.agent) && reserved(h.agent) + holdSize(h) <= memory) {
+          grant(h);
+          continue;
+        }
+
+        reason = holdReason(h, memory);
+      }
+
+      behind.add(h.agent);
+
+      if (h.told !== reason) {
+        h.told = reason;
+        yield* h.onWaiting(reason);
+      }
+    }
+  });
 
   const takes = (
     c: Connection,
@@ -372,6 +484,8 @@ export const make = (
   const assign = Effect.gen(function* () {
     // Read once, so nothing runs between seeing an agent's room and taking it.
     const now = yield* Clock.currentTimeMillis;
+    // Holds first, so the jobs see the room they leave.
+    yield* grantHolds;
 
     // A copy, since assigning a waiter takes it out of the list.
     for (const waiter of waiters.slice()) {
@@ -418,6 +532,9 @@ export const make = (
       });
       yield* Deferred.succeed(waiter.placed, p);
     }
+
+    // The jobs placed just now change what the waiting holds wait for.
+    yield* grantHolds;
   });
 
   const finish = (job: string, code: number) =>
@@ -636,6 +753,39 @@ export const make = (
 
         return yield* Deferred.await(p.exited);
       }),
+    hold: (agent, bytes, options) =>
+      Effect.gen(function* () {
+        const h = yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            const h: Hold = {
+              agent,
+              bytes,
+              label: options?.label ?? agent,
+              granted: Deferred.makeUnsafe<void>(),
+              held: false,
+              onWaiting: options?.onWaiting ?? (() => Effect.void),
+              told: null,
+            };
+
+            holds.push(h);
+
+            if (options?.running === true) grant(h);
+
+            return h;
+          }),
+          (h) =>
+            Effect.suspend(() => {
+              const at = holds.indexOf(h);
+
+              if (at >= 0) holds.splice(at, 1);
+
+              return assign;
+            }),
+        );
+
+        yield* assign;
+        yield* Deferred.await(h.granted);
+      }),
     stop: (job) =>
       Effect.sync(() => {
         const p = placed.get(job);
@@ -837,7 +987,13 @@ export const make = (
           connected: connections.has(name),
           current: a.compatibility === version,
           free: taking ? Math.max(0, a.slots - slots.length) : 0,
-          room: a.memory === null ? null : taking ? Math.max(0, a.memory - reserved(name)) : 0,
+          // As `fits` sees it: what the waiting holds will take is no job's room.
+          room:
+            a.memory === null
+              ? null
+              : taking
+                ? Math.max(0, a.memory - reserved(name) - awaited(name))
+                : 0,
         };
       }),
     agentOf: (job) => placed.get(job)?.agent,

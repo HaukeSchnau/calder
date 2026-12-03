@@ -42,6 +42,14 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   Builds for another system than the controller's, which Nix sends to remote builders, take build
   slots of their own per system, as many per builder host of it (`/etc/nix/machines`) as the
   controller has, so a remote builder that admits nothing stalls only its system's builds.
+  `reserve: { agent, memory }` is for a build that holds much memory on the host Nix builds it on, which
+  an agent with `--memory` shares with its jobs, such as fleet's rebuild drill, whose VMs lock 5 GiB of
+  dev-hauke's memory. Once it has its slot, the build waits until `memory` bytes fit beside the agent's
+  jobs and earlier reserves (`calder status` says how much is held, by whom and what waits ahead), and
+  while it runs the agent takes only jobs that fit beside it. While a reserve waits, the agent takes no
+  job that would leave too little for it, and two reserves that don't fit together take turns. Nix, not
+  Calder, picks the builder, so a build with `reserve` must be one only the agent's host takes, such as
+  one that requires a system feature only that builder offers.
   A build that fails because Nix couldn't reach or use a builder or its store, such as a remote builder
   whose SSH connection failed or dropped in the middle of the build (Nix then says its daemon disconnected,
   and the build hook exits 1 after it) or a derivation the store lost, fails with `Infrastructure` and the cause

@@ -121,8 +121,19 @@ export interface Shard {
   readonly files: ReadonlyArray<string>;
 }
 
+/**
+ * Memory a build holds on the host Nix builds it on, which a Calder agent there shares with its jobs
+ * (`Nix.build`'s `reserve`).
+ */
+export interface Reserve {
+  /** The agent whose `calder agent --memory` the build takes from. */
+  readonly agent: string;
+  /** Bytes the build holds there at most. */
+  readonly memory: number;
+}
+
 export type Def =
-  | { readonly _tag: "Build"; readonly ref: FlakeRef }
+  | { readonly _tag: "Build"; readonly ref: FlakeRef; readonly reserve?: Reserve }
   | {
       readonly _tag: "Setup";
       readonly shell: FlakeRef | undefined;

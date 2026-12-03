@@ -61,6 +61,10 @@ export const PlannedStep = Schema.Struct({
       drv: Schema.NullOr(Schema.String),
       out: Schema.NullOr(Schema.String),
       system: Schema.NullOr(Schema.String),
+      /** Memory it holds of an agent's while it runs (`Nix.build`'s `reserve`). Older plans lack it. */
+      reserve: Schema.optional(
+        Schema.Struct({ agent: Schema.String, memory: Schema.Int.check(Schema.isGreaterThan(0)) }),
+      ),
     }),
   ),
   /** A setup: the key its prepared workspace is kept under, and where it runs. */

@@ -136,10 +136,14 @@ export interface Drive {
    * steps whose `evaluate` lists the steps given, which reattaching ends with `result`.
    */
   readonly adoptedEvaluations?: ReadonlyArray<string>;
+  /** A build's worker this controller adopted from the one before its restart, for the step given. */
+  readonly adoptedBuild?: string;
   /** An evaluator agent (`calder agent --evaluator`) is connected. */
   readonly evaluator?: boolean;
   /** The agents that take tasks, read anew whenever the controller looks; none by default. */
   readonly agents?: () => ReadonlyArray<AgentUsage>;
+  /** How agents hold memory for a build's `reserve` (Agents `hold`); granted at once by default. */
+  readonly hold?: Agents["Service"]["hold"];
   /**
    * Whether an agent takes a step's job that was offloaded to it. One it doesn't take ends `Lost` without
    * starting, as Jobs reports a job no agent had a free slot for. Every one is taken by default.
@@ -200,9 +204,11 @@ export const drive = ({
   statusDelay = () => undefined,
   evaluator = false,
   agents: taskAgents = () => [],
+  hold,
   takes = () => Effect.succeed(true),
   rouseAfterStart = "0 millis",
   adoptedEvaluations = [],
+  adoptedBuild,
   valid,
 }: Drive) =>
   Effect.gen(function* () {
@@ -262,19 +268,17 @@ export const drive = ({
     /** The plan job the controller ran, with the earlier plan it handed the worker. */
     let planJob: Extract<Job, { _tag: "Plan" }> | undefined;
 
-    const adopted =
-      adoptedEvaluations.length === 0
+    const adoptedPool =
+      trust === "trusted" ? ("trusted" as const) : fork === 1 ? ("fork" as const) : ("pr" as const);
+
+    const adopted = [
+      ...(adoptedEvaluations.length === 0
         ? []
         : [
             {
               id: "adopted",
               startedAt: 1,
-              pool:
-                trust === "trusted"
-                  ? ("trusted" as const)
-                  : fork === 1
-                    ? ("fork" as const)
-                    : ("pr" as const),
+              pool: adoptedPool,
               spec: {
                 _tag: "Step",
                 run: { id: "app-2", project: "app", trust },
@@ -285,7 +289,23 @@ export const drive = ({
                 },
               } as unknown as Extract<Job, { _tag: "Step" }>,
             },
-          ];
+          ]),
+      ...(adoptedBuild === undefined
+        ? []
+        : [
+            {
+              id: "adopted-build",
+              startedAt: 1,
+              pool: adoptedPool,
+              spec: {
+                _tag: "Step",
+                run: { id: "app-2", project: "app", trust },
+                step: adoptedBuild,
+                workspace: null,
+              } as unknown as Extract<Job, { _tag: "Step" }>,
+            },
+          ]),
+    ];
 
     /** The pool each step's job ran in, and the plan's as `plan`. */
     const pools = new Map<string, string>();
@@ -389,6 +409,7 @@ export const drive = ({
           ...taskAgents(),
         ],
         rouse: (platform) => Effect.sync(() => void roused.push(platform)),
+        ...(hold === undefined ? {} : { hold }),
       }),
       Layer.succeed(Cache)(cache),
       Layer.succeed(Comments)({ note: unused, touch: () => Effect.void }),
@@ -612,7 +633,9 @@ export const drive = ({
           Effect.gen(function* () {
             const job = adopted.find((a) => a.id === id)!;
             adopted.splice(adopted.indexOf(job), 1);
-            jobs.push(`${job.spec.step} evaluates (adopted)`);
+            jobs.push(
+              `${job.spec.step}${job.spec.evaluate === undefined ? "" : " evaluates"} (adopted)`,
+            );
 
             return {
               result: result(job.spec.step, job.spec) ?? { _tag: "Died", message: "no result" },

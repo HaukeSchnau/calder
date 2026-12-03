@@ -5,6 +5,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -388,10 +389,23 @@ export const layerCore = Layer.effect(RunsCore)(
             : buildSlots(build.system);
 
       const release = held.reserve(spec.run.project);
+      // A build's reserve too, so its agent takes no job into the memory the build still holds.
+      const reserve = spec.evaluate === undefined ? build?.reserve : undefined;
+      const holding = yield* Scope.make();
+
+      if (reserve !== undefined)
+        yield* agents
+          .hold(reserve.agent, reserve.memory, {
+            label: `${spec.run.id} ${spec.step}`,
+            running: true,
+          })
+          .pipe(Scope.provide(holding));
+
       yield* jobs
         .settled(adopted.id)
         .pipe(
           Effect.ensuring(release),
+          Effect.ensuring(Scope.close(holding, Exit.void)),
           Effect.ensuring(Effect.sync(() => index !== null && workspaces.get(key)?.delete(index))),
           Effect.forkScoped,
         );
@@ -1677,6 +1691,8 @@ export const layerCore = Layer.effect(RunsCore)(
         readonly evaluation?: boolean;
         /** A deploy of this host, for the agent that deploys it (Jobs `host`). */
         readonly host?: string;
+        /** Memory of an agent's the job holds while it runs, once it fits there (Agents `hold`). */
+        readonly reserve?: { readonly agent: string; readonly memory: number };
       },
       collect: {
         tests: Array<Extract<JobEvent, { _tag: "Tests" }>["results"][number]>;
@@ -1765,6 +1781,7 @@ export const layerCore = Layer.effect(RunsCore)(
                   (a.spec.shard?.index ?? null) === options.shard,
               );
 
+        // An adopted job's reserve is held from the controller's start until the job settles.
         const reattached =
           adopted === undefined
             ? undefined
@@ -1794,6 +1811,12 @@ export const layerCore = Layer.effect(RunsCore)(
               ? (yield* workspace(pool, run.project, options.remote === true)).path
               : null;
 
+            // Once it has its slot, so a build that waits for one holds none of the agent's room meanwhile.
+            if (options.reserve !== undefined)
+              yield* agents.hold(options.reserve.agent, options.reserve.memory, {
+                label: `${run.id} ${row.name}`,
+                onWaiting: (reason) => waiting(run.id, row.name, reason),
+              });
             let agent: string | undefined;
 
             const done = yield* jobs.run(job(ws), {
@@ -2924,6 +2947,7 @@ export const layerCore = Layer.effect(RunsCore)(
                   ...(drv === null
                     ? {}
                     : { flies: drv, stops: stopsBuild(run.project, drv, buildSlots(system)) }),
+                  ...(build.reserve === undefined ? {} : { reserve: build.reserve }),
                 },
                 collect,
               );

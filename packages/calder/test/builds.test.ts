@@ -25,6 +25,91 @@ const build = (name: string, system: string): PlannedStep => ({
 });
 
 describe("builds", () => {
+  it.live(
+    "an adopted build takes its reserve as the controller starts, before its run goes on",
+    () =>
+      Effect.gen(function* () {
+        const drill = build("rebuild-drill", "x86_64-linux");
+        const asked: Array<unknown> = [];
+
+        const { status, jobs } = yield* drive({
+          steps: [{ ...drill, build: { ...drill.build!, reserve: { agent: "tasks", memory: 5 } } }],
+          adoptedBuild: "rebuild-drill",
+          result: () => ({ _tag: "Passed", value: drill.build!.out, outputs: {}, key: null }),
+          hold: (agent, bytes, options) =>
+            Effect.sync(() => {
+              asked.push({ agent, bytes, label: options?.label, running: options?.running });
+            }),
+        });
+
+        expect(status).toBe("passed");
+        expect(jobs).toEqual(["rebuild-drill (adopted)"]);
+        // Once, at the start: reattaching the worker doesn't ask again.
+        expect(asked).toEqual([
+          { agent: "tasks", bytes: 5, label: "app-2 rebuild-drill", running: true },
+        ]);
+      }),
+  );
+
+  it.live(
+    "a build with a reserve waits for room on its agent once it has a slot, says so, and frees it when it ends",
+    () =>
+      Effect.gen(function* () {
+        const GiB = 1024 ** 3;
+        const drill = build("rebuild-drill", "x86_64-linux");
+        const room = yield* Deferred.make<void>();
+        const told = yield* Deferred.make<void>();
+        const asked: Array<unknown> = [];
+        const waits: Array<unknown> = [];
+        let held = 0;
+        let heldWhileBuilding: number | null = null;
+
+        const { status } = yield* drive({
+          steps: [
+            {
+              ...drill,
+              build: { ...drill.build!, reserve: { agent: "dev-hauke-tasks", memory: 5.5 * GiB } },
+            },
+          ],
+          hold: (agent, bytes, options) =>
+            Effect.acquireRelease(
+              Effect.gen(function* () {
+                asked.push({ agent, bytes, label: options?.label, running: options?.running });
+                yield* options?.onWaiting?.("5.5 GiB of dev-hauke-tasks's memory") ?? Effect.void;
+                yield* Deferred.succeed(told, undefined);
+                yield* Deferred.await(room);
+                held++;
+              }),
+              () => Effect.sync(() => held--),
+            ),
+          work: () => Effect.sync(() => void (heldWhileBuilding = held)),
+          meanwhile: Effect.gen(function* () {
+            yield* Deferred.await(told);
+            const sql = yield* SqlClient.SqlClient;
+            waits.push(
+              ...(yield* sql`select status, waiting from steps where run_id = 'app-2' and name = 'rebuild-drill'`),
+            );
+            yield* Deferred.succeed(room, undefined);
+          }).pipe(Effect.orDie),
+        });
+
+        expect(status).toBe("passed");
+        expect(asked).toEqual([
+          {
+            agent: "dev-hauke-tasks",
+            bytes: 5.5 * GiB,
+            label: "app-2 rebuild-drill",
+            running: undefined,
+          },
+        ]);
+        expect(waits).toEqual([
+          { status: "queued", waiting: "5.5 GiB of dev-hauke-tasks's memory" },
+        ]);
+        expect(heldWhileBuilding).toBe(1);
+        expect(held).toBe(0);
+      }),
+  );
+
   it.live("a build for another system doesn't hold the slot this host's builds need", () =>
     Effect.gen(function* () {
       // The test config has one build slot. The darwin build waits for its remote builder until the linux one ran.
