@@ -172,6 +172,41 @@ describe("Agents", () => {
     }),
   );
 
+  it.effect(
+    "a job whose agent never comes back is lost five minutes after it left; one that comes back keeps it",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const before = yield* connect(agents);
+
+        const kept = yield* Effect.forkChild(
+          agents.run({ id: "a", token: "ta" }, "aarch64-darwin"),
+        );
+
+        yield* ticks;
+        yield* Fiber.interrupt(before.fiber);
+
+        // A short drop, as all seven agents had many times on 2 Dec: the worker ran on, and so does its job.
+        yield* later("2 minutes");
+        const back = yield* connect(agents, { running: ["a"] });
+        yield* later("10 minutes");
+        expect(kept.pollUnsafe()).toBeUndefined();
+
+        const lost = yield* Effect.forkChild(agents.run({ id: "b", token: "tb" }, "x86_64-linux"));
+        const tower = yield* connect(agents, { name: "tower", platform: "x86_64-linux" });
+        expect(tower.orders).toEqual([{ _tag: "Start", job: "b", token: "tb", pool: "trusted" }]);
+        yield* Fiber.interrupt(tower.fiber);
+        yield* later("4 minutes");
+        expect(lost.pollUnsafe()).toBeUndefined();
+        yield* later("1 minute");
+        expect(yield* Fiber.join(lost)).toBe(-1);
+
+        yield* agents.exited(auth, "a", 0);
+        expect(yield* Fiber.join(kept)).toBe(0);
+        yield* Fiber.interrupt(back.fiber);
+      }),
+  );
+
   it.effect("only agents of the controller's compatibility version get jobs", () =>
     Effect.gen(function* () {
       const agents = Agents.make("secret", 2);

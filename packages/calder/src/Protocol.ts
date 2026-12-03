@@ -49,6 +49,11 @@ export const PlannedStep = Schema.Struct({
   critical: Schema.optional(Schema.Boolean),
   /** What it runs, for people: the attribute, the command or the action. */
   detail: Schema.String,
+  /**
+   * How long one of its jobs may run, in ms, by its `Step.timeout` and `Step.retry` (worker/Steps.ts
+   * `limit`), which the controller enforces as well. Absent where nothing bounds it, and in older plans.
+   */
+  timeout: Schema.optional(Schema.Number),
   /** The derivation, its output and the system it builds for, when the plan could evaluate them. */
   build: Schema.NullOr(
     Schema.Struct({

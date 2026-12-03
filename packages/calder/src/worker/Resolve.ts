@@ -34,6 +34,7 @@ import { Job } from "./Client.ts";
 import * as Footprint from "./Footprint.ts";
 import * as Heartbeat from "./Heartbeat.ts";
 import * as Imports from "./Imports.ts";
+import * as Policies from "./Policies.ts";
 import * as Repo from "./Repo.ts";
 import type { Repo as RepoAt } from "./Repo.ts";
 
@@ -2426,6 +2427,12 @@ export const resolve = (
         Effect.gen(function* () {
           const def = p.step.def;
 
+          // The worker applies a step's policies to builds, tasks and actions only.
+          const timeout =
+            def._tag === "Build" || def._tag === "Task" || def._tag === "Action"
+              ? Policies.limit(p.step.policies)
+              : null;
+
           const base = {
             name: p.name,
             kind: p.kind,
@@ -2436,6 +2443,7 @@ export const resolve = (
             ...(p.gates.length === 0 ? {} : { gates: p.gates }),
             target: p.target,
             neverReuse: p.neverReuse || (def._tag === "Task" && def.reuse === "never"),
+            ...(timeout === null ? {} : { timeout }),
             build: null,
             setup: null,
             task: null,

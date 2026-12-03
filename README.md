@@ -561,7 +561,12 @@ formatter over everything, format `.calder/` with it. Task workspaces get the sa
 as `calder gen` creates, so the repository's type-aware lint can check `ci.ts` in CI too.
 
 `Step.exit(step)` hands an action a step's outcome instead of blocking on its failure. `Step.retry`
-and `Step.timeout` take Effect's options and apply in pipe order. A step counts each test of its
+and `Step.timeout` take Effect's options and apply in pipe order, to builds, tasks and actions. The
+controller enforces the timeout too, on its own clock: a job that runs 5 minutes past what its policies
+allow, from when its worker started, is
+stopped and fails with `TimedOut`, also when its worker hangs or its agent never reports its end. A retry
+of `times` around a timeout allows `times + 1` of it; one by a schedule or a predicate alone, or a step
+without a timeout, leaves the job unbounded. A step counts each test of its
 report once, with its last outcome, so a test that failed on one attempt and passed on a retry counts
 as flaky rather than failed. Task shards (`shards: { count }`) run in parallel and report as one step.
 
@@ -725,6 +730,12 @@ restarts stops the workers its earlier run left behind before it takes jobs, fro
 the steps' workers and stops the others, such as plans. Stopping them itself would wait on `systemctl stop`,
 which needs polkit, and the host switch that restarts the controller stops polkit at the same moment, so
 srv-2's controller hung until systemd killed it two minutes later.
+
+A job whose worker ended without a result runs again, three times in all: an agent lost it, its agent was
+away for 5 minutes, or its worker exited on the agent before it sent one. It waits for the controller's slot
+again, where an agent that frees up may take it, or for an agent of its platform. The third such end fails
+the step with the reason and `(attempt 3 of 3)`. A worker that died on an agent runs once more on the
+controller's host, or on an agent of its platform where it needs one. A step shows running only while one of its jobs runs, and queued otherwise until it ends.
 
 `GET /idle` on `listen` says whether a restart of the controller would cut anything off: `200 idle` while
 every job is a local step's worker that the next controller adopts and none holds a deploy lease, or 503

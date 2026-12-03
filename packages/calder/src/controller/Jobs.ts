@@ -1,5 +1,7 @@
+import { Calder } from "@calder-ci/core";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -26,6 +28,7 @@ import { groupId } from "../Groups.ts";
 import { sha256 } from "../Keys.ts";
 import type { Job, JobEvent, JobResult, Pool } from "../Protocol.ts";
 import { compatibility, sandboxed, Unauthorized } from "../Protocol.ts";
+import * as Values from "../Values.ts";
 import { Agents } from "./Agents.ts";
 import { Config } from "./Config.ts";
 
@@ -104,6 +107,13 @@ export const refusedOnAgents = (options: { readonly pool: Pool; readonly evaluat
 /** How long the evaluator agents may run nothing while an evaluation waits, before the controller evaluates it. */
 export const evaluatorWait = "2 minutes";
 
+/**
+ * How long past its step's timeout a job may run before the controller stops it. The worker's own timeout
+ * fires first and reports what the step did, but it times only the step's body: the job checked out and
+ * prepared its workspace before, which took tower over 2 minutes on 3 Dec.
+ */
+export const timeoutGrace = Duration.minutes(5);
+
 export class Jobs extends Context.Service<
   Jobs,
   {
@@ -156,6 +166,11 @@ export class Jobs extends Context.Service<
         readonly onAgent?: (agent: string) => Effect.Effect<void>;
         /** A local step that may outlive a restart of the controller, which adopts it instead of stopping it. */
         readonly adoptable?: boolean;
+        /**
+         * The step's timeout in ms (PlannedStep `timeout`): a worker that runs `timeoutGrace` past it is
+         * stopped and the job timed out, by the controller's clock, from when its worker started.
+         */
+        readonly timeout?: number;
       },
     ) => Effect.Effect<{ readonly result: JobResult; readonly usage: Usage; readonly id: string }>;
     /** The workers adopted at startup that no step has reattached yet. */
@@ -164,6 +179,8 @@ export class Jobs extends Context.Service<
     readonly reattach: (
       id: string,
       onEvent: (event: JobEvent) => Effect.Effect<void>,
+      /** The step's timeout in ms, as `run` takes it, counted from when the adopted worker started. */
+      timeout?: number,
     ) => Effect.Effect<{ readonly result: JobResult; readonly usage: Usage; readonly id: string }>;
     /** Completes once an adopted worker finished, was stopped, or was given up for lack of a step. */
     readonly settled: (id: string) => Effect.Effect<void>;
@@ -382,14 +399,77 @@ export const layer = Layer.effect(Jobs)(
 
         const fiber = yield* watch;
         const value = yield* Deferred.await(job.result);
-        yield* sample.pipe(Effect.ignore);
+        // A `systemctl show` that hangs, as while systemd is busy, must not hold a job that has its result.
+        yield* sample.pipe(Effect.timeout("10 seconds"), Effect.ignore);
         yield* Fiber.interrupt(fiber);
 
         return { result: value, usage: yield* finalUsage };
       });
 
+    /** Whether `systemctl stop` stopped the unit. */
     const stopUnit = (template: string, id: string) =>
-      exec(["systemctl", "stop", unitOf(template, id)]).pipe(Effect.ignore);
+      exec(["systemctl", "stop", unitOf(template, id)]).pipe(
+        Effect.map((r) => r.exitCode === 0),
+        Effect.orElseSucceed(() => false),
+      );
+
+    /**
+     * Times the job out `timeoutGrace` past the step's `timeout`, `left` ms from now, unless it ended by
+     * then, and stops its worker. The worker's own timeout can't end a job whose worker hangs, or whose end
+     * its agent never reports.
+     */
+    const expire = (
+      result: Deferred.Deferred<JobResult>,
+      timeout: number,
+      left: number,
+      /** Whether the worker stopped, as far as the controller can tell. */
+      stop: Effect.Effect<boolean>,
+      onEvent: (event: JobEvent) => Effect.Effect<void>,
+    ) => {
+      const after = Duration.format(Duration.millis(timeout));
+      const grace = Duration.format(timeoutGrace);
+
+      const timedOut: JobResult = {
+        _tag: "Failed",
+        error: Values.encode(Calder.TimedOut.make({ after })),
+        tag: "TimedOut",
+        message: `timed out after ${after}: its worker hadn't ended ${grace} after that, so the controller stops it`,
+        key: null,
+        outputs: {},
+      };
+
+      return Effect.sleep(Duration.millis(Math.max(0, left))).pipe(
+        Effect.andThen(
+          // Once the result is in, the job's scope closes, which waits for the stop.
+          Effect.uninterruptible(
+            Effect.gen(function* () {
+              if (Deferred.isDoneUnsafe(result)) return;
+              yield* onEvent({
+                _tag: "Log",
+                stream: "calder",
+                text: `the worker hadn't ended ${grace} after the step's timeout of ${after}, so the controller stops it`,
+                timestamp: Date.now(),
+              });
+
+              if (!(yield* Deferred.succeed(result, timedOut))) return;
+
+              // The step ends either way: a `systemctl stop` that fails or hangs, as while a host switch stops
+              // polkit, must not hold it.
+              const stopped = yield* Effect.timeoutOption(stop, "2 minutes");
+
+              if (Option.isNone(stopped) || !stopped.value)
+                yield* onEvent({
+                  _tag: "Log",
+                  stream: "calder",
+                  text: "the controller couldn't stop the worker, which may still run",
+                  timestamp: Date.now(),
+                });
+            }),
+          ),
+        ),
+        Effect.forkScoped,
+      );
+    };
 
     // Workers the last controller left running: adopt those whose units still run, stop the rest.
     const adoptable = new Map<string, Adopted>();
@@ -580,6 +660,32 @@ export const layer = Layer.effect(Jobs)(
           if (persisted) yield* db(sql`delete from jobs where id = ${id}`);
         });
 
+        // A stopping controller leaves every worker to the next one, which adopts what may outlive it and stops
+        // the rest: `systemctl stop` needs polkit, which the host switch that stops the controller stops too.
+        // An agent that is away hears the order once it is back; a process-mode worker stops with the job's scope.
+        const stop = remote
+          ? Effect.sync(() =>
+              agents.usage().some((a) => a.name === agents.agentOf(id) && a.connected),
+            ).pipe(Effect.tap(() => agents.stop(id)))
+          : config.jobs.mode === "systemd"
+            ? Effect.suspend(() => (stopping ? Effect.succeed(true) : stopUnit(job.template, id)))
+            : Effect.succeed(true);
+
+        // Starts once the worker runs. A local worker in process mode is the controller's child, which closing the
+        // job's scope stops.
+        const timed =
+          options.timeout === undefined
+            ? Effect.void
+            : Effect.asVoid(
+                expire(
+                  result,
+                  options.timeout,
+                  options.timeout + Duration.toMillis(timeoutGrace),
+                  stop,
+                  options.onEvent,
+                ),
+              );
+
         let usage: Usage = { cpuSeconds: null, memoryPeakBytes: null };
 
         const systemd = Effect.gen(function* () {
@@ -605,6 +711,11 @@ export const layer = Layer.effect(Jobs)(
               _tag: "Died",
               message: `could not start the worker: ${failed}`,
             } satisfies JobResult;
+
+          // An adopted worker's timeout counts from here (`reattach`), not from the starts that timed out.
+          if (persisted)
+            yield* db(sql`update jobs set created_at = ${Date.now()} where id = ${id}`);
+          yield* timed;
           const followed = yield* follow(job);
           usage = followed.usage;
 
@@ -630,6 +741,7 @@ export const layer = Layer.effect(Jobs)(
           );
 
           job.starting = false;
+          yield* timed;
 
           const exited = yield* handle.exitCode.pipe(
             Effect.flatMap((code) =>
@@ -653,6 +765,9 @@ export const layer = Layer.effect(Jobs)(
         });
 
         const agentMode = Effect.gen(function* () {
+          // The agent takes the job in the fiber that waits for its exit, which ends before the job does.
+          const scope = yield* Scope.Scope;
+
           const log = (text: string) =>
             options.onEvent({ _tag: "Log", stream: "calder", text, timestamp: Date.now() });
 
@@ -695,6 +810,7 @@ export const layer = Layer.effect(Jobs)(
               ...(options.evaluation === true ? { within: evaluatorWait } : {}),
               onPlaced: (agent) =>
                 Effect.sync(() => (job.running = true)).pipe(
+                  Effect.andThen(Effect.provideService(timed, Scope.Scope, scope)),
                   Effect.andThen(options.onAgent?.(agent) ?? Effect.void),
                   Effect.andThen(
                     options.host !== undefined
@@ -740,14 +856,6 @@ export const layer = Layer.effect(Jobs)(
           return value;
         });
 
-        // A stopping controller leaves every worker to the next one, which adopts what may outlive it and stops
-        // the rest: `systemctl stop` needs polkit, which the host switch that stops the controller stops too.
-        const stop = remote
-          ? agents.stop(id)
-          : config.jobs.mode === "systemd"
-            ? Effect.suspend(() => (stopping ? Effect.void : stopUnit(job.template, id)))
-            : Effect.void;
-
         const body = Effect.scoped(
           (remote ? agentMode : config.jobs.mode === "systemd" ? systemd : processMode).pipe(
             Effect.onInterrupt(() => stop),
@@ -770,10 +878,11 @@ export const layer = Layer.effect(Jobs)(
         return { result: value, usage, id };
       });
 
-    const reattach: Jobs["Service"]["reattach"] = (id, onEvent) =>
+    const reattach: Jobs["Service"]["reattach"] = (id, onEvent, timeout) =>
       Effect.gen(function* () {
         const job = jobs.get(id);
         const sink = sinks.get(id);
+        const startedAt = adoptable.get(id)?.startedAt;
 
         if (job === undefined || sink === undefined || !adoptable.delete(id)) {
           return {
@@ -786,8 +895,23 @@ export const layer = Layer.effect(Jobs)(
         for (const event of sink.buffer.splice(0)) yield* onEvent(event);
         sink.target = onEvent;
 
-        const followed = yield* Effect.scoped(follow(job)).pipe(
-          Effect.onInterrupt(() => (stopping ? Effect.void : stopUnit(job.template, id))),
+        const stop = Effect.suspend(() =>
+          stopping ? Effect.succeed(true) : stopUnit(job.template, id),
+        );
+
+        const timed =
+          timeout === undefined || startedAt === undefined
+            ? Effect.void
+            : expire(
+                job.result,
+                timeout,
+                startedAt + timeout + Duration.toMillis(timeoutGrace) - Date.now(),
+                stop,
+                onEvent,
+              );
+
+        const followed = yield* Effect.scoped(Effect.andThen(timed, follow(job))).pipe(
+          Effect.onInterrupt(() => stop),
           Effect.ensuring(Effect.suspend(() => (stopping ? Effect.void : forget(id)))),
         );
 

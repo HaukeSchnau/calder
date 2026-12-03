@@ -1,15 +1,4 @@
-import {
-  cmd,
-  Event,
-  Files,
-  Flake,
-  Calder,
-  On,
-  Report,
-  Secret,
-  type Step,
-  Task,
-} from "@calder-ci/core";
+import { cmd, Event, Files, Flake, Calder, On, Report, Secret, Step, Task } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
 import { Pnpm } from "@calder-ci/std";
 import * as Effect from "effect/Effect";
@@ -84,6 +73,26 @@ describe("resolve", () => {
         expect(changed.each![0]!.key).not.toBe(before.each![0]!.key);
       }
     }),
+  );
+
+  it.effect(
+    "a step carries its timeout where the worker applies it: builds, tasks and actions",
+    () =>
+      Effect.gen(function* () {
+        // Step.timeout types a setup as any step; its tasks still start from it.
+        const install = Pnpm.install({}).pipe(Step.timeout("5 minutes")) as ReturnType<
+          typeof Pnpm.install
+        >;
+
+        const test = Task.make("test", { setup: install, run: cmd`vitest run` }).pipe(
+          Step.timeout("45 minutes"),
+        );
+
+        const spec = yield* plan(app, [test]);
+
+        expect(spec.steps.find((s) => s.name === "test")?.timeout).toBe(45 * 60_000);
+        expect(spec.steps.find((s) => s.name === "install")?.timeout).toBeUndefined();
+      }),
   );
 
   it.effect("a task's key covers the names of its secrets", () =>
