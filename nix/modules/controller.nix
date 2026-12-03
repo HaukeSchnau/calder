@@ -278,7 +278,7 @@ in
 
     url = lib.mkOption {
       type = lib.types.str;
-      description = "Where agents, their workers, the CLI and the UI without a sign-in reach the controller.";
+      description = "Where agents, their workers, the CLI and the UI without a sign-in reach the controller. Only here it serves outputs: the web app at `publicUrl` redirects to them here.";
     };
 
     publicUrl = lib.mkOption {

@@ -39,7 +39,10 @@ export type ProjectConfig = typeof ProjectConfig.Type;
 
 export const ConfigSchema = Schema.Struct({
   listen: Schema.Struct({ host: Schema.String, port: Schema.Number }),
-  /** Where agents and their workers reach `listen` on a private network, to fetch revisions and upload outputs. */
+  /**
+   * Where agents and their workers reach `listen` on a private network, to fetch revisions and upload
+   * outputs, and where people there open outputs: the web app (`web`) serves none and sends them here.
+   */
   url: Schema.String,
   /** Where people open the UI, such as `https://calder.example/app`; commit statuses and comments link there. */
   publicUrl: Schema.String,

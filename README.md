@@ -108,7 +108,8 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   with the same key, the UI and `calder status` flag it: the key misses an input, or the task is flaky.
   The paths a task names in `outputs` go to the Nix store, also when the task fails, and the UI and
   `calder status` link to them; a failed task's outputs are never reused. The controller serves them at
-  `/outputs/<run>/<step>/<output>/`, and `<project>-latest` in place of the run stands for the newest
+  `/outputs/<run>/<step>/<output>/` of its private `url` only; the web app on the public listener sends
+  its `/outputs/*` there. `<project>-latest` in place of the run stands for the newest
   passed run of the project's default branch, within retention, whose step kept that output, so
   `/outputs/fleet-latest/pages/explorer/index.html` is main's newest page, its relative links included.
   `value: { path, schema }` gives a task a value like an action's: the JSON file the command wrote at `path`, decoded with
