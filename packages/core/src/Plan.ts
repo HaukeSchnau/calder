@@ -107,6 +107,8 @@ const sameBuild = (a: Step.Any, b: Step.Any) =>
   b.def._tag === "Build" &&
   a.def.ref.output === b.def.ref.output &&
   a.def.ref.name === b.def.ref.name &&
+  a.def.reserve?.agent === b.def.reserve?.agent &&
+  a.def.reserve?.memory === b.def.reserve?.memory &&
   a.policies.length === 0 &&
   b.policies.length === 0;
 

@@ -2460,7 +2460,13 @@ export const resolve = (
               return {
                 ...base,
                 detail: attr,
-                build: { attr, drv: derivation?.drv ?? null, out: derivation?.out ?? null, system },
+                build: {
+                  attr,
+                  drv: derivation?.drv ?? null,
+                  out: derivation?.out ?? null,
+                  system,
+                  ...(def.reserve === undefined ? {} : { reserve: def.reserve }),
+                },
               };
             }
 

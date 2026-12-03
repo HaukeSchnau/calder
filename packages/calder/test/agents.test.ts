@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -1140,6 +1141,184 @@ describe("an agent with memory", () => {
         yield* Effect.forkChild(agents.run({ id, token: id }, "aarch64-darwin"));
       yield* ticks;
       expect(agent.orders).toHaveLength(9);
+    }),
+  );
+});
+
+describe("a hold on an agent's memory", () => {
+  const GiB = 1024 ** 3;
+
+  /** A build's hold, such as a drill's on the agent that shares its builder, that lasts until `release`. */
+  const holding = (
+    agents: Agents.Agents["Service"],
+    agent: string,
+    bytes: number,
+    options: { readonly label?: string; readonly running?: boolean } = {},
+  ) =>
+    Effect.gen(function* () {
+      const granted = { value: false };
+      const reasons: Array<string> = [];
+      const done = yield* Deferred.make<void>();
+
+      yield* Effect.forkChild(
+        Effect.scoped(
+          Effect.gen(function* () {
+            yield* agents.hold(agent, bytes, {
+              ...options,
+              onWaiting: (reason) => Effect.sync(() => reasons.push(reason)),
+            });
+            granted.value = true;
+            yield* Deferred.await(done);
+          }),
+        ),
+      );
+      yield* ticks;
+
+      return {
+        granted,
+        reasons,
+        release: Deferred.succeed(done, undefined).pipe(Effect.andThen(ticks)),
+      };
+    });
+
+  const started = (orders: ReadonlyArray<AgentOrder>) =>
+    orders.flatMap((o) => (o._tag === "Start" ? [o.job] : []));
+
+  it.effect(
+    "waits for room beside the agent's jobs, and no job takes that room while it waits",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const agent = yield* connect(agents, { name: "tasks", slots: 3, memory: 7.5 * GiB });
+
+        const job = (id: string, memory: number) =>
+          Effect.forkChild(agents.run({ id, token: id }, "aarch64-darwin", { memory }));
+
+        yield* job("a", 4 * GiB);
+        yield* ticks;
+
+        const drill = yield* holding(agents, "tasks", 5.5 * GiB, {
+          label: "fleet-1 rebuild-drill",
+        });
+
+        expect(drill.granted.value).toBe(false);
+        expect(drill.reasons).toEqual([
+          "5.5 GiB of tasks's memory: 4.0 GiB of 7.5 GiB held by 1 job",
+        ]);
+
+        // b would fit beside a, but not beside a and the drill, and the room others read says so.
+        expect(agents.usage()[0]).toMatchObject({ room: 0 });
+        yield* job("b", 2 * GiB);
+        yield* ticks;
+        expect(started(agent.orders)).toEqual(["a"]);
+
+        // Once a exits, the drill holds its memory and b takes what it leaves.
+        yield* agents.exited({ ...auth, name: "tasks" }, "a", 0);
+        yield* ticks;
+        expect(drill.granted.value).toBe(true);
+        expect(started(agent.orders)).toEqual(["a", "b"]);
+        expect(agents.usage()[0]).toMatchObject({ room: 0 });
+
+        yield* drill.release;
+        expect(agents.usage()[0]).toMatchObject({ room: 5.5 * GiB });
+      }),
+  );
+
+  it.effect("two that don't fit together take turns, and a later one doesn't overtake", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      yield* connect(agents, { name: "tasks", slots: 3, memory: 7.5 * GiB });
+      const first = yield* holding(agents, "tasks", 5.5 * GiB, { label: "fleet-1 rebuild-drill" });
+      const second = yield* holding(agents, "tasks", 5.5 * GiB, { label: "fleet-2 rebuild-drill" });
+      const small = yield* holding(agents, "tasks", 1 * GiB, { label: "fleet-3 small" });
+      expect([first.granted.value, second.granted.value, small.granted.value]).toEqual([
+        true,
+        false,
+        false,
+      ]);
+      expect(second.reasons).toEqual([
+        "5.5 GiB of tasks's memory: 5.5 GiB of 7.5 GiB held by fleet-1 rebuild-drill",
+      ]);
+      expect(small.reasons).toEqual([
+        "1.0 GiB of tasks's memory: 5.5 GiB of 7.5 GiB held by fleet-1 rebuild-drill; after fleet-2 rebuild-drill",
+      ]);
+
+      yield* first.release;
+      expect([second.granted.value, small.granted.value]).toEqual([true, true]);
+    }),
+  );
+
+  it.effect("for work that already runs, takes its memory at once, fitting or not", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      const agent = yield* connect(agents, { name: "tasks", slots: 3, memory: 7.5 * GiB });
+      yield* Effect.forkChild(
+        agents.run({ id: "a", token: "a" }, "aarch64-darwin", { memory: 4 * GiB }),
+      );
+      yield* ticks;
+      const adopted = yield* holding(agents, "tasks", 5.5 * GiB, { running: true });
+      expect(adopted.granted.value).toBe(true);
+      expect(agents.usage()[0]).toMatchObject({ room: 0 });
+
+      // Nothing else gets the agent until enough has left.
+      yield* Effect.forkChild(
+        agents.run({ id: "b", token: "b" }, "aarch64-darwin", { memory: 1 * GiB }),
+      );
+      yield* ticks;
+      expect(started(agent.orders)).toEqual(["a"]);
+    }),
+  );
+
+  it.effect(
+    "waits for an agent the controller hasn't seen, and one without memory grants it at once",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const hold = yield* holding(agents, "tasks", 5.5 * GiB);
+        expect(hold.granted.value).toBe(false);
+        expect(hold.reasons).toEqual(["tasks to connect"]);
+        yield* connect(agents, { name: "tasks", slots: 1 });
+        expect(hold.granted.value).toBe(true);
+
+        // Its size follows the memory the agent says it has now.
+        yield* connect(agents, { name: "tasks", slots: 1, memory: 7.5 * GiB });
+        expect(agents.usage()[0]).toMatchObject({ room: 2 * GiB });
+      }),
+  );
+
+  it.effect("waits for an agent that is away, whose lost workers may still hold its memory", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      const before = yield* connect(agents, { name: "tasks", slots: 3, memory: 8 * GiB });
+      yield* Effect.forkChild(
+        agents.run({ id: "a", token: "a" }, "aarch64-darwin", { memory: 4 * GiB }),
+      );
+      yield* ticks;
+      yield* Fiber.interrupt(before.fiber);
+      // Past the reconnect grace, its job counts as lost here.
+      yield* TestClock.adjust("6 minutes");
+      yield* ticks;
+
+      const hold = yield* holding(agents, "tasks", 5 * GiB);
+      expect(hold.granted.value).toBe(false);
+      expect(hold.reasons).toEqual(["tasks to connect"]);
+
+      yield* connect(agents, { name: "tasks", slots: 3, memory: 8 * GiB });
+      expect(hold.granted.value).toBe(true);
+    }),
+  );
+
+  it.effect("waits while the agent runs a worker the controller doesn't know", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      yield* connect(agents, { name: "tasks", slots: 3, memory: 7.5 * GiB, running: ["old"] });
+      const hold = yield* holding(agents, "tasks", 5.5 * GiB);
+      expect(hold.granted.value).toBe(false);
+      expect(hold.reasons).toEqual(["tasks to stop a worker"]);
+
+      yield* agents.exited({ ...auth, name: "tasks" }, "old", 0);
+      yield* ticks;
+      expect(hold.granted.value).toBe(true);
     }),
   );
 });
