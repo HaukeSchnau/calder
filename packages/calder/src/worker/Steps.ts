@@ -17,7 +17,6 @@ import {
 } from "@calder-ci/core";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -48,29 +47,13 @@ import * as Values from "../Values.ts";
 import { fetching, gitEnv, Job, reconnecting } from "./Client.ts";
 import * as BuildFailure from "./BuildFailure.ts";
 import * as NixLog from "./NixLog.ts";
+import * as Policies from "./Policies.ts";
 import * as Repo from "./Repo.ts";
 import * as Resolve from "./Resolve.ts";
 import { paths } from "./Resolve.ts";
 import * as Workspace from "./Workspace.ts";
 
 type StepJob = Extract<JobSpec, { readonly _tag: "Step" }>;
-
-/** Applies `Step.retry` and `Step.timeout` in pipe order. */
-const withPolicies = <A, E, R>(
-  effect: Effect.Effect<A, E, R>,
-  policies: ReadonlyArray<Step.Policy>,
-) =>
-  policies.reduce<Effect.Effect<A, E | Calder.TimedOut, R>>(
-    (eff, policy) =>
-      policy._tag === "Retry"
-        ? Effect.retry(eff, policy.options)
-        : Effect.timeoutOrElse(eff, {
-            duration: policy.duration,
-            orElse: () =>
-              Effect.fail(Calder.TimedOut.make({ after: Duration.format(policy.duration) })),
-          }),
-    effect,
-  );
 
 const isCalderFailure = (
   error: unknown,
@@ -236,7 +219,7 @@ export const build = (job: StepJob, step: Step.Any, attr: string) =>
         }),
     );
 
-    const exit = yield* Effect.exit(withPolicies(again, step.policies));
+    const exit = yield* Effect.exit(Policies.apply(again, step.policies));
 
     return toResult(exit, { key: drv });
   });
@@ -1045,7 +1028,7 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
       return def.value === undefined ? undefined : yield* readValue(workspace, def.value);
     });
 
-    const exit = yield* Effect.exit(withPolicies(once, step.policies));
+    const exit = yield* Effect.exit(Policies.apply(once, step.policies));
 
     if (skipped !== undefined && Exit.isSuccess(exit))
       return { _tag: "Skipped", reason: skipped } satisfies JobResult;
@@ -1442,7 +1425,7 @@ export const action = (job: StepJob, project: Calder.Project, step: Step.Any) =>
     const body = Effect.gen(() => def.body(inputs)) as Effect.Effect<unknown, unknown>;
 
     const exit = yield* Effect.exit(
-      Effect.scoped(withPolicies(body, step.policies)).pipe(Effect.provide(layer)),
+      Effect.scoped(Policies.apply(body, step.policies)).pipe(Effect.provide(layer)),
     );
 
     return toResult(exit);

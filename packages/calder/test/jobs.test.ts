@@ -1,10 +1,34 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Context from "effect/Context";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
+import { mkdtempSync, rmSync } from "node:fs";
+import type * as NodeFs from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { vi } from "vite-plus/test";
+import * as Agents from "#/controller/Agents.ts";
 import * as Jobs from "#/controller/Jobs.ts";
 import { startUnit } from "#/controller/Jobs.ts";
+import type { AgentOrder, Job, JobEvent } from "#/Protocol.ts";
+import { config } from "./config.ts";
+import { layer as sqlite } from "./sqlite.ts";
+
+vi.mock("@effect/sql-sqlite-bun", () => ({}));
+
+// On a Calder host the test's user may not hand files to the pools' groups, which the controller does.
+vi.mock("node:fs", async (original) => ({
+  ...(await original<typeof NodeFs>()),
+  chownSync: () => {},
+}));
 
 const timedOut = {
   exitCode: 1,
@@ -169,6 +193,232 @@ describe("starting a worker's unit", () => {
       expect(Exit.hasInterrupts(yield* Fiber.await(fiber))).toBe(true);
       expect(ran).toBe(false);
     }),
+  );
+});
+
+/** Lets forked fibers and streams catch up. */
+const ticks = Effect.yieldNow.pipe(Effect.repeat({ times: 20 }));
+
+/** Moves the test clock and lets what that woke run. */
+const later = (duration: Duration.Input) => TestClock.adjust(duration).pipe(Effect.andThen(ticks));
+
+/** The controller's Jobs with real Agents, whose jobs go to `tower`, an agent `connect` plays. */
+const noProcesses = ChildProcessSpawner.make(() =>
+  Effect.die(new Error("no process in this test")),
+);
+
+const controller = (
+  spawner: ChildProcessSpawner.ChildProcessSpawner["Service"] = noProcesses,
+  mode: "systemd" | "process" = "process",
+) =>
+  Effect.gen(function* () {
+    const runtimeDir = mkdtempSync(join(tmpdir(), "calder-jobs-"));
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => rmSync(runtimeDir, { recursive: true, force: true })),
+    );
+    const agents = Agents.make("secret", 1);
+
+    const jobs = yield* Layer.build(
+      Jobs.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            config({
+              runtimeDir,
+              jobs: { mode, slots: { plans: 1, builds: 1, tasks: 1, actions: 1 } },
+            }),
+            Layer.succeed(Agents.Agents)(agents),
+            Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(spawner),
+            sqlite,
+          ),
+        ),
+      ),
+    ).pipe(Effect.map((context) => Context.get(context, Jobs.Jobs)));
+
+    /** Connects `tower`, which says it still runs the workers of `running`. */
+    const connect = (running: ReadonlyArray<string> = []) =>
+      Effect.gen(function* () {
+        const orders: Array<AgentOrder> = [];
+
+        const fiber = yield* agents
+          .connect(
+            { token: "secret", name: "tower" },
+            { platform: "x86_64-linux", slots: 1, running, build: "b1", compatibility: 1 },
+          )
+          .pipe(
+            Stream.runForEach((order) => Effect.sync(() => orders.push(order))),
+            Effect.forkChild,
+          );
+
+        yield* ticks;
+
+        return { orders, fiber };
+      });
+
+    return { jobs, agents, connect };
+  });
+
+const testServer = {
+  _tag: "Step",
+  run: { id: "t3code-1949", project: "t3code", trust: "trusted", system: "x86_64-linux" },
+  step: "test-server",
+  shard: null,
+} as unknown as Job;
+
+describe("a job on an agent", () => {
+  it.effect(
+    "that runs on past its step's timeout and five minutes more is stopped and timed out, whatever its agent says",
+    () =>
+      Effect.gen(function* () {
+        const { jobs, connect } = yield* controller();
+        const logs: Array<string> = [];
+
+        const onEvent = (event: JobEvent) =>
+          Effect.sync(() => void (event._tag === "Log" && logs.push(event.text)));
+
+        const job = yield* Effect.forkChild(
+          jobs.run(testServer, { pool: "trusted", agent: true, onEvent, timeout: 45 * 60_000 }),
+        );
+
+        // It waits ten minutes for an agent, which doesn't count: the timeout starts once one takes it.
+        yield* later("10 minutes");
+        const tower = yield* connect();
+        expect(tower.orders.map((o) => o._tag)).toEqual(["Start"]);
+
+        // Its worker stopped saying anything, and its agent never reports that it ended.
+        yield* later("49 minutes");
+        expect(job.pollUnsafe()).toBeUndefined();
+        yield* later("1 minute");
+
+        const { result } = yield* Fiber.join(job);
+
+        expect(result).toMatchObject({
+          _tag: "Failed",
+          tag: "TimedOut",
+          message:
+            "timed out after 45m: its worker hadn't ended 5m after that, so the controller stops it",
+        });
+        expect(tower.orders.map((o) => o._tag)).toEqual(["Start", "Stop"]);
+        expect(logs.at(-1)).toBe(
+          "the worker hadn't ended 5m after the step's timeout of 45m, so the controller stops it",
+        );
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "whose agent is away at its timeout ends at once, and the agent gets the stop once it is back",
+    () =>
+      Effect.gen(function* () {
+        const { jobs, connect } = yield* controller();
+        const logs: Array<string> = [];
+
+        const onEvent = (event: JobEvent) =>
+          Effect.sync(() => void (event._tag === "Log" && logs.push(event.text)));
+
+        const tower = yield* connect();
+
+        const job = yield* Effect.forkChild(
+          jobs.run(testServer, { pool: "trusted", agent: true, onEvent, timeout: 60_000 }),
+        );
+
+        yield* ticks;
+        // Away for less than the 5 minutes after which its jobs count as lost.
+        yield* later("3 minutes");
+        yield* Fiber.interrupt(tower.fiber);
+        yield* later("3 minutes");
+
+        expect((yield* Fiber.join(job)).result).toMatchObject({ _tag: "Failed", tag: "TimedOut" });
+        expect(logs.at(-1)).toBe("the controller couldn't stop the worker, which may still run");
+
+        // Its worker ran on while the agent was away.
+        const back = yield* connect([(tower.orders[0] as { readonly job: string }).job]);
+        expect(back.orders.map((o) => o._tag)).toEqual(["Stop"]);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("that ends within its step's timeout ends as its worker says", () =>
+    Effect.gen(function* () {
+      const { jobs, agents, connect } = yield* controller();
+      const tower = yield* connect();
+
+      const job = yield* Effect.forkChild(
+        jobs.run(testServer, {
+          pool: "trusted",
+          agent: true,
+          onEvent: () => Effect.void,
+          timeout: 45 * 60_000,
+        }),
+      );
+
+      yield* later("40 minutes");
+      const [start] = tower.orders;
+      // A worker that exits without a result: Jobs reports it lost, a second after.
+      yield* agents.exited({ token: "secret", name: "tower" }, (start as { job: string }).job, 1);
+      yield* later("1 second");
+
+      expect((yield* Fiber.join(job)).result).toEqual({
+        _tag: "Lost",
+        message: "the worker exited with 1 on the agent without a result",
+      });
+      yield* later("1 hour");
+      expect(tower.orders.map((o) => o._tag)).toEqual(["Start"]);
+    }).pipe(Effect.scoped),
+  );
+});
+
+/**
+ * systemd as srv-2's controller met it on a bad day: units start and keep running, `systemctl show` of a
+ * unit's cgroup never answers, and `systemctl stop` fails.
+ */
+const stuckSystemd = ChildProcessSpawner.make((command) => {
+  const args = ChildProcess.isStandardCommand(command) ? command.args : [];
+  const hangs = args.includes("ControlGroup");
+  const stdout = args.includes("ActiveState") ? "ActiveState=active\nResult=success\n" : "";
+
+  return Effect.succeed(
+    ChildProcessSpawner.makeHandle({
+      pid: ChildProcessSpawner.ProcessId(1),
+      exitCode: hangs
+        ? Effect.never
+        : Effect.succeed(ChildProcessSpawner.ExitCode(args[0] === "stop" ? 1 : 0)),
+      isRunning: Effect.succeed(false),
+      kill: () => Effect.void,
+      stdin: Sink.drain,
+      stdout: hangs ? Stream.never : Stream.make(new TextEncoder().encode(stdout)),
+      stderr: Stream.empty,
+      all: Stream.empty,
+      getInputFd: () => Sink.drain,
+      getOutputFd: () => Stream.empty,
+      unref: Effect.succeed(Effect.void),
+    }),
+  );
+});
+
+describe("a local job", () => {
+  it.effect(
+    "past its step's timeout ends, though systemd neither answers about its unit nor stops it",
+    () =>
+      Effect.gen(function* () {
+        const { jobs } = yield* controller(stuckSystemd, "systemd");
+        const logs: Array<string> = [];
+
+        const onEvent = (event: JobEvent) =>
+          Effect.sync(() => void (event._tag === "Log" && logs.push(event.text)));
+
+        const job = yield* Effect.forkChild(
+          jobs.run(testServer, { pool: "pr", onEvent, timeout: 60_000 }),
+        );
+
+        yield* later("6 minutes");
+        expect(job.pollUnsafe()).toBeUndefined();
+        // The last sample of its cgroup gives up after 10 s.
+        yield* later("10 seconds");
+
+        expect((yield* Fiber.join(job)).result).toMatchObject({ _tag: "Failed", tag: "TimedOut" });
+        expect(logs).toEqual([
+          "the worker hadn't ended 5m after the step's timeout of 1m, so the controller stops it",
+          "the controller couldn't stop the worker, which may still run",
+        ]);
+      }).pipe(Effect.scoped),
   );
 });
 

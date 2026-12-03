@@ -1427,6 +1427,9 @@ export const layerCore = Layer.effect(RunsCore)(
 
     type Placement = ReturnType<typeof place>;
 
+    /** How often a job whose worker ended without a result runs before its step dies (`placed`). */
+    const lostAttempts = 3;
+
     /** An offloaded job that no agent took (Jobs reports it `Lost` before it started). */
     const refused = (
       placement: Placement,
@@ -1434,22 +1437,20 @@ export const layerCore = Layer.effect(RunsCore)(
     ) => placement.offload && r.startedAt === null && r.result._tag === "Lost";
 
     /**
-     * Runs a job where `place` puts it. A job runs once more, here unless its platform needs an agent,
-     * when an agent lost it, when its worker died on an agent (which can't always reach this host), and for
-     * setups, when it failed on an agent it was only offloaded to. One that no agent took when it was
-     * offloaded never started, and waits here.
+     * Runs a job where `place` puts it. A job an agent lost, or whose worker exited on an agent without a
+     * result, runs again, `lostAttempts` times in all. It waits here then, where an agent that frees up may
+     * still take it, unless its platform needs an agent: t3code-1961's knip, lost on tower, waited for this
+     * host's slots alone for over 40 minutes. A job whose worker died on an agent (which can't always reach
+     * this host), and a setup that failed on an agent it was only offloaded to, run once more here. One
+     * that no agent took when it was offloaded never started, and waits here without counting.
      */
-    const placed = <
-      R extends { readonly result: JobResult; readonly startedAt: number | null },
-      E,
-      Q,
-    >(
+    const placed = <E, Q>(
       run: Rows.RunRow,
       row: Rows.StepRow,
       info: RunInfo,
       platform: string | null,
       shard: number | null,
-      attempt: (placement: Placement) => Effect.Effect<R, E, Q>,
+      attempt: (placement: Placement) => Effect.Effect<Executed, E, Q>,
       options: {
         readonly setup?: boolean;
         readonly here?: boolean;
@@ -1458,55 +1459,84 @@ export const layerCore = Layer.effect(RunsCore)(
     ) =>
       Effect.gen(function* () {
         const memory = yield* expectedMemory(run, row.name);
-        let placement = place(run, info, platform, options.here, options.systems, true, memory);
-        let first = yield* attempt(placement);
 
-        // An agent took it from the queue here: it runs there now. Or no agent took it when it was offloaded,
-        // since others placed at the same moment took the free slots: it waits here, where an agent that
-        // frees up may still take it. Running only here, t3code-1299's tasks waited up to 79 minutes for
-        // this host's two slots while the agents stood idle.
-        while ("spilled" in first || refused(placement, first)) {
-          placement = place(
-            run,
-            info,
-            platform,
-            options.here,
-            options.systems,
-            "spilled" in first,
-            memory,
-          );
-          first = yield* attempt(placement);
-        }
+        const runs = (first: Placement) =>
+          Effect.gen(function* () {
+            let placement = first;
+            let r = yield* attempt(placement);
 
-        const { result } = first;
+            // An agent took it from the queue here: it runs there now. Or no agent took it when it was offloaded,
+            // since others placed at the same moment took the free slots: it waits here, where an agent that frees
+            // up may still take it. Running only here, t3code-1299's tasks waited up to 79 minutes for this host's
+            // two slots while the agents stood idle.
+            while ("spilled" in r || refused(placement, r)) {
+              placement = place(
+                run,
+                info,
+                platform,
+                options.here,
+                options.systems,
+                "spilled" in r,
+                memory,
+              );
+              r = yield* attempt(placement);
+            }
 
-        const why = stopped(first)
-          ? null
-          : result._tag === "Lost"
-            ? result.message
-            : (placement.remote && result._tag === "Died") ||
-                (options.setup === true && placement.offload && result._tag === "Failed")
-              ? `on the agent: ${result.message.split("\n")[0]}`
-              : null;
-
-        if (why === null) return first;
+            return { r, placement };
+          });
 
         // Only a job that started has a log that needs to say why it runs again.
-        if (first.startedAt !== null) {
-          yield* logTo(
-            run,
-            row.name,
-            row.span_id,
-            shard,
-          )({
-            _tag: "Log",
-            stream: "calder",
-            text: `${why}, so it runs again`,
-            timestamp: Date.now(),
-          });
+        const again = (r: Executed, text: string) =>
+          r.startedAt === null
+            ? Effect.void
+            : logTo(
+                run,
+                row.name,
+                row.span_id,
+                shard,
+              )({ _tag: "Log", stream: "calder", text, timestamp: Date.now() });
+
+        let { r, placement } = yield* runs(
+          place(run, info, platform, options.here, options.systems, true, memory),
+        );
+
+        let lost = 1;
+        let here = false;
+
+        while (!stopped(r)) {
+          const { result } = r;
+
+          if (result._tag === "Lost") {
+            if (lost === lostAttempts)
+              return {
+                ...r,
+                result: {
+                  ...result,
+                  message: `${result.message} (attempt ${lost} of ${lostAttempts})`,
+                },
+              };
+            lost++;
+            yield* again(
+              r,
+              `${result.message}, so it runs again (attempt ${lost} of ${lostAttempts})`,
+            );
+            ({ r, placement } = yield* runs(
+              place(run, info, platform, options.here, options.systems, false, memory),
+            ));
+            continue;
+          }
+
+          const there =
+            (placement.remote && result._tag === "Died") ||
+            (options.setup === true && placement.offload && result._tag === "Failed");
+
+          if (here || !there) return r;
+          here = true;
+          yield* again(r, `on the agent: ${result.message.split("\n")[0]}, so it runs again here`);
+          ({ r, placement } = yield* runs(place(run, info, platform, true, [], true, memory)));
         }
 
-        return yield* attempt(place(run, info, platform, true, [], true, memory));
+        return r;
       });
 
     const agentsRefuse = (run: Rows.RunRow, platform: string | null): Settled => ({
@@ -1586,6 +1616,13 @@ export const layerCore = Layer.effect(RunsCore)(
           Effect.map((executed) => ({ executed, reused: false })),
         );
       });
+
+    /**
+     * How many jobs of each step run, by `<run>\0<step>`. A step shows running only while one does, and
+     * queued once the last one ended until another starts or the step settles: t3code-1961's knip showed
+     * running for 42 minutes while its second attempt waited for a slot.
+     */
+    const runningJobs = new Map<string, number>();
 
     /**
      * Runs a job in a slot unless the run is cancelled first. Tasks get their workspace only once they
@@ -1674,8 +1711,33 @@ export const layerCore = Layer.effect(RunsCore)(
           });
 
         let landed: Effect.Effect<void> = Effect.void;
+        const at = `${run.id}\0${row.name}`;
+        let live = false;
+
+        const ended = Effect.suspend(() => {
+          if (!live) return Effect.void;
+          live = false;
+          const left = (runningJobs.get(at) ?? 1) - 1;
+
+          if (left > 0) {
+            runningJobs.set(at, left);
+
+            return Effect.void;
+          }
+
+          runningJobs.delete(at);
+
+          return db(
+            sql`update steps set status = 'queued' where run_id = ${run.id} and name = ${row.name} and status = 'running'`,
+          ).pipe(Effect.andThen(publishStep(run.id, row.name)));
+        });
 
         const started = Effect.gen(function* () {
+          if (!live) {
+            live = true;
+            runningJobs.set(at, (runningJobs.get(at) ?? 0) + 1);
+          }
+
           if (options.flies !== undefined) landed = yield* builds.mark([options.flies]);
           yield* db(sql`update steps set status = 'running', started_at = coalesce(started_at, ${Date.now()}), attempts = max(attempts, 1),
           waiting = null where run_id = ${run.id} and name = ${row.name}`);
@@ -1684,6 +1746,12 @@ export const layerCore = Layer.effect(RunsCore)(
         });
 
         let startedAt: number | null = null;
+
+        // A build evaluation is no job of the step's own, which its timeout bounds.
+        const timeout =
+          options.evaluates === true || options.evaluation === true
+            ? undefined
+            : Rows.spec(row).timeout;
 
         // A worker that ran on while the controller restarted already holds its slot and workspace.
         const adopted = options.action
@@ -1703,7 +1771,7 @@ export const layerCore = Layer.effect(RunsCore)(
             : Effect.gen(function* () {
                 startedAt = adopted.startedAt;
                 yield* started;
-                const done = yield* jobs.reattach(adopted.id, onEvent);
+                const done = yield* jobs.reattach(adopted.id, onEvent, timeout);
 
                 return { ...done, startedAt: adopted.startedAt };
               });
@@ -1750,6 +1818,7 @@ export const layerCore = Layer.effect(RunsCore)(
               onAgent: (name) => Effect.sync(() => (agent = name)),
               adoptable: !options.action,
               onWaiting: (reason) => waiting(run.id, row.name, reason),
+              ...(timeout === undefined ? {} : { timeout }),
             });
 
             if (agent !== undefined && done.result._tag === "Passed")
@@ -1777,7 +1846,14 @@ export const layerCore = Layer.effect(RunsCore)(
           options.slots.with(claim, running, (busy) =>
             waiting(run.id, row.name, `${options.what}: ${busy}`),
           )
-        ).pipe(Effect.ensuring(Effect.suspend(() => landed)));
+        ).pipe(
+          Effect.ensuring(
+            Effect.andThen(
+              ended,
+              Effect.suspend(() => landed),
+            ),
+          ),
+        );
 
         if (options.action) return yield* work;
 

@@ -75,6 +75,8 @@ export interface Drive {
   ) => Effect.Effect<void>;
   /** How a step's job ends instead of passing with its `value`. */
   readonly result?: (step: string, job: Extract<Job, { _tag: "Step" }>) => JobResult | undefined;
+  /** What happens as a step's job got its slot, before its worker starts, such as reading the step's row. */
+  readonly before?: (step: string) => Effect.Effect<void, unknown, SqlClient.SqlClient>;
   /** Keeps reading the steps after the run ended until this holds, for work the run doesn't wait for. */
   readonly settled?: (steps: ReadonlyMap<string, Domain.StepRun>) => boolean;
   /** The run's event, a push to main by default. */
@@ -175,6 +177,7 @@ export const drive = ({
   value = () => null,
   work = () => Effect.void,
   result = () => undefined,
+  before = () => Effect.void,
   settled = () => true,
   event = { _tag: "Push", branch: "main" },
   number = 2,
@@ -302,6 +305,9 @@ export const drive = ({
 
     /** The agents each step's last job preferred (Jobs `prefer`). */
     const prefers = new Map<string, ReadonlyArray<string>>();
+
+    /** The timeout the controller enforced on each step's last job (Jobs `timeout`). */
+    const timeouts = new Map<string, number | undefined>();
 
     /** Where each step's last job went: to an agent, and which other systems' agents could take it. */
     const placements = new Map<
@@ -573,6 +579,11 @@ export const drive = ({
                 ...(options.host === undefined ? {} : { host: options.host, deploy: job.deploy }),
               });
               prefers.set(job.step, options.prefer ?? []);
+              timeouts.set(job.step, options.timeout);
+              yield* before(job.step).pipe(
+                Effect.provideService(SqlClient.SqlClient, sql),
+                Effect.orDie,
+              );
 
               // Every job that goes to an agent goes to the same one.
               if (options.agent === true) yield* options.onAgent?.("agent") ?? Effect.void;
@@ -673,6 +684,7 @@ export const drive = ({
       evaluations,
       placements,
       prefers,
+      timeouts,
       roused,
       records,
       trusted,
