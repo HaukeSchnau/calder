@@ -16,7 +16,6 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Config } from "./Config.ts";
-import * as Outputs from "./Outputs.ts";
 import * as Ui from "./Ui.ts";
 
 const sessionCookie = "calder_session";
@@ -93,14 +92,67 @@ const sessionKey = (stateDir: string) => {
   return readFileSync(path);
 };
 
+/** Lets through what `admit` passes, under `prefix`, and sends to sign-in or refuses the rest. */
+export const gate = (options: {
+  readonly prefix: `/${string}`;
+  readonly key: Buffer;
+  readonly users: ReadonlyArray<string>;
+}) =>
+  HttpRouter.middleware(
+    (app) =>
+      Effect.gen(function* () {
+        const { prefix } = options;
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const url = new URL(request.url, "http://calder");
+
+        // The UI's page finds its assets and RPC next to it, so it must end in a slash.
+        if (url.pathname === prefix) return HttpServerResponse.redirect(`${prefix}/${url.search}`);
+        const session = verify<Session>(options.key, request.cookies[sessionCookie], Date.now());
+
+        switch (
+          admit({
+            prefix,
+            path: url.pathname,
+            method: request.method,
+            session,
+            users: options.users,
+          })
+        ) {
+          case "pass":
+            return yield* app;
+          case "sign-in":
+            return HttpServerResponse.redirect(
+              `${prefix}/auth/sign-in?next=${encodeURIComponent(url.pathname + url.search)}`,
+            );
+          case "refuse":
+            return HttpServerResponse.text("Sign in to Calder first.", { status: 401 });
+        }
+      }),
+    { global: true },
+  );
+
+/**
+ * Outputs stay on the private network: `<prefix>/outputs/*` sends people to the same path at the
+ * controller's private `url` instead of serving it.
+ */
+export const outputs = (prefix: `/${string}`, url: string) =>
+  HttpRouter.add("GET", `${prefix}/outputs/*`, (request) => {
+    const asked = new URL(request.url, "http://calder");
+    const path = `${asked.pathname.slice(prefix.length + 1)}${asked.search}`;
+
+    return Effect.succeed(
+      HttpServerResponse.redirect(new URL(path, url.replace(/\/?$/, "/")).href),
+    );
+  });
+
 const AccessToken = Schema.Struct({ access_token: Schema.String });
 const UserInfo = Schema.Struct({ preferred_username: Schema.String });
 
 /**
  * The UI for people beyond the Tailnet, on its own listener for a proxy to expose: at the path of
  * `publicUrl` (`/app`), to the Gitea users in `web.users` once they signed in with Gitea's OAuth2.
- * The listener serves nothing else, so agents, workers, the CLI and Gitea's webhook stay on the
- * private one.
+ * The listener serves nothing else, so agents, workers, the CLI, Gitea's webhook and outputs stay on
+ * the private one (`url`).
  */
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
@@ -132,33 +184,6 @@ export const layer = Layer.unwrap(
 
     const clear = (name: string, path: string) =>
       HttpServerResponse.setCookieUnsafe(name, "", { ...cookie, path, maxAge: 0 });
-
-    const gate = HttpRouter.middleware(
-      (app) =>
-        Effect.gen(function* () {
-          const request = yield* HttpServerRequest.HttpServerRequest;
-          const url = urlOf(request);
-
-          // The UI's page finds its assets and RPC next to it, so it must end in a slash.
-          if (url.pathname === prefix)
-            return HttpServerResponse.redirect(`${prefix}/${url.search}`);
-          const session = verify<Session>(key, request.cookies[sessionCookie], Date.now());
-
-          switch (
-            admit({ prefix, path: url.pathname, method: request.method, session, users: web.users })
-          ) {
-            case "pass":
-              return yield* app;
-            case "sign-in":
-              return HttpServerResponse.redirect(
-                `${prefix}/auth/sign-in?next=${encodeURIComponent(url.pathname + url.search)}`,
-              );
-            case "refuse":
-              return HttpServerResponse.text("Sign in to Calder first.", { status: 401 });
-          }
-        }),
-      { global: true },
-    );
 
     const signIn = Effect.gen(function* () {
       const request = yield* HttpServerRequest.HttpServerRequest;
@@ -271,16 +296,11 @@ export const layer = Layer.unwrap(
     );
 
     const routes = Layer.mergeAll(
-      gate,
+      gate({ prefix, key, users: web.users }),
       HttpRouter.add("GET", `${prefix}/auth/sign-in`, signIn),
       HttpRouter.add("GET", `${prefix}/auth/callback`, callback),
       HttpRouter.add("GET", `${prefix}/auth/sign-out`, signOut),
-      Layer.effectDiscard(
-        Effect.gen(function* () {
-          const router = yield* HttpRouter.HttpRouter;
-          yield* router.prefixed(prefix).add("GET", "/outputs/*", Outputs.serve);
-        }),
-      ),
+      outputs(prefix, config.url),
       rpc,
       config.ui === null
         ? Layer.empty

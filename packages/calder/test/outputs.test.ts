@@ -2,6 +2,7 @@ import { it as effect } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as HttpPlatform from "effect/http/HttpPlatform";
+import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -16,8 +17,9 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { below, serve } from "#/controller/Outputs.ts";
+import { below, route, serve } from "#/controller/Outputs.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
+import { gate, outputs, sign } from "#/controller/Web.ts";
 import { insertRun, insertStep, layer as sqlite } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -153,5 +155,65 @@ describe("a project's latest output", () => {
         expect(missing.headers.get("cache-control")).toBe("no-cache");
       }
     }).pipe(Effect.provide(services)),
+  );
+});
+
+describe("outputs on the two listeners", () => {
+  const key = Buffer.alloc(32, 7);
+  const path = "/outputs/fleet-latest/pages/explorer/index.html";
+
+  effect.live(
+    "are served by the private one, while the public one sends even a signed-in session there",
+    () =>
+      Effect.gen(function* () {
+        yield* insertRun("fleet-1", { at: 1, branch: "main" });
+        yield* keep("fleet-1", { explorer: page("main") });
+
+        const context = yield* Effect.context<
+          SqlClient.SqlClient | Projects | HttpPlatform.HttpPlatform
+        >();
+
+        const internal = HttpRouter.toWebHandler(route, { disableLogger: true });
+
+        const served = yield* Effect.promise(() =>
+          internal.handler(new Request(`http://ci.test${path}`), context),
+        );
+
+        expect(served.status).toBe(200);
+        expect(yield* Effect.promise(() => served.text())).toBe("main");
+
+        const web = HttpRouter.toWebHandler(
+          Layer.mergeAll(
+            gate({ prefix: "/app", key, users: ["schnau"] }),
+            outputs("/app", "https://ci.test"),
+          ),
+          { disableLogger: true },
+        );
+
+        const ask = (session: { user: string } | null) =>
+          Effect.promise(() =>
+            web.handler(
+              new Request(`https://calder.test/app${path}?v=1`, {
+                headers:
+                  session === null
+                    ? {}
+                    : {
+                        cookie: `calder_session=${sign(key, { ...session, expires: Date.now() + 60_000 })}`,
+                      },
+              }),
+            ),
+          );
+
+        const signedIn = yield* ask({ user: "schnau" });
+        expect(signedIn.status).toBe(302);
+        expect(signedIn.headers.get("location")).toBe(`https://ci.test${path}?v=1`);
+
+        for (const response of [yield* ask(null), yield* ask({ user: "other" })]) {
+          expect(response.status).toBe(302);
+          expect(response.headers.get("location")).toMatch(/^\/app\/auth\/sign-in\?next=/);
+        }
+
+        yield* Effect.promise(() => Promise.all([internal.dispose(), web.dispose()]));
+      }).pipe(Effect.provide(services)),
   );
 });

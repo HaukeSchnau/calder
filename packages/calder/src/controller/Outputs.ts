@@ -1,4 +1,5 @@
 import * as Effect from "effect/Effect";
+import * as HttpRouter from "effect/http/HttpRouter";
 import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -329,6 +330,9 @@ export const serve = (request: HttpServerRequest.HttpServerRequest) =>
       "no-cache",
     );
   }).pipe(Effect.orDie);
+
+/** Outputs on the private listener. The public one sends people there (Web.ts `outputs`). */
+export const route = HttpRouter.add("GET", "/outputs/*", serve);
 
 const serveLatest = (
   url: URL,

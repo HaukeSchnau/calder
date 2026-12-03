@@ -51,7 +51,7 @@ export const layer = Layer.unwrap(
       HttpRouter.add("POST", "/git/*", Remote.git),
       HttpRouter.add("PUT", "/outputs", Remote.output),
       HttpRouter.add("GET", "/store", Remote.store),
-      HttpRouter.add("GET", "/outputs/*", Outputs.serve),
+      Outputs.route,
       rpc,
       agents,
       workers,
