@@ -44,11 +44,16 @@ let
   idle = pkgs.writeShellScript "calder-idle" ''
     exec ${lib.getExe pkgs.curl} -sS --fail-with-body --max-time 10 http://127.0.0.1:${toString cfg.port}/idle
   '';
-  # What agents run: this controller's Calder for each platform, its own system's included, which its
-  # local workers run too. Only the paths, so building them isn't part of the host's system.
-  agentCalders = lib.mapAttrs (_: calder: builtins.unsafeDiscardStringContext "${calder}") (
-    { ${pkgs.stdenv.hostPlatform.system} = cfg.package; } // cfg.agentPackages
-  );
+  # What agents run: this controller's Calder for each platform, `package` for its own system unless
+  # `agentPackages` names one. Only the paths, so building them isn't part of the host's system.
+  # `controller` is the controller's own, which its workers run.
+  agentCalders =
+    lib.mapAttrs (_: calder: builtins.unsafeDiscardStringContext "${calder}") (
+      { ${pkgs.stdenv.hostPlatform.system} = cfg.package; } // cfg.agentPackages
+    )
+    // {
+      controller = builtins.unsafeDiscardStringContext "${cfg.package}";
+    };
   # Agents follow the controller that runs, so the controller writes their list when it starts. A switch
   # that leaves the controller running must not move agents to a build of another compatibility version
   # (Protocol.ts), which would get no jobs from it.
@@ -134,11 +139,14 @@ let
   # A worker runs the Calder of the controller that runs, as agents do (agent-follow.nix): a switch
   # leaves the controller running until it is idle, and a newer worker beside it read the older
   # controller's pipeline SDK with another copy of effect, whose schemas decoded a task's value to
-  # nothing (beetkompass-214). The running controller wrote agents.json when it started.
+  # nothing (beetkompass-214). The running controller wrote agents.json when it started; one written
+  # before `controller` was in it names the controller's build for its system, where the host lists
+  # that. CALDER_PACKAGE keeps the build alive for as long as a process of it runs: Nix's garbage
+  # collector finds store paths in processes' environments.
   worker = pkgs.writeShellScript "calder-worker" ''
-    calder=$(${lib.getExe pkgs.jq} -r --arg system ${pkgs.stdenv.hostPlatform.system} '.[$system] // empty' ${agentsDir}/agents.json 2>/dev/null || true)
+    calder=$(${lib.getExe pkgs.jq} -r --arg system ${pkgs.stdenv.hostPlatform.system} '.controller // .[$system] // empty' ${agentsDir}/agents.json 2>/dev/null || true)
     [[ -n $calder && -x $calder/bin/calder ]] || calder=${cfg.package}
-    exec "$calder/bin/calder" worker "$1"
+    CALDER_PACKAGE=$calder exec "$calder/bin/calder" worker "$1"
   '';
   workerUnit = pool: {
     description = "Calder ${pool} worker %i";
@@ -246,7 +254,7 @@ in
       type = lib.types.attrsOf lib.types.package;
       default = { };
       example = lib.literalExpression ''lib.genAttrs [ "aarch64-linux" "aarch64-darwin" ] (system: calder.packages.''${system}.calder)'';
-      description = "The same Calder as `package` for each agent platform, by system. The controller lists their store paths in `${agentsDir}/agents.json` when it starts, `package` for its own system unless this names one, and agents run them (agent-follow.nix), as do its own workers.";
+      description = "The same Calder as `package` for each agent platform, by system. The controller lists their store paths in `${agentsDir}/agents.json` when it starts, `package` for its own system unless this names one, and agents run them (agent-follow.nix). Its own workers run `package`, which it lists as `controller`.";
     };
 
     agentsDir = lib.mkOption {
@@ -559,7 +567,11 @@ in
         after = [ "network-online.target" ];
         wants = [ "network-online.target" ];
         path = tools;
-        environment.HOME = stateDir;
+        environment = {
+          HOME = stateDir;
+          # Keeps its build alive while it runs (see `worker`).
+          CALDER_PACKAGE = "${cfg.package}";
+        };
         serviceConfig = {
           Type = "exec";
           SuccessExitStatus = [ 130 ];
