@@ -792,6 +792,52 @@ describe("Agents", () => {
   );
 
   it.effect(
+    "after the controller's start, evaluations wait for an evaluator agent as after the last one left",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        yield* agents.started;
+        expect(yield* agents.evaluating).toBe(true);
+
+        const early = yield* Effect.forkChild(
+          agents.run({ id: "early", token: "te" }, "aarch64-linux", {
+            evaluation: true,
+            within: "2 minutes",
+          }),
+        );
+
+        yield* ticks;
+        yield* later("3 minutes");
+        expect(early.pollUnsafe()).toBeUndefined();
+
+        const dev = yield* connect(agents, {
+          name: "dev-hauke",
+          platform: "x86_64-linux",
+          evaluator: true,
+        });
+
+        expect(dev.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual(["early"]);
+        yield* agents.exited({ ...auth, name: "dev-hauke" }, "early", 0);
+        expect(yield* Fiber.join(early)).toBe(0);
+
+        // Where none connects, they give up 10 minutes after the start.
+        const alone = Agents.make("secret", 1);
+        yield* alone.started;
+
+        const waiting = yield* Effect.forkChild(
+          alone.run({ id: "w", token: "tw" }, "aarch64-linux", { evaluation: true }),
+        );
+
+        yield* ticks;
+        yield* later("9 minutes");
+        expect(waiting.pollUnsafe()).toBeUndefined();
+        yield* later("1 minute");
+        expect(yield* Fiber.join(waiting)).toBe(-2);
+        expect(yield* alone.evaluating).toBe(false);
+      }),
+  );
+
+  it.effect(
     "evaluations go to the evaluator agents while one is connected or left less than 10 minutes ago",
     () =>
       Effect.gen(function* () {
