@@ -83,6 +83,14 @@ lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
         python3 -m unittest test_linux_vm_governor
         touch "$out"
       '';
+  calder-agent-retention =
+    pkgs.runCommand "calder-agent-retention-tests" { nativeBuildInputs = [ pkgs.python3 ]; }
+      ''
+        cp ${./agent-retention.py} agent-retention.py
+        cp ${./test_agent_retention.py} test_agent_retention.py
+        python3 -B -m unittest test_agent_retention
+        touch "$out"
+      '';
   calder-agent-slots =
     pkgs.runCommand "calder-agent-slots-tests" { nativeBuildInputs = [ pkgs.python3 ]; }
       ''

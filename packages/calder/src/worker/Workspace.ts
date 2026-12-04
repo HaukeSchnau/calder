@@ -53,8 +53,9 @@ const snapshotDir = (root: string) => join(dirname(root), ".deps");
 
 /**
  * Marks a slot or a snapshot as just used, by its modification time: the host's retention removes
- * slots unused for seven days, and the cleanup here keeps the most recently used snapshots. A snapshot
- * or a slot cloned from one starts with the modification time it was taken with, which can be days old.
+ * slots unused for some days (retention.nix, agent-retention.py), and the cleanup here keeps the most
+ * recently used snapshots. A snapshot or a slot cloned from one starts with the modification time it
+ * was taken with, which can be days old.
  */
 const used = (path: string) => {
   const now = new Date();

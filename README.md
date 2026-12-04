@@ -103,7 +103,7 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   `nixpkgs` input, as it does for a flake. An agent's store lacks that derivation, so an agent evaluates
   the flake. Before each task the workspace is checked out and cleaned with `git clean -ffdx`, except what its
   setup keeps, and its slot's directory gets the time as its modification time, by which the host's
-  retention removes slots unused for a week. A task is reused
+  retention removes slots unused for a week on the controller and for three days on an agent. A task is reused
   when its key matches: git tree ids of its inputs (`inputs: Files.workspace(...)`, the whole
   repository by default), its setup's key, the dev shell, the command and the values it interpolates.
   A task with a setup needn't list manifests or lockfiles, since the setup's key covers them. A path
