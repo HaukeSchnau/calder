@@ -38,12 +38,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
-import * as Exec from "../Exec.ts";
-import { only } from "../StorePaths.ts";
-import { nixSettings } from "../NixSettings.ts";
-import { link, sdkPath } from "../Gen.ts";
-import type { Job as JobSpec, JobResult, Outcome, RunInfo } from "../Protocol.ts";
-import * as Values from "../Values.ts";
+import * as Exec from "#/Exec.ts";
+import { only } from "#/StorePaths.ts";
+import { nixSettings } from "#/NixSettings.ts";
+import { link, sdkPath } from "#/Gen.ts";
+import type { Job as JobSpec, JobResult, Outcome, RunInfo } from "#/Protocol.ts";
+import * as Values from "#/Values.ts";
 import { fetching, gitEnv, Job, reconnecting } from "./Client.ts";
 import * as BuildFailure from "./BuildFailure.ts";
 import * as NixLog from "./NixLog.ts";

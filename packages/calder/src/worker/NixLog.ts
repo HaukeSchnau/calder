@@ -1,4 +1,4 @@
-import type { NixActivity } from "../Protocol.ts";
+import type { NixActivity } from "#/Protocol.ts";
 
 // Nix's internal-json activity and result types (src/libutil/logging.hh).
 const activityTypes: Record<number, string> = {

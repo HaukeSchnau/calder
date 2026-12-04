@@ -194,7 +194,6 @@ describe("Alchemy.deploy", () => {
     if (step.def._tag !== "Task" || step.def.value === undefined)
       throw new Error("not a task with a value");
     const written: unknown = JSON.parse(readFileSync(join(root, step.def.value.path), "utf8"));
-    // oxlint-disable-next-line schnau/no-inline-schema-compile -- the schema is the step's own
     expect(Schema.decodeUnknownSync(step.def.value.schema)(written)).toEqual({
       url: "https://site.example",
     });

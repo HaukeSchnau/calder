@@ -87,7 +87,6 @@ const matches = (rule: Rule<any, any>, event: Event): boolean => {
     case "Schedule":
       return t._tag === "Schedule" && t.cron === event.cron;
     case "Manual":
-      // oxlint-disable-next-line schnau/no-inline-schema-compile -- the schema is the trigger's own inputs
       return t._tag === "Manual" && Schema.is(Schema.Struct(t.inputs))(event.inputs);
   }
 };

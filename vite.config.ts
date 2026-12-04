@@ -32,19 +32,16 @@ export default defineConfig({
     ],
     ignorePatterns: [...Preset.ignorePatterns, example],
     rules: {
-      // The UI's fonts and stylesheet load by import.
-      "import/no-unassigned-import": ["error", { allow: ["**/*.css"] }],
-
       // Taking a field out by destructuring the rest (`({ tag: _, ...rest }) => rest`) is the point.
       "eslint/no-unused-vars": ["error", { ignoreRestSiblings: true }],
 
       // Calder's modules are namespaces that index.ts re-exports and callers import with `* as`.
-      // Moving every module to the self-export form is a restructure of its own. 790 findings, 297
+      // Moving every module to the self-export form is a restructure of its own. 793 findings, 301
       // in tests.
       "schnau/module-shape": "off",
 
       // Effect.fn opens a span and captures a stack trace on every call. Which of the 220 functions,
-      // 211 of them in the controller and worker, deserve that is a decision of its own.
+      // 199 of them in the controller and worker, deserve that is a decision of its own.
       // https://github.com/HaukeSchnau/nix-infra-modules/blob/main/packages/oxlint/src/rules/prefer-effect-fn.ts
       "schnau/prefer-effect-fn": "off",
 
@@ -64,9 +61,8 @@ export default defineConfig({
       // https://github.com/HaukeSchnau/nix-infra-modules/blob/main/packages/oxlint/src/rules/no-low-value-comments.ts
       "schnau/no-low-value-comments": "off",
 
-      // Truthiness checks on optional strings, numbers and nodes, most of them in the UI (412) and
-      // the website (297). Rewriting each as an explicit comparison is a refactor of its own. 860
-      // findings.
+      // Truthiness checks on optional strings, numbers and nodes, most of them in the UI (477).
+      // Rewriting each as an explicit comparison is a refactor of its own. 563 findings.
       // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/strict-boolean-expressions.md
       "effecttsgo/strict-boolean-expressions": "off",
 
@@ -89,7 +85,7 @@ export default defineConfig({
       "anti-slop/no-chained-type-assertions": "off",
 
       // `unknown` errors come from the platform's process, file and socket calls, and in tests from
-      // Effects that run as promises. Typing them needs an error of their own per call. 160
+      // Effects that run as promises. Typing them needs an error of their own per call. 154
       // findings, 141 in tests.
       // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/any-unknown-in-error-context.md
       "effecttsgo/any-unknown-in-error-context": "off",
@@ -130,16 +126,12 @@ export default defineConfig({
       // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/deterministic-keys.md
       "effecttsgo/deterministic-keys": "off",
 
-      // 226 of the 252 findings are tests that hand a yielded value straight to `expect`.
-      // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/yield-in-call-argument.md
-      "effecttsgo/yield-in-call-argument": "off",
-
       // Nested calls such as `Schema.optional(Schema.String)` read as well as their pipe form, and
       // the rule has no autofix. 60 findings.
       // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/missed-pipeable-opportunity.md
       "effecttsgo/missed-pipeable-opportunity": "off",
 
-      // Each of the 51 `forEach` and `all` calls needs its concurrency decided, mostly in the
+      // Each of the 52 `forEach` and `all` calls needs its concurrency decided, mostly in the
       // controller, where the order of journal writes and Gitea calls matters.
       // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/missing-concurrency-option.md
       "effecttsgo/missing-concurrency-option": "off",
@@ -205,8 +197,6 @@ export default defineConfig({
       "effecttsgo/try-catch-in-effect-gen": "off",
       // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/unknown-in-effect-catch.md
       "effecttsgo/unknown-in-effect-catch": "off",
-      // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/unnecessary-pipe-chain.md
-      "effecttsgo/unnecessary-pipe-chain": "off",
 
       // `stopped` checks for a key across the union of a job's outcomes, and test fixtures print
       // whatever JSON they are given. 5 findings, 4 in tests.
@@ -232,6 +222,12 @@ export default defineConfig({
       // 15 findings.
       // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/schema-class-missing-brand.md
       "effecttsgo/schema-class-missing-brand": "off",
+
+      // The controller's journal queries name their row types with `sql<Row>`. Decoding them through
+      // `SqlSchema` needs a schema per query and changes what a read of the journal can fail with,
+      // which wants a pass of its own. 98 findings, 15 in tests.
+      // https://github.com/Effect-TS/tsgo/blob/main/docs/rules/sql-tagged-row-type-to-sql-schema.md
+      "effecttsgo/sql-tagged-row-type-to-sql-schema": "off",
     },
     overrides: [
       {
@@ -241,13 +237,6 @@ export default defineConfig({
         // https://oxc.rs/docs/guide/usage/linter/rules/typescript/no-explicit-any.html
         files: ["packages/core/src/**", "packages/std/src/**"],
         rules: { "typescript/no-explicit-any": "off" },
-      },
-      {
-        // Calder's sources run on Bun, which rejects the `#/` subpath imports that Node accepts (Bun
-        // 1.4.5 too). Once Bun resolves them, the 63 imports in src move to `#/` like the tests'.
-        // https://oxc.rs/docs/guide/usage/linter/rules/import/no-relative-parent-imports.html
-        files: ["packages/*/src/**", "packages/calder/test/bun/**"],
-        rules: { "import/no-relative-parent-imports": "off" },
       },
       {
         // The worker hands its environment to Nix and git and sets variables for them, main.ts reads
@@ -282,11 +271,6 @@ export default defineConfig({
       {
         files: ["packages/ui/src/**"],
         rules: {
-          // The UI's components keep their own state and effects, 53 hook calls in all. Moving
-          // them into custom hooks restructures every view.
-          // https://github.com/HaukeSchnau/nix-infra-modules/blob/main/packages/oxlint/src/rules/no-ad-hoc-state-or-effects.ts
-          "schnau/no-ad-hoc-state-or-effects": "off",
-
           // The command palette and the segmented controls follow ARIA's listbox, dialog and group
           // patterns on styled divs and spans. Native elements change their layout, which needs a
           // pass with screenshots. 7, 3, 3 and 2 findings.
@@ -327,7 +311,7 @@ export default defineConfig({
         rules: {
           // The controller's and worker's tests run real processes, sockets and SQLite on the real
           // clock, poll for the state they wait for, and give the tests that run Nix more time.
-          // Moving them to the TestClock and events rewrites the harness. 30, 19 and 7 findings.
+          // Moving them to the TestClock and events rewrites the harness. 30, 20 and 7 findings.
           // https://github.com/HaukeSchnau/nix-infra-modules/blob/main/packages/oxlint/src/rules/no-real-time-wait-in-tests.ts
           "schnau/no-real-time-wait-in-tests": "off",
           // https://github.com/HaukeSchnau/nix-infra-modules/blob/main/packages/oxlint/src/rules/no-wall-clock-in-tests.ts

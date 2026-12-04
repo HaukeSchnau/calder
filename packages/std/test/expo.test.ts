@@ -233,7 +233,6 @@ describe("Expo.runtimeVersion", scripts, () => {
     expect(ran.status).toBe(0);
     expect(ran.calls[0]).toBe("expo-updates /apps/app runtimeversion:resolve --platform android");
     const value = task(step).value!;
-    // oxlint-disable-next-line schnau/no-inline-schema-compile -- the schema is the step's own
     expect(Schema.decodeUnknownSync(value.schema)(JSON.parse(ran.read(value.path)!))).toBe(
       "rv-android",
     );
@@ -297,7 +296,6 @@ describe("Expo.publishUpdate", scripts, () => {
     expect(ran.read(".fake/expo-token")).toBe("secret:expo-token");
     expect(ran.stderr).not.toContain("warning");
     const value = task(publish).value!;
-    // oxlint-disable-next-line schnau/no-inline-schema-compile -- the schema is the step's own
     expect(Schema.decodeUnknownSync(value.schema)(JSON.parse(ran.read(value.path)!))).toEqual([
       { id: "u-ios", group: "g-1", platform: "ios", runtimeVersion: "rv-ios" },
       { id: "u-android", group: "g-1", platform: "android", runtimeVersion: "rv-android" },

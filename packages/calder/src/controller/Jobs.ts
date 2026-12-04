@@ -23,16 +23,16 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import * as Exec from "../Exec.ts";
-import { groupId } from "../Groups.ts";
-import { sha256 } from "../Keys.ts";
-import type { Job, JobEvent, JobResult, Pool } from "../Protocol.ts";
-import { compatibility, sandboxed, Unauthorized } from "../Protocol.ts";
-import * as Values from "../Values.ts";
+import * as Exec from "#/Exec.ts";
+import { groupId } from "#/Groups.ts";
+import { sha256 } from "#/Keys.ts";
+import type { Job, JobEvent, JobResult, Pool } from "#/Protocol.ts";
+import { compatibility, sandboxed, Unauthorized } from "#/Protocol.ts";
+import * as Values from "#/Values.ts";
 import { Agents } from "./Agents.ts";
 import { Config } from "./Config.ts";
 
-export type { Pool } from "../Protocol.ts";
+export type { Pool } from "#/Protocol.ts";
 
 export interface Sample {
   readonly timestamp: number;

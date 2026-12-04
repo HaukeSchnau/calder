@@ -5,9 +5,9 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import * as Exec from "../Exec.ts";
-import type { Job as JobSpec, JobResult, Probes } from "../Protocol.ts";
-import * as Values from "../Values.ts";
+import * as Exec from "#/Exec.ts";
+import type { Job as JobSpec, JobResult, Probes } from "#/Protocol.ts";
+import * as Values from "#/Values.ts";
 import { Job, reconnecting } from "./Client.ts";
 
 type StepJob = Extract<JobSpec, { readonly _tag: "Step" }>;

@@ -9,7 +9,7 @@ import * as Queue from "effect/Queue";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { readFileSync } from "node:fs";
-import * as Exec from "../Exec.ts";
+import * as Exec from "#/Exec.ts";
 import {
   type AgentOrder,
   compatibility,
@@ -17,7 +17,7 @@ import {
   type Pool,
   sandboxed,
   Unauthorized,
-} from "../Protocol.ts";
+} from "#/Protocol.ts";
 import { Config } from "./Config.ts";
 
 interface Connection {

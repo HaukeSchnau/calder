@@ -3,8 +3,8 @@ import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Calder } from "@calder-ci/core";
-import { appAttr, type PlannedStep, type PlanSpec, type Records } from "../Protocol.ts";
-import * as Values from "../Values.ts";
+import { appAttr, type PlannedStep, type PlanSpec, type Records } from "#/Protocol.ts";
+import * as Values from "#/Values.ts";
 
 /**
  * bun:sqlite blocks the event loop while a statement runs, and a worker drops its connection after five

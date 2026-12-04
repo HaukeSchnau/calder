@@ -7,7 +7,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpStaticServer from "effect/http/HttpStaticServer";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
-import { AgentRpcs } from "../Protocol.ts";
+import { AgentRpcs } from "#/Protocol.ts";
 import { Config } from "./Config.ts";
 import * as Idle from "./Idle.ts";
 import * as Outputs from "./Outputs.ts";

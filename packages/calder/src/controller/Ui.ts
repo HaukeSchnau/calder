@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { hostname } from "node:os";
-import type { Mismatch } from "../Protocol.ts";
+import type { Mismatch } from "#/Protocol.ts";
 import { Agents } from "./Agents.ts";
 import { Config } from "./Config.ts";
 import { Delivery } from "./Delivery.ts";
