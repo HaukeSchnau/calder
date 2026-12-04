@@ -714,17 +714,22 @@ other repositories of the forge from the controller's mirrors too, as a local ev
 with their closure to `<store>`, the controller's store (`nix copy --derivation --to`), which sends only what
 the controller lacks: 8 s for infra's builds when it lacks nothing, 322 s for their whole closure of 51,000
 paths. Pulling them from the controller took longer than 12 minutes, since it asks for each path in turn. The
-evaluation counts once every derivation is valid in the controller's store. When the push failed, the agent's
-job died, a derivation is missing, no evaluator agent is connected (one that lost the controller gets 30 s to
-come back, since agents drop their connection for a few seconds now and then), or the connected ones ran no
-job for two minutes without taking this one (one that offers no slots, say), the controller evaluates the
-builds itself and says so in the step's log. Behind a busy evaluator it waits, since its turn there comes
-sooner than the controller's own evaluation would end, and so it does behind a build's `reserve` on the
-evaluator's host, for up to 15 minutes from when the reserve was granted. Builds the agent couldn't evaluate, such as one that
-imports another system's build or outgrew the agent's memory, the controller evaluates after it, and a build
-that evaluates alone after a failed evaluation of them together always does so on the controller. The agent's
-log says which Nix it evaluates with, and warns when its version or import-from-derivation setting differs
-from the controller's, since the controller's plans then can't take its records. Its pull requests' and
+evaluation counts once every derivation is valid in the controller's store. When the agent's job failed, such
+as when its push did, the agent tries once more, from its cache of what it evaluated, before the controller
+evaluates the builds itself: on 4 Dec srv-2 took 25 to 72 minutes for fleet's, which dev-hauke evaluates in 5.
+The controller evaluates them at once when no agent took the job, when a derivation is missing, when no
+evaluator agent has been connected for 10 minutes (a loaded controller cuts its agents off for seconds at a
+time, for hours on a bad day), or when the connected ones stayed connected for two minutes without a job or
+taking this one (one that offers no slots, say), and says so in the step's log. Behind a busy evaluator it waits, since its turn there comes sooner than the
+controller's own evaluation would end, and so it does behind a build's `reserve` on the evaluator's host, for
+up to 15 minutes from when the reserve was granted. An evaluator agent's evaluation that runs 40 minutes is
+stopped 5 minutes later, as a step past its timeout is, and the evaluations behind it go on. Builds the agent
+couldn't evaluate, such as one that imports another system's build or outgrew the agent's memory, the
+controller evaluates after it, and a build that evaluates alone after a failed evaluation of them together
+always does so on the controller. An evaluation keeps the controller's system on an agent of another, since
+a record counts only under the system it was made for. The agent's log says which Nix it evaluates with, and
+warns when its version or import-from-derivation setting differs from the controller's, since the
+controller's plans then can't take its records. Its pull requests' and
 trusted runs' evaluations keep separate caches. Attribute paths reach Nix as data, never as part of the
 expression, and a plan whose steps name a path outside the grammar (names of letters, digits and `_'+-`, or
 those and `.` in double quotes) fails. An attribute whose reported `drvPath` or `outPath` isn't a path in the

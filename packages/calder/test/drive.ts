@@ -75,6 +75,8 @@ export interface Drive {
   ) => Effect.Effect<void>;
   /** How a step's job ends instead of passing with its `value`. */
   readonly result?: (step: string, job: Extract<Job, { _tag: "Step" }>) => JobResult | undefined;
+  /** Whether a step's job started, as when an agent took it; one that didn't comes back with `result` unstarted. */
+  readonly placed?: (step: string, job: Extract<Job, { _tag: "Step" }>) => boolean;
   /** What happens as a step's job got its slot, before its worker starts, such as reading the step's row. */
   readonly before?: (step: string) => Effect.Effect<void, unknown, SqlClient.SqlClient>;
   /** Keeps reading the steps after the run ended until this holds, for work the run doesn't wait for. */
@@ -181,6 +183,7 @@ export const drive = ({
   value = () => null,
   work = () => Effect.void,
   result = () => undefined,
+  placed = () => true,
   before = () => Effect.void,
   settled = () => true,
   event = { _tag: "Push", branch: "main" },
@@ -409,6 +412,7 @@ export const drive = ({
             : []),
           ...taskAgents(),
         ],
+        evaluating: Effect.succeed(evaluator),
         rouse: (platform) => Effect.sync(() => void roused.push(platform)),
         ...(hold === undefined ? {} : { hold }),
       }),
@@ -614,7 +618,8 @@ export const drive = ({
             if (options.large === true) large.push(jobs.at(-1) ?? "plan");
 
             if (options.evaluation === true) evaluations.push(jobs.at(-1) ?? "plan");
-            yield* options.onStart ?? Effect.void;
+
+            if (job._tag !== "Step" || placed(job.step, job)) yield* options.onStart ?? Effect.void;
 
             if (job._tag === "Step") yield* work(job.step, options.onEvent);
 

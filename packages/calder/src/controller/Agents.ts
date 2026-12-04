@@ -188,11 +188,29 @@ export const reservation = (
 const bytes = (value: number | null | undefined) =>
   value !== null && value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : null;
 
-/** How long an evaluator's job counts as progress for the evaluations waiting behind it: 3x infra's 5 minutes. */
-export const evaluationCap = "15 minutes";
+/**
+ * How long an evaluator agent's evaluation may run before the controller stops it (Jobs `expire`), so a
+ * hung one frees the evaluator for the evaluations waiting behind it. From 1 to 4 Dec, fleet's 80 builds
+ * evaluated in 13.4 minutes at most, and pushing their derivations took up to 12 more.
+ */
+export const evaluationTimeout = Duration.minutes(40);
 
-/** How long evaluations keep waiting for an evaluator agent that lost the controller to come back. */
-export const evaluatorGrace = "30 seconds";
+/**
+ * How long an evaluator's job counts as progress for the evaluations waiting behind it: until the
+ * controller stops it, `evaluationTimeout` and the 5 minutes Jobs `timeoutGrace` gives it past that.
+ */
+export const evaluationCap = "45 minutes";
+
+/** How long a build's granted hold counts as progress for the evaluations it holds back: 3x infra's 5 minutes. */
+const holdCap = "15 minutes";
+
+/**
+ * How long evaluations keep waiting for evaluator agents that lost the controller to come back, before the
+ * controller evaluates them itself. A loaded srv-2 cuts every agent off for seconds at a time, on 4 Dec for
+ * hours, and the evaluations that gave up after the 30 seconds this was took srv-2 25 to 72 minutes each,
+ * where dev-hauke takes 5.
+ */
+export const evaluatorAbsence = "10 minutes";
 
 /** How long an agent may stay away before the jobs it ran count as lost. */
 const reconnectGrace = "5 minutes";
@@ -300,6 +318,11 @@ export class Agents extends Context.Service<
       slots: number,
     ) => Effect.Effect<void, Unauthorized>;
     readonly usage: () => ReadonlyArray<AgentUsage>;
+    /**
+     * Whether an evaluation would wait for an evaluator agent (`run` with `evaluation`): one with the
+     * controller's compatibility is connected, or the last one left less than `evaluatorAbsence` ago.
+     */
+    readonly evaluating: Effect.Effect<boolean>;
     /** The agent that took the job, until its worker exited or was lost. */
     readonly agentOf: (job: string) => string | undefined;
     /**
@@ -362,32 +385,61 @@ export const make = (
       ? Effect.void
       : Effect.fail(Unauthorized.make({ reason: "wrong agent token" }));
 
-  const evaluatorConnected = () =>
-    [...connections.values()].some((c) => c.evaluator && c.compatibility === version);
+  /** The connections of evaluator agents with the controller's compatibility. */
+  const evaluators = () =>
+    [...connections.values()].filter((c) => c.evaluator && c.compatibility === version);
+
+  const evaluatorConnected = () => evaluators().length > 0;
 
   /** When the last evaluator agent disconnected, while none has connected since. */
   let evaluatorLeft: number | null = null;
+
+  /** Whether an evaluator agent is connected, or the last one left less than `evaluatorAbsence` ago. */
+  const evaluatorAround = (now: number) =>
+    evaluatorConnected() ||
+    (evaluatorLeft !== null && now - evaluatorLeft < Duration.toMillis(evaluatorAbsence));
+
+  /**
+   * The last evaluator agent left at `now`: the evaluations waiting for one give up once none came back
+   * within `evaluatorAbsence`, not at the first dropped connection, since dev-hauke's reconnects within
+   * seconds.
+   */
+  const evaluatorGone = (now: number) =>
+    Effect.gen(function* () {
+      evaluatorLeft = now;
+      yield* Effect.sleep(evaluatorAbsence).pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            // An evaluator came back since, or left again and has a wait of its own.
+            if (evaluatorLeft !== now || evaluatorConnected()) return;
+
+            for (const w of waiters.filter((w) => w.evaluation))
+              yield* Deferred.succeed(w.abandoned, undefined);
+          }),
+        ),
+        Effect.forkDetach,
+      );
+    });
 
   /**
    * Whether a connected evaluator agent runs a job, so the evaluations waiting for it make progress: one
    * that the agent took less than `evaluationCap` ago and that isn't being stopped. A hung evaluation
    * would otherwise keep every waiting one from the controller until its worker's limit. A hold on its
-   * host counts the same from when it was granted: the build that holds it frees the evaluator again.
+   * host counts for `holdCap` from when it was granted: the build that holds it frees the evaluator again.
    */
   const evaluatorBusy = (now: number) =>
     [...connections.values()].some((c) => {
       const jobs = on(c.name);
-      const recent = (at: number) => now - at < Duration.toMillis(evaluationCap);
 
       return (
         c.evaluator &&
         c.compatibility === version &&
         !jobs.some((p) => p.stopping) &&
-        (jobs.some((p) => recent(p.at)) ||
+        (jobs.some((p) => now - p.at < Duration.toMillis(evaluationCap)) ||
           holdsBack(c.name, Number.POSITIVE_INFINITY).some((h) => {
             const at = since(h);
 
-            return at !== null && recent(at);
+            return at !== null && now - at < Duration.toMillis(holdCap);
           }))
       );
     });
@@ -787,14 +839,10 @@ export const make = (
         yield* assign;
         const waits = waiters.includes(waiter);
         // An evaluation no evaluator agent can take runs on the controller instead of waiting, unless the
-        // last one left only moments ago: agents lose the controller for a few seconds about 20 times an hour.
+        // last one left less than `evaluatorAbsence` ago.
         const now = yield* Clock.currentTimeMillis;
 
-        const gone =
-          !evaluatorConnected() &&
-          (evaluatorLeft === null || now - evaluatorLeft >= Duration.toMillis(evaluatorGrace));
-
-        if (waits && (options?.wait === false || (waiter.evaluation && gone))) {
+        if (waits && (options?.wait === false || (waiter.evaluation && !evaluatorAround(now)))) {
           waiters.splice(waiters.indexOf(waiter), 1);
 
           return -2;
@@ -815,20 +863,32 @@ export const make = (
             ? Effect.never
             : rouse(platform).pipe(Effect.andThen(Effect.sleep(wakeCheck)), Effect.forever);
 
-        // An evaluation gives up only once the evaluators stalled for `within`: none runs a job, such as
-        // one that offers no slots. Behind a busy one it waits, since its own turn there comes sooner than
+        // An evaluation gives up only once the evaluators stalled for `within`: connected ones ran no job, such
+        // as ones that offer no slots. Behind a busy one it waits, since its own turn there comes sooner than
         // the controller's evaluation: infra-1036 gave up after 2 minutes behind another run's 5-minute
-        // evaluation, and srv-2 then took 10.
+        // evaluation, and srv-2 then took 10. Only time between two looks that saw the same connection counts:
+        // while none stays connected, `evaluatorAbsence` decides, as for a new evaluation.
         const stalled = (within: Duration.Input) =>
           Effect.gen(function* () {
-            let since = yield* Clock.currentTimeMillis;
+            let idle = 0;
+            let at = yield* Clock.currentTimeMillis;
+            let before = new Set(evaluators());
 
             while (true) {
               yield* Effect.sleep(wakeCheck);
               const now = yield* Clock.currentTimeMillis;
 
-              if (evaluatorBusy(now)) since = now;
-              else if (now - since >= Duration.toMillis(within)) return;
+              if (!evaluatorAround(now)) return;
+
+              const present = evaluators();
+
+              if (evaluatorBusy(now)) idle = 0;
+              // A connection that is the same as at the last look stayed connected since.
+              else if (present.some((c) => before.has(c))) idle += now - at;
+
+              if (idle >= Duration.toMillis(within)) return;
+              at = now;
+              before = new Set(present);
             }
           });
 
@@ -974,6 +1034,10 @@ export const make = (
               connections.set(auth.name, connection);
 
               if (evaluatorConnected()) evaluatorLeft = null;
+              // One that replaced the last evaluator, such as one of another Calder, left like a dropped one,
+              // whose finalizer then finds itself replaced.
+              else if (previous?.evaluator === true && previous.compatibility === version)
+                yield* evaluatorGone(yield* Clock.currentTimeMillis);
               seen.set(auth.name, {
                 platform: agent.platform,
                 slots: agent.slots,
@@ -1048,23 +1112,8 @@ export const make = (
                   leftAt.set(auth.name, now);
                   yield* Effect.logInfo(`agent ${auth.name} disconnected`);
 
-                  // Evaluations give up on the agents once none came back within the grace, not at the first
-                  // dropped connection: dev-hauke's reconnects within seconds, about 20 times an hour.
-                  if (evaluator && connection.compatibility === version && !evaluatorConnected()) {
-                    evaluatorLeft = now;
-                    yield* Effect.sleep(evaluatorGrace).pipe(
-                      Effect.andThen(
-                        Effect.gen(function* () {
-                          // An evaluator came back since, or left again and has a grace of its own.
-                          if (evaluatorLeft !== now || evaluatorConnected()) return;
-
-                          for (const w of waiters.filter((w) => w.evaluation))
-                            yield* Deferred.succeed(w.abandoned, undefined);
-                        }),
-                      ),
-                      Effect.forkDetach,
-                    );
-                  }
+                  if (evaluator && connection.compatibility === version && !evaluatorConnected())
+                    yield* evaluatorGone(now);
 
                   const lose = (deploys: boolean) =>
                     Effect.gen(function* () {
@@ -1129,6 +1178,7 @@ export const make = (
                 : 0,
         };
       }),
+    evaluating: Effect.map(Clock.currentTimeMillis, evaluatorAround),
     agentOf: (job) => placed.get(job)?.agent,
     rouse,
   };

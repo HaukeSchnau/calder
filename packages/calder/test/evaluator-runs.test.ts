@@ -160,9 +160,9 @@ describe("evaluating a run's builds with an evaluator agent connected", () => {
     }),
   );
 
-  it.live("evaluates here when the agent's evaluation died", () =>
+  it.live("tries the agent once more when its evaluation died, before evaluating here", () =>
     Effect.gen(function* () {
-      let tries = 0;
+      const where: Array<string> = [];
 
       const { status, jobs } = yield* drive({
         steps: [deferred("srv-1")],
@@ -171,16 +171,41 @@ describe("evaluating a run's builds with an evaluator agent connected", () => {
         valid: () => true,
         result: (_step, job) => {
           if (job.evaluate === undefined) return undefined;
-          tries++;
+          where.push(job.run.flake === "" ? "agent" : "here");
 
-          return tries === 1
+          return where.length === 1
             ? { _tag: "Died", message: "pushing the derivations to the controller's store failed" }
             : evaluated;
         },
       });
 
       expect(status).toBe("passed");
+      expect(where).toEqual(["agent", "agent"]);
       expect(jobs).toEqual(["srv-1 evaluates", "srv-1 evaluates", "srv-1"]);
+    }),
+  );
+
+  it.live("evaluates here at once when no evaluator agent took it", () =>
+    Effect.gen(function* () {
+      const where: Array<string> = [];
+
+      const { status } = yield* drive({
+        steps: [deferred("srv-1")],
+        evaluator: true,
+        valid: () => true,
+        placed: (_step, job) => job.evaluate === undefined || job.run.flake !== "",
+        result: (_step, job) => {
+          if (job.evaluate === undefined) return undefined;
+          where.push(job.run.flake === "" ? "agent" : "here");
+
+          return job.run.flake === ""
+            ? { _tag: "Lost", message: "no evaluator agent could take it" }
+            : evaluated;
+        },
+      });
+
+      expect(status).toBe("passed");
+      expect(where).toEqual(["agent", "here"]);
     }),
   );
 
@@ -284,7 +309,7 @@ describe("evaluating a run's builds with an evaluator agent connected", () => {
     "evaluates a build alone here, not on the agent, once evaluating them together failed",
     () =>
       Effect.gen(function* () {
-        let tries = 0;
+        const where: Array<string> = [];
 
         const { status, evaluations, jobs } = yield* drive({
           steps: [deferred("srv-1")],
@@ -292,19 +317,19 @@ describe("evaluating a run's builds with an evaluator agent connected", () => {
           valid: () => true,
           result: (_step, job) => {
             if (job.evaluate === undefined) return undefined;
-            tries++;
+            where.push(job.run.flake === "" ? "agent" : "here");
 
-            // Together, on the agent and here, twice, it fails; alone it evaluates.
-            return job.run.flake === "" || tries <= 4
+            // Together, twice on the agent and then here, it fails; alone it evaluates.
+            return job.run.flake === "" || where.length <= 3
               ? { _tag: "Died", message: "out of memory" }
               : evaluated;
           },
         });
 
         expect(status).toBe("passed");
+        expect(where).toEqual(["agent", "agent", "here", "here"]);
         expect(evaluations).toEqual(["srv-1 evaluates", "srv-1 evaluates"]);
         expect(jobs).toEqual([
-          "srv-1 evaluates",
           "srv-1 evaluates",
           "srv-1 evaluates",
           "srv-1 evaluates",
