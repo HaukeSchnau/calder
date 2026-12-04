@@ -19,6 +19,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import * as Build from "./Build.ts";
 import * as ControllerProxy from "./ControllerProxy.ts";
@@ -567,6 +568,7 @@ export const run = (options: Options) =>
           deploys: options.deploys?.host ?? null,
           memory: options.memory,
           each: options.each,
+          host: hostname(),
         })
         .pipe(Stream.runForEach(obey));
     }).pipe(

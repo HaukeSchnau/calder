@@ -605,6 +605,13 @@ export class AgentRpcs extends RpcGroup.make(
       each: Schema.NullOr(Schema.Number).pipe(
         Schema.withDecodingDefaultKey(Effect.succeed<number | null>(null)),
       ),
+      /**
+       * Its host's name: a hold on an agent keeps the evaluator agents of its host from evaluating
+       * (Agents `hold`). Older agents send none.
+       */
+      host: Schema.NullOr(Schema.String).pipe(
+        Schema.withDecodingDefaultKey(Effect.succeed<string | null>(null)),
+      ),
     },
     success: AgentOrder,
     error: Unauthorized,

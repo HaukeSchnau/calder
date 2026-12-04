@@ -403,6 +403,7 @@ export const drive = ({
                   memory: null,
                   each: null,
                   room: null,
+                  host: null,
                 },
               ]
             : []),

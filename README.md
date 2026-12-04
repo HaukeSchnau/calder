@@ -47,9 +47,14 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   dev-hauke's memory. Once it has its slot, the build waits until `memory` bytes fit beside the agent's
   jobs and earlier reserves (`calder status` says how much is held, by whom and what waits ahead), and
   while it runs the agent takes only jobs that fit beside it. While a reserve waits, the agent takes no
-  job that would leave too little for it, and two reserves that don't fit together take turns. Nix, not
-  Calder, picks the builder, so a build with `reserve` must be one only the agent's host takes, such as
-  one that requires a system feature only that builder offers.
+  job that would leave too little for it, and two reserves that don't fit together take turns. An
+  evaluation on the same host could take any of that memory, and the controller can't tell how much: on
+  4 Dec dev-hauke's evaluator was OOM-killed five times beside the drill's VMs. So once its memory fits, a
+  reserve also waits for the evaluations running on the agent's host (agents send their hostname), and
+  that host's evaluator agents start none until the reserve is released. Evaluations waiting for them keep
+  waiting meanwhile instead of moving to the controller. Nix, not Calder, picks the builder, so a build with
+  `reserve` must be one only the agent's host takes, such as one that requires a system feature only that
+  builder offers.
   A build that fails because Nix couldn't reach or use a builder or its store, such as a remote builder
   whose SSH connection failed or dropped in the middle of the build (Nix then says its daemon disconnected,
   and the build hook exits 1 after it) or a derivation the store lost, fails with `Infrastructure` and the cause
@@ -714,7 +719,8 @@ job died, a derivation is missing, no evaluator agent is connected (one that los
 come back, since agents drop their connection for a few seconds now and then), or the connected ones ran no
 job for two minutes without taking this one (one that offers no slots, say), the controller evaluates the
 builds itself and says so in the step's log. Behind a busy evaluator it waits, since its turn there comes
-sooner than the controller's own evaluation would end. Builds the agent couldn't evaluate, such as one that
+sooner than the controller's own evaluation would end, and so it does behind a build's `reserve` on the
+evaluator's host, for up to 15 minutes from when the reserve was granted. Builds the agent couldn't evaluate, such as one that
 imports another system's build or outgrew the agent's memory, the controller evaluates after it, and a build
 that evaluates alone after a failed evaluation of them together always does so on the controller. The agent's
 log says which Nix it evaluates with, and warns when its version or import-from-derivation setting differs

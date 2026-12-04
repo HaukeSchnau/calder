@@ -57,6 +57,7 @@ const agent = (
   memory: null,
   each: null,
   room: null,
+  host: null,
 });
 
 const until = (done: () => boolean) =>
