@@ -113,7 +113,9 @@ let
         # Effect's runtime exits with 130 when a signal stops it: a clean stop, not a failure.
         SuccessExitStatus = [ 130 ];
         # The agent's Calder (agent-follow), so the worker matches the agent and the controller.
-        ExecStart = "${state}/calder/bin/calder worker %i";
+        ExecStart =
+          lib.optionalString cfg.retention.enable "${pkgs.util-linux}/bin/flock --shared --no-fork ${poolLock pool} "
+          + "${state}/calder/bin/calder worker %i";
         WorkingDirectory = "${jobsState}/home/${pool}";
         # Only the job's own directory: its pool's group may enter those of the pool's other jobs, and
         # read their tokens.
@@ -139,6 +141,11 @@ let
   agentSlots = pkgs.writers.writePython3 "calder-agent-slots" {
     flakeIgnore = [ "E501" ];
   } (builtins.readFile ./agent-slots.py);
+  agentRetention = pkgs.writers.writePython3 "calder-agent-retention" {
+    flakeIgnore = [ "E501" ];
+  } (builtins.readFile ./agent-retention.py);
+  # A pool's lock, which its jobs hold shared while they run and its retention alone (agent-retention.py).
+  poolLock = pool: "${jobsState}/workspaces/${pool}";
 in
 {
   key = toString ./agent.nix;
@@ -284,6 +291,23 @@ in
         };
       };
       description = "Fixed ids of each pool's calder-<pool> user and group, by pool, such as the controller's, so the files they leave keep their owners.";
+    };
+    retention = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Daily retention of each pool's job state (agent-retention.py) while no job of the pool runs: slots and extracted pipelines (`.revs`) no job used for `days`, the pnpm store's files only those slots linked, and every `homeDays` the pool's home, which holds caches. A job holds its pool's lock (`flock --shared` on the pool's workspaces) while it runs.";
+      };
+      days = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 3;
+        description = "Days after which a slot no job opened, or a revision's extracted pipeline, goes.";
+      };
+      homeDays = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 7;
+        description = "How often, in days, each pool's home is emptied.";
+      };
     };
     idle = lib.mkOption {
       type = lib.types.package;
@@ -505,6 +529,62 @@ in
         systemd.services."calder-job-fork@" = workerUnit "fork";
         systemd.services."calder-job-trusted@" = workerUnit "trusted";
         systemd.services."calder-job-default-branch@" = workerUnit "default-branch";
+
+        # One per pool, as the pool's user: it waits for an instant no job of the pool runs, which a
+        # busy pool reaches many times a day, and a job that starts meanwhile waits for it.
+        systemd.services."calder-jobs-retention@" = lib.mkIf cfg.retention.enable {
+          description = "Retention of the Calder %i pool's slots, store and home";
+          restartIfChanged = false;
+          path = [ pkgs.coreutils ];
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = lib.escapeShellArgs [
+              agentRetention
+              "--pool"
+              "%i"
+              "--workspaces"
+              (poolLock "%i")
+              "--home"
+              "${jobsState}/home/%i"
+              "--days"
+              (toString cfg.retention.days)
+              "--home-days"
+              (toString cfg.retention.homeDays)
+              "--wait"
+              (toString (12 * 3600))
+            ];
+            User = "calder-%i";
+            Group = "calder-%i";
+            Slice = "${cfg.slice}.slice";
+            Nice = 19;
+            IOWeight = 10;
+            MemoryMax = "1G";
+            NoNewPrivileges = true;
+            PrivateNetwork = true;
+            PrivateTmp = true;
+            ProtectHome = true;
+            ProtectSystem = "strict";
+            ReadWritePaths = [
+              "${jobsState}/workspaces/%i"
+              "${jobsState}/home/%i"
+            ];
+          };
+        };
+        systemd.timers = lib.mkIf cfg.retention.enable (
+          lib.listToAttrs (
+            map (
+              pool:
+              lib.nameValuePair "calder-jobs-retention@${pool}" {
+                wantedBy = [ "timers.target" ];
+                timerConfig = {
+                  OnCalendar = "*-*-* 04:30:00";
+                  RandomizedDelaySec = "30m";
+                  Persistent = true;
+                };
+              }
+            ) pools
+          )
+        );
 
         # `hostless` may not reach the host itself, through loopback or its own addresses, where the
         # host's own services listen, except its DNS stub. None of `owners` may reach private and
