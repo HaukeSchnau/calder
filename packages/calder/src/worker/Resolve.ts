@@ -18,10 +18,10 @@ import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { randomBytes } from "node:crypto";
-import * as Exec from "../Exec.ts";
-import { sha256 } from "../Keys.ts";
-import { nixSettings } from "../NixSettings.ts";
-import { malformed, only } from "../StorePaths.ts";
+import * as Exec from "#/Exec.ts";
+import { sha256 } from "#/Keys.ts";
+import { nixSettings } from "#/NixSettings.ts";
+import { malformed, only } from "#/StorePaths.ts";
 import {
   appAttr,
   type Mismatch,
@@ -29,7 +29,7 @@ import {
   type PlanSpec,
   type Records,
   type RunInfo,
-} from "../Protocol.ts";
+} from "#/Protocol.ts";
 import { Job } from "./Client.ts";
 import * as Footprint from "./Footprint.ts";
 import * as Heartbeat from "./Heartbeat.ts";
@@ -2307,24 +2307,21 @@ export const resolve = (
                       ? e.stderr.trim().split("\n").slice(-3).join(" ")
                       : e.message
                   }`,
-                )
-                  .pipe(
-                    Effect.andThen(
-                      derivations(
-                        run,
-                        shells.filter((shell) => rest.includes(shell)),
-                        localCache(run.trust),
-                        log,
-                      ),
+                ).pipe(
+                  Effect.andThen(
+                    derivations(
+                      run,
+                      shells.filter((shell) => rest.includes(shell)),
+                      localCache(run.trust),
+                      log,
                     ),
-                  )
-                  .pipe(
-                    Effect.retry({
-                      times: 2,
-                      schedule: Schedule.exponential("2 seconds"),
-                      while: (e) => e._tag !== "TooLarge",
-                    }),
                   ),
+                  Effect.retry({
+                    times: 2,
+                    schedule: Schedule.exponential("2 seconds"),
+                    while: (e) => e._tag !== "TooLarge",
+                  }),
+                ),
             ),
             Effect.mapError((e) =>
               Calder.PlanError.make({

@@ -11,11 +11,11 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import * as Exec from "../Exec.ts";
-import { nixSettings } from "../NixSettings.ts";
-import { malformed, only, storeDrv, storePath } from "../StorePaths.ts";
-import { placementToken, secretsDigest, sha256, taskKey } from "../Keys.ts";
-import * as Values from "../Values.ts";
+import * as Exec from "#/Exec.ts";
+import { nixSettings } from "#/NixSettings.ts";
+import { malformed, only, storeDrv, storePath } from "#/StorePaths.ts";
+import { placementToken, secretsDigest, sha256, taskKey } from "#/Keys.ts";
+import * as Values from "#/Values.ts";
 import type {
   Job,
   JobEvent,
@@ -26,8 +26,8 @@ import type {
   PlanSpec,
   Records,
   RunInfo,
-} from "../Protocol.ts";
-import { sandboxed } from "../Protocol.ts";
+} from "#/Protocol.ts";
+import { sandboxed } from "#/Protocol.ts";
 import { Agents, type AgentUsage, reservation } from "./Agents.ts";
 import { Cache, hashOf } from "./Cache.ts";
 import { Comments } from "./Comments.ts";

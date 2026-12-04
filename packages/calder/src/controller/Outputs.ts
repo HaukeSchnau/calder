@@ -15,8 +15,8 @@ import {
   utimesSync,
 } from "node:fs";
 import { basename, join } from "node:path";
-import * as Exec from "../Exec.ts";
-import { only } from "../StorePaths.ts";
+import * as Exec from "#/Exec.ts";
+import { only } from "#/StorePaths.ts";
 import { hashOf } from "./Cache.ts";
 import { Projects } from "./Projects.ts";
 import * as Rows from "./Rows.ts";

@@ -1,5 +1,5 @@
 import * as Effect from "effect/Effect";
-import * as Tunnel from "../Tunnel.ts";
+import * as Tunnel from "#/Tunnel.ts";
 
 /**
  * The environment that sends a sandboxed worker's processes to the egress proxy at `url`. NO_PROXY

@@ -14,7 +14,7 @@ import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
-import { type JobEvent, WorkerRpcs } from "../Protocol.ts";
+import { type JobEvent, WorkerRpcs } from "#/Protocol.ts";
 import * as Repo from "./Repo.ts";
 
 const makeClient = RpcClient.make(WorkerRpcs);

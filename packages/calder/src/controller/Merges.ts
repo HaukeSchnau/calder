@@ -5,7 +5,7 @@ import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import * as Exec from "../Exec.ts";
+import * as Exec from "#/Exec.ts";
 import { Gitea } from "./Gitea.ts";
 import { Mirror, type TrainHead } from "./Mirror.ts";
 import { Projects } from "./Projects.ts";

@@ -17,7 +17,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as Agent from "../../src/Agent.ts";
+import * as Agent from "#/Agent.ts";
 
 const root = mkdtempSync(join(tmpdir(), "calder-units-"));
 const units = join(root, "jobs");

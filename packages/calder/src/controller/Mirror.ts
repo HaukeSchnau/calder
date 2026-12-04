@@ -17,8 +17,8 @@ import {
 } from "node:fs";
 import { rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import * as Exec from "../Exec.ts";
-import { link } from "../Gen.ts";
+import * as Exec from "#/Exec.ts";
+import { link } from "#/Gen.ts";
 import { Config } from "./Config.ts";
 import { Projects } from "./Projects.ts";
 

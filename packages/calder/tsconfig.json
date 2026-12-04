@@ -1,4 +1,9 @@
 {
   "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    // Mirrors package.json `imports` for Bun, which runs these sources and doesn't resolve `imports`
+    // (1.4.4). Delete it once Bun does.
+    "paths": { "#/*": ["./src/*"] }
+  },
   "include": ["src", "test"]
 }

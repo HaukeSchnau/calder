@@ -5,8 +5,8 @@ packages:
 pmOnFail: error
 
 catalog:
-  "@schnau/oxlint": ^0.1.0
-  "@schnau/tsconfig": ^0.1.2
+  "@schnau/oxlint": ^0.1.2
+  "@schnau/tsconfig": ^0.1.3
   # Vite+ bundles Vite and Vitest. These follow its release, so the UI's build, @effect/vitest and
   # `vp` resolve the same copies.
   vite: npm:@voidzero-dev/vite-plus-core@8.3.8001
