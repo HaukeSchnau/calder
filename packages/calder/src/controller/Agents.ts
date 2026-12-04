@@ -320,7 +320,8 @@ export class Agents extends Context.Service<
     readonly usage: () => ReadonlyArray<AgentUsage>;
     /**
      * Whether an evaluation would wait for an evaluator agent (`run` with `evaluation`): one with the
-     * controller's compatibility is connected, or the last one left less than `evaluatorAbsence` ago.
+     * controller's compatibility is connected, or the last one left, or the controller started (`started`),
+     * less than `evaluatorAbsence` ago.
      */
     readonly evaluating: Effect.Effect<boolean>;
     /** The agent that took the job, until its worker exited or was lost. */
@@ -345,7 +346,14 @@ export const make = (
   egress: EgressPolicy | null = null,
   /** The agent that deploys each host (Config `agents.deploys`): only it gets the host's deploys. */
   deployers: Readonly<Record<string, string>> = {},
-): Agents["Service"] => {
+): Agents["Service"] & {
+  /**
+   * The controller started: evaluations wait for evaluator agents for `evaluatorAbsence`, as after the
+   * last one left. A restart re-drives the runs before any agent can connect, and on 4 Dec it sent every
+   * waiting fleet evaluation to the controller's own slot.
+   */
+  readonly started: Effect.Effect<void>;
+} => {
   const connections = new Map<string, Connection>();
   const placed = new Map<string, Placed>();
   const waiters: Array<Waiter> = [];
@@ -391,7 +399,7 @@ export const make = (
 
   const evaluatorConnected = () => evaluators().length > 0;
 
-  /** When the last evaluator agent disconnected, while none has connected since. */
+  /** When the last evaluator agent disconnected, or the controller started, while none has connected since. */
   let evaluatorLeft: number | null = null;
 
   /** Whether an evaluator agent is connected, or the last one left less than `evaluatorAbsence` ago. */
@@ -1179,6 +1187,7 @@ export const make = (
         };
       }),
     evaluating: Effect.map(Clock.currentTimeMillis, evaluatorAround),
+    started: Effect.flatMap(Clock.currentTimeMillis, evaluatorGone),
     agentOf: (job) => placed.get(job)?.agent,
     rouse,
   };
@@ -1196,12 +1205,16 @@ export const layer = Layer.effect(Agents)(
       wake: Exec.run(command).pipe(Effect.provideService(Exec.SpawnerTag, spawner)),
     }));
 
-    return make(
+    const agents = make(
       readFileSync(config.agents.tokenFile, "utf8").trim(),
       compatibility,
       sleepers,
       config.egress,
       Object.fromEntries(Object.entries(config.agents.deploys).map(([host, d]) => [host, d.agent])),
     );
+
+    yield* agents.started;
+
+    return agents;
   }),
 );

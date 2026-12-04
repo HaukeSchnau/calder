@@ -718,8 +718,9 @@ evaluation counts once every derivation is valid in the controller's store. When
 as when its push did, the agent tries once more, from its cache of what it evaluated, before the controller
 evaluates the builds itself: on 4 Dec srv-2 took 25 to 72 minutes for fleet's, which dev-hauke evaluates in 5.
 The controller evaluates them at once when no agent took the job, when a derivation is missing, when no
-evaluator agent has been connected for 10 minutes (a loaded controller cuts its agents off for seconds at a
-time, for hours on a bad day), or when the connected ones stayed connected for two minutes without a job or
+evaluator agent has been connected for 10 minutes, counted from the controller's start too (a loaded
+controller cuts its agents off for seconds at a time, for hours on a bad day, and a restarted one drives its
+runs again before any agent can connect), or when the connected ones stayed connected for two minutes without a job or
 taking this one (one that offers no slots, say), and says so in the step's log. Behind a busy evaluator it waits, since its turn there comes sooner than the
 controller's own evaluation would end, and so it does behind a build's `reserve` on the evaluator's host, for
 up to 15 minutes from when the reserve was granted. An evaluator agent's evaluation that runs 40 minutes is
