@@ -798,8 +798,11 @@ export const layer = Layer.effect(Jobs)(
               pool: options.pool,
               wait: options.offload !== true,
               also: options.offload === true ? (options.systems ?? []) : [],
+              // An evaluation keeps the controller's system: it evaluates attribute paths that name theirs,
+              // and its footprint records count for the controller's plans only under the controller's
+              // context (Resolve.ts `evaluationContext`), which the system is part of.
               assigned: (agent) => {
-                if (agent.platform !== job.spec.run.system)
+                if (options.evaluation !== true && agent.platform !== job.spec.run.system)
                   job.spec = { ...job.spec, run: { ...job.spec.run, system: agent.platform } };
               },
               evaluation: options.evaluation === true,

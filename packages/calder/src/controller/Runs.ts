@@ -28,7 +28,7 @@ import type {
   RunInfo,
 } from "#/Protocol.ts";
 import { sandboxed } from "#/Protocol.ts";
-import { Agents, type AgentUsage, reservation } from "./Agents.ts";
+import { Agents, type AgentUsage, evaluationTimeout, reservation } from "./Agents.ts";
 import { Cache, hashOf } from "./Cache.ts";
 import { Comments } from "./Comments.ts";
 import { Config } from "./Config.ts";
@@ -1763,11 +1763,14 @@ export const layerCore = Layer.effect(RunsCore)(
 
         let startedAt: number | null = null;
 
-        // A build evaluation is no job of the step's own, which its timeout bounds.
+        // A build evaluation is no job of the step's own, which its timeout bounds. An evaluator agent's has
+        // its own, so a hung one frees the agent for the evaluations behind it.
         const timeout =
-          options.evaluates === true || options.evaluation === true
-            ? undefined
-            : Rows.spec(row).timeout;
+          options.evaluation === true
+            ? Duration.toMillis(evaluationTimeout)
+            : options.evaluates === true
+              ? undefined
+              : Rows.spec(row).timeout;
 
         // A worker that ran on while the controller restarted already holds its slot and workspace.
         const adopted = options.action
@@ -2049,9 +2052,9 @@ export const layerCore = Layer.effect(RunsCore)(
         return instead;
       });
 
-    /** Why an evaluation job came back without derivations. */
+    /** Why an evaluation job came back without derivations, such as an evaluator agent's that timed out. */
     const why = (result: JobResult) =>
-      result._tag === "Died" || result._tag === "Lost"
+      result._tag === "Died" || result._tag === "Lost" || result._tag === "Failed"
         ? result.message.split("\n")[0]
         : result._tag;
 
@@ -2080,11 +2083,12 @@ export const layerCore = Layer.effect(RunsCore)(
 
     /**
      * Whether an evaluator agent (`calder agent --evaluator`) evaluates the run's builds: one is connected
-     * with the controller's compatibility version, and the run is no fork's. Its worker runs no ci.ts, so a
-     * same-repo pull request's evaluation may go there. A fork's stays in the pull-request sandbox.
+     * with the controller's compatibility version or was moments ago (Agents `evaluating`), and the run is
+     * no fork's. Its worker runs no ci.ts, so a same-repo pull request's evaluation may go there. A fork's
+     * stays in the pull-request sandbox.
      */
     const evaluator = (run: Rows.RunRow) =>
-      run.fork === 0 && agents.usage().some((a) => a.evaluator && a.connected && a.current);
+      run.fork === 0 ? agents.evaluating : Effect.succeed(false);
 
     /** The derivations of `drvs` this host's store lacks. */
     const invalid = (drvs: ReadonlyArray<string>) =>
@@ -2181,13 +2185,21 @@ export const layerCore = Layer.effect(RunsCore)(
     /**
      * Evaluates builds (Steps.ts `evaluate`) on an evaluator agent where `evaluator` allows, which pushes
      * the derivations to this host's store, or here. It waits for the agent's slot rather than a plan
-     * slot, so other runs' plans don't queue behind it. Where the agent's evaluation fails, or its
-     * derivations didn't reach this store, it evaluates here. Builds the agent couldn't evaluate, such as
-     * one that needs another system's build to evaluate or more memory than the agent has, are evaluated
-     * here after it. What the agent recorded counts for trusted runs too, since no pull-request code runs
-     * in its worker (`records`); what this host recorded counts for the run's trust.
+     * slot, so other runs' plans don't queue behind it. Where the agent's evaluation fails, it evaluates
+     * here only when it may (`here`), or when no evaluator agent is around any more: the caller tries the
+     * agent once more first, since this host evaluates several times slower and is the controller. Where
+     * its derivations didn't reach this store, it evaluates here. Builds the agent couldn't evaluate, such
+     * as one that needs another system's build to evaluate or more memory than the agent has, are
+     * evaluated here after it. What the agent recorded counts for trusted runs too, since no pull-request
+     * code runs in its worker (`records`); what this host recorded counts for the run's trust.
      */
-    const evaluateBuilds = (run: Rows.RunRow, row: Rows.StepRow, job: Job, critical: boolean) =>
+    const evaluateBuilds = (
+      run: Rows.RunRow,
+      row: Rows.StepRow,
+      job: Job,
+      critical: boolean,
+      here: boolean,
+    ) =>
       Effect.gen(function* () {
         const say = (text: string) =>
           logTo(
@@ -2222,7 +2234,7 @@ export const layerCore = Layer.effect(RunsCore)(
           job.evaluate !== undefined &&
           !adopted &&
           odd === undefined &&
-          evaluator(run)
+          (yield* evaluator(run))
         ) {
           const controller = yield* nixHere;
           const base = config.url.replace(/\/$/, "");
@@ -2338,6 +2350,10 @@ export const layerCore = Layer.effect(RunsCore)(
             yield* say(
               `this host's store lacks ${missing.length} of the derivations the evaluator agent pushed, such as ${missing[0]}, so the builds are evaluated here`,
             );
+          } else if (!here && r.startedAt !== null && (yield* evaluator(run))) {
+            // An agent ran it and failed, such as at the push: it runs there once more. One that no agent
+            // took evaluates here at once.
+            return { ...r, records: [] as Kept };
           } else {
             yield* say(
               `evaluating on the evaluator agent failed: ${why(r.result)}; the builds are evaluated here`,
@@ -2523,14 +2539,16 @@ export const layerCore = Layer.effect(RunsCore)(
               null,
             )({ _tag: "Log", stream: "calder", text, timestamp: Date.now() });
 
-          let r = yield* evaluateBuilds(run, row, job(by, what), critical);
+          let r = yield* evaluateBuilds(run, row, job(by, what), critical, false);
 
-          // It fails mostly when the host is short of memory, as when a worker's unit times out starting.
+          // It fails mostly when the host is short of memory, as when a worker's unit times out starting, or
+          // when the agent's push of its derivations to this host's store fails. An evaluator agent that is
+          // still around tries again, from its cache of what it evaluated, before this host evaluates.
           if (r.result._tag !== "Evaluated" && !stopped(r)) {
             yield* say(
               `evaluating the builds together failed, so it tries once more: ${why(r.result)}`,
             );
-            r = yield* evaluateBuilds(run, row, job(by, what), critical);
+            r = yield* evaluateBuilds(run, row, job(by, what), critical, true);
           }
 
           if (r.result._tag !== "Evaluated") {

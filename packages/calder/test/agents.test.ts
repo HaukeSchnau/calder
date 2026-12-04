@@ -568,7 +568,8 @@ describe("Agents", () => {
         expect(yield* Fiber.join(waiting)).toBe(0);
         yield* Fiber.join(busy);
 
-        // A job the evaluator has run for longer than the cap no longer counts as progress, such as a hung evaluation.
+        // A job the evaluator has run for longer than the cap no longer counts as progress: the controller
+        // has stopped it by then (Agents `evaluationTimeout`), so it is a hung evaluation.
         const hung = yield* Effect.forkChild(
           agents.run({ id: "hung", token: "th" }, "aarch64-linux", { evaluation: true }),
         );
@@ -583,7 +584,7 @@ describe("Agents", () => {
         );
 
         yield* ticks;
-        yield* TestClock.adjust("14 minutes");
+        yield* TestClock.adjust("44 minutes");
         expect(behind.pollUnsafe()).toBeUndefined();
         yield* TestClock.adjust("3 minutes");
         expect(yield* Fiber.join(behind)).toBe(-2);
@@ -607,9 +608,9 @@ describe("Agents", () => {
         expect(yield* Fiber.join(stalled)).toBe(-2);
 
         // An evaluator that loses the controller for a few seconds keeps the evaluations waiting for it, as
-        // does a new one in that time; once none came back for 30 seconds, they give up.
-        // An evaluator that comes back within the grace keeps them, also when it drops again soon after: the
-        // first drop's timer then does nothing, and the second drop has a grace of its own.
+        // does a new one in that time; once none came back for 10 minutes, they give up.
+        // An evaluator that comes back within that keeps them, also when it drops again soon after: the
+        // first drop's timer then does nothing, and the second drop has a timer of its own.
         const flapping = yield* Effect.forkChild(
           agents.run({ id: "flapping", token: "tf" }, "aarch64-linux", {
             evaluation: true,
@@ -680,7 +681,11 @@ describe("Agents", () => {
 
         yield* ticks;
         expect(meanwhile.pollUnsafe()).toBeUndefined();
-        yield* TestClock.adjust("25 seconds");
+        // Its absence isn't a stall: they wait past `within`, up to 10 minutes from when it left.
+        yield* TestClock.adjust("9 minutes");
+        expect(left.pollUnsafe()).toBeUndefined();
+        expect(meanwhile.pollUnsafe()).toBeUndefined();
+        yield* TestClock.adjust("1 minute");
         expect(yield* Fiber.join(left)).toBe(-2);
         expect(yield* Fiber.join(back)).toBe(-2);
         expect(yield* Fiber.join(meanwhile)).toBe(-2);
@@ -691,6 +696,125 @@ describe("Agents", () => {
             within: "2 minutes",
           }),
         ).toBe(-2);
+      }),
+  );
+
+  it.effect(
+    "an evaluation counts only the time an evaluator stayed connected toward its stall, and gives up once none takes evaluations",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+
+        const evaluator = {
+          name: "dev-hauke",
+          platform: "x86_64-linux",
+          evaluator: true,
+          slots: 0,
+        };
+
+        let dev = yield* connect(agents, evaluator);
+
+        const waiting = yield* Effect.forkChild(
+          agents.run({ id: "flap", token: "tf" }, "aarch64-linux", {
+            evaluation: true,
+            within: "2 minutes",
+          }),
+        );
+
+        yield* ticks;
+
+        // It offers no slots and is back for a second at each look, after dropping between them: a connection
+        // that wasn't there at the last look counts for none of the time since.
+        for (let i = 0; i < 12; i++) {
+          yield* later("14 seconds");
+          yield* Fiber.interrupt(dev.fiber);
+          dev = yield* connect(agents, evaluator);
+          yield* later("1 second");
+        }
+
+        expect(waiting.pollUnsafe()).toBeUndefined();
+        // Connected for two minutes without a job, it has stalled.
+        yield* later("2 minutes");
+        yield* later("15 seconds");
+        expect(yield* Fiber.join(waiting)).toBe(-2);
+
+        // Replaced by an agent of another Calder, no evaluator takes evaluations: those waiting give up as
+        // when the last one left, with a stall limit or without.
+        const replaced = yield* Effect.forkChild(
+          agents.run({ id: "replaced", token: "tr" }, "aarch64-linux", {
+            evaluation: true,
+            within: "2 minutes",
+          }),
+        );
+
+        const unlimited = yield* Effect.forkChild(
+          agents.run({ id: "unlimited", token: "tu" }, "aarch64-linux", { evaluation: true }),
+        );
+
+        yield* ticks;
+        yield* connect(agents, { ...evaluator, compatibility: 2 });
+        yield* later("9 minutes");
+        expect(replaced.pollUnsafe()).toBeUndefined();
+        expect(unlimited.pollUnsafe()).toBeUndefined();
+        yield* later("1 minute");
+        expect(yield* Fiber.join(replaced)).toBe(-2);
+        expect(yield* Fiber.join(unlimited)).toBe(-2);
+      }),
+  );
+
+  it.effect(
+    "an evaluation stalls behind an idle evaluator that stays, though another one flaps",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        yield* connect(agents, { name: "steady", evaluator: true, slots: 0 });
+        const flapper = { name: "flapper", evaluator: true, slots: 0 };
+        let flapping = yield* connect(agents, flapper);
+
+        const waiting = yield* Effect.forkChild(
+          agents.run({ id: "w", token: "tw" }, "aarch64-linux", {
+            evaluation: true,
+            within: "2 minutes",
+          }),
+        );
+
+        yield* ticks;
+
+        for (let i = 0; i < 9; i++) {
+          yield* later("14 seconds");
+          yield* Fiber.interrupt(flapping.fiber);
+          flapping = yield* connect(agents, flapper);
+          yield* later("1 second");
+        }
+
+        expect(yield* Fiber.join(waiting)).toBe(-2);
+      }),
+  );
+
+  it.effect(
+    "evaluations go to the evaluator agents while one is connected or left less than 10 minutes ago",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        expect(yield* agents.evaluating).toBe(false);
+
+        // An agent of an older Calder takes no evaluation.
+        const old = yield* connect(agents, { name: "old", evaluator: true, compatibility: 0 });
+        expect(yield* agents.evaluating).toBe(false);
+        yield* Fiber.interrupt(old.fiber);
+
+        const dev = yield* connect(agents, {
+          name: "dev-hauke",
+          platform: "x86_64-linux",
+          evaluator: true,
+        });
+
+        expect(yield* agents.evaluating).toBe(true);
+        yield* Fiber.interrupt(dev.fiber);
+        yield* later("9 minutes");
+        expect(yield* agents.evaluating).toBe(true);
+        yield* later("1 minute");
+        expect(yield* agents.evaluating).toBe(false);
       }),
   );
 
@@ -1450,19 +1574,17 @@ describe("a hold on an agent's memory", () => {
       }),
   );
 
-  it.effect(
-    "keeps the evaluations waiting for 15 minutes from when it was granted, as a job would",
-    () =>
-      Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
-        yield* devHauke(agents);
-        yield* holding(agents, "dev-hauke-tasks", 5.5 * GiB);
-        const waiting = yield* evaluating(agents, "late", "2 minutes");
-        yield* later("14 minutes");
-        expect(waiting.fiber.pollUnsafe()).toBeUndefined();
-        yield* later("3 minutes");
-        expect(yield* Fiber.join(waiting.fiber)).toBe(-2);
-      }),
+  it.effect("keeps the evaluations waiting for 15 minutes from when it was granted", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      yield* devHauke(agents);
+      yield* holding(agents, "dev-hauke-tasks", 5.5 * GiB);
+      const waiting = yield* evaluating(agents, "late", "2 minutes");
+      yield* later("14 minutes");
+      expect(waiting.fiber.pollUnsafe()).toBeUndefined();
+      yield* later("3 minutes");
+      expect(yield* Fiber.join(waiting.fiber)).toBe(-2);
+    }),
   );
 
   it.effect(
@@ -1491,14 +1613,14 @@ describe("a hold on an agent's memory", () => {
   );
 
   it.effect(
-    "waits for an evaluation for 15 minutes from its start, after which it counts as hung",
+    "waits for an evaluation for 45 minutes from its start, after which it counts as hung",
     () =>
       Effect.gen(function* () {
         const agents = Agents.make("secret", 1);
         yield* devHauke(agents);
         yield* evaluating(agents, "hung");
         const drill = yield* holding(agents, "dev-hauke-tasks", 5.5 * GiB);
-        yield* later("14 minutes");
+        yield* later("44 minutes");
         expect(drill.granted.value).toBe(false);
         yield* later("1 minute");
         expect(drill.granted.value).toBe(true);
@@ -1579,7 +1701,7 @@ describe("a hold on an agent's memory", () => {
       );
 
       yield* ticks;
-      yield* later("15 minutes");
+      yield* later("45 minutes");
       expect(drill.granted.value).toBe(true);
       expect(told).toBe(2);
       yield* Deferred.succeed(stuck, undefined);

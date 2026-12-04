@@ -422,6 +422,51 @@ describe("a local job", () => {
   );
 });
 
+describe("a build evaluation on an evaluator agent of another platform", () => {
+  it.effect(
+    "keeps the controller's system, under whose evaluation context the controller's plans look its records up",
+    () =>
+      Effect.gen(function* () {
+        const { jobs, agents } = yield* controller();
+        const orders: Array<AgentOrder> = [];
+
+        yield* agents
+          .connect(
+            { token: "secret", name: "dev-hauke" },
+            {
+              platform: "x86_64-linux",
+              slots: 1,
+              running: [],
+              build: "b1",
+              compatibility: 1,
+              evaluator: true,
+            },
+          )
+          .pipe(
+            Stream.runForEach((order) => Effect.sync(() => orders.push(order))),
+            Effect.forkChild,
+          );
+
+        yield* ticks;
+
+        const evaluation = {
+          ...testServer,
+          run: { ...(testServer as { run: object }).run, system: "aarch64-linux" },
+          evaluate: { builds: [], planned: [] },
+        } as unknown as Job;
+
+        yield* Effect.forkChild(
+          jobs.run(evaluation, { pool: "trusted", evaluation: true, onEvent: () => Effect.void }),
+        );
+        yield* ticks;
+
+        const [start] = orders;
+        expect(start?._tag).toBe("Start");
+        expect(jobs.get((start as { job: string }).job)?.spec.run.system).toBe("aarch64-linux");
+      }).pipe(Effect.scoped),
+  );
+});
+
 describe("agents", () => {
   it("evaluate trusted runs and same-repo pull requests, never a fork's; other jobs go by the pools an agent runs", () => {
     expect(Jobs.refusedOnAgents({ pool: "trusted", evaluation: true })).toBe(false);
