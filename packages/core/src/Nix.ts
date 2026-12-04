@@ -9,7 +9,8 @@ import { make, type Reserve, type Step } from "./Step.ts";
  * `reserve` is for a build that holds much memory on the host Nix sends it to, which a Calder agent
  * shares with its jobs, such as a NixOS test whose VMs lock theirs: the build waits until `memory` bytes
  * fit beside the agent's jobs and other reserves, and while it runs the agent takes only jobs that fit
- * beside it. Nix picks the builder, so the build must be one that only the agent's host takes.
+ * beside it and the evaluator agents on its host evaluate nothing. Nix picks the builder, so the build
+ * must be one that only the agent's host takes.
  */
 export const build = (
   ref: FlakeRef<"packages" | "checks" | "attr">,

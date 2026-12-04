@@ -27,9 +27,11 @@ const connect = (
     deploys = null,
     memory = null,
     each = null,
+    host,
   }: {
     memory?: number | null;
     each?: number | null;
+    host?: string | null;
     deploys?: string | null;
     evaluator?: boolean;
     portableOnly?: boolean;
@@ -59,6 +61,7 @@ const connect = (
           deploys,
           memory,
           each,
+          ...(host === undefined ? {} : { host }),
         },
       )
       .pipe(
@@ -159,6 +162,7 @@ describe("Agents", () => {
           deploys: null,
           memory: null,
           each: null,
+          host: null,
           free: 0,
           room: null,
         },
@@ -1319,6 +1323,266 @@ describe("a hold on an agent's memory", () => {
       yield* agents.exited({ ...auth, name: "tasks" }, "old", 0);
       yield* ticks;
       expect(hold.granted.value).toBe(true);
+    }),
+  );
+
+  /** An evaluation that waits for an evaluator agent, with what it was told it waits for. */
+  const evaluating = (agents: Agents.Agents["Service"], id: string, within?: Duration.Input) =>
+    Effect.gen(function* () {
+      const reasons: Array<string> = [];
+
+      const fiber = yield* Effect.forkChild(
+        agents.run({ id, token: id }, "x86_64-linux", {
+          evaluation: true,
+          ...(within === undefined ? {} : { within }),
+          onWaiting: (reason) => Effect.sync(() => void reasons.push(reason)),
+        }),
+      );
+
+      yield* ticks;
+
+      return { reasons, fiber };
+    });
+
+  /** dev-hauke: the task agent whose memory a drill holds, and the evaluator beside it. */
+  const devHauke = (agents: Agents.Agents["Service"], evaluatorSlots = 1) =>
+    Effect.gen(function* () {
+      const tasks = yield* connect(agents, {
+        name: "dev-hauke-tasks",
+        platform: "x86_64-linux",
+        slots: 3,
+        memory: 7.5 * GiB,
+        host: "dev-hauke",
+      });
+
+      const evaluator = yield* connect(agents, {
+        name: "dev-hauke",
+        platform: "x86_64-linux",
+        slots: evaluatorSlots,
+        evaluator: true,
+        host: "dev-hauke",
+      });
+
+      return { tasks, evaluator };
+    });
+
+  it.effect(
+    "waits for the evaluation on its agent's host to end, and that host's evaluator starts none until it is released",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const { tasks, evaluator } = yield* devHauke(agents, 2);
+        const first = yield* evaluating(agents, "eval-1");
+        expect(started(evaluator.orders)).toEqual(["eval-1"]);
+
+        const drill = yield* holding(agents, "dev-hauke-tasks", 5.5 * GiB, {
+          label: "fleet-1 rebuild-drill",
+        });
+
+        expect(drill.granted.value).toBe(false);
+        expect(drill.reasons).toEqual([
+          "the evaluations on dev-hauke-tasks's host to end: dev-hauke's running one",
+        ]);
+
+        // The evaluator's second slot stays free, and an evaluation waiting for it hears why.
+        const second = yield* evaluating(agents, "eval-2", "2 minutes");
+
+        const why =
+          "an evaluator agent to take it; dev-hauke waits for fleet-1 rebuild-drill on its host";
+
+        expect(second.reasons).toEqual([why]);
+
+        yield* agents.exited({ ...auth, name: "dev-hauke" }, "eval-1", 0);
+        yield* ticks;
+        expect(yield* Fiber.join(first.fiber)).toBe(0);
+        expect(drill.granted.value).toBe(true);
+        expect(started(evaluator.orders)).toEqual(["eval-1"]);
+
+        // A job that fits beside the drill still runs.
+        yield* Effect.forkChild(
+          agents.run({ id: "job", token: "job" }, "x86_64-linux", { memory: 2 * GiB }),
+        );
+        yield* ticks;
+        expect(started(tasks.orders)).toEqual(["job"]);
+
+        // The drill counts as the evaluator's progress, so the evaluation doesn't give up on it after two minutes.
+        yield* later("5 minutes");
+        expect(second.fiber.pollUnsafe()).toBeUndefined();
+
+        yield* drill.release;
+        expect(started(evaluator.orders)).toEqual(["eval-1", "eval-2"]);
+        expect(second.reasons).toEqual([why]);
+      }),
+  );
+
+  it.effect(
+    "an evaluator on another host, or one that doesn't say its host, evaluates beside it",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+
+        yield* connect(agents, {
+          name: "dev-hauke-tasks",
+          platform: "x86_64-linux",
+          slots: 3,
+          memory: 7.5 * GiB,
+          host: "dev-hauke",
+        });
+
+        const elsewhere = yield* connect(agents, {
+          name: "srv-2",
+          platform: "x86_64-linux",
+          evaluator: true,
+          host: "srv-2",
+        });
+
+        const older = yield* connect(agents, {
+          name: "old",
+          platform: "x86_64-linux",
+          evaluator: true,
+        });
+
+        yield* evaluating(agents, "a");
+        const drill = yield* holding(agents, "dev-hauke-tasks", 5.5 * GiB);
+        expect(drill.granted.value).toBe(true);
+        yield* evaluating(agents, "b");
+        expect([...started(elsewhere.orders), ...started(older.orders)]).toEqual(["a", "b"]);
+      }),
+  );
+
+  it.effect(
+    "keeps the evaluations waiting for 15 minutes from when it was granted, as a job would",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        yield* devHauke(agents);
+        yield* holding(agents, "dev-hauke-tasks", 5.5 * GiB);
+        const waiting = yield* evaluating(agents, "late", "2 minutes");
+        yield* later("14 minutes");
+        expect(waiting.fiber.pollUnsafe()).toBeUndefined();
+        yield* later("3 minutes");
+        expect(yield* Fiber.join(waiting.fiber)).toBe(-2);
+      }),
+  );
+
+  it.effect(
+    "takes turns with the evaluations by when they asked, so back-to-back holds don't starve them",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const { evaluator } = yield* devHauke(agents);
+        const first = yield* holding(agents, "dev-hauke-tasks", 1 * GiB, { label: "first" });
+        const late = yield* evaluating(agents, "late");
+        const second = yield* holding(agents, "dev-hauke-tasks", 1 * GiB, { label: "second" });
+        expect([first.granted.value, second.granted.value]).toEqual([true, false]);
+        expect(second.reasons).toEqual([
+          "the evaluations on dev-hauke-tasks's host to end: 1 that asked first",
+        ]);
+
+        // Once the first is released, the evaluation that asked before the second goes first.
+        yield* first.release;
+        expect(started(evaluator.orders)).toEqual(["late"]);
+        expect(second.granted.value).toBe(false);
+        yield* agents.exited({ ...auth, name: "dev-hauke" }, "late", 0);
+        yield* ticks;
+        expect(yield* Fiber.join(late.fiber)).toBe(0);
+        expect(second.granted.value).toBe(true);
+      }),
+  );
+
+  it.effect(
+    "waits for an evaluation for 15 minutes from its start, after which it counts as hung",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        yield* devHauke(agents);
+        yield* evaluating(agents, "hung");
+        const drill = yield* holding(agents, "dev-hauke-tasks", 5.5 * GiB);
+        yield* later("14 minutes");
+        expect(drill.granted.value).toBe(false);
+        yield* later("1 minute");
+        expect(drill.granted.value).toBe(true);
+      }),
+  );
+
+  it.effect("doesn't wait for one that asked first and stopped waiting", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      yield* devHauke(agents);
+      yield* holding(agents, "dev-hauke-tasks", 1 * GiB);
+      const late = yield* evaluating(agents, "late");
+      const second = yield* holding(agents, "dev-hauke-tasks", 1 * GiB);
+      expect(second.granted.value).toBe(false);
+      yield* Fiber.interrupt(late.fiber);
+      yield* later("15 seconds");
+      expect(second.granted.value).toBe(true);
+    }),
+  );
+
+  it.effect(
+    "doesn't wait for those that asked first while no evaluator on its host takes jobs",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        yield* devHauke(agents, 0);
+        yield* evaluating(agents, "early");
+        const drill = yield* holding(agents, "dev-hauke-tasks", 5.5 * GiB);
+        expect(drill.granted.value).toBe(true);
+      }),
+  );
+
+  it.effect(
+    "adopted at the start, holds back every evaluator until its agent says which host it is on",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        yield* holding(agents, "dev-hauke-tasks", 5.5 * GiB, { running: true });
+
+        const elsewhere = yield* connect(agents, {
+          name: "srv-2",
+          platform: "x86_64-linux",
+          evaluator: true,
+          host: "srv-2",
+        });
+
+        yield* evaluating(agents, "a");
+        expect(started(elsewhere.orders)).toEqual([]);
+
+        yield* connect(agents, {
+          name: "dev-hauke-tasks",
+          platform: "x86_64-linux",
+          slots: 3,
+          memory: 7.5 * GiB,
+          host: "dev-hauke",
+        });
+
+        expect(started(elsewhere.orders)).toEqual(["a"]);
+      }),
+  );
+
+  it.effect("is granted whatever another hold's waiting reason does", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      yield* devHauke(agents);
+      yield* evaluating(agents, "hung");
+      const drill = yield* holding(agents, "dev-hauke-tasks", 5.5 * GiB);
+      // The next hold's callback doesn't return once its reason changes, at the drill's grant.
+      const stuck = yield* Deferred.make<void>();
+      let told = 0;
+
+      yield* Effect.forkChild(
+        Effect.scoped(
+          agents.hold("dev-hauke-tasks", 5.5 * GiB, {
+            onWaiting: () => (told++ === 0 ? Effect.void : Deferred.await(stuck)),
+          }),
+        ),
+      );
+
+      yield* ticks;
+      yield* later("15 minutes");
+      expect(drill.granted.value).toBe(true);
+      expect(told).toBe(2);
+      yield* Deferred.succeed(stuck, undefined);
     }),
   );
 });
