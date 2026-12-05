@@ -550,15 +550,16 @@ export const keepRecords = (
   Effect.gen(function* () {
     if (!writesRecords(run, defaultBranch) || recorded.evaluations.length === 0) return;
     const sql = yield* SqlClient.SqlClient;
-
-    const blocked = new Set(
-      (yield* sql<{ attr: string; digest: string }>`select attr, digest from record_blocks
-      where project = ${run.project}`).map((b) => `${b.attr}\0${b.digest}`),
-    );
-
     const now = Date.now();
+
     yield* sql.withTransaction(
       Effect.gen(function* () {
+        // In the transaction, so an audit's block of a digest can't land between this read and the write.
+        const blocked = new Set(
+          (yield* sql<{ attr: string; digest: string }>`select attr, digest from record_blocks
+          where project = ${run.project}`).map((b) => `${b.attr}\0${b.digest}`),
+        );
+
         const ids = new Map<string, number>();
 
         for (const footprint of recorded.footprints) {

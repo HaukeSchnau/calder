@@ -49,6 +49,8 @@ interface Placed {
   readonly at: number;
   /** A host deploy, which takes none of the agent's slots. */
   readonly deploy: boolean;
+  /** Work nobody waits for, which the agent stops for work that would wait for it (Waiter `background`). */
+  readonly background: boolean;
   /** Bytes of the agent's `memory` the job holds a place for. */
   readonly reserves: number;
   /**
@@ -70,6 +72,11 @@ interface Waiter {
   readonly assigned: (agent: { readonly name: string; readonly platform: string }) => void;
   /** An evaluation job, which only evaluator agents take, whatever their platform. */
   readonly evaluation: boolean;
+  /**
+   * An evaluation nobody waits for, such as the nightly audit's: an evaluator takes it only while no other
+   * evaluation waits, and stops it for the first that would wait for it (`preempt`).
+   */
+  readonly background: boolean;
   /** A host deploy, which only the agent that deploys this host takes. */
   readonly host: string | null;
   /** Bytes it is expected to hold at most, or null when its step has no recorded peak. */
@@ -245,6 +252,12 @@ export class Agents extends Context.Service<
         readonly wait?: boolean;
         readonly onPlaced?: (agent: string) => Effect.Effect<void>;
         readonly evaluation?: boolean;
+        /**
+         * An evaluation nobody waits for: it runs only while no other evaluation waits for an evaluator, and
+         * an evaluation that would wait for it, or a hold on its host, stops it. It then exits like a
+         * stopped job.
+         */
+        readonly background?: boolean;
         /** Gives up with -2 once no evaluator agent ran a job for this long without taking this one. */
         readonly within?: Duration.Input;
         readonly onWaiting?: (reason: string) => Effect.Effect<void>;
@@ -484,6 +497,20 @@ export const make = (
   /** The jobs that take the agent's slots: all but deploys. */
   const slotted = (agent: string) => on(agent).filter((p) => !p.deploy);
 
+  /** Tells the job's agent to stop its worker; the agent takes no new job until it reports the worker gone. */
+  const stopJob = (job: string, p: Placed) => {
+    p.stopping = true;
+    const agent = connections.get(p.agent);
+
+    if (agent !== undefined) Queue.offerUnsafe(agent.orders, { _tag: "Stop", job });
+  };
+
+  /** Stops the background evaluations (Waiter `background`) on `agents`, for work that would wait for them. */
+  const preempt = (agents: ReadonlyArray<string>) => {
+    for (const [job, p] of placed)
+      if (p.background && !p.stopping && agents.includes(p.agent)) stopJob(job, p);
+  };
+
   /**
    * Bytes a hold takes of its agent's `memory` as the agent says it is now: like a job's reservation, at
    * most all of it, none of an agent without `memory`, and all it asked of one not seen since the start.
@@ -565,8 +592,9 @@ export const make = (
         // An evaluation on the host may take any of the memory: dev-hauke's evaluator was OOM-killed
         // beside a rebuild drill's locked VMs (fleet-751). So the hold waits for the running ones, and
         // for those that asked first, and no later one starts meanwhile. One running longer than
-        // `evaluationCap` counts as hung, as for the evaluations waiting behind it.
+        // `evaluationCap` counts as hung, as for the evaluations waiting behind it. Background ones stop.
         const evaluators = evaluatorsBeside(h.agent);
+        preempt(evaluators);
 
         const running = evaluators.filter((name) =>
           on(name).some((p) => p.stopping || now - p.at < Duration.toMillis(evaluationCap)),
@@ -580,7 +608,9 @@ export const make = (
           return c !== undefined && c.compatibility === version && c.slots > 0;
         });
 
-        const first = taking ? waiters.filter((w) => w.evaluation && w.order < h.order).length : 0;
+        const first = taking
+          ? waiters.filter((w) => w.evaluation && !w.background && w.order < h.order).length
+          : 0;
 
         if (running.length === 0 && first === 0) {
           grant(h, now);
@@ -608,7 +638,10 @@ export const make = (
 
   const takes = (
     c: Connection,
-    waiter: Pick<Waiter, "platform" | "also" | "evaluation" | "pool" | "host" | "memory" | "order">,
+    waiter: Pick<
+      Waiter,
+      "platform" | "also" | "evaluation" | "background" | "pool" | "host" | "memory" | "order"
+    >,
   ) => {
     const jobs = on(c.name);
 
@@ -627,7 +660,11 @@ export const make = (
       kind &&
       c.compatibility === version &&
       slotted(c.name).length < c.slots &&
-      (waiter.evaluation ? holdsBack(c.name, waiter.order).length === 0 : fits(c, waiter.memory)) &&
+      (waiter.evaluation
+        ? // A hold doesn't wait for background evaluations (`grantHolds`), so none starts while one drains.
+          holdsBack(c.name, waiter.background ? Number.POSITIVE_INFINITY : waiter.order).length ===
+          0
+        : fits(c, waiter.memory)) &&
       !jobs.some((p) => p.stopping)
     );
   };
@@ -638,8 +675,14 @@ export const make = (
     // Holds first, so the jobs see the room they leave.
     yield* grantHolds;
 
-    // A copy, since assigning a waiter takes it out of the list.
-    for (const waiter of waiters.slice()) {
+    // A copy, since assigning a waiter takes it out of the list; background evaluations last, and only
+    // while no other evaluation waits.
+    for (const waiter of [
+      ...waiters.filter((w) => !w.background),
+      ...waiters.filter((w) => w.background),
+    ]) {
+      if (waiter.background && waiters.some((w) => w.evaluation && !w.background)) continue;
+
       // An agent with room for the whole of the job's expected peak goes before one it would run on alone
       // for lack of it. Among those, one the job prefers goes first, such as the one that holds its prepared
       // workspace. Then an agent that takes only other systems' tasks, since other jobs can't use its slot,
@@ -667,6 +710,7 @@ export const make = (
         exited: Deferred.makeUnsafe<number>(),
         at: now,
         deploy: waiter.host !== null,
+        background: waiter.background,
         reserves:
           waiter.host === null && !waiter.evaluation ? reservation(agent, waiter.memory) : 0,
         stopping: false,
@@ -683,6 +727,10 @@ export const make = (
       });
       yield* Deferred.succeed(waiter.placed, p);
     }
+
+    // An evaluation that still waits stops the background ones, whose evaluators then take it.
+    if (waiters.some((w) => w.evaluation && !w.background))
+      preempt(evaluators().map((c) => c.name));
 
     // The jobs placed just now change what the waiting holds wait for.
     yield* grantHolds;
@@ -832,6 +880,7 @@ export const make = (
           also: options?.also ?? [],
           assigned: options?.assigned ?? (() => {}),
           evaluation: options?.evaluation === true,
+          background: options?.evaluation === true && options.background === true,
           host: options?.host ?? null,
           memory: options?.memory ?? null,
           prefer: options?.prefer ?? [],
@@ -988,11 +1037,7 @@ export const make = (
       Effect.sync(() => {
         const p = placed.get(job);
 
-        if (p === undefined) return;
-        p.stopping = true;
-        const agent = connections.get(p.agent);
-
-        if (agent !== undefined) Queue.offerUnsafe(agent.orders, { _tag: "Stop", job });
+        if (p !== undefined) stopJob(job, p);
       }),
     connect: (auth, agent) =>
       Stream.unwrap(
@@ -1067,6 +1112,7 @@ export const make = (
                   exited: Deferred.makeUnsafe<number>(),
                   at: 0,
                   deploy: false,
+                  background: false,
                   // Its size is unknown, and no job goes to the agent until it stopped.
                   reserves: 0,
                   stopping: true,

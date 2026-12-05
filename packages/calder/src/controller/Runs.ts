@@ -6,6 +6,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -28,7 +29,13 @@ import type {
   RunInfo,
 } from "#/Protocol.ts";
 import { sandboxed } from "#/Protocol.ts";
-import { Agents, type AgentUsage, evaluationTimeout, reservation } from "./Agents.ts";
+import {
+  Agents,
+  type AgentUsage,
+  evaluationCap,
+  evaluationTimeout,
+  reservation,
+} from "./Agents.ts";
 import { Cache, hashOf } from "./Cache.ts";
 import { Comments } from "./Comments.ts";
 import { Config } from "./Config.ts";
@@ -862,7 +869,7 @@ export const layerCore = Layer.effect(RunsCore)(
         if (built.length > 0) return yield* unplanned(run, built[0]!);
 
         // Footprints go to their own tables, not into the stored plan, and only the controller says what a trusted run may take.
-        const { recorded, mismatches: _, trusted: _claimed, ...planned_ } = result.plan;
+        const { recorded, held: _, trusted: _claimed, ...planned_ } = result.plan;
 
         if (recorded !== undefined)
           yield* db(Rows.keepRecords(run, projects.get(run.project)?.defaultBranch, recorded));
@@ -2127,6 +2134,36 @@ export const layerCore = Layer.effect(RunsCore)(
 
     type Evaluated = Extract<JobResult, { _tag: "Evaluated" }>;
 
+    /**
+     * An evaluation job as an evaluator agent's worker runs it: the flake and its forge inputs from this
+     * host's mirrors through its git endpoint (Remote.ts `readable`), and the controller's Nix settings, which
+     * the agent compares with its own (Steps.ts `contextNote`).
+     */
+    const forEvaluator = (job: Extract<Job, { _tag: "Step" }>, project: string) =>
+      Effect.gen(function* () {
+        const controller = yield* nixHere;
+        const base = config.url.replace(/\/$/, "");
+
+        return {
+          ...job,
+          run: {
+            ...job.run,
+            flake: "",
+            mirror: `${base}/git/${project}.git`,
+            mirrors: Object.fromEntries(
+              Object.entries(mirror.byUrl()).map(([url, path]) => [
+                url,
+                `${base}/git/${basename(path)}`,
+              ]),
+            ),
+            pipelineDir: "",
+          },
+          ...(job.evaluate === undefined
+            ? {}
+            : { evaluate: { ...(controller === null ? {} : { controller }), ...job.evaluate } }),
+        } satisfies Job;
+      });
+
     /** What an evaluation recorded, and whom its records count for. */
     type Kept = ReadonlyArray<{ readonly recorded: Records; readonly trust: Domain.Trust }>;
 
@@ -2251,26 +2288,7 @@ export const layerCore = Layer.effect(RunsCore)(
           odd === undefined &&
           (yield* evaluator(run))
         ) {
-          const controller = yield* nixHere;
-          const base = config.url.replace(/\/$/, "");
-
-          const remote: Job = {
-            ...job,
-            run: {
-              ...job.run,
-              flake: "",
-              mirror: `${base}/git/${run.project}.git`,
-              // The flake's forge inputs come from this host's mirrors through its git endpoint (Remote.ts `readable`).
-              mirrors: Object.fromEntries(
-                Object.entries(mirror.byUrl()).map(([url, path]) => [
-                  url,
-                  `${base}/git/${basename(path)}`,
-                ]),
-              ),
-              pipelineDir: "",
-            },
-            evaluate: { ...job.evaluate, ...(controller === null ? {} : { controller }) },
-          };
+          const remote = yield* forEvaluator(job, run.project);
 
           const r = yield* execute(
             run,
@@ -4239,105 +4257,245 @@ export const layerCore = Layer.effect(RunsCore)(
         return build !== null && build.out !== null && (yield* available(build.out));
       });
 
+    /** One audit at a time, the nightly ones' and `calder audit`'s. */
+    const auditing = yield* Semaphore.make(1);
+
     /**
-     * Plans the default branch's head of `project` afresh, ignoring its footprint records, and drops each
-     * record the fresh evaluation contradicts: an attribute whose record held there but evaluated to another
-     * derivation. Each mismatch is logged with what the fresh evaluation read that the record didn't, and
-     * kept for the UI. The fresh evaluation's own records are kept like a push's.
+     * Checks the footprint records a plan of the default branch's head of `project` would take against a
+     * fresh evaluation of their attributes there, and drops each record it contradicts: one whose attribute
+     * evaluates to another derivation. Each mismatch is logged with what the fresh evaluation read that the
+     * record didn't, and kept for the UI.
+     *
+     * Nothing waits for an audit, so it holds nothing a run waits for. A plan job that evaluates nothing
+     * picks the records (Resolve.ts `heldRecords`), without a plan slot. An evaluator agent then evaluates
+     * them as background work, which any run's evaluation stops (Agents `background`), for at most
+     * `evaluationCap`; where that gives no result, this host evaluates them, also without a slot. On 5 Dec
+     * fleet's audit evaluated all of fleet's attributes on srv-2 in fleet's only plan slot for 90 minutes,
+     * and 9 fleet runs waited for it.
      */
     const audit = (project: string) =>
-      Effect.gen(function* () {
-        const p = projects.get(project);
+      auditing
+        .withPermits(1)(
+          Effect.gen(function* () {
+            const p = projects.get(project);
 
-        if (p === undefined) return [];
-        const branch = p.defaultBranch;
-        const sha = yield* gitea.head(p.repo, branch);
-        yield* mirror.fetch(project);
-        const dir = yield* mirror.pipelineDir(project, sha);
+            if (p === undefined) return [];
+            const branch = p.defaultBranch;
+            const sha = yield* gitea.head(p.repo, branch);
+            yield* mirror.fetch(project);
+            const dir = yield* mirror.pipelineDir(project, sha);
+            const short = `${project}@${sha.slice(0, 12)}`;
 
-        const info: RunInfo = {
-          id: `${project}-audit`,
-          project,
-          number: 0,
-          revision: sha,
-          branch,
-          trust: "trusted",
-          event: { _tag: "Push", branch },
-          flake: mirror.flake(project, sha),
-          mirror: mirror.path(project),
-          mirrors: mirror.byUrl(),
-          pipelineDir: dir,
-          system: config.system,
-        };
+            const info: RunInfo = {
+              id: `${project}-audit`,
+              project,
+              number: 0,
+              revision: sha,
+              branch,
+              trust: "trusted",
+              event: { _tag: "Push", branch },
+              flake: mirror.flake(project, sha),
+              mirror: mirror.path(project),
+              mirrors: mirror.byUrl(),
+              pipelineDir: dir,
+              system: config.system,
+            };
 
-        const records = yield* db(Rows.records({ project, trust: "trusted", fork: 0 }));
+            const records = yield* db(Rows.records({ project, trust: "trusted", fork: 0 }));
 
-        const job: Job = {
-          _tag: "Plan",
-          run: info,
-          requiredChecks: [],
-          earlier: null,
-          ...(records === undefined ? {} : { records }),
-          audit: true,
-        };
+            if (records === undefined) {
+              yield* Effect.logInfo(`audited ${short}: it has no records`);
 
-        const claim: Slots.Claim = {
-          project,
-          expected: 0,
-          run: Date.now(),
-          label: `${project}'s audit`,
-        };
+              return [];
+            }
 
-        const { result } = yield* slots.plans.with(
-          claim,
-          jobs.run(job, { pool: "default-branch", onEvent: () => Effect.void }),
+            const picked = yield* jobs.run(
+              { _tag: "Plan", run: info, requiredChecks: [], earlier: null, records, audit: true },
+              { pool: "default-branch", onEvent: () => Effect.void },
+            );
+
+            if (picked.result._tag !== "Planned") {
+              yield* Effect.logWarning(
+                `the audit of ${project} could not plan: ${"message" in picked.result ? picked.result.message : picked.result._tag}`,
+              );
+
+              return [];
+            }
+
+            const picks = picked.result.plan.held;
+
+            if (picks === undefined || picks.records.evaluations.length === 0) {
+              yield* Effect.logInfo(`audited ${short}: no record holds there`);
+
+              return [];
+            }
+
+            const held = picks.records;
+
+            /** The job that checks `some` of the records; its attributes come from them, not `builds`. */
+            const check = (some: Records): Extract<Job, { _tag: "Step" }> => ({
+              _tag: "Step",
+              run: info,
+              step: "audit",
+              shard: null,
+              attempt: 1,
+              workspace: null,
+              inputs: {},
+              secrets: {},
+              derivation: null,
+              deps: null,
+              files: null,
+              // An evaluator agent checks them only under the settings they were picked under.
+              evaluate: {
+                builds: [],
+                planned: [],
+                audit: some,
+                controller: picks.settings,
+              },
+            });
+
+            // An older worker says nothing about the records.
+            const checked = (result: JobResult) =>
+              result._tag === "Evaluated" && result.mismatches !== undefined
+                ? { mismatches: result.mismatches, unchecked: result.unchecked ?? [] }
+                : undefined;
+
+            const started = Date.now();
+            const until = started + Duration.toMillis(Duration.fromInputUnsafe(evaluationCap));
+            const remote = yield* forEvaluator(check(held), project);
+            let there: ReturnType<typeof checked>;
+            let agent: string | undefined;
+            /** Why the evaluator agent gave no result, once it was asked. */
+            let gave: string | undefined;
+
+            // On an evaluator agent while one is around, and there again after a run's evaluation stopped
+            // it, for at most `evaluationCap` in all: srv-2 took 90 minutes for fleet's where dev-hauke
+            // takes 5.
+            while (there === undefined && (yield* agents.evaluating)) {
+              let placed: string | undefined;
+
+              const done = yield* jobs
+                .run(remote, {
+                  pool: "default-branch",
+                  evaluation: true,
+                  background: true,
+                  timeout: Duration.toMillis(evaluationTimeout),
+                  onEvent: () => Effect.void,
+                  onAgent: (name) => Effect.sync(() => (placed = name)),
+                })
+                .pipe(
+                  Effect.timeoutOption(Math.max(0, until - Date.now())),
+                  Effect.map(Option.getOrUndefined),
+                );
+
+              if (done === undefined) {
+                gave = `none within ${evaluationCap}`;
+                break;
+              }
+
+              there = checked(done.result);
+
+              if (there !== undefined) agent = placed;
+              else {
+                gave = why(done.result);
+
+                // Only an agent that took it and lost it, as when a run's evaluation stopped it, takes it again.
+                if (placed === undefined || done.result._tag !== "Lost") break;
+              }
+            }
+
+            // Here: what the agent didn't check, such as an attribute too large for its memory, or everything.
+            const left =
+              there === undefined
+                ? held
+                : {
+                    footprints: held.footprints,
+                    evaluations: held.evaluations.filter((e) => there.unchecked.includes(e.attr)),
+                  };
+
+            let mismatches = there?.mismatches ?? [];
+            let unchecked = there?.unchecked ?? [];
+            const where = agent === undefined ? [] : [`on ${agent}`];
+
+            if (left.evaluations.length > 0) {
+              yield* Effect.logInfo(
+                there === undefined
+                  ? `the audit of ${short} evaluates here${gave === undefined ? "" : `: the evaluator agent gave no result (${gave})`}`
+                  : `the audit of ${short} evaluates here the ${left.evaluations.length} records ${agent} couldn't check`,
+              );
+
+              const here = yield* jobs.run(check(left), {
+                pool: "default-branch",
+                onEvent: () => Effect.void,
+              });
+
+              const result = checked(here.result);
+
+              if (result === undefined && there === undefined) {
+                yield* Effect.logWarning(
+                  `the audit of ${short} could not evaluate: ${why(here.result)}`,
+                );
+
+                return [];
+              }
+
+              where.push("here");
+              mismatches = [...mismatches, ...(result?.mismatches ?? [])];
+              unchecked = result?.unchecked ?? left.evaluations.map((e) => e.attr);
+            }
+
+            for (const m of mismatches) {
+              const record = held.evaluations.find((e) => e.id === m.record);
+
+              const used = yield* db(
+                sql.withTransaction(
+                  Effect.gen(function* () {
+                    // The runs whose plans took this record, such as deploys that may have shipped the wrong derivation.
+                    const runs =
+                      m.record === undefined
+                        ? []
+                        : yield* sql<{ run_id: string }>`select run_id from run_records
+                        where evaluation = ${m.record} order by run_id`;
+
+                    // Until its footprint changes, the attribute isn't recorded again: it would be wrong again.
+                    // The digest is the audited record's, which a run may have pruned meanwhile.
+                    if (record !== undefined)
+                      yield* sql`insert into record_blocks (project, attr, digest)
+                      values (${project}, ${m.attr}, ${record.digest}) on conflict do nothing`;
+
+                    yield* sql`delete from evaluations where project = ${project} and attr = ${m.attr}`;
+                    yield* sql`insert into audit_mismatches (project, attr, revision, detail, at)
+                    values (${project}, ${m.attr}, ${sha}, ${JSON.stringify({ ...m, runs: runs.map((u) => u.run_id) })}, ${Date.now()})`;
+
+                    return runs;
+                  }),
+                ),
+              );
+
+              // infra's CalderFootprintRecordWrong alert matches this line (modules/features/calder/alerts.nix).
+              yield* Effect.logError(
+                `footprint record wrong: ${project} ${m.attr} at ${sha.slice(0, 12)} evaluated to ${m.evaluated?.drv ?? "nothing"} where its ` +
+                  `record said ${m.recorded?.drv ?? "nothing"}; runs that took it: ${used.map((u) => u.run_id).join(", ") || "none"}; ` +
+                  `the fresh evaluation also read ${m.missed.join(", ") || "nothing the record didn't"}`,
+              );
+            }
+
+            const summary = `audited ${short}: ${mismatches.length} records contradicted, of ${held.evaluations.length} that hold there, evaluated ${where.join(" and ")} in ${Math.round((Date.now() - started) / 1000)} s`;
+
+            yield* unchecked.length === 0
+              ? Effect.logInfo(summary)
+              : Effect.logWarning(
+                  `${summary}; Nix gave no answer for ${unchecked.length}, whose records stay unchecked: ${unchecked.slice(0, 5).join(", ")}`,
+                );
+
+            return mismatches;
+          }),
+        )
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning(`the audit of ${project} failed`, cause).pipe(Effect.as([])),
+          ),
         );
-
-        if (result._tag !== "Planned") {
-          yield* Effect.logWarning(
-            `the audit of ${project} could not plan: ${"message" in result ? result.message : result._tag}`,
-          );
-
-          return [];
-        }
-
-        const mismatches = result.plan.mismatches ?? [];
-
-        for (const m of mismatches) {
-          // The runs whose plans took this record, such as deploys that may have shipped the wrong derivation.
-          const used =
-            m.record === undefined
-              ? []
-              : yield* db(sql<{ run_id: string }>`select run_id from run_records
-          where evaluation = ${m.record} order by run_id`);
-
-          // Until its footprint changes, the attribute isn't recorded again: it would be wrong again.
-          if (m.record !== undefined) {
-            yield* db(sql`insert into record_blocks (project, attr, digest) select project, attr, digest from evaluations
-            where id = ${m.record} on conflict do nothing`);
-          }
-
-          yield* db(sql`delete from evaluations where project = ${project} and attr = ${m.attr}`);
-          yield* db(sql`insert into audit_mismatches (project, attr, revision, detail, at)
-          values (${project}, ${m.attr}, ${sha}, ${JSON.stringify({ ...m, runs: used.map((u) => u.run_id) })}, ${Date.now()})`);
-          // infra's CalderFootprintRecordWrong alert matches this line (modules/features/calder/alerts.nix).
-          yield* Effect.logError(
-            `footprint record wrong: ${project} ${m.attr} at ${sha.slice(0, 12)} evaluated to ${m.evaluated?.drv ?? "nothing"} where its ` +
-              `record said ${m.recorded?.drv ?? "nothing"}; runs that took it: ${used.map((u) => u.run_id).join(", ") || "none"}; ` +
-              `the fresh evaluation also read ${m.missed.join(", ") || "nothing the record didn't"}`,
-          );
-        }
-
-        yield* Effect.logInfo(
-          `audited ${project}@${sha.slice(0, 12)}: ${mismatches.length} records contradicted`,
-        );
-
-        return mismatches;
-      }).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning(`the audit of ${project} failed`, cause).pipe(Effect.as([])),
-        ),
-      );
 
     // Every night, each project's default branch head is audited, one project at a time.
     const nextNight = () => {

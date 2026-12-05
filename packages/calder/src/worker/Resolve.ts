@@ -526,8 +526,6 @@ export const derivations = (
   options: {
     /** Records footprints of what it evaluates. */
     readonly recorder?: Recorder | undefined;
-    /** Evaluates even what the cache holds, as an audit does. */
-    readonly fresh?: boolean;
     /** How often a running evaluator says what it does. */
     readonly heartbeat?: Heartbeat.Cadence;
   } = {},
@@ -574,14 +572,10 @@ const derivationsOf = (
 
           // What the cache holds and the store still has; entries cached before derivations carried their
           // system don't count. Only the rest is evaluated, so an attribute that keeps failing costs its own
-          // evaluation, not every attribute's. An audit (`fresh`) evaluates everything.
-          const cachedHere =
-            options.fresh === true
-              ? []
-              : attrs.filter(
-                  (attr) =>
-                    attr in known && (known[attr] === null || known[attr]?.system !== undefined),
-                );
+          // evaluation, not every attribute's.
+          const cachedHere = attrs.filter(
+            (attr) => attr in known && (known[attr] === null || known[attr]?.system !== undefined),
+          );
 
           const drvs = cachedHere.flatMap((attr) => (known[attr] ? [known[attr].drv] : []));
 
@@ -656,11 +650,10 @@ export const appOf = (
   run: RunInfo,
   cacheDir: string | null = defaultCacheDir,
   recorder?: Recorder,
-  fresh = false,
 ) =>
   cached(run, cacheDir, (entry) =>
     Effect.gen(function* () {
-      if (entry?.app !== undefined && !fresh)
+      if (entry?.app !== undefined)
         return { result: { app: entry.app, recorded: undefined }, entry: {} };
 
       if (recorder === undefined) {
@@ -1488,11 +1481,18 @@ export interface Recorder {
  * sets). A record made under another counts nowhere.
  */
 export const evaluationContext = (system: string) =>
-  Effect.gen(function* () {
-    const { nix: version, ifd } = yield* nixSettings;
+  Effect.map(nixSettings, (settings) => contextOf(settings, system)).pipe(
+    Effect.orElseSucceed(() => undefined),
+  );
 
-    return sha256({ version, system, ifd, config: process.env.NIX_CONFIG ?? "" });
-  }).pipe(Effect.orElseSucceed(() => undefined));
+/** `evaluationContext` under settings already read. */
+const contextOf = (settings: { readonly nix: string; readonly ifd: string }, system: string) =>
+  sha256({
+    version: settings.nix,
+    system,
+    ifd: settings.ifd,
+    config: process.env.NIX_CONFIG ?? "",
+  });
 
 /**
  * A recorder for the run's revision, or none where Calder can't record: not Linux, no strace, or a flake
@@ -2130,6 +2130,58 @@ export const buildEdges = (
         { concurrency: 4 },
       ).pipe(Effect.map((closures) => directUses(builds, new Map(closures))));
 
+/** The other Linux systems a portable task's dev shells evaluate for beside the run's own. */
+const othersOf = (system: string) =>
+  linuxSystems.includes(system) ? linuxSystems.filter((s) => s !== system) : [];
+
+/** The dev shells a portable task and its setup would enter on agents of the other Linux systems. */
+const portableShells = (p: Calder.Plan["steps"][number]) => {
+  const def = p.step.def;
+
+  if (def._tag !== "Task" || !portable(def, p.preview)) return [];
+
+  const setupShell =
+    def.setup === undefined || def.setup.def._tag !== "Setup" ? undefined : def.setup.def.shell;
+
+  return [def.shell!, ...(setupShell === undefined ? [] : [setupShell])];
+};
+
+/**
+ * The attributes a plan evaluates or leaves to its builds: the dev shells its tasks and setups enter
+ * (`shells`), those its portable tasks would enter on agents of the other Linux systems (`spares`), and its
+ * builds. `attrs` has them all, dev shells first: an evaluator's later attributes' footprints include what
+ * earlier ones read, and a shell, which reads little more than the flake's Nix files, then keeps its record
+ * when sources change.
+ */
+const planAttrs = (plan: Calder.Plan, system: string) => {
+  const builds = plan.steps.flatMap((p) =>
+    p.step.def._tag === "Build" ? [Flake.attrPath(p.step.def.ref, system)] : [],
+  );
+
+  const shells = [
+    ...new Set(
+      plan.steps.flatMap((p) => {
+        const def = p.step.def;
+
+        return (def._tag === "Task" || def._tag === "Setup") && def.shell !== undefined
+          ? [Flake.attrPath(def.shell, system)]
+          : [];
+      }),
+    ),
+  ];
+
+  // They evaluate with the plan's, and one that doesn't keeps the task off that system instead of failing the plan.
+  const spares = [
+    ...new Set(
+      plan.steps.flatMap((p) =>
+        portableShells(p).flatMap((shell) => othersOf(system).map((s) => Flake.attrPath(shell, s))),
+      ),
+    ),
+  ].filter((attr) => !shells.includes(attr));
+
+  return { builds, shells, spares, attrs: [...new Set([...shells, ...spares, ...builds])] };
+};
+
 /** Turns a plan into the wire format, resolving tree ids, dev shells and task keys at the revision. */
 export const resolve = (
   plan: Calder.Plan,
@@ -2140,60 +2192,15 @@ export const resolve = (
   options: {
     /** Footprint records this run may trust. */
     readonly records?: Records | undefined;
-    /** Evaluates everything afresh and reports the records it contradicts. */
-    readonly audit?: boolean | undefined;
   } = {},
 ) =>
   Effect.gen(function* () {
     yield* checkFiles(project, repo);
     const shared = project.shared === undefined ? [] : yield* paths(repo, project.shared);
-
-    const builds = plan.steps.flatMap((p) =>
-      p.step.def._tag === "Build" ? [Flake.attrPath(p.step.def.ref, run.system)] : [],
-    );
-
-    const shells = [
-      ...new Set(
-        plan.steps.flatMap((p) => {
-          const def = p.step.def;
-
-          return (def._tag === "Task" || def._tag === "Setup") && def.shell !== undefined
-            ? [Flake.attrPath(def.shell, run.system)]
-            : [];
-        }),
-      ),
-    ];
-
-    // The dev shells a portable task and its setup would enter on agents of the other Linux systems. They
-    // evaluate with the plan's, and one that doesn't keeps the task off that system instead of failing the plan.
-    const others = linuxSystems.includes(run.system)
-      ? linuxSystems.filter((s) => s !== run.system)
-      : [];
-
-    const portableShells = (p: (typeof plan.steps)[number]) => {
-      const def = p.step.def;
-
-      if (def._tag !== "Task" || !portable(def, p.preview)) return [];
-
-      const setupShell =
-        def.setup === undefined || def.setup.def._tag !== "Setup" ? undefined : def.setup.def.shell;
-
-      return [def.shell!, ...(setupShell === undefined ? [] : [setupShell])];
-    };
-
-    const spares = [
-      ...new Set(
-        plan.steps.flatMap((p) =>
-          portableShells(p).flatMap((shell) => others.map((s) => Flake.attrPath(shell, s))),
-        ),
-      ),
-    ].filter((attr) => !shells.includes(attr));
-
+    const { shells, spares, attrs } = planAttrs(plan, run.system);
+    const others = othersOf(run.system);
     const job = Option.getOrUndefined(yield* Effect.serviceOption(Job));
     const log: Log = (text) => (job === undefined ? Effect.void : job.log("calder", text));
-    // Dev shells first: an evaluator's later attributes' footprints include what earlier ones read, and a
-    // shell, which reads little more than the flake's Nix files, then keeps its record when sources change.
-    const attrs = [...new Set([...shells, ...spares, ...builds])];
     const refused = attrs.filter((attr) => Flake.components(attr) === null);
 
     if (refused.length > 0) {
@@ -2202,10 +2209,8 @@ export const resolve = (
       });
     }
 
-    const audit = options.audit === true;
-
     const reused =
-      earlier === undefined || audit
+      earlier === undefined
         ? undefined
         : yield* fromEarlier(
             earlier,
@@ -2242,15 +2247,13 @@ export const resolve = (
     const held = new Map([...taken].map(([attr, h]) => [attr, h.derivation]));
     const heldApp = records === undefined ? undefined : appFromRecords(records, at, context!);
 
-    const known = audit
-      ? new Map<string, Derivation | null>()
-      : new Map([...(reused ?? []), ...held]);
+    const known = new Map([...(reused ?? []), ...held]);
 
     // Builds whose footprints changed are evaluated together once the run's first of them runs, which
     // records their footprints (see Runs.ts `evaluation`). The plan evaluates only dev shells, which task
-    // keys need now, and an audit everything.
+    // keys need now.
     const unknown = attrs.filter(
-      (attr) => !known.has(attr) && (audit || shells.includes(attr) || spares.includes(attr)),
+      (attr) => !known.has(attr) && (shells.includes(attr) || spares.includes(attr)),
     );
 
     const deferred = attrs.filter((attr) => !known.has(attr) && !unknown.includes(attr));
@@ -2272,14 +2275,10 @@ export const resolve = (
 
     const rest = yield* ordered(unknown);
     const appEarlier = reused !== undefined && earlier?.app !== undefined;
-    const needsApp = !appEarlier && (audit || heldApp === undefined);
+    const needsApp = !appEarlier && heldApp === undefined;
+    const recording = rest.length > 0 || needsApp ? yield* recorder(run, repo) : undefined;
 
-    // An audit evaluates exactly as plans did before footprints, through the mirror and without the
-    // recorder, so a record and its check never share a way of evaluating.
-    const recording =
-      !audit && (rest.length > 0 || needsApp) ? yield* recorder(run, repo) : undefined;
-
-    if (held.size > 0 && !audit)
+    if (held.size > 0)
       yield* log(
         `took ${held.size} of ${attrs.length} attributes from footprints that hold at this commit`,
       );
@@ -2296,7 +2295,6 @@ export const resolve = (
           }
         : yield* derivations(run, rest, localCache(run.trust), log, undefined, {
             recorder: recording,
-            fresh: audit,
           }).pipe(
             Effect.catchIf(
               (e) => e._tag !== "TooLarge",
@@ -2606,76 +2604,20 @@ export const resolve = (
       { concurrency: 4 },
     );
 
-    const appTaken = !appEarlier && heldApp !== undefined && !audit;
+    const appTaken = !appEarlier && heldApp !== undefined;
 
     const named = appEarlier
       ? { app: earlier!.app!, recorded: undefined }
       : appTaken
         ? { app: heldApp.app, recorded: undefined }
-        : yield* appOf(run, localCache(run.trust), recording, audit);
+        : yield* appOf(run, localCache(run.trust), recording);
 
     const recorded = merge(result.recorded, named.recorded);
 
-    const wrong = !audit
-      ? []
-      : [...taken].flatMap(([attr, { derivation, id }]) => {
-          const fresh = result.derivations.get(attr);
-
-          return fresh === undefined || sameDerivation(fresh, derivation)
-            ? []
-            : [{ attr, recorded: derivation, evaluated: fresh, id }];
-        });
-
-    const appWrong = audit && heldApp !== undefined && heldApp.app !== named.app;
-
-    // What the fresh evaluation read that the wrong records didn't: recorded again, for the log only.
-    const again =
-      wrong.length === 0 && !appWrong
-        ? undefined
-        : yield* Effect.gen(function* () {
-            const r = yield* recorder(run, repo);
-
-            if (r === undefined) return undefined;
-
-            const out = yield* derivations(
-              run,
-              wrong.map((w) => w.attr),
-              undefined,
-              log,
-              undefined,
-              { recorder: r, fresh: true },
-            ).pipe(Effect.option);
-
-            return Option.getOrUndefined(out)?.recorded;
-          });
-
-    const mismatches: Array<Mismatch> = [
-      ...wrong.map((w) => ({
-        attr: w.attr,
-        recorded: w.recorded,
-        evaluated: w.evaluated,
-        missed: missedBy(records!, again, w.attr),
-        ...(w.id === undefined ? {} : { record: w.id }),
-      })),
-      ...(appWrong
-        ? [
-            {
-              attr: appAttr,
-              recorded: null,
-              evaluated: null,
-              missed: [],
-              ...(heldApp.id === undefined ? {} : { record: heldApp.id }),
-            },
-          ]
-        : []),
+    const fromRecordIds = [
+      ...[...taken].flatMap(([attr, h]) => (h.id === undefined ? [] : [[attr, h.id] as const])),
+      ...(appTaken && heldApp.id !== undefined ? [[appAttr, heldApp.id] as const] : []),
     ];
-
-    const fromRecordIds = audit
-      ? []
-      : [
-          ...[...taken].flatMap(([attr, h]) => (h.id === undefined ? [] : [[attr, h.id] as const])),
-          ...(appTaken && heldApp.id !== undefined ? [[appAttr, heldApp.id] as const] : []),
-        ];
 
     const spec: PlanSpec = {
       version: 1,
@@ -2687,7 +2629,6 @@ export const resolve = (
       steps,
       derivations: Object.fromEntries(evaluated),
       ...(recorded === undefined ? {} : { recorded }),
-      ...(audit ? { mismatches } : {}),
       ...(order.length === 0 ? {} : { deferred: order }),
       ...(reused === undefined
         ? {}
@@ -2703,4 +2644,143 @@ export const resolve = (
     };
 
     return spec;
+  });
+
+/**
+ * The records a plan of `run`'s revision would take (`fromRecords`, `appFromRecords`), one per attribute and
+ * the app's name's last, for the audit to check (`audit`), in the order a plan evaluates their attributes,
+ * so its evaluators share what they have in common; with the Nix settings they were picked under, which
+ * an evaluator agent's must match. Evaluates nothing.
+ */
+export const heldRecords = (plan: Calder.Plan, run: RunInfo, repo: RepoAt, records: Records) =>
+  Effect.gen(function* () {
+    // Read once: the settings it reports are the ones it picked under.
+    const settings = yield* nixSettings.pipe(Effect.option);
+
+    if (Option.isNone(settings)) return undefined;
+    const context = contextOf(settings.value, run.system);
+    const at = Footprint.tree(yield* repo.entries);
+    const attrs = planAttrs(plan, run.system).attrs;
+    const taken = yield* inStore(fromRecords(records, attrs, at, context));
+
+    const app = appFromRecords(records, at, context);
+
+    const ids = new Set(
+      [...[...taken.values()].map((t) => t.id), app?.id].filter((id) => id !== undefined),
+    );
+
+    const held = attrs.filter((attr) => taken.has(attr));
+    const order = byDependencies(held, yield* lastClosures(held, records), ownReads(records));
+
+    const evaluations = records.evaluations
+      .filter((e) => e.id !== undefined && ids.has(e.id))
+      .toSorted(
+        (a, b) =>
+          (a.attr === appAttr ? order.length : order.indexOf(a.attr)) -
+          (b.attr === appAttr ? order.length : order.indexOf(b.attr)),
+      );
+
+    return {
+      records: {
+        footprints: records.footprints.filter((f) => evaluations.some((e) => e.footprint === f.id)),
+        evaluations,
+      } satisfies Records,
+      settings: settings.value,
+    };
+  });
+
+/**
+ * The app's name as a fresh evaluation of `run`'s flake gives it, through the mirror and without the
+ * recorder; undefined where Nix fails, such as for an input it couldn't fetch.
+ */
+const appName = (run: RunInfo) =>
+  Effect.gen(function* () {
+    const expr = `let p = (builtins.getFlake ${nixString(run.flake)}).lib.project.project or null; in if builtins.isString p then p else null`;
+
+    const out = yield* Exec.run(["nix", "eval", "--json", "--expr", expr], {
+      env: { ...process.env, ...(yield* FetchEnv) },
+    });
+
+    return (JSON.parse(out) as string | null) || null;
+  }).pipe(Effect.option, Effect.map(Option.getOrUndefined));
+
+/**
+ * Checks footprint records (`held`) against a fresh evaluation of their attributes at `run`'s revision, in
+ * their order, through the mirror and without the recorder, as plans evaluated before footprints, so a
+ * record and its check never share a way of evaluating. Nothing it evaluates is cached or recorded.
+ * Returns the records the evaluation contradicts, each with what a recorded evaluation of its attribute
+ * read that the record didn't, and the attributes Nix gave no answer for, whose records it didn't check.
+ */
+export const audit = (run: RunInfo, repo: RepoAt, held: Records, log: Log) =>
+  Effect.gen(function* () {
+    const records = new Map(
+      held.evaluations.filter((e) => e.attr !== appAttr).map((e) => [e.attr, e] as const),
+    );
+
+    const app = held.evaluations.find((e) => e.attr === appAttr);
+
+    const fresh =
+      records.size === 0
+        ? new Map<string, Derivation | null>()
+        : (yield* derivations(run, [...records.keys()], null, log)).derivations;
+
+    const wrong = [...records].flatMap(([attr, record]) => {
+      const evaluated = fresh.get(attr);
+
+      return evaluated === undefined || sameDerivation(evaluated, record.derivation)
+        ? []
+        : [{ attr, record, evaluated }];
+    });
+
+    const named = app === undefined ? undefined : yield* appName(run);
+    const appWrong = app !== undefined && named !== undefined && named !== (app.app ?? null);
+
+    // What the wrong records' attributes read, recorded again for the log only.
+    const again =
+      wrong.length === 0
+        ? undefined
+        : yield* Effect.gen(function* () {
+            const r = yield* recorder(run, repo);
+
+            if (r === undefined) return undefined;
+
+            const out = yield* derivations(
+              run,
+              wrong.map((w) => w.attr),
+              null,
+              log,
+              undefined,
+              { recorder: r },
+            );
+
+            return out.recorded;
+          }).pipe(Effect.option, Effect.map(Option.getOrUndefined));
+
+    const mismatches = [
+      ...wrong.map((w): Mismatch => ({
+        attr: w.attr,
+        recorded: w.record.derivation,
+        evaluated: w.evaluated,
+        missed: missedBy(held, again, w.attr),
+        ...(w.record.id === undefined ? {} : { record: w.record.id }),
+      })),
+      ...(appWrong
+        ? [
+            {
+              attr: appAttr,
+              recorded: null,
+              evaluated: null,
+              missed: [],
+              ...(app.id === undefined ? {} : { record: app.id }),
+            } satisfies Mismatch,
+          ]
+        : []),
+    ];
+
+    const unchecked = [
+      ...[...records.keys()].filter((attr) => !fresh.has(attr)),
+      ...(app !== undefined && named === undefined ? [appAttr] : []),
+    ];
+
+    return { mismatches, unchecked };
   });

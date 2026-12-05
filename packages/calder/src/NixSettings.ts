@@ -3,15 +3,47 @@ import * as Exec from "./Exec.ts";
 import { sha256 } from "./Keys.ts";
 
 /**
+ * Experimental features that change only how Nix builds or stores, never what an evaluation gives. srv-2
+ * enables cgroups for its builders' limits and dev-hauke doesn't, and they evaluate alike.
+ */
+const buildOnly = new Set([
+  "auto-allocate-uids",
+  "cgroups",
+  "daemon-trust-override",
+  "external-builders",
+  "local-overlay-store",
+  "mounted-ssh-store",
+  "read-only-local-store",
+]);
+
+/**
  * This host's Nix version, import-from-derivation setting and a hash of `NIX_CONFIG`, which decide what
- * an evaluation gives.
+ * an evaluation gives, and the rest of its configuration that can (`features`): the experimental features
+ * that aren't `buildOnly` and the plugins, which can add builtins. "?" where Nix didn't say.
  */
 export const nixSettings = Effect.gen(function* () {
   const nix = (yield* Exec.run(["nix", "--version"])).trim();
 
-  const ifd = (yield* Exec.run(["nix", "config", "show", "allow-import-from-derivation"]).pipe(
-    Effect.orElseSucceed(() => "?"),
-  )).trim();
+  const show = (setting: string) =>
+    Exec.run(["nix", "config", "show", setting]).pipe(
+      Effect.map((value) => value.trim()),
+      Effect.orElseSucceed(() => "?"),
+    );
 
-  return { nix, ifd, config: sha256(process.env.NIX_CONFIG ?? "").slice(0, 12) };
+  const ifd = yield* show("allow-import-from-derivation");
+  const experimental = yield* show("experimental-features");
+  const plugins = yield* show("plugin-files");
+
+  const features =
+    experimental === "?" || plugins === "?"
+      ? "?"
+      : [
+          ...experimental
+            .split(/\s+/)
+            .filter((f) => f !== "" && !buildOnly.has(f))
+            .toSorted(),
+          ...(plugins === "" ? [] : [`plugins ${plugins}`]),
+        ].join(" ");
+
+  return { nix, ifd, config: sha256(process.env.NIX_CONFIG ?? "").slice(0, 12), features };
 });

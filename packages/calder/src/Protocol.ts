@@ -180,6 +180,15 @@ export type Mismatch = typeof Mismatch.Type;
 /** The attribute a plan reads the app's name from, which records and reused plans name like a derivation's. */
 export const appAttr = "lib.project.project";
 
+/** A host's Nix version, import-from-derivation setting and `NIX_CONFIG` hash (NixSettings.ts `nixSettings`). */
+const NixSettings = Schema.Struct({
+  nix: Schema.String,
+  ifd: Schema.String,
+  config: Schema.String,
+  /** The experimental features and plugins that change evaluations. Older controllers send none. */
+  features: Schema.optional(Schema.String),
+});
+
 export const PlanSpec = Schema.Struct({
   version: Schema.Literal(1),
   /** The app the release deploys as (`lib.project.project`), when the flake declares one. */
@@ -202,8 +211,12 @@ export const PlanSpec = Schema.Struct({
   derivations: Schema.optional(Schema.Record(Schema.String, Schema.NullOr(Derivation))),
   /** Footprints this plan's evaluations recorded, which the controller keeps apart from the plan. */
   recorded: Schema.optional(Records),
-  /** An audit plan's attributes whose records were wrong. */
-  mismatches: Schema.optional(Schema.Array(Mismatch)),
+  /**
+   * An audit's plan (PlanJob `audit`): the record of each attribute that a plan of this revision would take,
+   * the app's name's included, which the audit then checks against a fresh evaluation, and the Nix settings
+   * the plan's worker found them under.
+   */
+  held: Schema.optional(Schema.Struct({ records: Records, settings: NixSettings })),
   /** The record each attribute the plan took from records came from, by attribute. */
   fromRecords: Schema.optional(Schema.Record(Schema.String, Schema.Number)),
   /** The builds the plan left unevaluated, by attribute, in the order to evaluate them. */
@@ -278,7 +291,10 @@ export const PlanJob = Schema.TaggedStruct("Plan", {
   ),
   /** The newest footprint records per attribute this run may trust. Older controllers send none. */
   records: Schema.optional(Records),
-  /** Evaluates every attribute afresh and reports the records that a fresh evaluation contradicts. */
+  /**
+   * Evaluates nothing, and answers with the records a plan of the revision would take (PlanSpec `held`),
+   * which the audit checks in an evaluation job (StepJob `evaluate.audit`).
+   */
   audit: Schema.optional(Schema.Boolean),
   /**
    * Only reads ci.ts: answers with a plan without steps that says which branches the push rules name,
@@ -329,9 +345,14 @@ export const StepJob = Schema.TaggedStruct("Step", {
        * `NIX_CONFIG` (`nixSettings`), which its
        * plans' footprint records count under. An agent whose own differ says so.
        */
-      controller: Schema.optional(
-        Schema.Struct({ nix: Schema.String, ifd: Schema.String, config: Schema.String }),
-      ),
+      controller: Schema.optional(NixSettings),
+      /**
+       * For the audit, with no `builds`: the records to check (PlanSpec `held`). Their attributes are
+       * evaluated afresh, through the mirror and without recording, caching or pushing what they evaluate
+       * to, and the result says which records that contradicts (`mismatches`). An evaluator agent whose Nix
+       * settings differ from `controller`, the settings the records were picked under, checks none.
+       */
+      audit: Schema.optional(Records),
     }),
   ),
 });
@@ -415,6 +436,10 @@ export const JobResult = Schema.Union([
     /** Nix's reason for builds that didn't evaluate, where Nix gave one. */
     errors: Schema.optional(Schema.Record(Schema.String, Schema.String)),
     recorded: Schema.optional(Records),
+    /** An audit's evaluation (`evaluate.audit`): the records it contradicts. Always present on one. */
+    mismatches: Schema.optional(Schema.Array(Mismatch)),
+    /** An audit's evaluation: the attributes whose records it couldn't check, since Nix gave no answer. */
+    unchecked: Schema.optional(Schema.Array(Schema.String)),
   }),
   /** A generate job's output. */
   Schema.TaggedStruct("Generated", { output: Schema.String }),
