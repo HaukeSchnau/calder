@@ -142,8 +142,8 @@ export class Jobs extends Context.Service<
         /** Taken only by an agent with a free slot right now; otherwise the job comes back `Lost`. */
         readonly offload?: boolean;
         /**
-         * Other systems whose agents may take an offloaded job, which then runs as a job of the agent's system
-         * (`RunInfo.system`), in that system's dev shell.
+         * Other systems whose agents may take an offloaded job, or one that waits for an agent that holds it
+         * whole, which then runs as a job of the agent's system (`RunInfo.system`), in that system's dev shell.
          */
         readonly systems?: ReadonlyArray<string>;
         /**
@@ -802,7 +802,7 @@ export const layer = Layer.effect(Jobs)(
             .run({ id, token }, platform, {
               pool: options.pool,
               wait: options.offload !== true,
-              also: options.offload === true ? (options.systems ?? []) : [],
+              also: options.systems ?? [],
               // An evaluation keeps the controller's system: it evaluates attribute paths that name theirs,
               // and its footprint records count for the controller's plans only under the controller's
               // context (Resolve.ts `evaluationContext`), which the system is part of.

@@ -1223,23 +1223,26 @@ describe("an agent with memory", () => {
       const third = yield* big("c");
       yield* ticks;
       expect(agent.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual(["a", "b"]);
-      expect(agents.usage()[0]).toMatchObject({ free: 2, room: 1 * GiB });
+      // The agent keeps its room for the waiting one (`drainFor`).
+      expect(agents.usage()[0]).toMatchObject({ free: 2, room: 0 });
 
-      // A small one fits into the gigabyte that is left.
+      // So a small one that queued after it waits too, though it would fit into the gigabyte that is left:
+      // a stream of such jobs could keep the large one waiting for good.
       yield* Effect.forkChild(
         agents.run({ id: "d", token: "d" }, "aarch64-darwin", { memory: 0.8 * GiB }),
       );
       yield* ticks;
+      expect(agent.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual(["a", "b"]);
+
+      // Once one large job exits, the waiting one takes its room, and the small one the gigabyte left.
+      yield* agents.exited({ ...auth, name: "mac-a" }, "a", 0);
+      yield* ticks;
       expect(agent.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual([
         "a",
         "b",
+        "c",
         "d",
       ]);
-
-      // Once one large job exits, the waiting one takes its room.
-      yield* agents.exited({ ...auth, name: "mac-a" }, "a", 0);
-      yield* ticks;
-      expect(agent.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toContain("c");
       yield* Fiber.interrupt(third);
     }),
   );
@@ -1348,6 +1351,80 @@ describe("an agent with memory", () => {
         ]);
         yield* Fiber.interrupt(big);
       }),
+  );
+
+  it.effect(
+    "a job keeps waiting for an agent that holds it whole while that one is away briefly, and then runs alone on a smaller one",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const large = yield* connect(agents, { name: "large", slots: 1, memory: 7.5 * GiB });
+        yield* Effect.forkChild(
+          agents.run({ id: "busy", token: "busy" }, "aarch64-darwin", { memory: 2 * GiB }),
+        );
+        yield* ticks;
+        const small = yield* connect(agents, { name: "small", slots: 1, memory: 4.5 * GiB });
+
+        const big = yield* Effect.forkChild(
+          agents.run({ id: "big", token: "big" }, "aarch64-darwin", { memory: 6 * GiB }),
+        );
+
+        yield* ticks;
+        // Agents lose the controller for a few seconds many times an hour.
+        yield* Fiber.interrupt(large.fiber);
+        yield* later("1 minute");
+        expect(small.orders).toEqual([]);
+
+        yield* later("5 minutes");
+        expect(small.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual(["big"]);
+        yield* Fiber.interrupt(big);
+      }),
+  );
+
+  it.effect("an agent that offers no slots holds no job back from a smaller one", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      yield* connect(agents, { name: "large", slots: 0, memory: 7.5 * GiB });
+      const small = yield* connect(agents, { name: "small", slots: 1, memory: 4.5 * GiB });
+
+      const big = yield* Effect.forkChild(
+        agents.run({ id: "big", token: "big" }, "aarch64-darwin", { memory: 6 * GiB }),
+      );
+
+      yield* ticks;
+      expect(small.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual(["big"]);
+      yield* Fiber.interrupt(big);
+    }),
+  );
+
+  it.effect("a waiting job keeps room on one agent that holds it, not on every one", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      const one = yield* connect(agents, { name: "one", slots: 3, memory: 7.5 * GiB });
+      const two = yield* connect(agents, { name: "two", slots: 3, memory: 7.5 * GiB });
+
+      for (const id of ["busy-1", "busy-2"])
+        yield* Effect.forkChild(
+          agents.run({ id, token: id }, "aarch64-darwin", {
+            memory: 2 * GiB,
+            prefer: [id === "busy-1" ? "one" : "two"],
+          }),
+        );
+      yield* ticks;
+
+      const big = yield* Effect.forkChild(
+        agents.run({ id: "big", token: "big" }, "aarch64-darwin", { memory: 6 * GiB }),
+      );
+
+      yield* Effect.forkChild(
+        agents.run({ id: "later", token: "later" }, "aarch64-darwin", { memory: 1 * GiB }),
+      );
+      yield* ticks;
+      const started = (a: typeof one) => a.orders.map((o) => (o._tag === "Start" ? o.job : o._tag));
+      expect(started(one)).toEqual(["busy-1"]);
+      expect(started(two)).toEqual(["busy-2", "later"]);
+      yield* Fiber.interrupt(big);
+    }),
   );
 
   it.effect("shares its memory between the slots it offers when it has no `each`", () =>

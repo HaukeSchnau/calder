@@ -4,9 +4,9 @@
 # workspaces; `slice` is the one every job shares.
 #
 # `memory` is what an agent's jobs may hold together (agent.nix `memory`). The controller may give one
-# job all of it, so each job's unit may grow to it; the jobs' slice and the class above cap them, so the
-# units take no MemoryMax of their own. At the fixed 6G, t3code's `static` (7.5 GiB) swapped into its
-# 30-minute timeout on dev-hauke, whose agent offers 7.5 GiB (5 Dec).
+# job all of it, so each job's unit may grow to it, and is killed 1 GiB past it, as the fixed limits
+# below are; a slice above may cap it sooner. At the fixed 6G, t3code's `static` (7.5 GiB) swapped into
+# its 30-minute timeout on dev-hauke, whose agent offers 7.5 GiB (5 Dec).
 {
   pool,
   writable,
@@ -40,7 +40,7 @@ in
       "7G";
   MemoryMax =
     if memory != null then
-      "infinity"
+      memory + 1024 * 1024 * 1024
     else if sandboxed then
       "7G"
     else

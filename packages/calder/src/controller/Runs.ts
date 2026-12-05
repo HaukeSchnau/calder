@@ -1435,7 +1435,7 @@ export const layerCore = Layer.effect(RunsCore)(
 
       // While an agent holds the whole of the job's expected peak, the job goes to no smaller one (Agents
       // `holdsWhole`), nor runs here when it is larger than this host's jobs may hold.
-      const held = able.some((a) => holdsWhole(a, memory));
+      const held = able.some((a) => a.slots > 0 && holdsWhole(a, memory));
 
       const offload =
         spills &&

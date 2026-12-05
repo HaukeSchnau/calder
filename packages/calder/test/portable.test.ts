@@ -504,6 +504,28 @@ describe("a task larger than this host's jobs may hold", () => {
       }),
   );
 
+  it.live("doesn't wait for an agent that holds it but offers no slots", () =>
+    Effect.gen(function* () {
+      const { status, placements } = yield* drive({
+        steps: [task("static", ["aarch64-linux"])],
+        seed: measured,
+        jobMemory: 5.5 * GiB,
+        agents: () => [
+          sized("tower", 4.5 * GiB, 2),
+          { ...sized("dev-hauke-tasks", 7.5 * GiB, 0, true), slots: 0 },
+        ],
+        event: pullRequest,
+      });
+
+      expect(status).toBe("passed");
+      expect(placements.get("static")).toEqual({
+        remote: true,
+        offload: true,
+        systems: ["aarch64-linux"],
+      });
+    }),
+  );
+
   it.live("runs here while no agent could hold the whole of it", () =>
     Effect.gen(function* () {
       const { status, placements } = yield* drive({
