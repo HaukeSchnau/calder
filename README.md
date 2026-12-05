@@ -514,7 +514,8 @@ export default Calder.project({ rules: [On.pullRequest(checks), On.push("main", 
 `Expo.runtimeVersion("ios", ...)` and `("android", ...)` are tasks whose value is the app's runtime version on
 that platform, Expo's hash of its native code. `Expo.testflight` and `Expo.playInternal` interpolate it and read no
 other files, so a push that changes only JavaScript reuses the last store builds. They install the app themselves,
-so a lockfile change alone doesn't build again, and stamp a build number the app config reads:
+so a lockfile change alone doesn't build again, at the repository root, or in the app's `dir` with `ownLockfile`
+when it has a lockfile of its own. They stamp a build number the app config reads:
 `IOS_BUILD_NUMBER` (the UTC minute as `YYYYMMDDHHMM`) and `ANDROID_VERSION_CODE` (minutes since 1970). Each
 fails before uploading when the build embeds another runtime version than CI computed. `Expo.testflight` runs on
 a Mac agent and is the only step that receives the App Store Connect key; `Expo.playInternal` runs on an
