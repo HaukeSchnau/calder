@@ -133,6 +133,8 @@ export interface Drive {
   readonly stateDir?: string;
   /** How many plan slots the controller has, one by default. */
   readonly planSlots?: number;
+  /** Bytes one of the controller's jobs may hold (Config `jobs.memory`), unlimited by default. */
+  readonly jobMemory?: number;
   /** Collects the `nix` commands Calder runs, which then succeed; without it they aren't found. */
   readonly nix?: Array<ReadonlyArray<string>>;
   /**
@@ -206,6 +208,7 @@ export const drive = ({
   placementKey,
   stateDir,
   planSlots,
+  jobMemory,
   nix,
   statusDelay = () => undefined,
   evaluator = false,
@@ -376,12 +379,13 @@ export const drive = ({
         ...(placementKey === undefined ? {} : { placementKey }),
         ...(untrustedBranches === undefined ? {} : { untrustedBranches }),
         ...(stateDir === undefined ? {} : { stateDir }),
-        ...(planSlots === undefined
+        ...(planSlots === undefined && jobMemory === undefined
           ? {}
           : {
               jobs: {
                 mode: "process",
-                slots: { plans: planSlots, builds: 1, tasks: 1, actions: 1 },
+                slots: { plans: planSlots ?? 1, builds: 1, tasks: 1, actions: 1 },
+                ...(jobMemory === undefined ? {} : { memory: jobMemory }),
               },
             }),
       }),

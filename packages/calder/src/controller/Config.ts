@@ -105,6 +105,12 @@ export const ConfigSchema = Schema.Struct({
       tasks: Schema.Number,
       actions: Schema.Number,
     }),
+    /**
+     * Bytes one of this host's jobs may hold, such as its jobs' slice's MemoryHigh. A task whose expected
+     * peak is larger runs on an agent that holds the whole of it while one is connected, instead of
+     * swapping here. Absent, every task may run here.
+     */
+    memory: Schema.optional(Schema.Number),
   }),
   /** Gitea owners whose repositories are enrolled when they carry `.calder/ci.ts`. */
   owners: Schema.Array(Schema.String),

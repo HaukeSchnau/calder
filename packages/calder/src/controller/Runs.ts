@@ -34,6 +34,7 @@ import {
   type AgentUsage,
   evaluationCap,
   evaluationTimeout,
+  holdsWhole,
   reservation,
 } from "./Agents.ts";
 import { Cache, hashOf } from "./Cache.ts";
@@ -1363,6 +1364,10 @@ export const layerCore = Layer.effect(RunsCore)(
     /** Agents that take load off this host: connected, current, and not only for evaluations. */
     const helpers = () => agents.usage().filter((a) => a.connected && a.current && !a.evaluator);
 
+    /** Whether a job expected to hold `memory` bytes fits into what one of this host's jobs may hold. */
+    const fitsHere = (memory: number | null) =>
+      config.jobs.memory === undefined || memory === null || memory <= config.jobs.memory;
+
     /** Whether a job expected to hold `memory` bytes fits into what the agent's running jobs leave. */
     const roomFor = (a: AgentUsage, memory: number | null) =>
       a.room === null || reservation(a, memory) <= a.room;
@@ -1406,7 +1411,9 @@ export const layerCore = Layer.effect(RunsCore)(
      * of another platform needs an agent of it. Other jobs go to a connected agent with a free slot that
      * runs their pool's jobs, which is there to take load off this host, unless they are to run `here`:
      * one of this platform, or of the other `systems` the task may run on. A job that waits here for a slot
-     * may still go to such an agent once one has a free slot (`spill`). Without `offloads`, it waits here.
+     * may still go to such an agent once one has a free slot (`spill`). Without `offloads`, it waits here,
+     * unless it is larger than this host's jobs may hold (Config `jobs.memory`) and a connected agent holds
+     * the whole of it: then it waits for such an agent.
      */
     const place = (
       run: Rows.RunRow,
@@ -1422,18 +1429,21 @@ export const layerCore = Layer.effect(RunsCore)(
       const pool = poolOf(run);
       const to = [config.system, ...systems];
 
+      const able = helpers().filter(
+        (a) => a.pools.includes(pool) && (a.portableOnly ? systems : to).includes(a.platform),
+      );
+
+      // While an agent holds the whole of the job's expected peak, the job goes to no smaller one (Agents
+      // `holdsWhole`), nor runs here when it is larger than this host's jobs may hold.
+      const held = able.some((a) => holdsWhole(a, memory));
+
       const offload =
         spills &&
         offloads &&
-        helpers().some(
-          (a) =>
-            a.pools.includes(pool) &&
-            (a.portableOnly ? systems : to).includes(a.platform) &&
-            a.free > 0 &&
-            roomFor(a, memory),
-        );
+        able.some((a) => a.free > 0 && roomFor(a, memory) && (!held || holdsWhole(a, memory)));
 
-      const remote = foreign || offload;
+      const away = spills && !offload && held && !fitsHere(memory);
+      const remote = foreign || offload || away;
       const system = platform ?? config.system;
 
       const where = remote
@@ -1452,10 +1462,10 @@ export const layerCore = Layer.effect(RunsCore)(
         offload,
         where,
         platform: remote ? system : platform,
-        systems: offload ? systems : [],
+        systems: offload || away ? systems : [],
         memory,
         spill:
-          spills && !offload
+          spills && !offload && !away
             ? { to, pool, signal: Deferred.makeUnsafe<void>(), memory }
             : undefined,
       };
@@ -1477,7 +1487,8 @@ export const layerCore = Layer.effect(RunsCore)(
      * result, runs again, `lostAttempts` times in all. It waits here then, where an agent that frees up may
      * still take it, unless its platform needs an agent: t3code-1961's knip, lost on tower, waited for this
      * host's slots alone for over 40 minutes. A job whose worker died on an agent (which can't always reach
-     * this host), and a setup that failed on an agent it was only offloaded to, run once more here. One
+     * this host), and a setup that failed on an agent it was only offloaded to, run once more here, if it
+     * fits here. One
      * that no agent took when it was offloaded never started, and waits here without counting.
      */
     const placed = <E, Q>(
@@ -1566,7 +1577,8 @@ export const layerCore = Layer.effect(RunsCore)(
             (placement.remote && result._tag === "Died") ||
             (options.setup === true && placement.offload && result._tag === "Failed");
 
-          if (here || !there) return r;
+          // One larger than this host's jobs may hold would only swap here.
+          if (here || !there || !fitsHere(memory)) return r;
           here = true;
           yield* again(r, `on the agent: ${result.message.split("\n")[0]}, so it runs again here`);
           ({ r, placement } = yield* runs(place(run, info, platform, true, [], true, memory)));

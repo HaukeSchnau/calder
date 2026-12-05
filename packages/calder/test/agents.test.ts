@@ -1306,6 +1306,50 @@ describe("an agent with memory", () => {
       }),
   );
 
+  it.effect(
+    "a job waits for a busy agent that holds it whole instead of running alone on a free smaller one",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const large = yield* connect(agents, { name: "large", slots: 3, memory: 7.5 * GiB });
+        yield* Effect.forkChild(
+          agents.run({ id: "busy", token: "busy" }, "aarch64-darwin", { memory: 2 * GiB }),
+        );
+        yield* ticks;
+        const small = yield* connect(agents, { name: "small", slots: 2, memory: 4.5 * GiB });
+        const reasons: Array<string> = [];
+
+        const big = yield* Effect.forkChild(
+          agents.run({ id: "big", token: "big" }, "aarch64-darwin", {
+            memory: 6 * GiB,
+            onWaiting: (reason) => Effect.sync(() => reasons.push(reason)),
+          }),
+        );
+
+        yield* ticks;
+        expect(small.orders).toEqual([]);
+        expect(reasons).toEqual([
+          "an agent of aarch64-darwin with room for its 6.0 GiB to take it",
+        ]);
+
+        // A job that queued after it would fit beside `busy`, but the large agent keeps its room for `big`.
+        yield* Effect.forkChild(
+          agents.run({ id: "later", token: "later" }, "aarch64-darwin", { memory: 1 * GiB }),
+        );
+        yield* ticks;
+        expect(small.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual(["later"]);
+        expect(agents.usage().find((a) => a.name === "large")).toMatchObject({ room: 0 });
+
+        yield* agents.exited({ ...auth, name: "large" }, "busy", 0);
+        yield* ticks;
+        expect(large.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual([
+          "busy",
+          "big",
+        ]);
+        yield* Fiber.interrupt(big);
+      }),
+  );
+
   it.effect("shares its memory between the slots it offers when it has no `each`", () =>
     Effect.gen(function* () {
       const agents = Agents.make("secret", 1);

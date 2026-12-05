@@ -191,6 +191,15 @@ export const reservation = (
         expected ?? agent.each ?? Math.max(1, Math.floor(agent.memory / Math.max(1, agent.slots))),
       );
 
+/**
+ * Whether the agent has room for the whole of a job's expected peak once its other jobs end. A job goes
+ * only to such agents while one that runs its kind of job is connected: on one without, it swaps past the
+ * agent's memory. t3code's `static` peaks near 7.5 GiB and crawled into its 30-minute timeout on the tower's
+ * 4.5 GiB on 4 and 5 Dec, while dev-hauke's 7.5 GiB was busy.
+ */
+export const holdsWhole = (agent: { readonly memory: number | null }, expected: number | null) =>
+  agent.memory === null || expected === null || expected <= agent.memory;
+
 /** A size in bytes an agent or a worker sent, or null when it isn't one. */
 const bytes = (value: number | null | undefined) =>
   value !== null && value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : null;
@@ -535,12 +544,50 @@ export const make = (
   /** Bytes the holds that wait for the agent will take, which no job may take from them meanwhile. */
   const awaited = (agent: string) => holding(agent, false);
 
-  /** Whether a job expected to hold `expected` bytes fits beside the agent's running jobs and holds. */
-  const fits = (
-    c: Pick<Connection, "name" | "memory" | "each" | "slots">,
-    expected: number | null,
+  /** Whether the agent runs the waiter's kind of job at all, busy or not. */
+  const runsKind = (
+    c: Connection,
+    waiter: Pick<Waiter, "platform" | "also" | "evaluation" | "pool">,
   ) =>
-    c.memory === null || reserved(c.name) + awaited(c.name) + reservation(c, expected) <= c.memory;
+    waiter.evaluation
+      ? c.evaluator
+      : !c.evaluator &&
+        c.pools.includes(waiter.pool) &&
+        (c.portableOnly ? waiter.also : [waiter.platform, ...waiter.also]).includes(c.platform);
+
+  /**
+   * Whether a waiting job is one only some of the connected agents that run its kind hold whole
+   * (`holdsWhole`), which it waits for. Those keep room for it (`kept`): otherwise jobs that queued after
+   * it, small enough for their leftover room, keep them from ever having room for the whole of it.
+   */
+  const restricted = (w: Waiter) => {
+    if (w.host !== null || w.evaluation || w.memory === null) return false;
+
+    const kin = [...connections.values()].filter(
+      (c) => c.compatibility === version && runsKind(c, w),
+    );
+
+    return kin.some((c) => holdsWhole(c, w.memory)) && kin.some((c) => !holdsWhole(c, w.memory));
+  };
+
+  /** Bytes the agent keeps for the restricted jobs that wait for it and queued before `order`. */
+  const kept = (c: Connection, order = Number.POSITIVE_INFINITY) =>
+    waiters.reduce(
+      (sum, w) =>
+        sum +
+        (w.order < order && restricted(w) && runsKind(c, w) && holdsWhole(c, w.memory)
+          ? reservation(c, w.memory)
+          : 0),
+      0,
+    );
+
+  /**
+   * Whether a job expected to hold `expected` bytes fits beside the agent's running jobs, its holds, and
+   * the restricted jobs that queued before `order`.
+   */
+  const fits = (c: Connection, expected: number | null, order = Number.POSITIVE_INFINITY) =>
+    c.memory === null ||
+    reserved(c.name) + awaited(c.name) + kept(c, order) + reservation(c, expected) <= c.memory;
 
   const grant = (h: Hold, now: number) => {
     h.state = { since: now };
@@ -650,21 +697,15 @@ export const make = (
         c.deploys === waiter.host && c.compatibility === version && !jobs.some((p) => p.stopping)
       );
 
-    const kind = waiter.evaluation
-      ? c.evaluator
-      : !c.evaluator &&
-        c.pools.includes(waiter.pool) &&
-        (c.portableOnly ? waiter.also : [waiter.platform, ...waiter.also]).includes(c.platform);
-
     return (
-      kind &&
+      runsKind(c, waiter) &&
       c.compatibility === version &&
       slotted(c.name).length < c.slots &&
       (waiter.evaluation
         ? // A hold doesn't wait for background evaluations (`grantHolds`), so none starts while one drains.
           holdsBack(c.name, waiter.background ? Number.POSITIVE_INFINITY : waiter.order).length ===
           0
-        : fits(c, waiter.memory)) &&
+        : fits(c, waiter.memory, waiter.order)) &&
       !jobs.some((p) => p.stopping)
     );
   };
@@ -683,17 +724,17 @@ export const make = (
     ]) {
       if (waiter.background && waiters.some((w) => w.evaluation && !w.background)) continue;
 
-      // An agent with room for the whole of the job's expected peak goes before one it would run on alone
-      // for lack of it. Among those, one the job prefers goes first, such as the one that holds its prepared
-      // workspace. Then an agent that takes only other systems' tasks, since other jobs can't use its slot,
-      // then one of the job's own platform.
+      // While an agent with room for the whole of the job's expected peak is connected, the job waits for
+      // one (`holdsWhole`); only without one does it run alone on an agent too small for it. Among those, one
+      // the job prefers goes first, such as the one that holds its prepared workspace. Then an agent that
+      // takes only other systems' tasks, since other jobs can't use its slot, then one of the job's own platform.
       const able = [...connections.values()].filter((c) => takes(c, waiter));
 
-      const whole = able.filter(
-        (c) => c.memory === null || waiter.memory === null || waiter.memory <= c.memory,
+      const held = [...connections.values()].some(
+        (c) => c.compatibility === version && runsKind(c, waiter) && holdsWhole(c, waiter.memory),
       );
 
-      const candidates = whole.length > 0 ? whole : able;
+      const candidates = held ? able.filter((c) => holdsWhole(c, waiter.memory)) : able;
 
       const agent =
         candidates.find((c) => waiter.prefer.includes(c.name)) ??
@@ -759,7 +800,11 @@ export const make = (
    * What a job of `platform` waits for: an agent, and how the wakes of the platform's sleepers went; an
    * evaluation that asked at `evaluation`, an evaluator agent and the holds that keep it from one.
    */
-  const reason = (platform: string, evaluation: number | null = null) =>
+  const reason = (
+    platform: string,
+    evaluation: number | null = null,
+    memory: number | null = null,
+  ) =>
     evaluation !== null
       ? [
           "an evaluator agent to take it",
@@ -770,7 +815,10 @@ export const make = (
           }),
         ].join("; ")
       : [
-          `an agent of ${platform} to take it`,
+          // Said where some agents are too small for it, so a job that waits beside free slots says why.
+          memory !== null && [...connections.values()].some((c) => !holdsWhole(c, memory))
+            ? `an agent of ${platform} with room for its ${gib(memory)} to take it`
+            : `an agent of ${platform} to take it`,
           ...sleepers.flatMap((s) => {
             const wake = wakes.get(s.name);
 
@@ -799,7 +847,7 @@ export const make = (
         Effect.suspend(() =>
           // A job an agent took meanwhile no longer waits.
           waiters.includes(w)
-            ? Effect.andThen(w.onLog(text), w.onWaiting(reason(platform)))
+            ? Effect.andThen(w.onLog(text), w.onWaiting(reason(platform, null, w.memory)))
             : Effect.void,
         ),
       { discard: true },
@@ -909,7 +957,7 @@ export const make = (
           waiter.told =
             waiter.host !== null
               ? hostReason(waiter.host)
-              : reason(platform, waiter.evaluation ? waiter.order : null);
+              : reason(platform, waiter.evaluation ? waiter.order : null, waiter.memory);
           yield* waiter.onWaiting(waiter.told);
         }
 
@@ -1223,12 +1271,15 @@ export const make = (
           connected: connections.has(name),
           current: a.compatibility === version,
           free: taking ? Math.max(0, a.slots - slots.length) : 0,
-          // As `fits` sees it: what the waiting holds will take is no job's room.
+          // As `fits` sees it: what the waiting holds and restricted jobs will take is no job's room.
           room:
             a.memory === null
               ? null
               : taking
-                ? Math.max(0, a.memory - reserved(name) - awaited(name))
+                ? Math.max(
+                    0,
+                    a.memory - reserved(name) - awaited(name) - kept(connections.get(name)!),
+                  )
                 : 0,
         };
       }),
