@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs
 import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
 import { link, sdkPath } from "#/Gen.ts";
+import * as MemoryNeed from "#/MemoryNeed.ts";
 import type { Job as JobSpec, JobResult, PlanSpec, RunInfo } from "#/Protocol.ts";
 import * as Client from "./Client.ts";
 import * as Deploy from "./Deploy.ts";
@@ -17,28 +18,28 @@ import * as Steps from "./Steps.ts";
 import * as Tunnel from "#/Tunnel.ts";
 
 /**
- * The most memory the job's unit held (`calder-job-<pool>@<id>`), which an agent's worker runs in: what the
- * controller sizes the step's later jobs by on agents (Agents `memory`). Null for a worker outside such a
- * unit, whose cgroup holds more than the job, and where there is no cgroup v2 to read, as on macOS.
+ * What the job's unit (`calder-job-<pool>@<id>`), which an agent's worker runs in, needs: the most it held, or
+ * more for a job starved at a memory limit (MemoryNeed): what the controller sizes the step's later jobs by
+ * on agents (Agents `memory`). Null for a worker outside such a unit, whose cgroup holds more than the
+ * job, and where there is no cgroup v2 to read, as on macOS.
  */
-const memoryPeak = () => {
+const memoryNeed = () => {
+  const own = /^0::(\/.+)$/m.exec(read("/proc/self/cgroup") ?? "")?.[1]?.trim();
+
+  return own === undefined || !/\/calder-job-[^/]+@[^/]+\.service$/.test(own)
+    ? null
+    : MemoryNeed.of(own, process.uptime() * 1000);
+};
+
+const read = (file: string) => {
   try {
-    const own = readFileSync("/proc/self/cgroup", "utf8")
-      .split("\n")
-      .find((line) => line.startsWith("0::"));
-
-    if (own === undefined || !/\/calder-job-[^/]+@[^/]+\.service$/.test(own.trim())) return null;
-
-    const peak = Number.parseInt(
-      readFileSync(join("/sys/fs/cgroup", own.slice(3).trim(), "memory.peak"), "utf8"),
-      10,
-    );
-
-    return Number.isSafeInteger(peak) && peak > 0 ? peak : null;
+    return readFileSync(file, "utf8");
   } catch {
-    return null;
+    return undefined;
   }
 };
+
+const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
 
 export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
   Effect.gen(function* () {
@@ -388,8 +389,16 @@ const job = (id: string, token: string, remote: Client.Remote | null, bridged: b
       ),
     );
 
+    const need = memoryNeed();
+
+    if (need !== null && need.starved !== null)
+      yield* job.log(
+        "calder",
+        `the job held ${gib(need.peak)} under a memory limit of ${gib(need.starved.limit)} and stalled on memory for ${Math.round(need.starved.stalled * 100)}% of its run, so its step counts as needing ${gib(need.bytes)}`,
+      );
+
     yield* job.flush;
-    const memoryPeakBytes = memoryPeak();
+    const memoryPeakBytes = need?.bytes ?? null;
     yield* Client.reconnecting(
       job.client.finish({
         job: id,

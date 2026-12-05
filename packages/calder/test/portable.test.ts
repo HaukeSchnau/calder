@@ -1,5 +1,6 @@
 // Tasks that may run on agents of another Linux system than the controller's (PlannedStep `systems`).
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Schedule from "effect/Schedule";
@@ -504,6 +505,61 @@ describe("a task larger than this host's jobs may hold", () => {
           systems: ["aarch64-linux"],
         });
       }),
+  );
+
+  it.live("keeps its place in this host's queue while only a smaller agent has a free slot", () =>
+    Effect.gen(function* () {
+      const held = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+
+      const go = {
+        ...step,
+        name: "go",
+        kind: "action",
+        needs: [],
+        detail: "go",
+        action: { deploy: false, secrets: [], preview: false },
+      } satisfies PlannedStep;
+
+      // `static` fits this host's 5.5 GiB but not the tower's 4.5, and dev-hauke-tasks, which holds it, is busy.
+      // It queues just before `later`, which would take as long and may run only here.
+      const { status, jobs, placements } = yield* drive({
+        steps: [
+          task("hold"),
+          go,
+          { ...task("static", ["aarch64-linux"]), needs: ["go"] },
+          { ...task("later"), needs: ["go"] },
+        ],
+        seed: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* insertStep("app-1", "static", { started: 1000, finished: 2000 });
+          yield* insertStep("app-1", "later", { started: 1000, finished: 2050 });
+          yield* sql`update steps set memory_peak = ${5 * GiB} where run_id = 'app-1' and name = 'static'`;
+        }),
+        jobMemory: 5.5 * GiB,
+        agents: () => [sized("tower", 4.5 * GiB, 2), sized("dev-hauke-tasks", 7.5 * GiB, 0, true)],
+        before: (name) =>
+          name === "hold"
+            ? Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release)))
+            : name === "go"
+              ? Deferred.await(held)
+              : Effect.void,
+        meanwhile: Deferred.await(held).pipe(
+          Effect.andThen(Effect.sleep("400 millis")),
+          Effect.andThen(Deferred.succeed(release, undefined)),
+        ),
+        event: pullRequest,
+      });
+
+      expect(status).toBe("passed");
+      // Handed to the tower and taken back every spill, it queued anew each time, behind `later`.
+      expect(jobs.filter((j) => ["hold", "static", "later"].includes(j))).toEqual([
+        "hold",
+        "static",
+        "later",
+      ]);
+      expect(placements.get("static")).toEqual({ remote: false, offload: false, systems: [] });
+    }),
   );
 
   it.live("doesn't wait for an agent that holds it but offers no slots", () =>

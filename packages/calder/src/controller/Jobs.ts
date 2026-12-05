@@ -26,6 +26,7 @@ import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
 import { groupId } from "#/Groups.ts";
 import { sha256 } from "#/Keys.ts";
+import * as MemoryNeed from "#/MemoryNeed.ts";
 import type { Job, JobEvent, JobResult, Pool } from "#/Protocol.ts";
 import { compatibility, sandboxed, Unauthorized } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
@@ -253,6 +254,8 @@ export const startUnit = <E, R>(
 
 const parseCpuUsec = (stat: string) => Number(/usage_usec (\d+)/.exec(stat)?.[1] ?? 0);
 
+const cgroups = "/sys/fs/cgroup";
+
 const readNumber = (path: string) => {
   try {
     return Number(readFileSync(path, "utf8").trim());
@@ -309,9 +312,7 @@ export const layer = Layer.effect(Jobs)(
 
     const cgroupOf = (template: string, id: string) =>
       exec(["systemctl", "show", "-p", "ControlGroup", "--value", unitOf(template, id)]).pipe(
-        Effect.map((r) =>
-          r.stdout.trim() === "" ? undefined : join("/sys/fs/cgroup", r.stdout.trim()),
-        ),
+        Effect.map((r) => (r.stdout.trim() === "" ? undefined : join(cgroups, r.stdout.trim()))),
       );
 
     /** Whether the unit is still alive, and why it died if not. */
@@ -362,10 +363,14 @@ export const layer = Layer.effect(Jobs)(
         });
 
         let memoryPeak: number | null = null;
+        const start = Date.now();
 
+        // What the job needs (MemoryNeed): the most it held, or more for one starved at a memory limit.
         const finalUsage = Effect.sync((): Usage => {
           if (cgroup !== undefined)
-            memoryPeak = readNumber(join(cgroup, "memory.peak")) ?? memoryPeak;
+            memoryPeak =
+              MemoryNeed.of(cgroup.slice(cgroups.length), Date.now() - start, cgroups)?.bytes ??
+              memoryPeak;
           const cpuSeconds = cpuLast === null ? null : (cpuLast.usec - cpuStart) / 1e6;
 
           return {
