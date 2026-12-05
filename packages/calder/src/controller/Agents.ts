@@ -151,6 +151,8 @@ export interface AgentUsage {
   readonly slots: number;
   readonly running: number;
   readonly connected: boolean;
+  /** Left less than `reconnectGrace` ago, as agents do for a few seconds many times an hour: still one that holds jobs (`holdsWhole`). */
+  readonly graced: boolean;
   readonly build: string;
   readonly compatibility: number;
   /** Whether it has the controller's compatibility version; only such agents get jobs. */
@@ -559,12 +561,13 @@ export const make = (
         (c.portableOnly ? waiter.also : [waiter.platform, ...waiter.also]).includes(c.platform);
 
   /**
-   * Agents that hold the whole of the waiter's expected peak (`holdsWhole`): of its kind and version,
-   * offering slots, and connected or away for less than `reconnectGrace`, as agents are for a few seconds
-   * many times an hour. While there is one, the job runs on no smaller agent.
+   * Agents that hold the whole of the waiter's expected peak (`holdsWhole`), any of its kind for a job
+   * without one: of its kind and version, offering slots, and connected or away for less than
+   * `reconnectGrace`, as agents are for a few seconds many times an hour. While there is one, the job runs
+   * on no smaller agent.
    */
   const holders = (w: Waiter) =>
-    w.host !== null || w.evaluation || w.memory === null
+    w.host !== null || w.evaluation
       ? []
       : [...seen]
           .filter(
@@ -1321,6 +1324,7 @@ export const make = (
           ...a,
           running: jobs.length,
           connected: connections.has(name),
+          graced: graced.has(name),
           current: a.compatibility === version,
           free: taking ? Math.max(0, a.slots - slots.length) : 0,
           // As `fits` sees it: what the waiting holds and the oldest waiting job keep is no job's room.

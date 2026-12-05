@@ -1429,13 +1429,20 @@ export const layerCore = Layer.effect(RunsCore)(
       const pool = poolOf(run);
       const to = [config.system, ...systems];
 
-      const able = helpers().filter(
-        (a) => a.pools.includes(pool) && (a.portableOnly ? systems : to).includes(a.platform),
-      );
+      const kin = (a: AgentUsage) =>
+        a.current &&
+        !a.evaluator &&
+        a.pools.includes(pool) &&
+        (a.portableOnly ? systems : to).includes(a.platform);
+
+      const able = helpers().filter(kin);
 
       // While an agent holds the whole of the job's expected peak, the job goes to no smaller one (Agents
-      // `holdsWhole`), nor runs here when it is larger than this host's jobs may hold.
-      const held = able.some((a) => a.slots > 0 && holdsWhole(a, memory));
+      // `holdsWhole`), nor runs here when it is larger than this host's jobs may hold. One that left for
+      // less than its grace still counts, as it does for the jobs that already wait for agents.
+      const held = agents
+        .usage()
+        .some((a) => (a.connected || a.graced) && kin(a) && a.slots > 0 && holdsWhole(a, memory));
 
       const offload =
         spills &&

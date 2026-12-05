@@ -153,6 +153,7 @@ describe("Agents", () => {
           slots: 1,
           running: 1,
           connected: true,
+          graced: false,
           build: "b1",
           compatibility: 1,
           current: true,
@@ -1424,6 +1425,39 @@ describe("an agent with memory", () => {
       expect(started(one)).toEqual(["busy-1"]);
       expect(started(two)).toEqual(["busy-2", "later"]);
       yield* Fiber.interrupt(big);
+    }),
+  );
+
+  it.effect("a waiting job without a recorded peak keeps the room `each` gives it", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      const agent = yield* connect(agents, { slots: 3, memory: 8 * GiB, each: 4 * GiB });
+
+      for (const id of ["a", "b"])
+        yield* Effect.forkChild(
+          agents.run({ id, token: id }, "aarch64-darwin", { memory: 3 * GiB }),
+        );
+      yield* ticks;
+
+      const unknown = yield* Effect.forkChild(
+        agents.run({ id: "unknown", token: "unknown" }, "aarch64-darwin"),
+      );
+
+      // Small enough for the 2 GiB left, but it queued after the one that waits for 4 GiB.
+      yield* Effect.forkChild(
+        agents.run({ id: "later", token: "later" }, "aarch64-darwin", { memory: 2 * GiB }),
+      );
+      yield* ticks;
+      expect(agent.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual(["a", "b"]);
+
+      yield* agents.exited(auth, "a", 0);
+      yield* ticks;
+      expect(agent.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual([
+        "a",
+        "b",
+        "unknown",
+      ]);
+      yield* Fiber.interrupt(unknown);
     }),
   );
 

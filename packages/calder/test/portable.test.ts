@@ -48,6 +48,7 @@ const agent = (
   slots,
   running: 0,
   connected: true,
+  graced: false,
   build: "b",
   compatibility,
   current: true,
@@ -521,6 +522,28 @@ describe("a task larger than this host's jobs may hold", () => {
       expect(placements.get("static")).toEqual({
         remote: true,
         offload: true,
+        systems: ["aarch64-linux"],
+      });
+    }),
+  );
+
+  it.live("waits for an agent that holds it and left the controller moments ago", () =>
+    Effect.gen(function* () {
+      const { status, placements } = yield* drive({
+        steps: [task("static", ["aarch64-linux"])],
+        seed: measured,
+        jobMemory: 5.5 * GiB,
+        agents: () => [
+          sized("tower", 4.5 * GiB, 2),
+          { ...sized("dev-hauke-tasks", 7.5 * GiB, 0, true), connected: false, graced: true },
+        ],
+        event: pullRequest,
+      });
+
+      expect(status).toBe("passed");
+      expect(placements.get("static")).toEqual({
+        remote: true,
+        offload: false,
         systems: ["aarch64-linux"],
       });
     }),

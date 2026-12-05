@@ -404,6 +404,7 @@ export const drive = ({
                   slots: 2,
                   running: 0,
                   connected: true,
+                  graced: false,
                   build: "b",
                   compatibility,
                   current: true,
