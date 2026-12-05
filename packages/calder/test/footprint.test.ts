@@ -15,9 +15,11 @@ import * as Rows from "#/controller/Rows.ts";
 import { appAttr, type Records, type RunInfo } from "#/Protocol.ts";
 import * as Footprint from "#/worker/Footprint.ts";
 import {
+  audit,
   byDependencies,
   evaluationContext,
   fromRecords,
+  heldRecords,
   ownReads,
   recorder,
   resolve,
@@ -1139,7 +1141,7 @@ describe("what a record may be trusted with", () => {
   );
 
   it.effect(
-    "is checked by an audit that evaluates through the mirror, as plans did before records",
+    "is checked by an audit that picks what a plan would take and evaluates it through the mirror, as plans did before records",
     () =>
       Effect.gen(function* () {
         // As with `self ? submodules`, the record's evaluation (through path:) and the mirror's disagree.
@@ -1163,6 +1165,8 @@ describe("what a record may be trusted with", () => {
             "nix config": { stdout: "true" },
             "nix-store --check-validity": {},
             "nix-store --query": {},
+            // The app's name, which the record says is another.
+            "nix eval": { stdout: '"app"' },
           },
           () => freshDrv,
         );
@@ -1175,23 +1179,34 @@ describe("what a record may be trusted with", () => {
 
         const entries = [["flake.nix", "read"]] as const;
 
+        const digest = Footprint.digest(
+          files({ "flake.nix": createHash("sha256").update(tree["flake.nix"]).digest("hex") }),
+          entries,
+          1,
+          context!,
+        );
+
         const records = {
           footprints: [{ id: "1", revision: "a", entries: [...entries] }],
           evaluations: [
+            { id: 7, attr, footprint: "1", count: 1, digest, derivation: recordedDrv },
             {
-              id: 7,
-              attr,
+              id: 8,
+              attr: appAttr,
               footprint: "1",
               count: 1,
-              digest: Footprint.digest(
-                files({
-                  "flake.nix": createHash("sha256").update(tree["flake.nix"]).digest("hex"),
-                }),
-                entries,
-                1,
-                context!,
-              ),
-              derivation: recordedDrv,
+              digest,
+              derivation: null,
+              app: "forged",
+            },
+            // It holds too, but no plan of the revision evaluates its attribute.
+            {
+              id: 9,
+              attr: "packages.x86_64-linux.gone",
+              footprint: "1",
+              count: 1,
+              digest,
+              derivation: null,
             },
           ],
         };
@@ -1215,30 +1230,117 @@ describe("what a record may be trusted with", () => {
           rules: [On.push("main", [Nix.build(Flake.attr(attr), { name: "app" })])],
         });
 
-        const plan = (audit: boolean) =>
-          Effect.gen(function* () {
-            return yield* resolve(
-              yield* Calder.plan(project, run.event),
-              project,
-              run,
-              memoryRepo(tree),
-              undefined,
-              { records, audit },
-            );
-          }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+        const spawning = Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner);
+        const planned = yield* Calder.plan(project, run.event);
 
-        // A plan takes the record, and says which.
-        const planned = yield* plan(false);
-        expect(planned.derivations?.[attr]).toEqual(recordedDrv);
-        expect(planned.fromRecords).toEqual({ [attr]: 7 });
+        // A plan takes the records, and says which.
+        const taken = yield* resolve(planned, project, run, memoryRepo(tree), undefined, {
+          records,
+        }).pipe(spawning);
+
+        expect(taken.derivations?.[attr]).toEqual(recordedDrv);
+        expect(taken.fromRecords).toEqual({ [attr]: 7, [appAttr]: 8 });
         expect(evaluated).toEqual([]);
-        // The audit evaluates afresh and reports the record.
-        const audited = yield* plan(true);
+        // The audit's plan picks the same records, and evaluates nothing.
+        const picked = yield* heldRecords(planned, run, memoryRepo(tree), records).pipe(spawning);
+        const held = picked?.records;
+        expect(held?.evaluations.map((e) => e.id)).toEqual([7, 8]);
+        expect(held?.footprints.map((f) => f.id)).toEqual(["1"]);
+        // With the settings they were picked under, which an evaluator agent's must match.
+        expect(picked?.settings).toMatchObject({ nix: "nix (Nix) 2.34.9" });
+        expect(evaluated).toEqual([]);
+
+        // Its evaluation evaluates them afresh and reports both.
+        const checked = yield* audit(run, memoryRepo(tree), held!, () => Effect.void).pipe(
+          spawning,
+        );
+
         expect(evaluated).toEqual([attr]);
-        expect(audited.mismatches).toMatchObject([
+        expect(checked.mismatches).toMatchObject([
           { attr, recorded: recordedDrv, evaluated: freshDrv, record: 7 },
+          { attr: appAttr, record: 8 },
         ]);
+        expect(checked.unchecked).toEqual([]);
       }),
+  );
+
+  it.effect("picks the records for the audit under the Nix settings it reports, read once", () =>
+    Effect.gen(function* () {
+      const attr = "packages.x86_64-linux.app";
+      const tree = { "flake.nix": "{ outputs = _: { }; }" };
+      const entries = [["flake.nix", "read"]] as const;
+
+      const answers = (version: () => string) =>
+        answering({
+          "nix --version": { stdout: version },
+          "nix config": { stdout: "true" },
+          "nix-store --check-validity": {},
+          "nix-store --query": {},
+        }).spawner;
+
+      const context = yield* evaluationContext("x86_64-linux").pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          answers(() => "nix (Nix) 2.34.9"),
+        ),
+      );
+
+      const records = {
+        footprints: [{ id: "1", revision: "a", entries: [...entries] }],
+        evaluations: [
+          {
+            id: 7,
+            attr,
+            footprint: "1",
+            count: 1,
+            digest: Footprint.digest(
+              files({ "flake.nix": createHash("sha256").update(tree["flake.nix"]).digest("hex") }),
+              entries,
+              1,
+              context!,
+            ),
+            derivation: null,
+          },
+        ],
+      };
+
+      const run = {
+        id: "app-1",
+        project: "app",
+        number: 1,
+        revision: "b",
+        branch: "main",
+        trust: "trusted",
+        event: Event.push("main"),
+        flake: "git+file:///mirror",
+        mirror: "/mirror",
+        mirrors: {},
+        pipelineDir: "",
+        system: "x86_64-linux",
+      } satisfies RunInfo;
+
+      const project = Calder.project({
+        rules: [On.push("main", [Nix.build(Flake.attr(attr), { name: "app" })])],
+      });
+
+      // Nix switches right after the picker's first read.
+      let reads = 0;
+
+      const picked = yield* heldRecords(
+        yield* Calder.plan(project, run.event),
+        run,
+        memoryRepo(tree),
+        records,
+      ).pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          answers(() => (reads++ === 0 ? "nix (Nix) 2.34.9" : "nix (Nix) 2.35.0")),
+        ),
+      );
+
+      expect(picked?.records.evaluations.map((e) => e.id)).toEqual([7]);
+      expect(picked?.settings.nix).toBe("nix (Nix) 2.34.9");
+    }),
   );
 
   it.effect(

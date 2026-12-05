@@ -13,6 +13,8 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { sha256 } from "#/Keys.ts";
+import { nixSettings } from "#/NixSettings.ts";
 import type { Job as JobSpec, JobResult } from "#/Protocol.ts";
 import * as Remote from "#/controller/Remote.ts";
 import * as Client from "#/worker/Client.ts";
@@ -211,6 +213,140 @@ describe("an evaluator agent's evaluation", () => {
       );
 
       expect(result).toEqual(evaluated);
+    }),
+  );
+});
+
+describe("an audit's evaluation", () => {
+  /** What a worker whose `nix` answers `script` does with an audit picked under `controller`'s settings. */
+  const audited = (
+    script: string,
+    controller: { nix: string; ifd: string; config: string; features?: string },
+    remote: Job["Service"]["remote"],
+  ) =>
+    Effect.gen(function* () {
+      const bin = mkdtempSync(join(tmpdir(), "calder-evaluator-nix-"));
+
+      writeFileSync(
+        join(bin, "nix"),
+        `#!/usr/bin/env bash\necho "$*" >> ${bin}/calls\n${script}\n`,
+        { mode: 0o755 },
+      );
+
+      const path = process.env.PATH;
+      process.env.PATH = `${bin}:${path}`;
+      const { dir, sha } = repository(1);
+
+      const held = {
+        footprints: [{ id: "1", revision: sha, entries: [] }],
+        evaluations: [
+          {
+            id: 7,
+            attr: "checks.aarch64-linux.srv-1",
+            footprint: "1",
+            count: 0,
+            digest: "d",
+            derivation: null,
+          },
+        ],
+      };
+
+      const result = yield* Steps.audit(
+        evaluation(dir, sha, ""),
+        { builds: [], planned: [], controller, audit: held },
+        held,
+      ).pipe(
+        Effect.provideService(Job, self(remote === null ? null : { ...remote, workspaces: dir })),
+        Effect.provide(processes),
+        Effect.ensuring(Effect.sync(() => void (process.env.PATH = path))),
+      );
+
+      return { result, calls: readFileSync(join(bin, "calls"), "utf8") };
+    });
+
+  // The same NIX_CONFIG as this worker's, so only what a test changes differs.
+  const controller = {
+    nix: "nix (Nix) 2.34.9",
+    ifd: "true",
+    config: sha256(process.env.NIX_CONFIG ?? "").slice(0, 12),
+  };
+
+  it.live(
+    "checks no record when the agent's Nix differs from the settings they were picked under",
+    () =>
+      Effect.gen(function* () {
+        const { result, calls } = yield* audited(
+          'case "$1" in --version) echo "nix (Nix) 2.35.0";; config) echo true;; *) exit 1;; esac',
+          controller,
+          { url: "http://controller", workspaces: "" },
+        );
+
+        expect(result._tag === "Died" ? result.message : result._tag).toContain(
+          "checks no records",
+        );
+        expect(calls).not.toContain("eval");
+      }),
+  );
+
+  it.live("checks no record here either when neither says its import-from-derivation setting", () =>
+    Effect.gen(function* () {
+      const { result, calls } = yield* audited(
+        'case "$1" in --version) echo "nix (Nix) 2.34.9";; *) exit 1;; esac',
+        { ...controller, ifd: "?" },
+        null,
+      );
+
+      expect(result._tag === "Died" ? result.message : result._tag).toContain("checks no records");
+      expect(calls).not.toContain("eval");
+    }),
+  );
+
+  /** A `nix` that says its version, IFD setting and experimental features as given, and fails anything else. */
+  const nixSaying = (version: string, features: string) =>
+    `case "$1" in --version) echo "${version}";; config) case "$3" in allow-import-from-derivation) echo true;; experimental-features) echo "${features}";; plugin-files) echo;; esac;; *) exit 1;; esac`;
+
+  it.live(
+    "checks no record when the worker has an experimental feature that changes evaluations",
+    () =>
+      Effect.gen(function* () {
+        const { result, calls } = yield* audited(
+          nixSaying("nix (Nix) 2.34.9", "fetch-closure flakes nix-command"),
+          { ...controller, features: "flakes nix-command" },
+          null,
+        );
+
+        expect(result._tag === "Died" ? result.message : result._tag).toContain(
+          "checks no records",
+        );
+        expect(calls).not.toContain("eval");
+      }),
+  );
+
+  it.live("counts no experimental feature that changes only builds, such as srv-2's cgroups", () =>
+    Effect.gen(function* () {
+      const read = (features: string) =>
+        Effect.gen(function* () {
+          const bin = mkdtempSync(join(tmpdir(), "calder-evaluator-nix-"));
+          writeFileSync(
+            join(bin, "nix"),
+            `#!/usr/bin/env bash\n${nixSaying("nix (Nix) 2.34.9", features)}\n`,
+            {
+              mode: 0o755,
+            },
+          );
+          const path = process.env.PATH;
+          process.env.PATH = `${bin}:${path}`;
+
+          return yield* nixSettings.pipe(
+            Effect.provide(processes),
+            Effect.ensuring(Effect.sync(() => void (process.env.PATH = path))),
+          );
+        });
+
+      const srv2 = yield* read("cgroups fetch-tree flakes nix-command");
+      const devHauke = yield* read("fetch-tree flakes nix-command");
+      expect(srv2.features).toBe("fetch-tree flakes nix-command");
+      expect(srv2).toEqual(devHauke);
     }),
   );
 });

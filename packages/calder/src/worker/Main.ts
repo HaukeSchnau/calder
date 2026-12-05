@@ -12,7 +12,7 @@ import * as Egress from "./Egress.ts";
 import * as Load from "./Load.ts";
 import * as Redact from "./Redact.ts";
 import * as Repo from "./Repo.ts";
-import { FetchEnv, lock as lockFile, resolve, withOwnNix } from "./Resolve.ts";
+import { FetchEnv, heldRecords, lock as lockFile, resolve, withOwnNix } from "./Resolve.ts";
 import * as Steps from "./Steps.ts";
 import * as Tunnel from "#/Tunnel.ts";
 
@@ -58,27 +58,37 @@ export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
       });
     }
 
-    // Nothing to run (a push to a branch no rule names), or only the rules asked for: skip evaluating the flake.
-    if (planned.steps.length === 0 || spec.rules === true) {
-      const empty: PlanSpec = {
-        version: 1,
-        app: null,
-        trust: planned.trust,
-        reuse: planned.reuse,
-        schedules: planned.schedules,
-        pushes: planned.pushes,
-        generated,
-        steps: [],
-      };
+    const empty: PlanSpec = {
+      version: 1,
+      app: null,
+      trust: planned.trust,
+      reuse: planned.reuse,
+      schedules: planned.schedules,
+      pushes: planned.pushes,
+      generated,
+      steps: [],
+    };
 
+    // Nothing to run (a push to a branch no rule names), or only the rules asked for: skip evaluating the flake.
+    if (planned.steps.length === 0 || spec.rules === true)
       return { _tag: "Planned", plan: empty } satisfies JobResult;
-    }
 
     const repo = yield* Repo.make(spec.run.mirror, spec.run.revision);
 
+    if (spec.audit === true) {
+      const held =
+        spec.records === undefined
+          ? undefined
+          : yield* heldRecords(planned, spec.run, repo, spec.records);
+
+      return {
+        _tag: "Planned",
+        plan: { ...empty, ...(held === undefined ? {} : { held }) },
+      } satisfies JobResult;
+    }
+
     const plan = yield* resolve(planned, project, spec.run, repo, spec.earlier ?? undefined, {
       records: spec.records,
-      audit: spec.audit,
     });
 
     return { _tag: "Planned", plan: { ...plan, generated } } satisfies JobResult;
@@ -217,10 +227,15 @@ export const step = (spec: Extract<JobSpec, { readonly _tag: "Step" }>) =>
       // Nix fetches the flake's forge inputs from the controller's mirrors, like a local evaluation.
       const fetching = job.remote === null ? {} : Client.evaluationEnv(spec.run.mirrors, job);
 
-      return yield* Steps.evaluate({ ...spec, run }, spec.evaluate).pipe(
-        Effect.provideService(FetchEnv, fetching),
-        withOwnNix,
-      );
+      const { audit } = spec.evaluate;
+
+      const evaluated = Effect.gen(function* () {
+        return audit === undefined
+          ? yield* Steps.evaluate({ ...spec, run }, spec.evaluate!)
+          : yield* Steps.audit({ ...spec, run }, spec.evaluate!, audit);
+      });
+
+      return yield* evaluated.pipe(Effect.provideService(FetchEnv, fetching), withOwnNix);
     }
 
     // A host deploy runs Calder's own code as the agent's user, which may switch the host, so it never

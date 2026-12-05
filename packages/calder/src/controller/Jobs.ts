@@ -152,6 +152,11 @@ export class Jobs extends Context.Service<
          */
         readonly evaluation?: boolean;
         /**
+         * An evaluation nobody waits for, such as the nightly audit's (Runs.ts `audit`): an evaluator agent
+         * runs it only while no other evaluation waits, and stops it for one (Agents `background`).
+         */
+        readonly background?: boolean;
+        /**
          * A deploy of this host, which only the agent that deploys it takes (Agents `host`): it waits for
          * that agent, however long the host is away.
          */
@@ -806,6 +811,7 @@ export const layer = Layer.effect(Jobs)(
                   job.spec = { ...job.spec, run: { ...job.spec.run, system: agent.platform } };
               },
               evaluation: options.evaluation === true,
+              background: options.background === true,
               ...(options.host === undefined ? {} : { host: options.host }),
               memory: options.memory ?? null,
               prefer: options.prefer ?? [],

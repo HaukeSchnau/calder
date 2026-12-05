@@ -42,7 +42,7 @@ import * as Exec from "#/Exec.ts";
 import { only } from "#/StorePaths.ts";
 import { nixSettings } from "#/NixSettings.ts";
 import { link, sdkPath } from "#/Gen.ts";
-import type { Job as JobSpec, JobResult, Outcome, RunInfo } from "#/Protocol.ts";
+import type { Job as JobSpec, JobResult, Outcome, Records, RunInfo } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
 import { fetching, gitEnv, Job, reconnecting } from "./Client.ts";
 import * as BuildFailure from "./BuildFailure.ts";
@@ -296,28 +296,70 @@ export const evaluate = (job: StepJob, what: NonNullable<StepJob["evaluate"]>) =
   }).pipe(Effect.flatMap((result) => pushed(result)));
 
 /**
+ * The audit's evaluation (`evaluate.audit`, Resolve.ts `audit`): the records it contradicts and those it
+ * couldn't check, with nothing pushed, since the controller compares derivations and builds none of them.
+ * A worker whose Nix settings differ from those the records were picked under (`controller`), such as an
+ * evaluator agent's or one after the host switched Nix, checks none: its derivations could differ from
+ * what the records hold, and every record it contradicts is dropped.
+ */
+export const audit = (job: StepJob, what: NonNullable<StepJob["evaluate"]>, held: Records) =>
+  Effect.gen(function* () {
+    const { log } = yield* Job;
+    const say = (text: string) => log("calder", text);
+    const mine = yield* nixSettings.pipe(Effect.orElseSucceed(() => null));
+
+    // An import-from-derivation setting Nix didn't say ("?") may be either.
+    if (
+      mine === null ||
+      what.controller === undefined ||
+      mine.ifd === "?" ||
+      mine.features === "?" ||
+      differs(mine, what.controller)
+    )
+      return {
+        _tag: "Died",
+        message: `this worker checks no records, since its Nix settings may not be those they were picked under: ${contextNote(mine, what.controller)}`,
+      } satisfies JobResult;
+
+    const repo = yield* Repo.make(job.run.mirror, job.run.revision);
+    yield* say(`checking ${held.evaluations.length} footprint records against a fresh evaluation`);
+    const { mismatches, unchecked } = yield* Resolve.audit(job.run, repo, held, say);
+
+    return {
+      _tag: "Evaluated",
+      derivations: {},
+      tooLarge: {},
+      uses: {},
+      mismatches,
+      unchecked,
+    } satisfies JobResult;
+  });
+
+interface Settings {
+  readonly nix: string;
+  readonly ifd: string;
+  readonly config: string;
+  readonly features?: string | undefined;
+}
+
+/** Whether two hosts' Nix settings (`nixSettings`) evaluate differently. */
+const differs = (a: Settings, b: Settings) =>
+  a.nix !== b.nix || a.ifd !== b.ifd || a.config !== b.config || a.features !== b.features;
+
+/**
  * What an evaluator agent's log says about its Nix: the version, import-from-derivation setting and
  * `NIX_CONFIG` hash it evaluates with, and a warning when they differ from the controller's, under which trusted runs' plans
  * look for records. Then the default branch's run after a merge evaluates again what the pull request did.
  */
-export const contextNote = (
-  agent: { readonly nix: string; readonly ifd: string; readonly config: string } | null,
-  controller: { readonly nix: string; readonly ifd: string; readonly config: string } | undefined,
-) => {
+export const contextNote = (agent: Settings | null, controller: Settings | undefined) => {
   if (agent === null) return "could not read this agent's Nix version";
 
   const describe = (s: typeof agent) =>
-    `${s.nix}, allow-import-from-derivation ${s.ifd}, NIX_CONFIG ${s.config}`;
+    `${s.nix}, allow-import-from-derivation ${s.ifd}, NIX_CONFIG ${s.config}${s.features === undefined ? "" : `, features ${s.features || "none"}`}`;
 
   const mine = `this agent evaluates with ${describe(agent)}`;
 
-  if (
-    controller === undefined ||
-    (controller.nix === agent.nix &&
-      controller.ifd === agent.ifd &&
-      controller.config === agent.config)
-  )
-    return mine;
+  if (controller === undefined || !differs(agent, controller)) return mine;
 
   return (
     `${mine}; warning: the controller has ${describe(controller)}, ` +

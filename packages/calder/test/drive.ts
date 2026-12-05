@@ -75,6 +75,8 @@ export interface Drive {
   ) => Effect.Effect<void>;
   /** How a step's job ends instead of passing with its `value`. */
   readonly result?: (step: string, job: Extract<Job, { _tag: "Step" }>) => JobResult | undefined;
+  /** How a plan job ends instead of with the run's plan, such as an audit's (Runs.ts `audit`). */
+  readonly plans?: (job: Extract<Job, { _tag: "Plan" }>) => Effect.Effect<JobResult | undefined>;
   /** Whether a step's job started, as when an agent took it; one that didn't comes back with `result` unstarted. */
   readonly placed?: (step: string, job: Extract<Job, { _tag: "Step" }>) => boolean;
   /** What happens as a step's job got its slot, before its worker starts, such as reading the step's row. */
@@ -183,6 +185,7 @@ export const drive = ({
   value = () => null,
   work = () => Effect.void,
   result = () => undefined,
+  plans = () => Effect.undefined,
   placed = () => true,
   before = () => Effect.void,
   settled = () => true,
@@ -325,6 +328,8 @@ export const drive = ({
     const large: Array<string> = [];
     /** The jobs that went to an evaluator agent (Jobs `evaluation`). */
     const evaluations: Array<string> = [];
+    /** The jobs nobody waits for (Jobs `background`), as `jobs` names them. */
+    const background: Array<string> = [];
 
     /** The agents each step's last job preferred (Jobs `prefer`). */
     const prefers = new Map<string, ReadonlyArray<string>>();
@@ -588,13 +593,18 @@ export const drive = ({
             });
 
             if (job._tag === "Plan") {
-              jobs.push(job.rules === true ? "rules" : "plan");
-              pools.set(job.rules === true ? "rules" : "plan", options.pool);
+              const name =
+                job.rules === true ? "rules" : job.audit === true ? "audit plan" : "plan";
 
-              if (job.rules !== true) planJob = job;
+              jobs.push(name);
+              pools.set(name, options.pool);
+
+              if (options.background === true) background.push(name);
+
+              if (name === "plan") planJob = job;
 
               return {
-                result: { _tag: "Planned", plan },
+                result: (yield* plans(job)) ?? { _tag: "Planned", plan },
                 usage: { cpuSeconds: null, memoryPeakBytes: null },
                 id: "job-plan",
               };
@@ -626,6 +636,12 @@ export const drive = ({
             if (options.large === true) large.push(jobs.at(-1) ?? "plan");
 
             if (options.evaluation === true) evaluations.push(jobs.at(-1) ?? "plan");
+
+            // An evaluator agent takes every evaluation that goes to one.
+            if (job._tag === "Step" && options.evaluation === true && placed(job.step, job))
+              yield* options.onAgent?.("dev-hauke") ?? Effect.void;
+
+            if (job._tag === "Step" && options.background === true) background.push(jobs.at(-1)!);
 
             if (job._tag !== "Step" || placed(job.step, job)) yield* options.onStart ?? Effect.void;
 
@@ -719,6 +735,7 @@ export const drive = ({
       pools,
       large,
       evaluations,
+      background,
       placements,
       prefers,
       timeouts,

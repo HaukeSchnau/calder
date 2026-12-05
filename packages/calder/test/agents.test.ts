@@ -1753,4 +1753,92 @@ describe("a hold on an agent's memory", () => {
       yield* Deferred.succeed(stuck, undefined);
     }),
   );
+
+  /** The nightly audit's evaluation, which nothing waits for. */
+  const auditing = (agents: Agents.Agents["Service"], id = "audit") =>
+    Effect.forkChild(
+      agents.run({ id, token: id }, "x86_64-linux", { evaluation: true, background: true }),
+    ).pipe(Effect.tap(() => ticks));
+
+  const exited = (agents: Agents.Agents["Service"], job: string, code: number) =>
+    agents.exited({ ...auth, name: "dev-hauke" }, job, code).pipe(Effect.andThen(ticks));
+
+  describe("in the background", () => {
+    it.effect(
+      "runs while nothing else waits, and stops for the first evaluation that would wait for it",
+      () =>
+        Effect.gen(function* () {
+          const agents = Agents.make("secret", 1);
+          const { evaluator } = yield* devHauke(agents);
+          const audit = yield* auditing(agents);
+          expect(started(evaluator.orders)).toEqual(["audit"]);
+
+          const run = yield* evaluating(agents, "fleet-1");
+          expect(evaluator.orders.at(-1)).toEqual({ _tag: "Stop", job: "audit" });
+          expect(started(evaluator.orders)).toEqual(["audit"]);
+
+          yield* exited(agents, "audit", 143);
+          expect(yield* Fiber.join(audit)).toBe(143);
+          expect(started(evaluator.orders)).toEqual(["audit", "fleet-1"]);
+          yield* exited(agents, "fleet-1", 0);
+          expect(yield* Fiber.join(run.fiber)).toBe(0);
+        }),
+    );
+
+    it.effect("waits behind every other evaluation, also those that asked after it", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const { evaluator } = yield* devHauke(agents);
+        yield* evaluating(agents, "a");
+        const audit = yield* auditing(agents);
+        yield* evaluating(agents, "b");
+        yield* exited(agents, "a", 0);
+        expect(started(evaluator.orders)).toEqual(["a", "b"]);
+        yield* exited(agents, "b", 0);
+        expect(started(evaluator.orders)).toEqual(["a", "b", "audit"]);
+        yield* exited(agents, "audit", 0);
+        expect(yield* Fiber.join(audit)).toBe(0);
+      }),
+    );
+
+    it.effect("stops for a hold on its host, and starts none while a hold holds", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const { evaluator } = yield* devHauke(agents);
+        yield* auditing(agents);
+        const drill = yield* holding(agents, "dev-hauke-tasks", 5.5 * GiB);
+        expect(evaluator.orders.at(-1)).toEqual({ _tag: "Stop", job: "audit" });
+        expect(drill.granted.value).toBe(false);
+        yield* exited(agents, "audit", 143);
+        expect(drill.granted.value).toBe(true);
+
+        const again = yield* auditing(agents, "again");
+        expect(started(evaluator.orders)).toEqual(["audit"]);
+        yield* drill.release;
+        expect(started(evaluator.orders)).toEqual(["audit", "again"]);
+        yield* exited(agents, "again", 0);
+        expect(yield* Fiber.join(again)).toBe(0);
+      }),
+    );
+
+    it.effect("is no evaluation that asked first to a hold", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const { evaluator } = yield* devHauke(agents);
+        yield* evaluating(agents, "a");
+        yield* auditing(agents);
+        const drill = yield* holding(agents, "dev-hauke-tasks", 5.5 * GiB);
+
+        expect(drill.reasons).toEqual([
+          "the evaluations on dev-hauke-tasks's host to end: dev-hauke's running one",
+        ]);
+
+        yield* exited(agents, "a", 0);
+        expect(drill.granted.value).toBe(true);
+        expect(started(evaluator.orders)).toEqual(["a"]);
+        yield* drill.release;
+        expect(started(evaluator.orders)).toEqual(["a", "audit"]);
+      }),
+    );
+  });
 });

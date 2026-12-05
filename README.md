@@ -374,11 +374,18 @@ also when they take its plan: a record holds for other trees, whose ci.ts may di
 branch's, and the pull request may never merge. Same-repo pull requests take those of same-repo pull
 requests too; forks record nothing. Trusted runs record as trusted, and so does a same-repo pull request's
 build evaluation on an evaluator agent, since no ci.ts runs there.
-Every night, and on `calder audit <project>`, the controller evaluates each default branch's head afresh,
-through the mirror and without the recorder, as plans did before records, and drops the records that
-disagree. It logs each as `footprint record wrong:` with the runs whose plans took it, those that reused
-such a plan among them (infra alerts on that line), and the project's page shows it for two weeks. No
-run reuses a plan that took a record the audit found wrong.
+Every night, and on `calder audit <project>`, the controller checks the records a plan of each default
+branch's head would take: it evaluates their attributes afresh, through the mirror and without the
+recorder, as plans did before records, and drops the records that disagree. It logs each as `footprint
+record wrong:` with the runs whose plans took it, those that reused such a plan among them (infra alerts
+on that line), and the project's page shows it for two weeks. No run reuses a plan that took a record the
+audit found wrong. Nothing waits for an audit, so it holds nothing a run waits for: a plan job that
+evaluates nothing picks the records, without a plan slot, and an evaluator agent evaluates them while no
+run's evaluation waits for it, and stops for the first that does or for a build's hold on its host. An
+agent, or a later worker here, whose Nix settings differ from those of the plan job that picked the
+records checks none. What the agent gave no answer for, or
+everything where it gives no result within 45 minutes, the controller evaluates itself, also without a
+slot.
 
 Calder decides whose code a run holds by its branch alone. The controller's `untrustedBranches` names the
 branches a bot such as `renovate` pushes, as Gitea's branch protection names them (`renovate/**`): a name
@@ -679,7 +686,8 @@ calder rerun <run> [--force]           # runs the run's failed steps again in th
 calder merge <project> <pr>            # merges the pull request once its run on its head passes and the head
                                      # contains its base
 calder cancel <run>                    # run ids look like studienbuch-12
-calder audit <project>                 # evaluates the default branch head afresh and drops wrong footprint records
+calder audit <project>                 # checks the footprint records the default branch head's plan would take
+                                     # against a fresh evaluation and drops the wrong ones
 calder controller --config <file>      # the service
 calder worker <job>                    # started by the controller in a systemd unit, or by an agent
 calder agent --url <controller> --token-file <f> --name <n> --workspaces <dir> [--slots n] [--admission cmd]
