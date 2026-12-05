@@ -497,6 +497,16 @@ describe("Expo.playInternal", scripts, () => {
     expect(ran.calls.at(-1)).toMatch(/^gplay \/mobile release /);
   });
 
+  it("bundles the JavaScript in a Gradle run before the one that compiles", () => {
+    const ran = run(step, { values });
+    expect(ran.status).toBe(0);
+    const gradle = ran.calls.filter((call) => call.startsWith("gradlew"));
+    expect(gradle.map((call) => call.split(" ").at(-1))).toEqual([
+      ":app:createBundleReleaseJsAndAssets",
+      ":app:bundleRelease",
+    ]);
+  });
+
   it("commits without sending the app's changes to review when asked", () => {
     const ran = run(Expo.playInternal({ ...options, changesNotSentForReview: true }), { values });
     expect(ran.status).toBe(0);
