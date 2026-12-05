@@ -1364,6 +1364,29 @@ export const layerCore = Layer.effect(RunsCore)(
     /** Agents that take load off this host: connected, current, and not only for evaluations. */
     const helpers = () => agents.usage().filter((a) => a.connected && a.current && !a.evaluator);
 
+    /**
+     * Whether an agent runs a job of `pool` that may run on the systems `to`, its own first: one that takes
+     * only other systems' tasks runs none of the first.
+     */
+    const kin = (a: AgentUsage, pool: Pool, to: ReadonlyArray<string>) =>
+      a.current &&
+      !a.evaluator &&
+      a.pools.includes(pool) &&
+      (a.portableOnly ? to.slice(1) : to).includes(a.platform);
+
+    /**
+     * Whether an agent of the job's kind holds the whole of its expected peak (Agents `holdsWhole`): while
+     * one does, the job goes to no smaller agent, nor runs here when it is larger than this host's jobs may
+     * hold. One that left for less than its grace still counts, as it does for the jobs that wait for agents.
+     */
+    const heldWhole = (memory: number | null, pool: Pool, to: ReadonlyArray<string>) =>
+      agents
+        .usage()
+        .some(
+          (a) =>
+            (a.connected || a.graced) && kin(a, pool, to) && a.slots > 0 && holdsWhole(a, memory),
+        );
+
     /** Whether a job expected to hold `memory` bytes fits into what one of this host's jobs may hold. */
     const fitsHere = (memory: number | null) =>
       config.jobs.memory === undefined || memory === null || memory <= config.jobs.memory;
@@ -1429,20 +1452,8 @@ export const layerCore = Layer.effect(RunsCore)(
       const pool = poolOf(run);
       const to = [config.system, ...systems];
 
-      const kin = (a: AgentUsage) =>
-        a.current &&
-        !a.evaluator &&
-        a.pools.includes(pool) &&
-        (a.portableOnly ? systems : to).includes(a.platform);
-
-      const able = helpers().filter(kin);
-
-      // While an agent holds the whole of the job's expected peak, the job goes to no smaller one (Agents
-      // `holdsWhole`), nor runs here when it is larger than this host's jobs may hold. One that left for
-      // less than its grace still counts, as it does for the jobs that already wait for agents.
-      const held = agents
-        .usage()
-        .some((a) => (a.connected || a.graced) && kin(a) && a.slots > 0 && holdsWhole(a, memory));
+      const able = helpers().filter((a) => kin(a, pool, to));
+      const held = heldWhole(memory, pool, to);
 
       const offload =
         spills &&
@@ -4550,11 +4561,16 @@ export const layerCore = Layer.effect(RunsCore)(
         let room = agent.room;
 
         for (let free = agent.free; free > 0; free--) {
+          // A task goes to a smaller agent than it needs only while none of its kind holds all of it, as
+          // when it starts (`place`). Otherwise `place` sent it back from the smaller agent each time, and it
+          // queued here anew behind the tasks that came after it.
           const took = slots.tasks.spill(
             agent.platform,
             agent.portableOnly,
             agent.pools,
-            (memory) => room === null || reservation(agent, memory) <= room,
+            (memory, spill) =>
+              (room === null || reservation(agent, memory) <= room) &&
+              (holdsWhole(agent, memory) || !heldWhole(memory, spill.pool, spill.to)),
           );
 
           if (took === null) break;

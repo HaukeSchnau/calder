@@ -705,11 +705,20 @@ calder agent --url <controller> --token-file <f> --name <n> --workspaces <dir> [
 
 An agent with `--memory` takes jobs by memory as well as by `--slots`: the controller gives it a job only
 while the job's expected peak fits beside what its running jobs reserved. A job's expected peak is the most
-its step held in its last ten measured jobs (a shard's for a sharded step), which workers in a
+its step needed in its last ten measured jobs (a shard's for a sharded step), which workers in a
 `calder-job-<pool>@` unit report when they finish, or for a step never measured the most any step of its
-project held, or `--each` for a project never measured. A job expected to hold more than `--memory` runs
-there alone. So `--slots` can follow the size most jobs have rather than the largest: with 10 GiB and room
-for two jobs at their 4.5 GiB worst case, an agent left its cores idle while half its jobs held under 2 GiB.
+project held, or `--each` for a project never measured. A job needs what its unit held at most, unless it
+starved: one the kernel killed for memory, or that held at least 90% of the smallest `memory.high` or
+`memory.max` of its unit and the slices above it while it stalled on memory for a tenth of its run, needs
+half again that limit, and its log says so. Throttled at a limit, a job holds no more than the limit, so
+its peak would keep its step on agents too small for it: t3code's lint held 4.5 GiB under the tower's 4.5
+and needs 6.4. While an agent of its kind that offers slots holds the whole of a job's expected peak, the
+job goes to no smaller agent, neither when it starts nor from this host's queue, and doesn't run here when
+it is larger than this host's jobs may hold (`jobs.memory`). The oldest such job that waits keeps its room
+on one agent, so jobs that queued after it don't take that room meanwhile. A job that no agent of its kind
+holds whole runs alone on one. So `--slots` can follow the size most jobs have rather than the largest: with
+10 GiB and room for two jobs at their 4.5 GiB worst case, an agent left its cores idle while half its jobs
+held under 2 GiB.
 
 An agent with `--evaluation-store <store>` takes the controller's build evaluations too, the job the first
 build a plan left unevaluated starts, and an evaluator agent (`--evaluator <store>`) only those: no task or

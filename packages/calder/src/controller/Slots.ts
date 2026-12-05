@@ -340,22 +340,23 @@ export const make = (options: {
     },
     /**
      * Gives the waiting claim that goes first among those an agent of `platform` that runs `pools`' jobs may
-     * take (`Claim.spill`), and whose expected memory `fits` it, to that agent: takes it out of the queue and
-     * completes its signal. Returns the claim's expected memory, or null when no such claim waits. An agent
-     * that takes only other systems' jobs (`othersOnly`) takes none whose own platform it has.
+     * take (`Claim.spill`), and that `fits` it by its expected memory and where it may go, to that agent:
+     * takes it out of the queue and completes its signal. Returns the claim's expected memory, or null when no
+     * such claim waits. An agent that takes only other systems' jobs (`othersOnly`) takes none whose own
+     * platform it has.
      */
     spill: (
       platform: string,
       othersOnly = false,
       pools: ReadonlyArray<Pool> = ["trusted"],
-      fits: (memory: number | null) => boolean = () => true,
+      fits: (memory: number | null, spill: NonNullable<Claim["spill"]>) => boolean = () => true,
     ): { readonly memory: number | null } | null => {
       const takers = waiters.filter(
         (w) =>
           w.spill !== undefined &&
           pools.includes(w.spill.pool) &&
           (othersOnly ? w.spill.to.slice(1) : w.spill.to).includes(platform) &&
-          fits(w.spill.memory ?? null),
+          fits(w.spill.memory ?? null, w.spill),
       );
 
       if (takers.length === 0) return null;
