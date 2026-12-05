@@ -86,6 +86,17 @@ export class Estimates extends Context.Service<
      * sharded step: what an agent keeps room for when it takes another (Agents `reservation`).
      */
     readonly memory: (project: string) => Effect.Effect<ReadonlyMap<string, number>>;
+    /**
+     * The most memory in bytes the build evaluations of the project's last ten measured runs held
+     * (`evaluated`), or null for a project none was measured of: what an agent keeps room for when it takes
+     * the next one.
+     */
+    readonly evaluations: (project: string) => Effect.Effect<number | null>;
+    /** Counts what a run's build evaluation held at most (JobResult `Evaluated`'s `peak`). */
+    readonly evaluated: (
+      project: string,
+      evaluation: { readonly run: string; readonly finishedAt: number; readonly peak: number },
+    ) => Effect.Effect<void>;
     /** Counts a step once it passed or failed. */
     readonly stepSettled: (
       project: string,
@@ -168,6 +179,26 @@ export const layer = Layer.effect(Estimates)(
       steps: steps.summed,
       shards: shards.summed,
       memory: memory.summed,
+      // One row per run, the most its evaluations held.
+      evaluations: (project) =>
+        sql<{ readonly peak: number | null }>`select max(peak) as peak from (select peak
+          from evaluation_peaks where project = ${project} order by finished_at desc limit 10)`.pipe(
+          Effect.map(([row]) => row?.peak ?? null),
+          Effect.orDie,
+        ),
+      evaluated: (project, evaluation) =>
+        sql
+          .withTransaction(
+            Effect.gen(function* () {
+              yield* sql`insert into evaluation_peaks (project, run_id, peak, finished_at)
+            values (${project}, ${evaluation.run}, ${evaluation.peak}, ${evaluation.finishedAt})
+            on conflict (project, run_id) do update set peak = max(peak, excluded.peak),
+              finished_at = excluded.finished_at`;
+              yield* sql`delete from evaluation_peaks where project = ${project} and run_id not in (
+            select run_id from evaluation_peaks where project = ${project} order by finished_at desc limit 10)`;
+            }),
+          )
+          .pipe(Effect.orDie),
       stepSettled: (project, step) =>
         (step.status === "passed" || step.status === "failed") &&
         step.started_at !== null &&

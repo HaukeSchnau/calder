@@ -504,6 +504,8 @@ export interface Evaluated {
   readonly tooLarge: ReadonlyMap<string, TooLarge>;
   /** The footprints its evaluators recorded, when it had a recorder. */
   readonly recorded?: Records;
+  /** Bytes its largest evaluator held, when one ran rather than the cache answering. */
+  readonly peak?: number;
 }
 
 /**
@@ -633,6 +635,10 @@ const derivationsOf = (
             errors: evaluated.errors,
             tooLarge: evaluated.tooLarge,
             ...(evaluated.recorded === undefined ? {} : { recorded: evaluated.recorded }),
+            // An evaluator whose memory nothing measured held none that counts.
+            ...(evaluated.peak === undefined || evaluated.peak === 0
+              ? {}
+              : { peak: evaluated.peak }),
           };
 
           return {
@@ -982,7 +988,7 @@ const resProgress = 105;
 
 /**
  * What Nix's fetches of the flake and its inputs get in their environment beside the worker's: on an
- * evaluator agent, the git configuration that fetches forge inputs from the controller with the job's
+ * agent, the git configuration that fetches forge inputs from the controller with the job's
  * token (Client `evaluationEnv`). Only those Nix commands see the token.
  */
 export const FetchEnv = Context.Reference<Record<string, string>>("calder/worker/FetchEnv", {
@@ -1445,13 +1451,13 @@ const evaluate = (
       `evaluated ${derivations.size} attributes of the flake in ${Date.now() - started} ms with ${evaluators} evaluators${slice}, holding at most ${gib(peak)}${budget}`,
     );
 
-    if (recorder === undefined) return { derivations, errors, tooLarge } as Evaluated;
+    if (recorder === undefined) return { derivations, errors, tooLarge, peak } as Evaluated;
     const recorded = yield* records(recorder, passes, derivations);
     yield* log(
       `recorded footprints of ${recorded.evaluations.length} of ${attrs.length} attributes`,
     );
 
-    return { derivations, errors, tooLarge, recorded } as Evaluated;
+    return { derivations, errors, tooLarge, recorded, peak } as Evaluated;
   });
 
 /** What a plan records footprints with: the source in the store, the `path:` URL that reads it there, and its git tree. */
@@ -2650,7 +2656,7 @@ export const resolve = (
  * The records a plan of `run`'s revision would take (`fromRecords`, `appFromRecords`), one per attribute and
  * the app's name's last, for the audit to check (`audit`), in the order a plan evaluates their attributes,
  * so its evaluators share what they have in common; with the Nix settings they were picked under, which
- * an evaluator agent's must match. Evaluates nothing.
+ * an agent's must match. Evaluates nothing.
  */
 export const heldRecords = (plan: Calder.Plan, run: RunInfo, repo: RepoAt, records: Records) =>
   Effect.gen(function* () {

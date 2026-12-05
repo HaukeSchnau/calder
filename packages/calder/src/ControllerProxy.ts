@@ -57,22 +57,79 @@ interface Peer {
 const earlyLimit = 64 * 1024 ** 2;
 
 /**
+ * How an evaluation's worker asks its agent to push derivations to the controller's store (`serve`'s
+ * `push`): the answer says whether they got there, and why not.
+ */
+export interface Pushed {
+  readonly ok: boolean;
+  readonly message: string;
+}
+
+/** The most derivations one request may name, and its most bytes: fleet's evaluations push about 80. */
+const pushLimit = 10_000;
+const pushBytes = 2 * 1024 ** 2;
+
+/**
  * Serves the controller to one job's worker on a unix socket, which the worker's unit can reach from its
  * own network namespace (`Main.bridge`): requests to `forwarded` routes go on to `controller`, the agent's
- * URL of it, and WebSockets to `/worker` are relayed both ways. Closes with the scope.
+ * URL of it, and WebSockets to `/worker` are relayed both ways. With `push`, for an evaluation's worker,
+ * `POST /push` with `{ "drvs": [...] }` has the agent push those derivations to the controller's store and
+ * answers with `Pushed`, so the store's key never enters the worker's sandbox: one push at a time, which
+ * `push` ends once its `signal` aborts, when the scope closes. Closes with the scope.
  */
-export const serve = (path: string, controller: string) =>
+export const serve = (
+  path: string,
+  controller: string,
+  push: ((drvs: ReadonlyArray<string>, signal: AbortSignal) => Promise<Pushed>) | null = null,
+) =>
   Effect.acquireRelease(
     Effect.sync(() => {
       if (existsSync(path)) rmSync(path);
       const base = controller.replace(/\/$/, "");
+      // The job's push, which runs as the agent and outside the job's limits, ends with the job.
+      const ended = new AbortController();
+      let pushing = false;
 
-      return Bun.serve<Peer>({
+      const server = Bun.serve<Peer>({
         unix: path,
         // Outputs such as packaged desktop apps, far past Bun's 128 MiB default (controller/Http.ts).
         maxRequestBodySize: 8 * 1024 ** 3,
         fetch(request, server) {
           const url = new URL(request.url);
+
+          if (url.pathname === "/push" && push !== null && request.method === "POST") {
+            const refuse = (status: number, message: string) =>
+              Response.json({ ok: false, message } satisfies Pushed, { status });
+
+            // Bun reads a body whole before `json` parses it, up to `maxRequestBodySize`.
+            if (Number(request.headers.get("content-length") ?? Number.NaN) > pushBytes)
+              return refuse(413, `a push names at most ${pushBytes} bytes of derivations`);
+
+            if (request.headers.get("content-length") === null)
+              return refuse(411, "a push says its length");
+
+            if (pushing) return refuse(409, "a push of this job's runs already");
+            pushing = true;
+            // It answers once the derivations are in the store, minutes later for a large closure.
+            server.timeout(request, 0);
+
+            return request
+              .json()
+              .then((body: unknown) => {
+                const drvs =
+                  typeof body === "object" && body !== null && "drvs" in body ? body.drvs : null;
+
+                return Array.isArray(drvs) &&
+                  drvs.length <= pushLimit &&
+                  drvs.every((d) => typeof d === "string")
+                  ? push(drvs as ReadonlyArray<string>, ended.signal).then((pushed) =>
+                      Response.json(pushed, { status: pushed.ok ? 200 : 502 }),
+                    )
+                  : refuse(400, `expected { "drvs": [...] } of at most ${pushLimit}`);
+              })
+              .catch((error: unknown) => refuse(400, String(error)))
+              .finally(() => (pushing = false));
+          }
 
           if (!forwarded(url.pathname))
             return new Response("not a worker's route\n", { status: 404 });
@@ -159,6 +216,11 @@ export const serve = (path: string, controller: string) =>
           },
         },
       });
+
+      return { server, ended };
     }),
-    (server) => Effect.promise(() => server.stop(true)),
+    ({ server, ended }) =>
+      Effect.sync(() => ended.abort()).pipe(
+        Effect.andThen(Effect.promise(() => server.stop(true))),
+      ),
   );

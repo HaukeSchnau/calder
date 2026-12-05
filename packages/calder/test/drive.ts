@@ -331,6 +331,8 @@ export const drive = ({
     const large: Array<string> = [];
     /** The jobs that went to an evaluator agent (Jobs `evaluation`). */
     const evaluations: Array<string> = [];
+    /** The memory each of those was expected to hold (Jobs `memory`). */
+    const evaluationMemory: Array<number | null | undefined> = [];
     /** The jobs nobody waits for (Jobs `background`), as `jobs` names them. */
     const background: Array<string> = [];
 
@@ -409,6 +411,7 @@ export const drive = ({
                   compatibility,
                   current: true,
                   evaluator: true,
+                  evaluates: false,
                   portableOnly: false,
                   pools: ["trusted" as const],
                   deploys: null,
@@ -422,7 +425,7 @@ export const drive = ({
             : []),
           ...taskAgents(),
         ],
-        evaluating: Effect.succeed(evaluator),
+        evaluating: () => Effect.succeed(evaluator),
         rouse: (platform) => Effect.sync(() => void roused.push(platform)),
         ...(hold === undefined ? {} : { hold }),
       }),
@@ -640,7 +643,10 @@ export const drive = ({
 
             if (options.large === true) large.push(jobs.at(-1) ?? "plan");
 
-            if (options.evaluation === true) evaluations.push(jobs.at(-1) ?? "plan");
+            if (options.evaluation === true) {
+              evaluations.push(jobs.at(-1) ?? "plan");
+              evaluationMemory.push(options.memory);
+            }
 
             // An evaluator agent takes every evaluation that goes to one.
             if (job._tag === "Step" && options.evaluation === true && placed(job.step, job))
@@ -740,6 +746,14 @@ export const drive = ({
       pools,
       large,
       evaluations,
+      evaluationMemory,
+      peaks: yield* sql<{
+        readonly project: string;
+        readonly run_id: string;
+        readonly peak: number;
+      }>`select project, run_id, peak from evaluation_peaks order by finished_at`.pipe(
+        Effect.orDie,
+      ),
       background,
       placements,
       prefers,

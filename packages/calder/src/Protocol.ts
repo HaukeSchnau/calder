@@ -341,7 +341,7 @@ export const StepJob = Schema.TaggedStruct("Step", {
       builds: Schema.Array(Schema.Struct({ name: Schema.String, attr: Schema.String })),
       planned: Schema.Array(Schema.Struct({ name: Schema.String, drv: Schema.String })),
       /**
-       * For an evaluator agent: the controller's Nix version, import-from-derivation setting and hash of
+       * For an agent's evaluation: the controller's Nix version, import-from-derivation setting and hash of
        * `NIX_CONFIG` (`nixSettings`), which its
        * plans' footprint records count under. An agent whose own differ says so.
        */
@@ -349,7 +349,7 @@ export const StepJob = Schema.TaggedStruct("Step", {
       /**
        * For the audit, with no `builds`: the records to check (PlanSpec `held`). Their attributes are
        * evaluated afresh, through the mirror and without recording, caching or pushing what they evaluate
-       * to, and the result says which records that contradicts (`mismatches`). An evaluator agent whose Nix
+       * to, and the result says which records that contradicts (`mismatches`). An agent whose Nix
        * settings differ from `controller`, the settings the records were picked under, checks none.
        */
       audit: Schema.optional(Records),
@@ -440,6 +440,11 @@ export const JobResult = Schema.Union([
     mismatches: Schema.optional(Schema.Array(Mismatch)),
     /** An audit's evaluation: the attributes whose records it couldn't check, since Nix gave no answer. */
     unchecked: Schema.optional(Schema.Array(Schema.String)),
+    /**
+     * Bytes the evaluation held at most: its largest evaluator's and the worker's own. The project's later
+     * evaluations reserve what its last ones held on the agent that takes them (Estimates `evaluations`).
+     */
+    peak: Schema.optional(Schema.Number),
   }),
   /** A generate job's output. */
   Schema.TaggedStruct("Generated", { output: Schema.String }),
@@ -553,7 +558,7 @@ export class WorkerRpcs extends RpcGroup.make(
  * controller computes every key. Changes an older worker only fails on, such as a ci.ts that needs a
  * newer SDK, need no bump: failed steps are not reused.
  */
-export const compatibility = 8;
+export const compatibility = 9;
 
 /**
  * Who a job runs as. Forks' pull requests get a pool of their own, so nothing a fork's job leaves in its
@@ -588,6 +593,11 @@ export const AgentOrder = Schema.Union([
     egress: Schema.optional(EgressPolicy),
     /** A host deploy, whose worker the agent runs as its own user, the one its host lets switch. */
     deploy: Schema.optional(Schema.Boolean),
+    /**
+     * A build evaluation, whose worker, in a unit, asks the agent to push the derivations it got to the
+     * controller's store (`calder agent --evaluation-store`), since the store's key stays with the agent.
+     */
+    evaluation: Schema.optional(Schema.Boolean),
   }),
   Schema.TaggedStruct("Stop", { job: Schema.String }),
 ]);
@@ -613,6 +623,11 @@ export class AgentRpcs extends RpcGroup.make(
       compatibility: Schema.Number.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
       /** An evaluator agent (`calder agent --evaluator`) takes evaluation jobs only; older agents send none. */
       evaluator: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
+      /**
+       * Takes evaluation jobs beside its others, of the pools it runs, while their memory fits
+       * (`calder agent --evaluation-store`). Older agents send none.
+       */
+      evaluates: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
       /**
        * Takes only tasks of other systems that may run on its own (`calder agent --portable-only`), none
        * of its platform's own jobs. Older agents send none.
@@ -644,8 +659,8 @@ export class AgentRpcs extends RpcGroup.make(
         Schema.withDecodingDefaultKey(Effect.succeed<number | null>(null)),
       ),
       /**
-       * Its host's name: a hold on an agent keeps the evaluator agents of its host from evaluating
-       * (Agents `hold`). Older agents send none.
+       * Its host's name: a hold on an agent keeps the agents of its host that evaluate from starting
+       * evaluations (Agents `hold`). Older agents send none.
        */
       host: Schema.NullOr(Schema.String).pipe(
         Schema.withDecodingDefaultKey(Effect.succeed<string | null>(null)),

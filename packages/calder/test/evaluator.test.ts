@@ -10,7 +10,9 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sha256 } from "#/Keys.ts";
@@ -93,6 +95,7 @@ const fakeNix = (code: number) => {
 
   return {
     calls: () => readFileSync(join(bin, "calls"), "utf8"),
+    ran: () => existsSync(join(bin, "calls")),
     restore: Effect.sync(() => void (process.env.PATH = path)),
   };
 };
@@ -199,6 +202,55 @@ describe("an evaluator agent's evaluation", () => {
         message:
           "pushing the derivations to the controller's store failed: error: cannot connect to the store",
       });
+    }),
+  );
+
+  it.live("in a unit asks its agent to push them, whose store key the worker never holds", () =>
+    Effect.gen(function* () {
+      const nix = fakeNix(0);
+      const asked: Array<unknown> = [];
+
+      // The agent's socket, which the worker reaches as `url`.
+      const agent = createServer((request, response) => {
+        let body = "";
+        request.on("data", (chunk: Buffer) => (body += chunk.toString()));
+        request.on("end", () => {
+          asked.push([request.url, JSON.parse(body)]);
+          response.writeHead(asked.length === 1 ? 200 : 502, {
+            "content-type": "application/json",
+          });
+          response.end(JSON.stringify({ ok: asked.length === 1, message: "pushed in 2 s" }));
+        });
+      });
+
+      const port = yield* Effect.promise(
+        () =>
+          new Promise<number>((resolve) =>
+            agent.listen(0, "127.0.0.1", () => resolve((agent.address() as AddressInfo).port)),
+          ),
+      );
+
+      const bridged = { url: `http://127.0.0.1:${port}`, workspaces: "/tmp", bridged: true };
+
+      const [first, second] = yield* Effect.all([
+        Steps.pushed(evaluated).pipe(Effect.provideService(Job, self(bridged))),
+        Steps.pushed(evaluated).pipe(Effect.provideService(Job, self(bridged))),
+      ]).pipe(
+        Effect.provide(processes),
+        Effect.ensuring(nix.restore),
+        Effect.ensuring(Effect.sync(() => agent.close())),
+      );
+
+      expect(first).toEqual(evaluated);
+      expect(second).toEqual({
+        _tag: "Died",
+        message: "pushing the derivations to the controller's store failed: pushed in 2 s",
+      });
+      expect(asked[0]).toEqual([
+        "/push",
+        { drvs: ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-srv-1.drv"] },
+      ]);
+      expect(nix.ran()).toBe(false);
     }),
   );
 
@@ -400,6 +452,28 @@ describe("an evaluation on an agent", () => {
     expect(git("ls-remote", "--get-url", "https://github.com/NixOS/nixpkgs.git")).toBe(
       "https://github.com/NixOS/nixpkgs.git",
     );
+  });
+
+  it("in a unit, reaches the controller's mirrors through its agent's socket", () => {
+    const run = Main.throughAgent(
+      {
+        project: "fleet",
+        mirror: "https://ci.example/git/fleet.git",
+        mirrors: {
+          "ssh://git@git.example/schnau/lib.git": "https://ci.example/git/lib.git",
+          "ssh://git@git.example/schnau/local.git": "/var/lib/calder/mirrors/local.git",
+        },
+      } as unknown as Parameters<typeof Main.throughAgent>[0],
+      "http://127.0.0.1:4000",
+    );
+
+    expect([run.mirror, run.mirrors]).toEqual([
+      "http://127.0.0.1:4000/git/fleet.git",
+      {
+        "ssh://git@git.example/schnau/lib.git": "http://127.0.0.1:4000/git/lib.git",
+        "ssh://git@git.example/schnau/local.git": "/var/lib/calder/mirrors/local.git",
+      },
+    ]);
   });
 
   it("sends the job's token to the controller alone", () => {

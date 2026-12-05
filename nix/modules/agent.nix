@@ -5,6 +5,10 @@
 # the job's directory; trusted jobs run as calder-trusted. Trusted jobs include manual triggers (whose
 # RPC needs no sign-in), so neither trusted workers nor the agent may reach the host's LAN.
 #
+# With `evaluations.store`, it also takes the controller's build evaluations while they fit its memory,
+# each in its run's pool's unit like any job, and pushes their derivations to the controller's store
+# itself.
+#
 # With `deploys`, it also switches this host for Calder's Deploy.host steps, as its own user through
 # calder-switch@ (switch.nix). With `slots = 0` it does nothing else: no job units, pool users or
 # firewall rules, for hosts that run no CI jobs.
@@ -60,22 +64,27 @@ let
     root = "${state}/calder";
     restart = "${systemctl} restart ${cfg.service}.service";
   };
-  tools = with pkgs; [
-    config.nix.package
-    bash
-    coreutils
-    curl
-    diffutils
-    findutils
-    gawk
-    git
-    gnugrep
-    gnused
-    gnutar
-    gzip
-    which
-    xz
-  ];
+  tools =
+    with pkgs;
+    [
+      config.nix.package
+      bash
+      coreutils
+      curl
+      diffutils
+      findutils
+      gawk
+      git
+      gnugrep
+      gnused
+      gnutar
+      gzip
+      which
+      xz
+    ]
+    # An evaluation records what Nix read through strace (Resolve.ts `recorder`).
+    ++ lib.optional evaluates strace;
+  evaluates = cfg.evaluations.store != null;
   workerUnit = pool: {
     description = "Calder ${pool} worker %i";
     # A host switch must not stop running jobs; new jobs pick up the new template.
@@ -243,6 +252,19 @@ in
       default = { };
       description = "Limits of the jobs' slice (`<slice>-jobs`), which every job's unit shares, such as MemoryMax and CPUWeight.";
     };
+    evaluations = {
+      store = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "ssh-ng://nix-ssh@controller:2222?ssh-key=%d/store-key";
+        description = "Takes the controller's build evaluations too, of the pools it runs and while they fit `memory`, and pushes the derivations they evaluate to this store, the controller's (`--evaluation-store`, which the agent gets as CALDER_EVALUATION_STORE). A job's unit asks the agent to push, so the store's key stays with the agent: `%d` in the URL is the agent's credentials directory, which holds `keyFile` as `store-key`.";
+      };
+      keyFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "File with the SSH key the agent pushes to `store` with, loaded as the systemd credential `store-key`.";
+      };
+    };
     deploys = {
       enable = lib.mkEnableOption "deploys of this host through the agent (Calder's Deploy.host)";
       host = lib.mkOption {
@@ -328,6 +350,10 @@ in
             message = "a Calder agent without slots only deploys: enable services.calder.agent.deploys";
           }
           {
+            assertion = !evaluates || runsJobs;
+            message = "a Calder agent evaluates in its jobs' units: give services.calder.agent slots";
+          }
+          {
             # Only the iptables firewall loads the rules below, which keep jobs off the host and its LAN.
             assertion =
               !runsJobs
@@ -363,8 +389,19 @@ in
             config.nix.package
             config.systemd.package
             "${state}/calder"
-          ];
-          environment.HOME = "${state}/home";
+          ]
+          # Its pushes of evaluations' derivations to the controller's store go over SSH.
+          ++ lib.optional evaluates pkgs.openssh;
+          environment = {
+            HOME = "${state}/home";
+          }
+          # Not `--evaluation-store`: an agent that runs an older controller's Calder (agent-follow) would
+          # refuse a flag it doesn't know and never start. systemd expands no `%d` here.
+          // lib.optionalAttrs evaluates {
+            CALDER_EVALUATION_STORE =
+              lib.replaceStrings [ "%d" ] [ "/run/credentials/${cfg.service}.service" ]
+                cfg.evaluations.store;
+          };
           serviceConfig = {
             User = cfg.user;
             Group = cfg.user;
@@ -374,7 +411,10 @@ in
               "${cfg.service}/workspaces"
             ];
             RuntimeDirectory = cfg.service;
-            LoadCredential = "agent-token:${cfg.tokenFile}";
+            LoadCredential = [
+              "agent-token:${cfg.tokenFile}"
+            ]
+            ++ lib.optional (cfg.evaluations.keyFile != null) "store-key:${cfg.evaluations.keyFile}";
             ExecStart = lib.escapeShellArgs (
               [
                 (lib.getExe follow)
@@ -416,6 +456,7 @@ in
                 jobsRuntime
               ]
               ++ lib.optional cfg.portableOnly "--portable-only"
+
               ++ lib.optionals cfg.deploys.enable [
                 "--deploys"
                 cfg.deploys.host

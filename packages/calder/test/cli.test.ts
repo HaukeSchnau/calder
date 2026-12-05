@@ -192,4 +192,32 @@ describe("calder agent", () => {
       expect(`${ran.stdout}${ran.stderr}`).toContain("/nonexistent");
     },
   );
+
+  it.skipIf(spawnSync("bun", ["--version"]).status !== 0)(
+    "takes its evaluation store from CALDER_EVALUATION_STORE, which an older Calder ignores",
+    () => {
+      const ran = spawnSync(
+        "bun",
+        [
+          main,
+          "agent",
+          "--url",
+          "http://127.0.0.1:9",
+          "--token-file",
+          "/nonexistent",
+          "--name",
+          "a",
+          "--workspaces",
+          "/tmp",
+        ],
+        {
+          encoding: "utf8",
+          timeout: 60_000,
+          env: { ...process.env, CALDER_EVALUATION_STORE: "ssh-ng://store" },
+        },
+      );
+
+      expect(`${ran.stdout}${ran.stderr}`).toContain("--evaluation-store needs --units");
+    },
+  );
 });

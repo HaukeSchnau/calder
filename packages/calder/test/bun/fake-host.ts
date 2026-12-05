@@ -94,6 +94,18 @@ const found = await Effect.runPromise(
           ? await connectVia(egressSocket, `localhost:${process.env.FAKE_PORT}`)
           : null;
 
+        // An evaluation asks its agent to push what it evaluated; other jobs can't.
+        const push = async (drvs: ReadonlyArray<string>) => {
+          const answer = await fetch(`${base}/push`, {
+            method: "POST",
+            body: JSON.stringify({ drvs }),
+          });
+
+          return `${answer.status} ${await answer.text()}`;
+        };
+
+        const drv = "/nix/store/00000000000000000000000000000000-srv-1.drv";
+
         return {
           pool,
           modes: { dir: mode(dir), token: mode(join(dir, "token")), controller: mode(socket) },
@@ -105,6 +117,21 @@ const found = await Effect.runPromise(
           echoed,
           egress,
           listed,
+          pushed: await push([drv]),
+          pushedOther: await push(["/nix/store/00000000000000000000000000000000-secret"]),
+          pushedLarge: await push(Array.from({ length: 40_000 }, () => drv)),
+          // A push that runs until the job ends, and one that asks meanwhile.
+          ...(job === "e0e0"
+            ? await (async () => {
+                // Its connection goes with the job's socket.
+                push(["/nix/store/00000000000000000000000000000000-slow.drv"]).catch(() => {});
+
+                while (!existsSync(join(out, "nix-slow.pid")))
+                  await new Promise((resolve) => setTimeout(resolve, 20));
+
+                return { pushedMeanwhile: await push([drv]) };
+              })()
+            : {}),
         };
       });
     }),

@@ -48,11 +48,12 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   jobs and earlier reserves (`calder status` says how much is held, by whom and what waits ahead), and
   while it runs the agent takes only jobs that fit beside it. While a reserve waits, the agent takes no
   job that would leave too little for it, and two reserves that don't fit together take turns. An
-  evaluation on the same host could take any of that memory, and the controller can't tell how much: on
-  4 Dec dev-hauke's evaluator was OOM-killed five times beside the drill's VMs. So once its memory fits, a
-  reserve also waits for the evaluations running on the agent's host (agents send their hostname), and
-  that host's evaluator agents start none until the reserve is released. Evaluations waiting for them keep
-  waiting meanwhile instead of moving to the controller. Nix, not Calder, picks the builder, so a build with
+  evaluation on the same host may hold more than it reserved, and an evaluator agent's (`--evaluator`)
+  reserves nothing in the agent's memory: on 4 Dec dev-hauke's evaluator was OOM-killed five times beside
+  the drill's VMs. So once its memory fits, a reserve also waits for the evaluations running on the agent's
+  host (agents send their hostname) and those that asked before it, and that host's agents start no later
+  one until the reserve is released. Evaluations waiting for them keep waiting meanwhile instead of moving
+  to the controller. Nix, not Calder, picks the builder, so a build with
   `reserve` must be one only the agent's host takes, such as one that requires a system feature only that
   builder offers.
   A build that fails because Nix couldn't reach or use a builder or its store, such as a remote builder
@@ -372,16 +373,16 @@ changes. A record counts only under the Nix version, system and evaluation setti
 runs and forks' runs take only trusted records, since a pull request's ci.ts runs in the worker that records,
 also when they take its plan: a record holds for other trees, whose ci.ts may differ from the default
 branch's, and the pull request may never merge. Same-repo pull requests take those of same-repo pull
-requests too; forks record nothing. Trusted runs record as trusted, and so does a same-repo pull request's
-build evaluation on an evaluator agent, since no ci.ts runs there.
+requests too; forks record nothing. A run's records count for its own trust, wherever it evaluated: an
+agent evaluates a pull request's builds in its pull-request unit, whose user its tasks share.
 Every night, and on `calder audit <project>`, the controller checks the records a plan of each default
 branch's head would take: it evaluates their attributes afresh, through the mirror and without the
 recorder, as plans did before records, and drops the records that disagree. It logs each as `footprint
 record wrong:` with the runs whose plans took it, those that reused such a plan among them (infra alerts
 on that line), and the project's page shows it for two weeks. No run reuses a plan that took a record the
 audit found wrong. Nothing waits for an audit, so it holds nothing a run waits for: a plan job that
-evaluates nothing picks the records, without a plan slot, and an evaluator agent evaluates them while no
-run's evaluation waits for it, and stops for the first that does or for a build's hold on its host. An
+evaluates nothing picks the records, without a plan slot, and an agent that evaluates checks them while no
+run's evaluation waits for one, and stops for the first that does or for a build's hold on its host. An
 agent, or a later worker here, whose Nix settings differ from those of the plan job that picked the
 records checks none. What the agent gave no answer for, or
 everything where it gives no result within 45 minutes, the controller evaluates itself, also without a
@@ -692,6 +693,7 @@ calder controller --config <file>      # the service
 calder worker <job>                    # started by the controller in a systemd unit, or by an agent
 calder agent --url <controller> --token-file <f> --name <n> --workspaces <dir> [--slots n] [--admission cmd]
   [--memory <bytes> [--each <bytes>]]  # takes a job only while its expected peak fits beside the running jobs'
+  [--evaluation-store <store>]       # also evaluates builds for the controller, pushing to its store
   [--evaluator <store>]              # with --evaluator, evaluates builds for the controller instead
   [--units <dir> [--sandbox <cmd>] [--pools pr,trusted]]  # also pull requests' jobs, sandboxed
   [--deploys <host> --switch <cmd>]  # also this host's deploys (Deploy.host); --slots 0 only deploys
@@ -708,45 +710,57 @@ project held, or `--each` for a project never measured. A job expected to hold m
 there alone. So `--slots` can follow the size most jobs have rather than the largest: with 10 GiB and room
 for two jobs at their 4.5 GiB worst case, an agent left its cores idle while half its jobs held under 2 GiB.
 
-An evaluator agent (`calder agent --evaluator <store>`) takes the controller's build evaluations, the job
-the first build a plan left unevaluated starts, and nothing else: no task or setup of its platform. Evaluation
-needs a fast host more than any other job: infra's 25 builds took 648 s to evaluate on srv-2 under Calder and
-111 s on dev-hauke. While one is connected, every run that isn't a fork's evaluates there, in a slot of the
-agent's rather than the project's evaluation slot. The worker runs no `.calder/ci.ts`: only Calder's evaluator
-and `nix eval`, in which the flake's Nix runs in pure evaluation, with the builds an import from a derivation
-needs. Only report lines carrying a tag the evaluator draws for each `nix eval` count, so the flake's own code
-can't trace one. It evaluates a full mirror of the project that the
-agent keeps under `<workspaces>/.mirrors` and fetches from the controller, and fetches the flake's inputs from
-other repositories of the forge from the controller's mirrors too, as a local evaluation does, so Nix gets the same source and
-`revCount`, and so the same derivations, as from the controller's mirror. It then pushes the derivations
-with their closure to `<store>`, the controller's store (`nix copy --derivation --to`), which sends only what
-the controller lacks: 8 s for infra's builds when it lacks nothing, 322 s for their whole closure of 51,000
-paths. Pulling them from the controller took longer than 12 minutes, since it asks for each path in turn. The
-evaluation counts once every derivation is valid in the controller's store. When the agent's job failed, such
-as when its push did, the agent tries once more, from its cache of what it evaluated, before the controller
-evaluates the builds itself: on 4 Dec srv-2 took 25 to 72 minutes for fleet's, which dev-hauke evaluates in 5.
-The controller evaluates them at once when no agent took the job, when a derivation is missing, when no
-evaluator agent has been connected for 10 minutes, counted from the controller's start too (a loaded
-controller cuts its agents off for seconds at a time, for hours on a bad day, and a restarted one drives its
-runs again before any agent can connect), or when the connected ones stayed connected for two minutes without a job or
-taking this one (one that offers no slots, say), and says so in the step's log. Behind a busy evaluator it waits, since its turn there comes sooner than the
-controller's own evaluation would end, and so it does behind a build's `reserve` on the evaluator's host, for
-up to 15 minutes from when the reserve was granted. An evaluator agent's evaluation that runs 40 minutes is
-stopped 5 minutes later, as a step past its timeout is, and the evaluations behind it go on. Builds the agent
-couldn't evaluate, such as one that imports another system's build or outgrew the agent's memory, the
-controller evaluates after it, and a build that evaluates alone after a failed evaluation of them together
-always does so on the controller. An evaluation keeps the controller's system on an agent of another, since
-a record counts only under the system it was made for. The agent's log says which Nix it evaluates with, and
-warns when its version or import-from-derivation setting differs from the controller's, since the
-controller's plans then can't take its records. Its pull requests' and
-trusted runs' evaluations keep separate caches. Attribute paths reach Nix as data, never as part of the
-expression, and a plan whose steps name a path outside the grammar (names of letters, digits and `_'+-`, or
-those and `.` in double quotes) fails. An attribute whose reported `drvPath` or `outPath` isn't a path in the
-store didn't evaluate, wherever it was evaluated, and the controller drops an agent's evaluation that reports
-one, since those paths go to Nix commands as arguments. Since no ci.ts runs in its worker, and a record holds
-only where the files its evaluation read are the same, what an evaluator agent records for a same-repo pull
-request counts as trusted: the default branch's run after the merge, of the same tree, takes every build from
-those records instead of evaluating again.
+An agent with `--evaluation-store <store>` takes the controller's build evaluations too, the job the first
+build a plan left unevaluated starts, and an evaluator agent (`--evaluator <store>`) only those: no task or
+setup of its platform. Evaluation needs a fast host more than any other job: infra's 25 builds took 648 s to
+evaluate on srv-2 under Calder and 111 s on dev-hauke. While one is connected, every run evaluates on an
+agent, in a slot of the agent's rather than the project's evaluation slot, and in the run's pool: the flake
+is the run's code, and Nix's pure evaluation still reads any file its user can and copies it into the store
+(`fetchTree` with a wrong hash), so a pull request's runs in its pull-request unit, where neither the
+agent's token nor the store's key is, and its records count for pull requests only. An evaluator agent runs
+its workers as its own user, beside its credentials, so it takes no pull request's. An agent takes an
+evaluation only while it fits its `--memory` like a job: it holds what the project's last ten evaluations
+held at most (an evaluation reports its largest evaluator's memory and its worker's), and a project's first
+runs alone. Unlike a task it also goes to an agent too small for all of it, whose memory its evaluators
+then start over within. The oldest evaluation no agent has room for keeps it, like the oldest such job, on
+the agent with the most left, of those it fits whole first, since everything else in its run waits for it.
+It goes to an agent it fits whole first, then to an evaluator agent, then to a Linux one, whose evaluations
+record their footprints. Hosts that sleep
+aren't woken for one. The worker runs no `.calder/ci.ts`: only Calder's evaluator and `nix eval`, with the
+builds an import from a derivation needs. Only report lines carrying a tag the evaluator draws for each
+`nix eval` count, so the flake's own code can't trace one. Its memory budget is its unit's, so
+`--evaluation-store` needs `--units` and no `--sandbox` (a Mac's default-branch jobs run outside a unit, and an
+evaluation there would have none). It evaluates a full mirror of the project that
+the agent keeps under `<workspaces>/.mirrors` and fetches from the controller, and fetches the flake's
+inputs from other repositories of the forge from the controller's mirrors too, through the job's socket in
+a unit, as a local evaluation does, so Nix gets the same source and `revCount`, and so the same
+derivations, as from the controller's mirror. It then pushes the derivations with their closure to
+`<store>`, the controller's store (`nix copy --derivation --to`), which sends only what the controller
+lacks: 8 s for infra's builds when it lacks nothing, 322 s for their whole closure of 51,000 paths. A worker
+in a unit asks its agent to push them (`POST /push` on its socket), which takes only derivations' paths.
+Pulling them from the controller took longer than 12 minutes, since it asks for each path in turn. The
+evaluation counts once every derivation is valid in the controller's store. When the agent's job failed,
+such as when its push did, an agent tries once more, from its cache of what it evaluated, before the
+controller evaluates the builds itself: on 4 Dec srv-2 took 25 to 72 minutes for fleet's, which dev-hauke
+evaluates in 5. The controller evaluates them at once when no agent took the job, when a derivation is
+missing, when no agent that evaluates has been connected for 10 minutes, counted from the controller's
+start too (a loaded controller cuts its agents off for seconds at a time, for hours on a bad day, and a
+restarted one drives its runs again before any agent can connect), or when the connected ones stayed
+connected for two minutes without a job or taking this one (ones that offer no slots, say), and says so in
+the step's log. Behind busy agents it waits, since its turn there comes sooner than the controller's own
+evaluation would end, and so it does behind a build's `reserve` on an agent's host, for up to 15 minutes
+from when the reserve was granted. An agent's evaluation that runs 40 minutes is stopped 5 minutes later,
+as a step past its timeout is, and the evaluations behind it go on. Builds the agent couldn't evaluate, such
+as one that imports another system's build or outgrew its memory, the controller evaluates after it, and a
+build that evaluates alone after a failed evaluation of them together always does so on the controller. An
+evaluation keeps the controller's system on an agent of another, since a record counts only under the
+system it was made for. The agent's log says which Nix it evaluates with, and warns when its version or
+import-from-derivation setting differs from the controller's, since the controller's plans then can't take
+its records. Its pull requests' and trusted runs' evaluations keep separate caches. Attribute paths reach
+Nix as data, never as part of the expression, and a plan whose steps name a path outside the grammar (names
+of letters, digits and `_'+-`, or those and `.` in double quotes) fails. An attribute whose reported
+`drvPath` or `outPath` isn't a path in the store didn't evaluate, wherever it was evaluated, and the
+controller drops an agent's evaluation that reports one, since those paths go to Nix commands as arguments.
 
 An agent gets jobs only while it has the controller's compatibility version (`compatibility` in
 `packages/calder/src/Protocol.ts`), so deploying the controller stalls agents only when that version

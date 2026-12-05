@@ -224,6 +224,7 @@ const mac: AgentUsage = {
   compatibility,
   current: true,
   evaluator: false,
+  evaluates: false,
   portableOnly: false,
   memory: null,
   each: null,

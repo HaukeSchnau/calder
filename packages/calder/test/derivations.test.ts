@@ -662,6 +662,35 @@ describe("evaluating within the job's memory", () => {
   );
 
   it.live(
+    "says how much its evaluators held beside what the cache answered, which sizes the project's next evaluations",
+    () =>
+      Effect.gen(function* () {
+        const fake = nix(() => true, {
+          attrs: { a: { bytes: GiB / 2 }, b: { bytes: GiB }, c: { bytes: GiB / 4 } },
+        });
+
+        const dir = mkdtempSync(join(tmpdir(), "calder-derivations-"));
+
+        const evaluate = (attrs: ReadonlyArray<string>) =>
+          derivations(
+            run("git+file:///mirror?rev=1"),
+            attrs,
+            dir,
+            undefined,
+            fake.memory(4 * GiB),
+          ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake.spawner));
+
+        yield* evaluate(["a"]);
+        // a comes from the cache, b and c from an evaluator, which holds b's gigabyte when it goes on to c.
+        const rest = yield* evaluate(["a", "b", "c"]);
+        expect(fake.evaluated.at(-1)).toEqual(["b", "c"]);
+        expect(rest.peak).toBeGreaterThanOrEqual(GiB);
+        // All from the cache: no evaluator ran.
+        expect((yield* evaluate(["a", "b", "c"])).peak).toBeUndefined();
+      }),
+  );
+
+  it.live(
     "fails fast as too large when nix is killed loading the flake, and falls back when strace is",
     () =>
       Effect.gen(function* () {

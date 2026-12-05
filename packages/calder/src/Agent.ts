@@ -1,4 +1,5 @@
 import { BunSocket } from "@effect/platform-bun";
+import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -58,6 +59,13 @@ export interface Options {
    * derivations they evaluate to this store, the controller's (`calder agent --evaluator <store>`).
    */
   readonly evaluator: string | null;
+  /**
+   * Takes the controller's evaluation jobs too, of the pools it runs and while their memory fits, and
+   * pushes the derivations they evaluate to this store, the controller's (`calder agent
+   * --evaluation-store <store>`): a worker in a unit asks the agent to (`push`), so the store's key, which
+   * the store URL names, stays with the agent; one it starts itself pushes them on its own.
+   */
+  readonly evaluationStore: string | null;
   /** Takes only tasks of other systems that may run on this one (PlannedStep `systems`), none of its platform's own. */
   readonly portableOnly: boolean;
   /**
@@ -183,6 +191,51 @@ export const poolsOf = (
 /** The host's unit that runs a job of `pool` (`calder agent --units`), like the controller's. */
 export const unitOf = (pool: Pool, job: string) => `calder-job-${pool}@${job}.service`;
 
+/** A derivation's store path, which an evaluation's worker may ask its agent to push (`push`). */
+export const drvPath = /^\/nix\/store\/[0-9a-df-np-sv-z]{32}-[A-Za-z0-9+._?=-]+\.drv$/;
+
+/**
+ * Pushes derivations an evaluation's worker got, with their closure, to the controller's `store`, as the
+ * agent's user, whose credentials hold the store's key. Only derivations: their closures hold derivations
+ * and sources, which are content-addressed, so the store adds them as they are, whoever asks.
+ */
+export const push = (store: string, drvs: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    const bad = drvs.find((d) => !drvPath.test(d));
+
+    if (bad !== undefined)
+      return { ok: false, message: `${JSON.stringify(bad)} isn't a derivation's store path` };
+
+    if (drvs.length === 0) return { ok: true, message: "nothing to push" };
+    const started = Date.now();
+
+    const copy = yield* Exec.exec([
+      "nix",
+      "--extra-experimental-features",
+      "nix-command",
+      "copy",
+      "--derivation",
+      "--to",
+      store,
+      "--",
+      ...drvs,
+    ]);
+
+    return copy.exitCode === 0
+      ? {
+          ok: true,
+          message: `the agent pushed them in ${Math.round((Date.now() - started) / 1000)} s`,
+        }
+      : {
+          ok: false,
+          message:
+            copy.stderr.trim().split("\n").slice(-3).join(" ") ||
+            `nix copy exited with ${copy.exitCode}`,
+        };
+  }).pipe(
+    Effect.catchCause((cause) => Effect.succeed({ ok: false, message: Cause.pretty(cause) })),
+  );
+
 /** The pools an agent may have units for; it runs those whose group, `calder-<pool>`, its host has. */
 const unitPools: ReadonlyArray<Pool> = ["pr", "fork", "trusted", "default-branch"];
 
@@ -266,6 +319,13 @@ export const runInUnit = (
     /** The group of a pool's units; tests, whose user can't hand files to `calder-<pool>`, pass their own. */
     readonly group?: (pool: Pool) => number | undefined;
     readonly sandbox?: Sandbox | null;
+    /**
+     * For an evaluation's worker: pushes the derivations it asks for to the controller's store (`push`),
+     * until the signal aborts.
+     */
+    readonly push?:
+      | ((drvs: ReadonlyArray<string>, signal: AbortSignal) => Promise<ControllerProxy.Pushed>)
+      | null;
   },
   order: Extract<AgentOrder, { readonly _tag: "Start" }>,
 ) => {
@@ -297,7 +357,11 @@ export const runInUnit = (
     );
     writeFileSync(join(dir, "token"), order.token, { mode: 0o600 });
     share(join(dir, "token"), 0o640);
-    yield* ControllerProxy.serve(join(dir, "controller.sock"), options.url);
+    yield* ControllerProxy.serve(
+      join(dir, "controller.sock"),
+      options.url,
+      order.evaluation === true ? (options.push ?? null) : null,
+    );
     share(join(dir, "controller.sock"), 0o660);
 
     if (sandboxed(pool)) {
@@ -375,6 +439,21 @@ export const run = (options: Options) =>
     };
 
     let offering = offered();
+
+    // An evaluation's worker in a unit asks the agent to push what it evaluated, since only the agent may
+    // read the store's key.
+    const store = options.evaluator ?? options.evaluationStore;
+
+    const pushes =
+      store === null
+        ? null
+        : (drvs: ReadonlyArray<string>, signal: AbortSignal) =>
+            Effect.runPromise(
+              push(store, drvs).pipe(
+                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+              ),
+              { signal },
+            ).catch(() => ({ ok: false, message: "the job ended during the push" }));
 
     /** Holds an admission slot for the scope. */
     const admitted = (command: string) =>
@@ -465,7 +544,7 @@ export const run = (options: Options) =>
             (host === null || sandboxed(order.pool ?? "trusted"))
           ) {
             return yield* runInUnit(
-              { units: options.units, url: options.url, sandbox: host },
+              { units: options.units, url: options.url, sandbox: host, push: pushes },
               order,
             );
           }
@@ -482,9 +561,10 @@ export const run = (options: Options) =>
                 CALDER_URL: options.url,
                 CALDER_TOKEN: order.token,
                 CALDER_WORKSPACES: options.workspaces,
-                ...(options.evaluator === null
+                // Only an evaluation's: a task, as a trusted job here, would get the store's key with it.
+                ...(store === null || (options.evaluator === null && order.evaluation !== true)
                   ? {}
-                  : { CALDER_EVALUATOR_STORE: options.evaluator }),
+                  : { CALDER_EVALUATOR_STORE: store }),
                 ...(order.deploy === true && options.deploys !== null
                   ? { CALDER_DEPLOYS: options.deploys.host, CALDER_SWITCH: options.deploys.switch }
                   : {}),
@@ -544,7 +624,7 @@ export const run = (options: Options) =>
 
     yield* Effect.logInfo(
       (options.evaluator === null
-        ? `agent ${options.name} serving ${options.platform} jobs from ${options.url}${options.units === null ? "" : host === null ? `, each in its pool's unit` : `, pull requests' through ${host.command}`}`
+        ? `agent ${options.name} serving ${options.platform} jobs from ${options.url}${options.units === null ? "" : host === null ? `, each in its pool's unit` : `, pull requests' through ${host.command}`}${options.evaluationStore === null ? "" : `, evaluating and pushing derivations to ${options.evaluationStore}`}`
         : `agent ${options.name} evaluating for ${options.url}, pushing derivations to ${options.evaluator}`) +
         (options.deploys === null
           ? ""
@@ -563,6 +643,7 @@ export const run = (options: Options) =>
           build: Build.id,
           compatibility,
           evaluator: options.evaluator !== null,
+          evaluates: options.evaluationStore !== null,
           portableOnly: options.portableOnly,
           pools,
           deploys: options.deploys?.host ?? null,

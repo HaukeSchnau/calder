@@ -53,6 +53,7 @@ const agent = (
   compatibility,
   current: true,
   evaluator: false,
+  evaluates: false,
   portableOnly,
   pools,
   deploys: null,

@@ -108,6 +108,7 @@ function overview(world: World, now: number, seq: number): Domain.Overview {
         compatibility: 1,
         current: true,
         evaluator: false,
+        evaluates: false,
         portableOnly: false,
       },
     ],
