@@ -184,6 +184,7 @@ export const result = (redact: (text: string) => string, result: JobResult): Job
 
     case "Passed":
     case "Planned":
+    case "Generated":
       return result;
   }
 };

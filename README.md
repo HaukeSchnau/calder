@@ -718,8 +718,9 @@ evaluation counts once every derivation is valid in the controller's store. When
 as when its push did, the agent tries once more, from its cache of what it evaluated, before the controller
 evaluates the builds itself: on 4 Dec srv-2 took 25 to 72 minutes for fleet's, which dev-hauke evaluates in 5.
 The controller evaluates them at once when no agent took the job, when a derivation is missing, when no
-evaluator agent has been connected for 10 minutes (a loaded controller cuts its agents off for seconds at a
-time, for hours on a bad day), or when the connected ones stayed connected for two minutes without a job or
+evaluator agent has been connected for 10 minutes, counted from the controller's start too (a loaded
+controller cuts its agents off for seconds at a time, for hours on a bad day, and a restarted one drives its
+runs again before any agent can connect), or when the connected ones stayed connected for two minutes without a job or
 taking this one (one that offers no slots, say), and says so in the step's log. Behind a busy evaluator it waits, since its turn there comes sooner than the
 controller's own evaluation would end, and so it does behind a build's `reserve` on the evaluator's host, for
 up to 15 minutes from when the reserve was granted. An evaluator agent's evaluation that runs 40 minutes is
@@ -850,6 +851,22 @@ and its head contains its base; a pull request behind its base gets the base mer
 fails keeps the request: Calder says so once on the pull request and merges it once a rerun of that run
 passes, or the run of a new push does. Meanwhile the request doesn't hold its base, so other requests merge.
 A conflict or a merge Gitea refuses ends the request with a comment.
+
+A repository that commits files it generates, such as a model's JSON, names in
+`Calder.project({ generated, rules })` the flake outputs that hold them at their paths in the repository
+(`generated: [flake.packages.generated]`). Calder then makes its merges itself, a train's and the base's into
+a branch, which it pushes there only onto the head whose run passed. Each merge builds those outputs in
+order, each for the merge with the files of those before it, and takes their files, so two pull requests
+that each regenerated them merge into files that are neither stale nor conflicting: a conflict in the
+content of those files alone is none. Their flake is the pull request's code, so a pull-request worker
+builds them, in its sandbox, and the controller only reads the store path it reports. Every output has to
+build and may change only its own files, or the merge isn't made: a train leaves that pull request out and
+tries it again in an update of its own, which ends the request with why if it fails too. The base branch's
+pipeline decides, as the newest plan of its pushes, schedules and manual runs says. A push of a branch other
+than the default that no push rule names isn't planned, so merges into such a branch regenerate nothing, and
+neither do merges into a branch none of whose runs a Calder with this has planned yet. A pull request's own run
+still checks its head as pushed, so a pull request that didn't regenerate its own change fails before it
+merges.
 
 A project whose pushes deploy converges on its default branch's head. Its deployed revision is that of the newest
 passed push, or of a passed schedule or manual run that deploys (a nightly that only checks doesn't count).

@@ -10,7 +10,12 @@ import { type ActiveJob, Jobs } from "./Jobs.ts";
  */
 export const busy = (jobs: ReadonlyArray<ActiveJob>): ReadonlyArray<string> =>
   jobs.flatMap((job) => {
-    const what = `${job.spec.run.id} ${job.spec._tag === "Plan" ? "plan" : job.spec.step}`;
+    const what =
+      job.spec._tag === "Step"
+        ? `${job.spec.run.id} ${job.spec.step}`
+        : job.spec._tag === "Plan"
+          ? `${job.spec.run.id} plan`
+          : `${job.spec.run.project}'s merge generating ${job.spec.attr}`;
 
     if (job.lease !== undefined) return [`${what} holds the deploy lease ${job.lease.project}`];
 

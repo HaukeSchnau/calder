@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 import type * as Cause from "effect/Cause";
 import type * as Layer from "effect/Layer";
 import type { Files } from "./Files.ts";
+import type { FlakeRef } from "./Flake.ts";
 import type { Rule } from "./On.ts";
 import type { Base, PrBase } from "./Services.ts";
 
@@ -141,6 +142,7 @@ export interface Project {
   readonly shared: Files | undefined;
   readonly layer: Layer.Layer<never, unknown, Base> | undefined;
   readonly rules: ReadonlyArray<Rule<"pr" | "trusted", any>>;
+  readonly generated: ReadonlyArray<FlakeRef>;
 }
 
 export const isProject = (u: unknown): u is Project =>
@@ -156,11 +158,20 @@ export const project = <ROut = never, E = never>(options: {
   readonly rules: ReadonlyArray<
     Rule<"pr", PrBase | NoInfer<ROut>> | Rule<"trusted", Base | NoInfer<ROut>>
   >;
+  /**
+   * Flake outputs that hold the files the repository commits but generates, such as a model's JSON, at
+   * their paths in the repository. Every merge the merge queue makes builds them in order, each for the
+   * merged commit with the files of those before it, and takes their files, so merging two pull requests
+   * that each regenerated them leaves none stale. The base branch's pipeline says them, as the plan of its
+   * newest push, schedule or manual run has them.
+   */
+  readonly generated?: ReadonlyArray<FlakeRef>;
 }): Project => ({
   [ProjectTypeId]: ProjectTypeId,
   shared: options.shared,
   layer: options.layer,
   rules: options.rules,
+  generated: options.generated ?? [],
 });
 
 export { plan, PlanError, type Plan, type PlannedStep, universe } from "./Plan.ts";
