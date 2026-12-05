@@ -508,8 +508,11 @@ cat >"$key/sdk.gradle" <<'GRADLE'
 ${sdkInit}
 GRADLE
 
-# --no-daemon: builders are shared, so no Gradle daemon should linger for hours.
-(cd android && ./gradlew --no-daemon --console=plain --quiet --init-script "$key/sdk.gradle" :app:bundleRelease)
+# --no-daemon: builders are shared, so no Gradle daemon should linger for hours. Metro bundles in a Gradle
+# run of its own: beside the compile's JVMs under a builder's job memory it thrashed for half an hour.
+gradle() { (cd android && ./gradlew --no-daemon --console=plain --quiet --init-script "$key/sdk.gradle" "$@"); }
+gradle :app:createBundleReleaseJsAndAssets
+gradle :app:bundleRelease
 aab=android/app/build/outputs/bundle/release/app-release.aab
 "\${JAVA_HOME:+$JAVA_HOME/bin/}keytool" -printcert -jarfile "$aab" | grep -E 'Owner|SHA256:'
 
