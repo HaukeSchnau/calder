@@ -396,6 +396,23 @@ describe("Expo.testflight", scripts, () => {
     );
   });
 
+  it("installs in an app's directory that has its own lockfile", () => {
+    const own = Expo.testflight({
+      dir: "mobile",
+      ownLockfile: true,
+      runtime: ios,
+      appId: "123",
+      appStoreConnect,
+    });
+
+    const ran = run(own, { dir: "mobile", values });
+    expect(ran.status).toBe(0);
+    expect(ran.calls[0]).toBe("pnpm / --dir mobile install --frozen-lockfile");
+    expect(ran.calls.find((call) => call.startsWith("xcodebuild"))).toMatch(
+      /^xcodebuild \/mobile archive/,
+    );
+  });
+
   it("stops before building when the version already passed review, by either of Apple's states", () => {
     for (const version of [
       { appVersionState: "READY_FOR_DISTRIBUTION" },
@@ -467,6 +484,17 @@ describe("Expo.playInternal", scripts, () => {
       "gplay / release --package dev.example.hop --track internal --bundle android/app/build/outputs/bundle/release/app-release.aab --wait",
     );
     expect(ran.read(".fake/gplay-account")).toBe(`${ran.repo}/.fake/secret-play`);
+  });
+
+  it("installs in an app's directory that has its own lockfile", () => {
+    const ran = run(Expo.playInternal({ ...options, dir: "mobile", ownLockfile: true }), {
+      dir: "mobile",
+      values,
+    });
+
+    expect(ran.status).toBe(0);
+    expect(ran.calls[0]).toBe("pnpm / --dir mobile install --frozen-lockfile");
+    expect(ran.calls.at(-1)).toMatch(/^gplay \/mobile release /);
   });
 
   it("commits without sending the app's changes to review when asked", () => {

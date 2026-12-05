@@ -287,7 +287,22 @@ export interface StoreBuildOptions extends AppOptions {
    * None by default, so the build runs again only when the runtime version or the command changes.
    */
   readonly inputs?: Files.Files;
+  /**
+   * The app's directory has a lockfile of its own, apart from the repository root's workspace, as
+   * `Pnpm.install({ dir })` installs it, so the build installs there. By default it installs at the
+   * root, whose workspace an app in `dir` shares.
+   */
+  readonly ownLockfile?: boolean;
 }
+
+/**
+ * The store build's install, at the repository root or in the app's directory `$1`. The scripts are
+ * the steps' cache keys, so the root's install keeps the text it had.
+ */
+const installLine = (options: StoreBuildOptions) =>
+  options.ownLockfile === true
+    ? `pnpm --dir "$1" install --frozen-lockfile`
+    : "pnpm install --frozen-lockfile";
 
 /**
  * A store build's toolchain and key: it installs itself, so that a lockfile change alone doesn't build
@@ -321,10 +336,10 @@ export interface TestflightOptions extends Omit<StoreBuildOptions, "platform"> {
  * team comes from the Expo config's `ios.appleTeamId`, the workspace and scheme from what prebuild
  * generates.
  */
-const testflightScript = `set -euo pipefail
+const testflightScript = (install: string) => `set -euo pipefail
 expected=$2
 app=$3
-pnpm install --frozen-lockfile
+${install}
 ${enter}
 ${fieldFunction}
 ${sameRuntimeFunction}
@@ -420,7 +435,7 @@ export const testflight = (options: TestflightOptions) =>
       ...options.env,
     },
     secrets: { ASC_PRIVATE_KEY_PATH: Secret.file(options.appStoreConnect.key) },
-    run: cmd`bash -c ${testflightScript} calder-expo ${options.dir ?? "."} ${options.runtime} ${options.appId}`,
+    run: cmd`bash -c ${testflightScript(installLine(options))} calder-expo ${options.dir ?? "."} ${options.runtime} ${options.appId}`,
   });
 
 export interface PlayOptions extends StoreBuildOptions {
@@ -461,9 +476,9 @@ const sdkInit = `allprojects {
  * properties, which go into the generated gradle.properties rather than onto a command line. The
  * script is the step's cache key, so its text without the review flag stays what it was.
  */
-const playScript = (changesNotSentForReview: boolean) => `set -euo pipefail
+const playScript = (install: string, changesNotSentForReview: boolean) => `set -euo pipefail
 expected=$2
-pnpm install --frozen-lockfile
+${install}
 ${enter}
 ${fieldFunction}
 ${sameRuntimeFunction}
@@ -522,7 +537,7 @@ export const playInternal = (options: PlayOptions) =>
       UPLOAD_KEYSTORE_PASSWORD: Secret.file(options.password),
       GPLAY_SERVICE_ACCOUNT_JSON: Secret.file(options.serviceAccount),
     },
-    run: cmd`bash -c ${playScript(options.changesNotSentForReview === true)} calder-expo ${options.dir ?? "."} ${options.runtime}`,
+    run: cmd`bash -c ${playScript(installLine(options), options.changesNotSentForReview === true)} calder-expo ${options.dir ?? "."} ${options.runtime}`,
     // infra's gplay exits with 6 when Play refuses the commit for the app's review state in the Console:
     // a rejected change without `changesNotSentForReview`, or the flag with none. A person decides.
     noRetryCode: 6,
