@@ -292,6 +292,9 @@ export const evaluate = (job: StepJob, what: NonNullable<StepJob["evaluate"]>) =
         }),
       ),
       ...(evaluated.recorded === undefined ? {} : { recorded: evaluated.recorded }),
+      ...(evaluated.peak === undefined || evaluated.peak === 0
+        ? {}
+        : { peak: evaluated.peak + process.memoryUsage().rss }),
     } satisfies JobResult;
   }).pipe(Effect.flatMap((result) => pushed(result)));
 
@@ -299,7 +302,7 @@ export const evaluate = (job: StepJob, what: NonNullable<StepJob["evaluate"]>) =
  * The audit's evaluation (`evaluate.audit`, Resolve.ts `audit`): the records it contradicts and those it
  * couldn't check, with nothing pushed, since the controller compares derivations and builds none of them.
  * A worker whose Nix settings differ from those the records were picked under (`controller`), such as an
- * evaluator agent's or one after the host switched Nix, checks none: its derivations could differ from
+ * agent's or one after the host switched Nix, checks none: its derivations could differ from
  * what the records hold, and every record it contradicts is dropped.
  */
 export const audit = (job: StepJob, what: NonNullable<StepJob["evaluate"]>, held: Records) =>
@@ -347,7 +350,7 @@ const differs = (a: Settings, b: Settings) =>
   a.nix !== b.nix || a.ifd !== b.ifd || a.config !== b.config || a.features !== b.features;
 
 /**
- * What an evaluator agent's log says about its Nix: the version, import-from-derivation setting and
+ * What an agent's evaluation log says about its Nix: the version, import-from-derivation setting and
  * `NIX_CONFIG` hash it evaluates with, and a warning when they differ from the controller's, under which trusted runs' plans
  * look for records. Then the default branch's run after a merge evaluates again what the pull request did.
  */
@@ -379,10 +382,11 @@ export const evaluationCache = (
 ) => (remote === null ? Resolve.localCache(trust) : join(remote.workspaces, ".cache", trust));
 
 /**
- * On an evaluator agent: pushes the derivations an evaluation got, with what they depend on, to the
- * controller's store, whose builds realise them. Pushing computes the closure here and sends only what
- * the controller lacks: 8 s for infra's 25 builds when it lacks nothing, 322 s for their whole 51k-path
- * closure. Pulling from the controller asked for each path in turn and copied nothing in 12 minutes.
+ * On an agent: pushes the derivations an evaluation got, with what they depend on, to the controller's
+ * store, whose builds realise them. Pushing computes the closure here and sends only what the controller
+ * lacks: 8 s for infra's 25 builds when it lacks nothing, 322 s for their whole 51k-path closure. Pulling
+ * from the controller asked for each path in turn and copied nothing in 12 minutes. A worker in a unit
+ * asks its agent to push them (ControllerProxy `serve`'s `push`), which holds the store's key.
  */
 export const pushed = (result: Extract<JobResult, { _tag: "Evaluated" }>) =>
   Effect.gen(function* () {
@@ -390,18 +394,59 @@ export const pushed = (result: Extract<JobResult, { _tag: "Evaluated" }>) =>
 
     if (remote === null) return result as JobResult;
 
-    if (remote.store === undefined) {
-      return {
-        _tag: "Died",
-        message: "this agent has no store to push derivations to (calder agent --evaluator)",
-      } satisfies JobResult;
-    }
-
     const drvs = [
       ...new Set(Object.values(result.derivations).flatMap((d) => (d === null ? [] : [d.drv]))),
     ];
 
     if (drvs.length === 0) return result;
+
+    if (remote.store === undefined && remote.bridged === true) {
+      const asked = yield* Effect.tryPromise(() =>
+        fetch(`${remote.url}/push`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ drvs }),
+        }).then(async (response) => {
+          const answer = (await response.json().catch(() => null)) as {
+            readonly ok?: unknown;
+            readonly message?: unknown;
+          } | null;
+
+          return {
+            ok: response.ok && answer?.ok === true,
+            message:
+              typeof answer?.message === "string"
+                ? answer.message
+                : `the agent answered ${response.status}`,
+          };
+        }),
+      ).pipe(
+        Effect.catch((error) =>
+          Effect.succeed({ ok: false, message: `the agent couldn't be asked: ${error.message}` }),
+        ),
+      );
+
+      if (!asked.ok)
+        return {
+          _tag: "Died",
+          message: `pushing the derivations to the controller's store failed: ${asked.message}`,
+        } satisfies JobResult;
+
+      yield* log(
+        "calder",
+        `pushed the derivations of ${drvs.length} builds to the controller's store: ${asked.message}`,
+      );
+
+      return result;
+    }
+
+    if (remote.store === undefined) {
+      return {
+        _tag: "Died",
+        message: "this agent has no store to push derivations to (calder agent --evaluation-store)",
+      } satisfies JobResult;
+    }
+
     const started = Date.now();
 
     const copy = yield* Exec.exec([

@@ -291,37 +291,4 @@ describe("the attributes of a same-repo pull request's plan a trusted run takes"
         ).toEqual(["c", appAttr]);
       }).pipe(Effect.provide(sqlite)),
   );
-
-  it.effect(
-    "include one taken from a record an evaluator agent made for a same-repo pull request",
-    () =>
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-
-        const pullRequest = {
-          project: "app",
-          id: "app-2",
-          trust: "pr",
-          fork: 0,
-          event: JSON.stringify({ _tag: "PullRequest", number: 5, fork: false }),
-        } as const;
-
-        const recorded = {
-          footprints: [{ id: "1", revision: "a", entries: [["flake.nix", "read"] as const] }],
-          evaluations: [
-            { id: 1, attr: "a", footprint: "1", count: 1, digest: "d", derivation: null },
-          ],
-        };
-
-        // As Runs.ts `evaluateBuilds` keeps what an evaluator agent recorded.
-        yield* Rows.keepRecords(pullRequest, "main", recorded, "trusted");
-        const [row] = yield* sql<{ id: number }>`select id from evaluations where run_id = 'app-2'`;
-        expect(yield* Rows.trustedAttrs("app", plan({ a: row!.id }), null)).toEqual([
-          "a",
-          "b",
-          "c",
-          appAttr,
-        ]);
-      }).pipe(Effect.provide(sqlite)),
-  );
 });

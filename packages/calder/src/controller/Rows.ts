@@ -403,7 +403,7 @@ export const earlierPlan = (run: RunRow, defaultBranch: string | undefined) =>
 /**
  * The attributes of a same-repo pull request's plan that a trusted run of its tree may take (`earlierPlan`),
  * `appAttr` among them for the app's name: those the plan evaluated, those it took from trusted footprint
- * records (`fromRecords`), which are trusted runs' and an evaluator agent's (`keepRecords`), and those it took
+ * records (`fromRecords`), which are trusted runs' (`keepRecords`), and those it took
  * from the earlier plan it was handed that a trusted run may take of that one. It took one when it says so
  * (`reused`) or when its value is that plan's, since a worker could leave an attribute out of `reused`. The
  * worker that planned ran the pull request's ci.ts, so only the controller says this.
@@ -541,11 +541,6 @@ export const keepRecords = (
   run: Pick<RunRow, "project" | "fork" | "trust" | "id" | "event">,
   defaultBranch: string | undefined,
   recorded: Records,
-  /**
-   * Whom the records count for: the run's trust, or trusted for a same-repo pull request's evaluation on
-   * an evaluator agent, where none of the pull request's code ran (Runs.ts `evaluateBuilds`).
-   */
-  trust: Domain.Trust = run.trust,
 ) =>
   Effect.gen(function* () {
     if (!writesRecords(run, defaultBranch) || recorded.evaluations.length === 0) return;
@@ -578,7 +573,7 @@ export const keepRecords = (
           yield* sql`insert into evaluations (project, attr, footprint, count, digest, derivation, app, trust, run_id, created_at)
           values (${run.project}, ${e.attr}, ${footprint}, ${e.count}, ${e.digest},
             ${e.derivation === null ? null : JSON.stringify(e.derivation)}, ${e.app === undefined ? null : JSON.stringify(e.app)},
-            ${trust}, ${run.id}, ${now})`;
+            ${run.trust}, ${run.id}, ${now})`;
         }
 
         yield* sql`delete from evaluations where project = ${run.project} and id not in (select id from (

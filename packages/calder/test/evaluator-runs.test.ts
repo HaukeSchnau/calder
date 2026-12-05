@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import { appAttr, type Job, type JobResult, type PlannedStep } from "#/Protocol.ts";
 import { RunsCore } from "#/controller/Runs.ts";
@@ -80,10 +81,10 @@ describe("evaluating a run's builds with an evaluator agent connected", () => {
   );
 
   it.live(
-    "goes to the agent for a same-repo pull request, whose records then count for trusted runs",
+    "goes to an agent's pull-request sandbox for a same-repo pull request, whose records count for pull requests only",
     () =>
       Effect.gen(function* () {
-        const { evaluations, records, trusted } = yield* drive({
+        const { evaluations, records, trusted, pools } = yield* drive({
           steps: [deferred("srv-1")],
           event: pullRequest,
           evaluator: true,
@@ -92,27 +93,60 @@ describe("evaluating a run's builds with an evaluator agent connected", () => {
         });
 
         expect(evaluations).toEqual(["srv-1 evaluates"]);
-        expect(records).toEqual([{ attr: "checks.aarch64-linux.srv-1", trust: "trusted" }]);
-        // The push run after the merge, of the same tree, takes it instead of evaluating again.
-        expect(trusted?.evaluations.map((e) => e.attr)).toEqual(["checks.aarch64-linux.srv-1"]);
+        expect(pools.get("srv-1")).toBe("pr");
+        // The pull request's tasks run as the evaluation's user there, so a trusted run doesn't take them.
+        expect(records).toEqual([{ attr: "checks.aarch64-linux.srv-1", trust: "pr" }]);
+        expect(trusted?.evaluations ?? []).toEqual([]);
       }),
   );
 
+  it.live("goes to an agent's forks' sandbox for a fork's pull request", () =>
+    Effect.gen(function* () {
+      const { evaluations, jobs, pools } = yield* drive({
+        steps: [deferred("srv-1")],
+        event: { ...pullRequest, fork: true },
+        evaluator: true,
+        valid: () => true,
+        result: (_step, job) => (job.evaluate === undefined ? undefined : evaluated),
+      });
+
+      expect(evaluations).toEqual(["srv-1 evaluates"]);
+      expect(jobs).toEqual(["srv-1 evaluates", "srv-1"]);
+      expect(pools.get("srv-1")).toBe("fork");
+    }),
+  );
+
   it.live(
-    "stays in the forks' sandbox for a fork's pull request, whose records count for none but pull requests",
+    "runs a project's first evaluation alone on its agent, and what it held sizes the next ones",
     () =>
       Effect.gen(function* () {
-        const { evaluations, jobs, pools } = yield* drive({
+        const GiB = 1024 ** 3;
+
+        const first = yield* drive({
           steps: [deferred("srv-1")],
-          event: { ...pullRequest, fork: true },
           evaluator: true,
           valid: () => true,
+          result: (_step, job) =>
+            job.evaluate === undefined ? undefined : { ...evaluated, peak: 3 * GiB },
+        });
+
+        expect(first.evaluationMemory).toEqual([Number.MAX_SAFE_INTEGER]);
+        expect(first.peaks).toEqual([{ project: "app", run_id: "app-2", peak: 3 * GiB }]);
+
+        const next = yield* drive({
+          steps: [deferred("srv-1")],
+          evaluator: true,
+          valid: () => true,
+          seed: Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`insert into evaluation_peaks (project, run_id, peak, finished_at)
+              values ('app', 'app-0', ${4 * GiB}, 1), ('app', 'app-1', ${2 * GiB}, 2),
+                ('other', 'other-1', ${9 * GiB}, 3)`;
+          }),
           result: (_step, job) => (job.evaluate === undefined ? undefined : evaluated),
         });
 
-        expect(evaluations).toEqual([]);
-        expect(jobs[0]).toBe("srv-1 evaluates");
-        expect(pools.get("srv-1")).toBe("fork");
+        expect(next.evaluationMemory).toEqual([4 * GiB]);
       }),
   );
 
@@ -199,7 +233,7 @@ describe("evaluating a run's builds with an evaluator agent connected", () => {
           where.push(job.run.flake === "" ? "agent" : "here");
 
           return job.run.flake === ""
-            ? { _tag: "Lost", message: "no evaluator agent could take it" }
+            ? { _tag: "Lost", message: "no agent could evaluate it" }
             : evaluated;
         },
       });
@@ -234,7 +268,7 @@ describe("evaluating a run's builds with an evaluator agent connected", () => {
   );
 
   it.live(
-    "evaluates here what the agent couldn't, such as an import from another system's build, and keeps each part's trust",
+    "evaluates here what the agent couldn't, such as an import from another system's build, all of it under the run's trust",
     () =>
       Effect.gen(function* () {
         const asked: Array<{
@@ -298,7 +332,7 @@ describe("evaluating a run's builds with an evaluator agent connected", () => {
         expect(steps.get("mbp")?.needs).toEqual(["srv-1"]);
         // The fake's evaluations here all record mbp, the alone one of `throws` too.
         expect(records).toEqual([
-          { attr: "checks.aarch64-linux.srv-1", trust: "trusted" },
+          { attr: "checks.aarch64-linux.srv-1", trust: "pr" },
           { attr: "checks.aarch64-linux.mbp", trust: "pr" },
           { attr: "checks.aarch64-linux.mbp", trust: "pr" },
         ]);

@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs
 import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
 import { link, sdkPath } from "#/Gen.ts";
-import type { Job as JobSpec, JobResult, PlanSpec } from "#/Protocol.ts";
+import type { Job as JobSpec, JobResult, PlanSpec, RunInfo } from "#/Protocol.ts";
 import * as Client from "./Client.ts";
 import * as Deploy from "./Deploy.ts";
 import * as Egress from "./Egress.ts";
@@ -168,7 +168,7 @@ const pipelineDir = (spec: Extract<JobSpec, { readonly _tag: "Step" }>) =>
   });
 
 /**
- * The run as an evaluator agent's worker evaluates it: from a full mirror of the project in the agent's
+ * The run as an agent's worker evaluates it: from a full mirror of the project in the agent's
  * workspaces, fetched from the controller, so Nix gets the same source, `lastModified` and `revCount`, and
  * so the same derivations, as from the controller's mirror. A shallow copy would lack `revCount`.
  */
@@ -219,8 +219,8 @@ export const evaluatedRun = (spec: Extract<JobSpec, { readonly _tag: "Step" }>) 
 
 export const step = (spec: Extract<JobSpec, { readonly _tag: "Step" }>) =>
   Effect.gen(function* () {
-    // An evaluation runs no ci.ts, only Calder's evaluator, so nothing of a pull request's code runs in
-    // its worker: what it records counts like a trusted run's when it ran on an evaluator agent.
+    // An evaluation runs no ci.ts, only Calder's evaluator, but Nix evaluates the run's flake, which can
+    // read what this worker's user can and copy it into the store: a pull request's runs in its sandbox.
     if (spec.evaluate !== undefined) {
       const job = yield* Client.Job;
       const run = yield* evaluatedRun(spec);
@@ -303,6 +303,7 @@ export const run = (
           ? {
               url: `http://127.0.0.1:${(yield* Tunnel.loopback(options.controller)).port}`,
               workspaces: options.workspaces,
+              bridged: true,
             }
           : null;
 
@@ -318,6 +319,24 @@ export const run = (
     );
   }).pipe(Effect.scoped);
 
+/**
+ * The run as a worker in a unit of an agent's host sees it, which reaches the controller only through its
+ * agent's socket at `url`: the project's mirror, and an evaluation's flake inputs, which Runs.ts
+ * `forEvaluator` names by the controller's `/git/` URLs.
+ */
+export const throughAgent = (run: RunInfo, url: string): RunInfo => ({
+  ...run,
+  mirror: `${url}/git/${run.project}.git`,
+  mirrors: Object.fromEntries(
+    Object.entries(run.mirrors).map(([input, target]) => [
+      input,
+      /^https?:\/\/[^/]+\/git\/[^/]+$/.test(target)
+        ? `${url}/git/${target.slice(target.lastIndexOf("/") + 1)}`
+        : target,
+    ]),
+  ),
+});
+
 /** Runs the job; a `bridged` worker reaches the controller's mirrors through its agent's socket too. */
 const job = (id: string, token: string, remote: Client.Remote | null, bridged: boolean) =>
   Effect.gen(function* () {
@@ -326,10 +345,7 @@ const job = (id: string, token: string, remote: Client.Remote | null, bridged: b
 
     const spec =
       bridged && remote !== null
-        ? {
-            ...fetched,
-            run: { ...fetched.run, mirror: `${remote.url}/git/${fetched.run.project}.git` },
-          }
+        ? { ...fetched, run: throughAgent(fetched.run, remote.url) }
         : fetched;
 
     Object.assign(process.env, Repo.insteadOf(spec.run.mirrors));

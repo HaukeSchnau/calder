@@ -354,6 +354,13 @@ export const migrations = {
     yield* sql`create table pipeline_generated (project text not null, branch text not null, generated text not null,
       run_created_at integer not null, primary key (project, branch))`;
   }),
+  "0031_evaluation_peaks": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // The memory each run's build evaluation held at most, which the project's later ones reserve on the
+    // agent that takes them (Estimates.ts `evaluations`). Only each project's last ten stay.
+    yield* sql`create table evaluation_peaks (project text not null, run_id text not null, peak integer not null,
+      finished_at integer not null, primary key (project, run_id))`;
+  }),
 };
 
 /**

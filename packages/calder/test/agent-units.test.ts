@@ -65,6 +65,24 @@ describe("an agent's units", () => {
       expect(result.pr.egress).toBe("HTTP/1.1 403 Not On The Allowlist");
       // A listed host goes through on whichever of its addresses answers, here 127.0.0.1 after ::1.
       expect(result.pr.listed).toBe("HTTP/1.1 200 Connection Established");
+      // Only an evaluation's agent pushes, and only derivations, with the agent's own store.
+      expect(result.pr.pushed).toBe("404 not a worker's route\n");
+      expect(result.evaluation.code).toBe(0);
+      expect(JSON.parse(result.evaluation.found.pushed.replace(/^200 /, ""))).toMatchObject({
+        ok: true,
+      });
+      expect(result.evaluation.pushedWith).toBe(
+        "--extra-experimental-features nix-command copy --derivation --to ssh-ng://nix-ssh@controller -- /nix/store/00000000000000000000000000000000-srv-1.drv",
+      );
+      // One push at a time, of a bounded size, and none outlives the job.
+      expect(result.evaluation.found.pushedMeanwhile).toBe(
+        `409 ${JSON.stringify({ ok: false, message: "a push of this job's runs already" })}`,
+      );
+      expect(result.evaluation.found.pushedLarge).toMatch(/^413 /);
+      expect(result.evaluation.slowAlive).toBe(false);
+      expect(result.evaluation.found.pushedOther).toBe(
+        `502 ${JSON.stringify({ ok: false, message: "\"/nix/store/00000000000000000000000000000000-secret\" isn't a derivation's store path" })}`,
+      );
       // A trusted job's unit has the network, and no egress proxy.
       expect(result.trusted.egress).toBeNull();
       // A job's unit is stopped however the job ends, also when the job is stopped; its directory goes with it.

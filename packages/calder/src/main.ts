@@ -2,6 +2,7 @@
 import { BunRuntime, BunServices } from "@effect/platform-bun";
 import { Domain, NotFound, Refused } from "@calder-ci/api";
 import { Event, Calder } from "@calder-ci/core";
+import * as Config from "effect/Config";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -140,6 +141,15 @@ const agent = Command.make(
       ),
       Flag.optional,
     ),
+    evaluationStore: Flag.String("evaluation-store").pipe(
+      Flag.withDescription(
+        "Take the controller's evaluation jobs too, of the pools it runs and while they fit --memory, and push the derivations they evaluate to this store, the controller's (such as ssh-ng://nix-ssh@controller). The agent pushes a unit's, so the store's key stays with it. Default: $CALDER_EVALUATION_STORE",
+      ),
+      // A host's unit sets it in the environment, which an agent that still runs an older controller's
+      // Calder (agent-follow) ignores, where it would refuse a flag it doesn't know and never start.
+      Flag.withFallbackConfig(Config.String("CALDER_EVALUATION_STORE")),
+      Flag.optional,
+    ),
     units: Flag.String("units").pipe(
       Flag.withDescription(
         "Start each job's worker as this host's sandboxed unit of its pool, calder-job-<pool>@<job>.service, and so take pull requests' jobs too; each job gets a directory here with its token and sockets. The units' names are a controller's, so its host can't run such an agent",
@@ -176,33 +186,51 @@ const agent = Command.make(
 
     return Option.isSome(flags.deploys) !== Option.isSome(flags.switch)
       ? Effect.die(new Error("--deploys and --switch go together"))
-      : Option.isSome(flags.units) && Option.isSome(flags.evaluator)
+      : Option.isSome(flags.evaluator) && Option.isSome(flags.evaluationStore)
         ? Effect.die(
             new Error(
-              "an evaluator agent runs its workers itself: --units and --evaluator don't go together",
+              "an evaluator agent takes evaluations only, and --evaluation-store has an agent take them too: choose one",
             ),
           )
-        : Option.isSome(flags.sandbox) && Option.isNone(flags.units)
-          ? Effect.die(new Error("--sandbox needs --units, where its jobs get their directories"))
-          : pools !== null && !pools.every(Schema.is(Pool))
-            ? Effect.die(new Error(`--pools names a pool other than ${Pool.literals.join(", ")}`))
-            : Agent.run({
-                ...flags,
-                platform: system,
-                calder: [process.argv[0]!, process.argv[1]!],
-                slotsFile: Option.getOrNull(flags.slotsFile),
-                memory: Option.getOrNull(flags.memory),
-                each: Option.getOrNull(flags.each),
-                admission: Option.getOrNull(flags.admission),
-                evaluator: Option.getOrNull(flags.evaluator),
-                units: Option.getOrNull(flags.units),
-                sandbox: Option.getOrNull(flags.sandbox),
-                pools,
-                deploys:
-                  Option.isSome(flags.deploys) && Option.isSome(flags.switch)
-                    ? { host: flags.deploys.value, switch: flags.switch.value }
-                    : null,
-              });
+        : Option.isSome(flags.units) && Option.isSome(flags.evaluator)
+          ? Effect.die(
+              new Error(
+                "an evaluator agent runs its workers itself: --units and --evaluator don't go together",
+              ),
+            )
+          : Option.isSome(flags.evaluationStore) &&
+              (Option.isNone(flags.units) || Option.isSome(flags.sandbox))
+            ? Effect.die(
+                new Error(
+                  "--evaluation-store needs --units without --sandbox: an evaluation's unit is what bounds its memory, and a pull request's runs sandboxed there",
+                ),
+              )
+            : Option.isSome(flags.sandbox) && Option.isNone(flags.units)
+              ? Effect.die(
+                  new Error("--sandbox needs --units, where its jobs get their directories"),
+                )
+              : pools !== null && !pools.every(Schema.is(Pool))
+                ? Effect.die(
+                    new Error(`--pools names a pool other than ${Pool.literals.join(", ")}`),
+                  )
+                : Agent.run({
+                    ...flags,
+                    platform: system,
+                    calder: [process.argv[0]!, process.argv[1]!],
+                    slotsFile: Option.getOrNull(flags.slotsFile),
+                    memory: Option.getOrNull(flags.memory),
+                    each: Option.getOrNull(flags.each),
+                    admission: Option.getOrNull(flags.admission),
+                    evaluator: Option.getOrNull(flags.evaluator),
+                    evaluationStore: Option.getOrNull(flags.evaluationStore),
+                    units: Option.getOrNull(flags.units),
+                    sandbox: Option.getOrNull(flags.sandbox),
+                    pools,
+                    deploys:
+                      Option.isSome(flags.deploys) && Option.isSome(flags.switch)
+                        ? { host: flags.deploys.value, switch: flags.switch.value }
+                        : null,
+                  });
   },
 ).pipe(Command.withDescription("Run the controller's jobs for this host's platform"));
 

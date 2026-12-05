@@ -96,8 +96,13 @@ export const fetching = <A, E, R>(fetch: Effect.Effect<A, E, R>) =>
 export interface Remote {
   readonly url: string;
   readonly workspaces: string;
-  /** On an evaluator agent: the controller's store, where an evaluation job pushes its derivations. */
+  /** On an agent that evaluates: the controller's store, where an evaluation job pushes its derivations. */
   readonly store?: string;
+  /**
+   * In a unit of an agent's host (`calder agent --units`): `url` leads to the agent's socket, where an
+   * evaluation asks the agent to push its derivations (ControllerProxy `serve`'s `push`).
+   */
+  readonly bridged?: boolean;
 }
 
 /** The worker's job: its id and token, the controller client, and a buffer for events. */

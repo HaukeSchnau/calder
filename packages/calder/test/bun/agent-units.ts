@@ -43,6 +43,14 @@ for (const command of ["systemctl", "sandbox"]) {
   chmodSync(join(bin, command), 0o755);
 }
 
+// The store push an evaluation's agent runs: it writes its arguments and succeeds.
+writeFileSync(
+  join(bin, "nix"),
+  `#!/bin/sh\ncase "$*" in *slow*) echo $$ > ${join(out, "nix-slow.pid")}; exec sleep 30;; esac\necho "$@" > ${join(out, "nix")}\n`,
+);
+
+chmodSync(join(bin, "nix"), 0o755);
+
 process.env.PATH = `${bin}:${process.env.PATH}`;
 
 // The controller's side: what a worker's requests and messages reach.
@@ -90,6 +98,44 @@ const result = await Effect.runPromise(
 
     const kept = existsSync(join(units, "0a1b"));
 
+    // An evaluation's worker asks the agent to push its derivations, which the agent's own store key does.
+    const evaluationCode = yield* Effect.scoped(
+      Agent.runInUnit(
+        {
+          ...options,
+          push: (drvs, signal) =>
+            Effect.runPromise(
+              Agent.push("ssh-ng://nix-ssh@controller", drvs).pipe(
+                Effect.provide(BunServices.layer),
+              ),
+              { signal },
+            ).catch(() => ({ ok: false, message: "ended" })),
+        },
+        {
+          _tag: "Start",
+          job: "e0e0",
+          token: "t",
+          pool: "pr",
+          egress: { allow: [], allowPrivate: [] },
+          evaluation: true,
+        },
+      ),
+    );
+
+    const pushedWith = readFileSync(join(out, "nix"), "utf8").trim();
+    // The slow push ended with the job.
+    const slow = Number(readFileSync(join(out, "nix-slow.pid"), "utf8"));
+    let slowAlive = true;
+
+    for (let waited = 0; slowAlive && waited < 5000; waited += 50) {
+      try {
+        process.kill(slow, 0);
+        yield* Effect.sleep("50 millis");
+      } catch {
+        slowAlive = false;
+      }
+    }
+
     const stopping = yield* Effect.forkChild(
       Effect.scoped(
         Agent.runInUnit(options, { _tag: "Start", job: "5709", token: "t", pool: "trusted" }),
@@ -98,7 +144,12 @@ const result = await Effect.runPromise(
 
     while (!existsSync(join(out, "5709.json"))) yield* Effect.sleep("20 millis");
     yield* Fiber.interrupt(stopping);
-    const unitCalls = readFileSync(join(out, "calls"), "utf8").trim().split("\n");
+
+    const unitCalls = readFileSync(join(out, "calls"), "utf8")
+      .trim()
+      .split("\n")
+      .filter((call) => !call.includes("@e0e0."));
+
     rmSync(join(out, "calls"));
 
     // A host's sandbox gets the job directory's canonical path, which a profile can match, behind a link.
@@ -146,6 +197,12 @@ const result = await Effect.runPromise(
 
     return {
       code,
+      evaluation: {
+        code: evaluationCode,
+        found: JSON.parse(readFileSync(join(out, "e0e0.json"), "utf8")),
+        pushedWith,
+        slowAlive,
+      },
       kept,
       keptStopped: existsSync(join(units, "5709")),
       pr: JSON.parse(readFileSync(join(out, "0a1b.json"), "utf8")),

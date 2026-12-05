@@ -96,15 +96,7 @@ export interface Adopted {
   readonly startedAt: number;
 }
 
-/**
- * Whether a job may not run on any agent. Agents take the pools they say they sandbox (Agents `takes`);
- * evaluator agents run every evaluation as one user, which a same-repo pull request's may share, since
- * it runs none of its code, only Calder's evaluator, but a fork's may not.
- */
-export const refusedOnAgents = (options: { readonly pool: Pool; readonly evaluation?: boolean }) =>
-  options.pool === "fork" && options.evaluation === true;
-
-/** How long the evaluator agents may run nothing while an evaluation waits, before the controller evaluates it. */
+/** How long the agents that evaluate may run nothing while an evaluation waits, before the controller evaluates it. */
 export const evaluatorWait = "2 minutes";
 
 /**
@@ -147,13 +139,13 @@ export class Jobs extends Context.Service<
          */
         readonly systems?: ReadonlyArray<string>;
         /**
-         * A build evaluation for an evaluator agent (`calder agent --evaluator`) of any platform. Its worker
-         * runs no ci.ts, only Calder's evaluator and pure `nix eval`, so a same-repo pull request's may go too.
+         * A build evaluation for an agent of any platform that evaluates (Agents `takesEvaluation`), in the
+         * job's pool there: the flake is the run's code, which a pull request's evaluation runs in its sandbox.
          */
         readonly evaluation?: boolean;
         /**
-         * An evaluation nobody waits for, such as the nightly audit's (Runs.ts `audit`): an evaluator agent
-         * runs it only while no other evaluation waits, and stops it for one (Agents `background`).
+         * An evaluation nobody waits for, such as the nightly audit's (Runs.ts `audit`): an agent runs it
+         * only while no other evaluation waits, and stops it for one (Agents `background`).
          */
         readonly background?: boolean;
         /**
@@ -603,15 +595,6 @@ export const layer = Layer.effect(Jobs)(
           options.host !== undefined ||
           platform !== config.system;
 
-        if (remote && refusedOnAgents(options)) {
-          const refused: JobResult = {
-            _tag: "Died",
-            message: "agents don't evaluate forks' pull requests",
-          };
-
-          return { result: refused, usage: { cpuSeconds: null, memoryPeakBytes: null }, id };
-        }
-
         const persisted =
           options.adoptable === true &&
           !remote &&
@@ -785,7 +768,9 @@ export const layer = Layer.effect(Jobs)(
               .usage()
               .filter(
                 (a) =>
-                  a.connected && !a.current && (evaluation ? a.evaluator : a.platform === platform),
+                  a.connected &&
+                  !a.current &&
+                  (evaluation ? a.evaluator || a.evaluates : a.platform === platform),
               );
 
             const why = stale
@@ -815,7 +800,7 @@ export const layer = Layer.effect(Jobs)(
               ...(options.host === undefined ? {} : { host: options.host }),
               memory: options.memory ?? null,
               prefer: options.prefer ?? [],
-              // The controller evaluates what no evaluator agent takes soon, as it did without one.
+              // The controller evaluates what no agent takes soon, as it did before agents evaluated.
               ...(options.evaluation === true ? { within: evaluatorWait } : {}),
               onPlaced: (agent) =>
                 Effect.sync(() => (job.running = true)).pipe(
@@ -848,7 +833,7 @@ export const layer = Layer.effect(Jobs)(
                           ? "the agent lost the worker"
                           : code === -2
                             ? options.evaluation === true
-                              ? "no evaluator agent could take it"
+                              ? "no agent could evaluate it"
                               : "no agent had a free slot"
                             : `the worker exited with ${code} on the agent without a result`,
                     }),

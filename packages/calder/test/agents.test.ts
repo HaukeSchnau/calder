@@ -22,6 +22,7 @@ const connect = (
     slots = 1,
     platform = "aarch64-darwin",
     evaluator = false,
+    evaluates = false,
     portableOnly = false,
     pools,
     deploys = null,
@@ -34,6 +35,7 @@ const connect = (
     host?: string | null;
     deploys?: string | null;
     evaluator?: boolean;
+    evaluates?: boolean;
     portableOnly?: boolean;
     pools?: ReadonlyArray<Pool>;
     running?: ReadonlyArray<string>;
@@ -56,6 +58,7 @@ const connect = (
           build: "b1",
           compatibility,
           evaluator,
+          evaluates,
           portableOnly,
           ...(pools === undefined ? {} : { pools }),
           deploys,
@@ -158,6 +161,7 @@ describe("Agents", () => {
           compatibility: 1,
           current: true,
           evaluator: false,
+          evaluates: false,
           portableOnly: false,
           pools: ["trusted"],
           deploys: null,
@@ -460,7 +464,7 @@ describe("Agents", () => {
   );
 
   it.effect(
-    "an evaluator agent takes evaluation jobs of any platform and no tasks, and other agents no evaluations",
+    "an evaluator agent takes evaluation jobs of any platform but no pull request's, and no tasks, and other agents no evaluations",
     () =>
       Effect.gen(function* () {
         const agents = Agents.make("secret", 1);
@@ -486,9 +490,18 @@ describe("Agents", () => {
           }),
         );
 
+        // A pull request's evaluation would run its flake as the evaluator's user, beside the store's key.
+        const pr = yield* Effect.forkChild(
+          agents.run({ id: "pr-eval", token: "tp" }, "aarch64-linux", {
+            evaluation: true,
+            pool: "pr",
+            wait: false,
+          }),
+        );
+
         yield* ticks;
-        expect(reasons).toEqual(["an evaluator agent to take it"]);
-        // An x86_64-linux agent that isn't an evaluator takes the task, never the evaluation.
+        expect(reasons).toEqual(["an agent with room to evaluate it"]);
+        // An x86_64-linux agent that doesn't evaluate takes the task, never the evaluation.
         const tower = yield* connect(agents, { name: "tower", platform: "x86_64-linux", slots: 2 });
         expect(tower.orders).toEqual([
           { _tag: "Start", job: "task", token: "tt", pool: "trusted" },
@@ -496,7 +509,10 @@ describe("Agents", () => {
         // The evaluator takes the evaluation once it has a slot, and no task.
         yield* agents.offer({ ...auth, name: "dev-hauke" }, 2);
         yield* ticks;
-        expect(dev.orders).toEqual([{ _tag: "Start", job: "eval", token: "te", pool: "trusted" }]);
+        expect(dev.orders).toEqual([
+          { _tag: "Start", job: "eval", token: "te", pool: "trusted", evaluation: true },
+        ]);
+        expect(yield* Fiber.join(pr)).toBe(-2);
 
         const another = yield* Effect.forkChild(
           agents.run({ id: "task2", token: "t2" }, "x86_64-linux"),
@@ -798,7 +814,7 @@ describe("Agents", () => {
       Effect.gen(function* () {
         const agents = Agents.make("secret", 1);
         yield* agents.started;
-        expect(yield* agents.evaluating).toBe(true);
+        expect(yield* agents.evaluating("trusted")).toBe(true);
 
         const early = yield* Effect.forkChild(
           agents.run({ id: "early", token: "te" }, "aarch64-linux", {
@@ -834,7 +850,7 @@ describe("Agents", () => {
         expect(waiting.pollUnsafe()).toBeUndefined();
         yield* later("1 minute");
         expect(yield* Fiber.join(waiting)).toBe(-2);
-        expect(yield* alone.evaluating).toBe(false);
+        expect(yield* alone.evaluating("trusted")).toBe(false);
       }),
   );
 
@@ -843,11 +859,11 @@ describe("Agents", () => {
     () =>
       Effect.gen(function* () {
         const agents = Agents.make("secret", 1);
-        expect(yield* agents.evaluating).toBe(false);
+        expect(yield* agents.evaluating("trusted")).toBe(false);
 
         // An agent of an older Calder takes no evaluation.
         const old = yield* connect(agents, { name: "old", evaluator: true, compatibility: 0 });
-        expect(yield* agents.evaluating).toBe(false);
+        expect(yield* agents.evaluating("trusted")).toBe(false);
         yield* Fiber.interrupt(old.fiber);
 
         const dev = yield* connect(agents, {
@@ -856,12 +872,12 @@ describe("Agents", () => {
           evaluator: true,
         });
 
-        expect(yield* agents.evaluating).toBe(true);
+        expect(yield* agents.evaluating("trusted")).toBe(true);
         yield* Fiber.interrupt(dev.fiber);
         yield* later("9 minutes");
-        expect(yield* agents.evaluating).toBe(true);
+        expect(yield* agents.evaluating("trusted")).toBe(true);
         yield* later("1 minute");
-        expect(yield* agents.evaluating).toBe(false);
+        expect(yield* agents.evaluating("trusted")).toBe(false);
       }),
   );
 
@@ -1713,7 +1729,7 @@ describe("a hold on an agent's memory", () => {
         const second = yield* evaluating(agents, "eval-2", "2 minutes");
 
         const why =
-          "an evaluator agent to take it; dev-hauke waits for fleet-1 rebuild-drill on its host";
+          "an agent with room to evaluate it; dev-hauke waits for fleet-1 rebuild-drill on its host";
 
         expect(second.reasons).toEqual([why]);
 
@@ -1996,4 +2012,410 @@ describe("a hold on an agent's memory", () => {
       }),
     );
   });
+});
+
+describe("agents that evaluate beside their jobs", () => {
+  const GiB = 1024 ** 3;
+
+  const started = (orders: ReadonlyArray<AgentOrder>) =>
+    orders.flatMap((o) => (o._tag === "Start" ? [o.job] : []));
+
+  const pools: ReadonlyArray<Pool> = ["pr", "fork", "trusted", "default-branch"];
+
+  /** dev-hauke's task agent, which evaluates too, with the drill's room. */
+  const tasks = (agents: Agents.Agents["Service"]) =>
+    connect(agents, {
+      name: "dev-hauke-tasks",
+      platform: "x86_64-linux",
+      slots: 3,
+      memory: 7.5 * GiB,
+      each: 2.5 * GiB,
+      evaluates: true,
+      pools,
+      host: "dev-hauke",
+    });
+
+  const evaluation = (
+    agents: Agents.Agents["Service"],
+    id: string,
+    options: {
+      readonly pool?: Pool;
+      readonly memory?: number;
+      readonly within?: Duration.Input;
+    } = {},
+  ) =>
+    Effect.gen(function* () {
+      const reasons: Array<string> = [];
+
+      const fiber = yield* Effect.forkChild(
+        agents.run({ id, token: id }, "aarch64-linux", {
+          evaluation: true,
+          pool: options.pool ?? "pr",
+          memory: options.memory ?? 5 * GiB,
+          ...(options.within === undefined ? {} : { within: options.within }),
+          onWaiting: (reason) => Effect.sync(() => void reasons.push(reason)),
+        }),
+      );
+
+      yield* ticks;
+
+      return { reasons, fiber };
+    });
+
+  const task = (agents: Agents.Agents["Service"], id: string, memory: number) =>
+    Effect.forkChild(
+      agents.run({ id, token: id }, "x86_64-linux", { memory, pool: "pr", also: ["x86_64-linux"] }),
+    );
+
+  it.effect(
+    "takes a pull request's evaluation into its sandboxed unit, holding its expected memory, and tasks fit beside it",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const agent = yield* tasks(agents);
+        const pr = yield* evaluation(agents, "eval-1");
+
+        expect(agent.orders).toEqual([
+          {
+            _tag: "Start",
+            job: "eval-1",
+            token: "eval-1",
+            pool: "pr",
+            egress: { allow: [], allowPrivate: [] },
+            evaluation: true,
+          },
+        ]);
+        expect(agents.usage().find((a) => a.name === "dev-hauke-tasks")).toMatchObject({
+          evaluates: true,
+          evaluator: false,
+          room: 2.5 * GiB,
+        });
+
+        // A task of 2 GiB fits beside it; one of 3 doesn't.
+        yield* task(agents, "small", 2 * GiB);
+        yield* task(agents, "large", 3 * GiB);
+        yield* ticks;
+        expect(started(agent.orders)).toEqual(["eval-1", "small"]);
+
+        yield* agents.exited({ ...auth, name: "dev-hauke-tasks" }, "eval-1", 0);
+        yield* ticks;
+        expect(yield* Fiber.join(pr.fiber)).toBe(0);
+        expect(started(agent.orders)).toEqual(["eval-1", "small", "large"]);
+      }),
+  );
+
+  it.effect(
+    "the oldest evaluation no agent has room for keeps it on the roomiest one it fits whole, and runs on a smaller one too",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const agent = yield* tasks(agents);
+
+        const tower = yield* connect(agents, {
+          name: "tower",
+          platform: "x86_64-linux",
+          slots: 2,
+          memory: 4.5 * GiB,
+          each: 2.5 * GiB,
+          evaluates: true,
+          pools,
+        });
+
+        // A task on each agent leaves neither room for a fleet evaluation.
+        yield* task(agents, "t1", 6 * GiB);
+        yield* task(agents, "t2", 3 * GiB);
+        yield* ticks;
+        expect([started(agent.orders), started(tower.orders)]).toEqual([["t1"], ["t2"]]);
+
+        const first = yield* evaluation(agents, "eval-1", { memory: 6 * GiB });
+        const second = yield* evaluation(agents, "eval-2", { memory: 6 * GiB });
+        expect([first.reasons, second.reasons]).toEqual([
+          ["an agent with room to evaluate it"],
+          ["an agent with room to evaluate it"],
+        ]);
+
+        // The first keeps its room on dev-hauke-tasks, which holds all of it, so no task takes that; the
+        // tower's goes on taking tasks.
+        expect(agents.usage().find((a) => a.name === "dev-hauke-tasks")?.room).toBe(0);
+        yield* task(agents, "t3", 1 * GiB);
+        yield* ticks;
+        expect([started(agent.orders), started(tower.orders)]).toEqual([["t1"], ["t2", "t3"]]);
+
+        yield* agents.exited({ ...auth, name: "dev-hauke-tasks" }, "t1", 0);
+        yield* ticks;
+        expect(started(agent.orders)).toEqual(["t1", "eval-1"]);
+
+        // The second runs on the tower once it's free, holding all of its memory, the most it may there.
+        yield* agents.exited({ ...auth, name: "tower" }, "t2", 0);
+        yield* agents.exited({ ...auth, name: "tower" }, "t3", 0);
+        yield* ticks;
+        expect(started(tower.orders)).toEqual(["t2", "t3", "eval-2"]);
+        const room = (name: string) => agents.usage().find((a) => a.name === name)?.room;
+        expect([room("dev-hauke-tasks"), room("tower")]).toEqual([1.5 * GiB, 0]);
+        expect(first.fiber.pollUnsafe()).toBeUndefined();
+      }),
+  );
+
+  it.effect("takes evaluations of the pools it runs only, and goes to a Linux agent first", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+
+      // m1 runs pull requests' jobs and the default branch's, not other branches' trusted ones.
+      const mac = yield* connect(agents, {
+        name: "m1",
+        platform: "aarch64-darwin",
+        slots: 2,
+        memory: 8 * GiB,
+        evaluates: true,
+        pools: ["pr", "default-branch"],
+      });
+
+      // No agent around takes another branch's trusted evaluation, so the controller evaluates it at once
+      // instead of waiting behind m1's jobs.
+      const early = yield* evaluation(agents, "early", { pool: "trusted" });
+      expect(yield* Fiber.join(early.fiber)).toBe(-2);
+      const main = yield* evaluation(agents, "main", { pool: "default-branch" });
+      expect(started(mac.orders)).toEqual(["main"]);
+
+      const agent = yield* tasks(agents);
+      yield* evaluation(agents, "trusted", { pool: "trusted" });
+      expect(started(agent.orders)).toEqual(["trusted"]);
+
+      // With room on both, the Linux agent, which records what the evaluation read, goes first.
+      yield* evaluation(agents, "pr", { pool: "pr", memory: 1 * GiB });
+      expect(started(agent.orders)).toEqual(["trusted", "pr"]);
+      yield* agents.exited({ ...auth, name: "m1" }, "main", 0);
+      expect(yield* Fiber.join(main.fiber)).toBe(0);
+    }),
+  );
+
+  it.effect(
+    "an evaluation waits behind the agent's tasks instead of giving up, since their end leaves it room",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const agent = yield* tasks(agents);
+        yield* task(agents, "long", 4 * GiB);
+        yield* ticks;
+        const waiting = yield* evaluation(agents, "eval", { within: "2 minutes" });
+        yield* later("10 minutes");
+        expect(waiting.fiber.pollUnsafe()).toBeUndefined();
+        yield* agents.exited({ ...auth, name: "dev-hauke-tasks" }, "long", 0);
+        yield* ticks;
+        expect(started(agent.orders)).toEqual(["long", "eval"]);
+      }),
+  );
+
+  it.effect(
+    "an evaluation waits through a short absence only of agents that take its pool's evaluations",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        // dev-hauke's dedicated evaluator, which takes no pull request's, stays.
+        yield* connect(agents, { name: "dev-hauke", platform: "x86_64-linux", evaluator: true });
+        const agent = yield* tasks(agents);
+        yield* agents.exited({ ...auth, name: "dev-hauke-tasks" }, "none", 0);
+        yield* Fiber.interrupt(agent.fiber);
+        yield* ticks;
+
+        // dev-hauke-tasks dropped for a moment: a pull request's evaluation waits for it.
+        const pr = yield* evaluation(agents, "pr", { pool: "pr" });
+        expect(pr.fiber.pollUnsafe()).toBeUndefined();
+        const back = yield* tasks(agents);
+        expect(started(back.orders)).toEqual(["pr"]);
+
+        // A fork's never waits for an agent that runs no fork's job.
+        const alone = Agents.make("secret", 1);
+
+        const prOnly = yield* connect(alone, {
+          name: "pr-only",
+          platform: "x86_64-linux",
+          slots: 1,
+          memory: 4 * GiB,
+          evaluates: true,
+          pools: ["pr"],
+        });
+
+        yield* Fiber.interrupt(prOnly.fiber);
+        yield* ticks;
+        const fork = yield* evaluation(alone, "fork", { pool: "fork" });
+        expect(yield* Fiber.join(fork.fiber)).toBe(-2);
+        expect(yield* alone.evaluating("pr")).toBe(true);
+      }),
+  );
+
+  /** A build's hold on the agent, such as the drill's, granted or not, until `release`. */
+  const holding = (agents: Agents.Agents["Service"], bytes: number) =>
+    Effect.gen(function* () {
+      const hold = { granted: false, reasons: [] as Array<string> };
+      const release = yield* Deferred.make<void>();
+
+      yield* Effect.forkChild(
+        Effect.scoped(
+          Effect.gen(function* () {
+            yield* agents.hold("dev-hauke-tasks", bytes, {
+              label: "fleet-1 rebuild-drill",
+              onWaiting: (r) => Effect.sync(() => void hold.reasons.push(r)),
+            });
+            hold.granted = true;
+            yield* Deferred.await(release);
+          }),
+        ),
+      );
+      yield* ticks;
+
+      return { hold, release: Deferred.succeed(release, undefined).pipe(Effect.andThen(ticks)) };
+    });
+
+  it.effect(
+    "an evaluation that asked before a hold isn't kept from the room the hold waits for",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const agent = yield* tasks(agents);
+        yield* task(agents, "t", 2 * GiB);
+        yield* ticks;
+        const whole = yield* evaluation(agents, "eval", { memory: 7.5 * GiB });
+        const { hold } = yield* holding(agents, 4 * GiB);
+        expect(hold.granted).toBe(false);
+
+        yield* agents.exited({ ...auth, name: "dev-hauke-tasks" }, "t", 0);
+        yield* ticks;
+        expect(started(agent.orders)).toEqual(["t", "eval"]);
+        expect(hold.granted).toBe(false);
+
+        yield* agents.exited({ ...auth, name: "dev-hauke-tasks" }, "eval", 0);
+        yield* ticks;
+        expect(yield* Fiber.join(whole.fiber)).toBe(0);
+        expect(hold.granted).toBe(true);
+      }),
+  );
+
+  it.effect("no background evaluation starts on a host whose hold waits for room", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      const agent = yield* tasks(agents);
+      yield* task(agents, "t", 4 * GiB);
+      yield* ticks;
+      const { hold } = yield* holding(agents, 5.5 * GiB);
+      expect(hold.granted).toBe(false);
+
+      yield* Effect.forkChild(
+        agents.run({ id: "audit", token: "audit" }, "aarch64-linux", {
+          evaluation: true,
+          background: true,
+          pool: "default-branch",
+          memory: 1 * GiB,
+        }),
+      );
+
+      yield* later("1 minute");
+      expect(agent.orders.map((o) => `${o._tag} ${o.job}`)).toEqual(["Start t"]);
+    }),
+  );
+
+  it.effect(
+    "a hold that waits for an agent never seen keeps no background evaluation elsewhere",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const agent = yield* tasks(agents);
+
+        yield* Effect.forkChild(
+          Effect.scoped(agents.hold("ghost", 5.5 * GiB, { label: "fleet-1 rebuild-drill" })),
+        );
+
+        yield* ticks;
+
+        yield* Effect.forkChild(
+          agents.run({ id: "audit", token: "audit" }, "aarch64-linux", {
+            evaluation: true,
+            background: true,
+            pool: "default-branch",
+            memory: 1 * GiB,
+          }),
+        );
+
+        yield* ticks;
+        expect(started(agent.orders)).toEqual(["audit"]);
+      }),
+  );
+
+  it.effect("a hold stops a background evaluation that holds the room it waits for", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      const agent = yield* tasks(agents);
+
+      const audit = yield* Effect.forkChild(
+        agents.run({ id: "audit", token: "audit" }, "aarch64-linux", {
+          evaluation: true,
+          background: true,
+          pool: "default-branch",
+          memory: 6 * GiB,
+        }),
+      );
+
+      yield* ticks;
+      expect(started(agent.orders)).toEqual(["audit"]);
+      const { hold } = yield* holding(agents, 5.5 * GiB);
+      expect(agent.orders.at(-1)).toEqual({ _tag: "Stop", job: "audit" });
+      expect(hold.reasons).toEqual(["dev-hauke-tasks to stop a worker"]);
+
+      yield* agents.exited({ ...auth, name: "dev-hauke-tasks" }, "audit", -1);
+      yield* ticks;
+      expect(yield* Fiber.join(audit)).toBe(-1);
+      expect(hold.granted).toBe(true);
+    }),
+  );
+
+  it.effect(
+    "a drill's hold on the agent waits for its running evaluation and those that asked first, and later ones wait for the drill",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const agent = yield* tasks(agents);
+        const first = yield* evaluation(agents, "eval-1", { memory: 1 * GiB });
+        const second = yield* evaluation(agents, "eval-2", { memory: 1 * GiB, pool: "trusted" });
+        expect(started(agent.orders)).toEqual(["eval-1", "eval-2"]);
+
+        const drill: { granted: boolean; reasons: Array<string> } = { granted: false, reasons: [] };
+        const release = yield* Deferred.make<void>();
+
+        yield* Effect.forkChild(
+          Effect.scoped(
+            Effect.gen(function* () {
+              yield* agents.hold("dev-hauke-tasks", 5.5 * GiB, {
+                label: "fleet-1 rebuild-drill",
+                onWaiting: (r) => Effect.sync(() => void drill.reasons.push(r)),
+              });
+              drill.granted = true;
+              yield* Deferred.await(release);
+            }),
+          ),
+        );
+        yield* ticks;
+
+        expect(drill.granted).toBe(false);
+        expect(drill.reasons).toEqual([
+          "the evaluations on dev-hauke-tasks's host to end: dev-hauke-tasks's running one",
+        ]);
+
+        // One that asks now waits for the drill, though it would fit.
+        const third = yield* evaluation(agents, "eval-3", { memory: 1 * GiB });
+        expect(third.reasons).toEqual([
+          "an agent with room to evaluate it; dev-hauke-tasks waits for fleet-1 rebuild-drill on its host",
+        ]);
+
+        yield* agents.exited({ ...auth, name: "dev-hauke-tasks" }, "eval-1", 0);
+        yield* agents.exited({ ...auth, name: "dev-hauke-tasks" }, "eval-2", 0);
+        yield* ticks;
+        expect(drill.granted).toBe(true);
+        expect(started(agent.orders)).toEqual(["eval-1", "eval-2"]);
+        expect([yield* Fiber.join(first.fiber), yield* Fiber.join(second.fiber)]).toEqual([0, 0]);
+
+        yield* Deferred.succeed(release, undefined);
+        yield* ticks;
+        expect(started(agent.orders)).toEqual(["eval-1", "eval-2", "eval-3"]);
+      }),
+  );
 });

@@ -531,13 +531,3 @@ describe("a build evaluation on an evaluator agent of another platform", () => {
       }).pipe(Effect.scoped),
   );
 });
-
-describe("agents", () => {
-  it("evaluate trusted runs and same-repo pull requests, never a fork's; other jobs go by the pools an agent runs", () => {
-    expect(Jobs.refusedOnAgents({ pool: "trusted", evaluation: true })).toBe(false);
-    expect(Jobs.refusedOnAgents({ pool: "pr", evaluation: true })).toBe(false);
-    expect(Jobs.refusedOnAgents({ pool: "fork", evaluation: true })).toBe(true);
-    expect(Jobs.refusedOnAgents({ pool: "fork" })).toBe(false);
-    expect(Jobs.refusedOnAgents({ pool: "pr" })).toBe(false);
-  });
-});
