@@ -5,9 +5,12 @@ import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import { readlinkSync } from "node:fs";
 import * as Exec from "#/Exec.ts";
 import { Gitea } from "./Gitea.ts";
-import { Mirror, type TrainHead } from "./Mirror.ts";
+import { Config } from "./Config.ts";
+import { Jobs } from "./Jobs.ts";
+import { type Build, Mirror, type TrainHead } from "./Mirror.ts";
 import { Projects } from "./Projects.ts";
 import { Runs } from "./Workflow.ts";
 
@@ -27,7 +30,10 @@ export interface MergeRequest {
  * their base go in a train: the base with each of their heads merged in, which gets one run, and the base
  * moves forward to it once that run passes. A single stale pull request, or the first of a failed train
  * whose heads still wait, gets its own update instead: the base merged into its branch, which starts a
- * run that only repeats what the update can affect. While a train's or an update's run is pending,
+ * run that only repeats what the update can affect. Calder makes each merge itself; when the base's
+ * pipeline names `generated` outputs, each merge takes the generated files from those outputs built for it
+ * (Mirror `merge`), so two pull requests that each regenerated them don't leave them stale or conflicting
+ * when they merge together. While a train's or an update's run is pending,
  * requests for the same base wait, so that none of them merges in between and makes it stale. A failed
  * run keeps the request, with one comment on the pull request, until a rerun of it or the run of a new
  * push passes. A conflict or a refused merge ends the request with a comment. Any other error, such as a
@@ -61,6 +67,8 @@ interface Stale {
   readonly row: Row;
   readonly repo: string;
   readonly head: TrainHead;
+  /** The pull request's head branch. */
+  readonly branch: string;
 }
 
 const toRequest = (row: Row): MergeRequest => ({
@@ -79,6 +87,8 @@ export const layer = Layer.effect(Merges)(
     const projects = yield* Projects;
     const spawner = yield* Exec.SpawnerTag;
     const runs = yield* Runs;
+    const jobs = yield* Jobs;
+    const config = yield* Config;
 
     const db = <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
       effect.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
@@ -126,6 +136,15 @@ export const layer = Layer.effect(Merges)(
             "failed",
             "Calder merges pull requests from this repository only",
           ).pipe(Effect.as(null));
+
+        // A retargeted pull request merges into its new base, from the next tick on.
+        if (pull.base !== row.base) {
+          yield* db(sql`update merges set base = ${pull.base}
+          where project = ${row.project} and pr = ${row.pr} and status in ('waiting', 'updating')`);
+
+          return null;
+        }
+
         const holds = `${row.project}/${pull.base}`;
 
         const fail = (message: string) =>
@@ -168,7 +187,12 @@ export const layer = Layer.effect(Merges)(
           // Its own run goes first; once that passes, an update or a train brings it up to date.
           if (pending) return row.status === "updating" ? holds : null;
 
-          return { row, repo, head: { pr: row.pr, sha: pull.sha } } satisfies Stale;
+          return {
+            row,
+            repo,
+            head: { pr: row.pr, sha: pull.sha },
+            branch: pull.head,
+          } satisfies Stale;
         }
 
         if (pending) {
@@ -191,30 +215,153 @@ export const layer = Layer.effect(Merges)(
         return null;
       });
 
-    /** Merges the base into one pull request's branch, the way without a train. */
-    const update = ({ row, repo }: Stale) =>
-      Effect.gen(function* () {
-        const updated = yield* gitea.updatePull(repo, row.pr).pipe(
-          Effect.as(null),
-          Effect.catch((message) => Effect.succeed(message)),
-        );
+    /**
+     * The attribute paths of the flake outputs with the generated files (`Calder.project`'s `generated`), as
+     * the base's pipeline says in the newest plan of the base's own runs: its pushes, schedules and manual runs.
+     */
+    const generatedOf = (project: string, base: string) =>
+      db(
+        sql<{
+          generated: string;
+        }>`select generated from pipeline_generated where project = ${project} and branch = ${base}`,
+      ).pipe(
+        Effect.map((rows): ReadonlyArray<string> =>
+          rows[0] === undefined ? [] : JSON.parse(rows[0].generated),
+        ),
+      );
 
-        if (updated !== null) {
-          yield* settle(row, "failed", `merging ${row.base} into it failed: ${updated}`);
-          yield* gitea.comment(
-            repo,
-            row.pr,
-            `Calder didn't merge this: merging ${row.base} into it failed: ${updated}`,
-            null,
+    /**
+     * Builds a `generated` output of a merge in a pull-request worker, since the flake is the pull request's
+     * code, and roots the store path it reports, which evaluates nothing.
+     */
+    const build =
+      (project: string, base: string): Build =>
+      (sha, attr, link) =>
+        Effect.gen(function* () {
+          const { result } = yield* jobs.run(
+            {
+              _tag: "Generate",
+              attr,
+              run: {
+                id: `${project}-merge`,
+                project,
+                number: 0,
+                revision: sha,
+                branch: base,
+                trust: "pr",
+                event: { _tag: "Check", ref: `calder/merge/${base}`, base },
+                flake: mirror.flake(project, sha),
+                mirror: mirror.path(project),
+                mirrors: mirror.byUrl(),
+                pipelineDir: "",
+                system: config.system,
+              },
+            },
+            { pool: "pr", onEvent: () => Effect.void },
           );
 
-          return;
+          if (result._tag !== "Generated")
+            return yield* Effect.fail("message" in result ? result.message : result._tag);
+
+          // A store path's own grammar, so the controller can't be made to build a derivation's output.
+          if (!/^\/nix\/store\/[0-9a-df-np-sv-z]{32}-[A-Za-z0-9+\-._?=]+$/.test(result.output))
+            return yield* Effect.fail(
+              `its worker reported ${result.output}, which is no store path`,
+            );
+
+          const rooted = yield* Exec.exec([
+            "nix",
+            "--extra-experimental-features",
+            "nix-command",
+            "build",
+            "--out-link",
+            link,
+            "--",
+            result.output,
+          ]).pipe(Effect.provideService(Exec.SpawnerTag, spawner), Effect.orDie);
+
+          if (rooted.exitCode !== 0)
+            return yield* Effect.fail(`keeping ${result.output} failed: ${rooted.stderr.trim()}`);
+
+          const rootedAt = yield* Effect.try({
+            try: () => readlinkSync(link),
+            catch: () => `keeping ${result.output} left no root`,
+          });
+
+          if (rootedAt !== result.output)
+            return yield* Effect.fail(`keeping ${result.output} rooted ${rootedAt}`);
+        });
+
+    /**
+     * Merges the base into one pull request's branch, the way without a train: through Gitea, or, when the
+     * base's pipeline names `generated` outputs, as a train merges it, pushed to the branch.
+     */
+    const update = ({ row, repo, head, branch }: Stale) =>
+      Effect.gen(function* () {
+        const fail = (message: string) =>
+          Effect.gen(function* () {
+            yield* settle(row, "failed", message);
+            yield* gitea.comment(repo, row.pr, `Calder didn't merge this: ${message}`, null);
+          });
+
+        const generated = yield* generatedOf(row.project, row.base);
+
+        if (generated.length === 0) {
+          const updated = yield* gitea.updatePull(repo, row.pr).pipe(
+            Effect.as(null),
+            Effect.catch((message) => Effect.succeed(message)),
+          );
+
+          if (updated !== null)
+            return yield* fail(`merging ${row.base} into it failed: ${updated}`);
+
+          return yield* settle(row, "updating", null);
+        }
+
+        const merged = yield* mirror
+          .merge(
+            row.project,
+            head.sha,
+            yield* gitea.head(repo, row.base),
+            `Merge branch '${row.base}' into ${branch}`,
+            generated,
+            build(row.project, row.base),
+          )
+          .pipe(Effect.orDie);
+
+        // Building took a while: a pull request closed, retargeted or pushed to since is the next tick's.
+        const now = yield* gitea.pull(repo, row.pr);
+
+        if (!now.open || now.base !== row.base || now.sha !== head.sha) return;
+
+        if ("refused" in merged)
+          return yield* fail(`merging ${row.base} into it failed: ${merged.refused}`);
+
+        // Only onto the head whose run passed: a push or a deletion since makes it fail.
+        const pushed = yield* mirror
+          .push(row.project, merged.sha, `refs/heads/${branch}`, { lease: head.sha })
+          .pipe(
+            Effect.as(null),
+            Effect.catch((e) => Effect.succeed(e.message)),
+          );
+
+        if (pushed !== null) {
+          // The branch moved, and the new head's own run goes first.
+          if ((yield* gitea.pull(repo, row.pr)).sha !== head.sha) return;
+
+          return yield* fail(`pushing the merge of ${row.base} into it failed: ${pushed}`);
         }
 
         yield* settle(row, "updating", null);
       });
 
     const trainRef = (base: string) => `refs/calder/check/train-${base}`;
+    /**
+     * Bases whose train or update Calder is making, in a fiber of its own since building generated outputs
+     * takes a while: the tick leaves them alone until it ends.
+     */
+    const making = new Set<string>();
+    const scope = yield* Effect.scope;
     /** Bases whose branch refused a train's push, until the controller restarts. */
     const refusing = new Set<string>();
 
@@ -305,11 +452,15 @@ export const layer = Layer.effect(Merges)(
 
         const baseSha = yield* gitea.head(repo, base);
 
+        const generated = yield* generatedOf(project, base);
+
         const built = yield* mirror
           .train(
             project,
             baseSha,
             stale.map((s) => s.head),
+            generated,
+            build(project, base),
           )
           .pipe(Effect.orDie);
 
@@ -337,6 +488,9 @@ export const layer = Layer.effect(Merges)(
       });
 
     const tick = Effect.gen(function* () {
+      // Taken first: a base whose making ends while this tick runs stays held, since the rows below predate that.
+      const busy = new Set(making);
+
       const pending = yield* db(
         sql<Row>`select * from merges where status in ('waiting', 'updating') order by requested_at`,
       );
@@ -349,6 +503,11 @@ export const layer = Layer.effect(Merges)(
         const repo = projects.get(row.project)?.repo;
 
         if (repo === undefined) continue;
+
+        if (busy.has(key)) {
+          held.add(key);
+          continue;
+        }
 
         const holds = yield* stepTrain(row.project, repo, row.base).pipe(
           Effect.catchDefect((defect) =>
@@ -387,10 +546,13 @@ export const layer = Layer.effect(Merges)(
 
       for (const [key, list] of stale) {
         if (held.has(key)) continue;
+        making.add(key);
         yield* startTrain(list[0]!.row.project, list[0]!.row.base, list).pipe(
           Effect.catchDefect((defect) =>
             Effect.logWarning(`starting a merge train for ${key} failed`, defect),
           ),
+          Effect.ensuring(Effect.sync(() => making.delete(key))),
+          Effect.forkIn(scope),
         );
       }
     }).pipe(Effect.catchCause((cause) => Effect.logError("merge queue tick failed", cause)));

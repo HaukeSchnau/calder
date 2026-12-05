@@ -525,6 +525,7 @@ export const drive = ({
         flake: () => "git+file:///mirror",
         byUrl: () => ({ "ssh://git@gitea.test/schnau/lib.git": "/state/mirrors/lib.git" }),
         train: unused,
+        merge: unused,
         trainOf: unused,
         push: unused,
       }),
@@ -555,8 +556,8 @@ export const drive = ({
         repos: unused,
         hasFile: unused,
         pull: unused,
-        updatePull: unused,
         mergedPull: unused,
+        updatePull: unused,
         mergePull: unused,
         openPulls: unused,
         closedPulls: unused,
@@ -574,7 +575,14 @@ export const drive = ({
 
             handed.push({
               run: job.run.id,
-              job: job._tag === "Step" ? job.step : job.rules === true ? "rules" : "plan",
+              job:
+                job._tag === "Step"
+                  ? job.step
+                  : job._tag === "Generate"
+                    ? "generate"
+                    : job.rules === true
+                      ? "rules"
+                      : "plan",
               pool: options.pool,
               ...(job._tag === "Step" ? { secrets: job.secrets } : {}),
             });

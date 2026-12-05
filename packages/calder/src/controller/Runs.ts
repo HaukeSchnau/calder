@@ -900,6 +900,19 @@ export const layerCore = Layer.effect(RunsCore)(
         if (tree !== null && spec.pushes !== undefined)
           yield* rememberPushes(run, tree, spec.pushes);
 
+        // What a merge into the branch builds, kept apart from the plan, which retention prunes, and kept also
+        // when the branch's run runs nothing.
+        if (
+          run.trust === "trusted" &&
+          run.branch !== null &&
+          (event._tag === "Push" || event._tag === "Schedule" || event._tag === "Manual")
+        ) {
+          yield* db(sql`insert into pipeline_generated (project, branch, generated, run_created_at)
+          values (${run.project}, ${run.branch}, ${JSON.stringify(spec.generated ?? [])}, ${run.created_at})
+          on conflict do update set generated = excluded.generated, run_created_at = excluded.run_created_at
+          where excluded.run_created_at >= pipeline_generated.run_created_at`);
+        }
+
         // The default branch's plan says which schedules exist, even when its push runs nothing.
         if (event._tag === "Push" && event.branch === projects.get(run.project)?.defaultBranch) {
           yield* db(
@@ -1304,6 +1317,7 @@ export const layerCore = Layer.effect(RunsCore)(
         case "Evaluated":
         case "PlanFailed":
         case "Planned":
+        case "Generated":
           return {
             status: "died",
             error: { tag: "Died", message: `unexpected ${result._tag}`, json: null },

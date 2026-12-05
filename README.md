@@ -852,6 +852,19 @@ fails keeps the request: Calder says so once on the pull request and merges it o
 passes, or the run of a new push does. Meanwhile the request doesn't hold its base, so other requests merge.
 A conflict or a merge Gitea refuses ends the request with a comment.
 
+A repository that commits files it generates, such as a model's JSON, names in
+`Calder.project({ generated, rules })` the flake outputs that hold them at their paths in the repository
+(`generated: [flake.packages.generated]`). Calder then makes its merges itself, a train's and the base's into
+a branch, which it pushes there only onto the head whose run passed. Each merge builds those outputs in
+order, each for the merge with the files of those before it, and takes their files, so two pull requests
+that each regenerated them merge into files that are neither stale nor conflicting: a conflict in the
+content of those files alone is none. Their flake is the pull request's code, so a pull-request worker
+builds them, in its sandbox, and the controller only reads the store path it reports. Every output has to
+build and may change only its own files, or the merge isn't made and the request ends with why. The base
+branch's pipeline decides, as the newest plan of its pushes, schedules and manual runs says, so a pipeline
+needs a rule for one of those. A pull request's own run still checks its head as pushed, so a pull request
+that didn't regenerate its own change fails before it merges.
+
 A project whose pushes deploy converges on its default branch's head. Its deployed revision is that of the newest
 passed push, or of a passed schedule or manual run that deploys (a nightly that only checks doesn't count).
 `calder projects`, the overview and the project's page say how many first-parent commits and how long the head is

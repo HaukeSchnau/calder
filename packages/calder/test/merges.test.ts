@@ -9,25 +9,44 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
+import { mkdtempSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
 import { Gitea } from "#/controller/Gitea.ts";
+import { Jobs } from "#/controller/Jobs.ts";
 import { layer as merges, Merges } from "#/controller/Merges.ts";
 import { Mirror } from "#/controller/Mirror.ts";
+import type { JobResult } from "#/Protocol.ts";
 import { Projects } from "#/controller/Projects.ts";
 import { Runs } from "#/controller/Workflow.ts";
+import { config } from "./config.ts";
 import { unused } from "./drive.ts";
 import { insertRun, layer as sqlite } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
 /**
- * Pull requests of app, up to date with main unless `contained` is false. Returns what Gitea merged,
- * updated and was told, and the trains Calder built, pushed and ran.
+ * Pull requests of app, up to date with main unless `contained` is false, whose head branch is `pr-<n>`.
+ * Returns what Gitea merged, updated and was told, the trains Calder built, pushed and ran, the merges it
+ * pushed to pull requests' branches, and the `generated` each of its merges and trains was given.
  */
 const setup = (
   options: {
     readonly contained?: boolean;
     readonly conflicts?: ReadonlyArray<number>;
+    /** What main's newest push planned as `generated`. */
+    readonly generated?: ReadonlyArray<string>;
+    /** Pull requests whose head doesn't merge with the base when Calder merges the base into it. */
+    readonly updateConflicts?: ReadonlyArray<number>;
+    /** Pushes to the pull requests' branches fail, and the head moves to this when set. */
+    readonly branchRefused?: { readonly movedTo?: string };
+    /** What a generate job answers: each update's merge then builds its first output with it. */
+    readonly generate?: JobResult;
+    /** Pull request #1's head moves to this while Calder merges the base into it. */
+    readonly movedWhileMerging?: string;
+    /** Pull requests whose base is `release` now. */
+    readonly retargeted?: ReadonlyArray<number>;
     readonly protected?: boolean;
   } = {},
 ) =>
@@ -37,7 +56,18 @@ const setup = (
     const comments: Array<string> = [];
     const updated: Array<number> = [];
     const pushed: Array<string> = [];
+    const branches: Array<string> = [];
     const cancelled: Array<string> = [];
+    const generated: Array<ReadonlyArray<string>> = [];
+    /** The jobs Calder ran, and the commands it ran besides git's. */
+    const ran: Array<string> = [];
+    const link = join(mkdtempSync(join(tmpdir(), "calder-merges-")), "result");
+
+    if (options.generated !== undefined) {
+      yield* sql`insert into pipeline_generated (project, branch, generated, run_created_at)
+        values ('app', 'main', ${JSON.stringify(options.generated)}, 0)`;
+    }
+
     const state = { base: "main-sha", heads: {} as Record<number, string> };
 
     const trains = new Map<
@@ -57,34 +87,60 @@ const setup = (
     // and the base is in every head unless `contained` is false.
     const landed = new Set<string>();
 
+    const done = (code: number) =>
+      ChildProcessSpawner.makeHandle({
+        pid: ChildProcessSpawner.ProcessId(1),
+        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(code)),
+        isRunning: Effect.succeed(false),
+        kill: () => Effect.void,
+        stdin: Sink.drain,
+        stdout: Stream.empty,
+        stderr: Stream.empty,
+        all: Stream.empty,
+        getInputFd: () => Sink.drain,
+        getOutputFd: () => Stream.empty,
+        unref: Effect.succeed(Effect.void),
+      });
+
     const spawner = ChildProcessSpawner.make((command) =>
-      ChildProcess.isStandardCommand(command) && command.command === "git"
-        ? Effect.succeed(
-            ChildProcessSpawner.makeHandle({
-              pid: ChildProcessSpawner.ProcessId(1),
-              exitCode: Effect.sync(() => {
-                const ancestor = command.args[command.args.length - 2] ?? "";
+      ChildProcess.isStandardCommand(command) && command.command === "nix"
+        ? Effect.sync(() => {
+            ran.push(`nix ${command.args.join(" ")}`);
+            // Roots the store path after `--` at the `--out-link`.
+            symlinkSync(
+              command.args.at(-1)!,
+              command.args[command.args.indexOf("--out-link") + 1]!,
+            );
 
-                const yes = ancestor.startsWith("sha-")
-                  ? landed.has(ancestor)
-                  : options.contained !== false;
+            return done(0);
+          })
+        : ChildProcess.isStandardCommand(command) && command.command === "git"
+          ? Effect.succeed(
+              ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(1),
+                exitCode: Effect.sync(() => {
+                  const ancestor = command.args[command.args.length - 2] ?? "";
 
-                return ChildProcessSpawner.ExitCode(yes ? 0 : 1);
+                  const yes = ancestor.startsWith("sha-")
+                    ? landed.has(ancestor)
+                    : options.contained !== false;
+
+                  return ChildProcessSpawner.ExitCode(yes ? 0 : 1);
+                }),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                stdin: Sink.drain,
+                stdout: Stream.empty,
+                stderr: Stream.empty,
+                all: Stream.empty,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+                unref: Effect.succeed(Effect.void),
               }),
-              isRunning: Effect.succeed(false),
-              kill: () => Effect.void,
-              stdin: Sink.drain,
-              stdout: Stream.empty,
-              stderr: Stream.empty,
-              all: Stream.empty,
-              getInputFd: () => Sink.drain,
-              getOutputFd: () => Stream.empty,
-              unref: Effect.succeed(Effect.void),
-            }),
-          )
-        : Effect.fail(
-            PlatformError.systemError({ _tag: "NotFound", module: "test", method: "spawn" }),
-          ),
+            )
+          : Effect.fail(
+              PlatformError.systemError({ _tag: "NotFound", module: "test", method: "spawn" }),
+            ),
     );
 
     const layer = merges.pipe(
@@ -102,10 +158,32 @@ const setup = (
             between: unused,
             contains: unused,
             pipelineDir: unused,
-            flake: () => "",
+            flake: (_project, sha) => `git+file:///mirror?rev=${sha}`,
             byUrl: () => ({}),
-            train: (_project, base, heads) =>
+            merge: (_project, ours, _theirs, _message, attr, build) =>
+              Effect.gen(function* () {
+                generated.push(attr);
+
+                if (options.movedWhileMerging !== undefined)
+                  state.heads[1] = options.movedWhileMerging;
+
+                if (options.generate !== undefined) {
+                  const failed = yield* build(`merge-${ours}`, attr[0]!, link).pipe(
+                    Effect.flip,
+                    Effect.option,
+                  );
+
+                  if (failed._tag === "Some")
+                    return { refused: `generating ${attr[0]} failed: ${failed.value}` };
+                }
+
+                return (options.updateConflicts ?? []).some((pr) => ours === `sha-${pr}`)
+                  ? { refused: "it conflicts in fleet.ts" }
+                  : { sha: `update-${ours}` };
+              }),
+            train: (_project, base, heads, attr) =>
               Effect.sync(() => {
+                generated.push(attr);
                 const kept = heads.filter((h) => !(options.conflicts ?? []).includes(h.pr));
                 const sha = `train-${trains.size + 1}`;
                 trains.set(sha, { base, heads: kept });
@@ -116,16 +194,28 @@ const setup = (
                 };
               }),
             trainOf: (_project, sha) => Effect.succeed(trains.get(sha)!),
-            push: (_project, sha, ref) =>
-              options.protected === true && ref === "refs/heads/main"
-                ? Effect.fail(
-                    Exec.CommandFailed.make({
-                      command: "git push",
-                      exitCode: 1,
-                      stderr: "protected branch",
-                    }),
-                  )
+            push: (_project, sha, ref, pushOptions) =>
+              (options.protected === true && ref === "refs/heads/main") ||
+              (options.branchRefused !== undefined && ref.startsWith("refs/heads/pr-"))
+                ? Effect.suspend(() => {
+                    const moved = options.branchRefused?.movedTo;
+
+                    if (moved !== undefined)
+                      state.heads[Number(ref.slice("refs/heads/pr-".length))] = moved;
+
+                    return Effect.fail(
+                      Exec.CommandFailed.make({
+                        command: "git push",
+                        exitCode: 1,
+                        stderr: "protected branch",
+                      }),
+                    );
+                  })
                 : Effect.sync(() => {
+                    const branch = /^refs\/heads\/pr-(\d+)$/.exec(ref);
+
+                    if (branch !== null)
+                      return void branches.push(`${sha} ${ref} from ${pushOptions?.lease}`);
                     pushed.push(`${sha} ${ref}`);
 
                     if (ref === "refs/heads/main") {
@@ -156,7 +246,8 @@ const setup = (
                 open: !merged.includes(pr),
                 merged: merged.includes(pr),
                 sha: state.heads[pr] ?? `sha-${pr}`,
-                base: "main",
+                head: `pr-${pr}`,
+                base: (options.retargeted ?? []).includes(pr) ? "release" : "main",
                 fork: false,
               }),
             head: () => Effect.sync(() => state.base),
@@ -169,16 +260,52 @@ const setup = (
             dispatch: unused,
             repos: unused,
             hasFile: unused,
-            updatePull: (_repo, pr) => Effect.sync(() => void updated.push(pr)),
             mergedPull: unused,
+            updatePull: (_repo, pr) => Effect.sync(() => void updated.push(pr)),
             openPulls: unused,
             closedPulls: unused,
           }),
+          Layer.succeed(Jobs)({
+            run: (spec, jobOptions) =>
+              Effect.sync(() => {
+                ran.push(
+                  spec._tag === "Generate"
+                    ? `${jobOptions.pool} ${spec.run.flake}#${spec.attr}`
+                    : spec._tag,
+                );
+
+                return {
+                  result: options.generate ?? { _tag: "Died", message: "no job" },
+                  usage: { cpuSeconds: null, memoryPeakBytes: null },
+                  id: "job",
+                };
+              }),
+            adopted: () => [],
+            reattach: unused,
+            settled: unused,
+            authorize: unused,
+            get: () => undefined,
+            active: () => [],
+          }),
+          config(),
         ),
       ),
     );
 
-    return { sql, merged, comments, updated, pushed, cancelled, state, layer };
+    return {
+      sql,
+      merged,
+      comments,
+      updated,
+      pushed,
+      branches,
+      cancelled,
+      generated,
+      ran,
+      link,
+      state,
+      layer,
+    };
   });
 
 describe("the merge queue", () => {
@@ -392,6 +519,205 @@ describe("the merge queue", () => {
         expect(pushed).toEqual(["train-1 refs/calder/check/train-main"]);
         expect(updated).toEqual([1]);
       }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("builds each train and update with the generated outputs main's pipeline names", () =>
+    Effect.gen(function* () {
+      const named = ["packages.aarch64-linux.generated", "packages.aarch64-linux.calder-files"];
+
+      const { sql, updated, branches, generated, layer } = yield* setup({
+        contained: false,
+        generated: named,
+      });
+
+      yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+      yield* insertRun("app-2", { at: 2, status: "passed", sha: "sha-2" });
+      yield* sql`update runs set pr = substr(id, 5)`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at)
+        values ('app', 1, 'main', 'waiting', null, 1), ('app', 2, 'main', 'waiting', null, 2)`;
+      yield* Effect.gen(function* () {
+        yield* Merges;
+        yield* TestClock.adjust("1 second");
+        // The train fails, so its first pull request gets an update of its own.
+        yield* sql`update runs set status = 'failed' where id = 'app-t1'`;
+        yield* TestClock.adjust("30 seconds");
+      }).pipe(Effect.provide(layer));
+      expect(generated).toEqual([named, named]);
+      // Calder merged main into the branch itself, and pushed it only onto the head whose run passed.
+      expect(updated).toEqual([]);
+      expect(branches).toEqual(["update-sha-1 refs/heads/pr-1 from sha-1"]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("ends the request with a comment when the base doesn't merge into it", () =>
+    Effect.gen(function* () {
+      const { sql, comments, branches, layer } = yield* setup({
+        contained: false,
+        generated: ["packages.aarch64-linux.generated"],
+        updateConflicts: [1],
+      });
+
+      yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+      yield* sql`update runs set pr = 1`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at) values ('app', 1, 'main', 'waiting', null, 1)`;
+
+      const request = yield* Effect.gen(function* () {
+        const queue = yield* Merges;
+        yield* TestClock.adjust("1 second");
+
+        return (yield* queue.list("app"))[0];
+      }).pipe(Effect.provide(layer));
+
+      expect(branches).toEqual([]);
+      expect(request).toMatchObject({
+        status: "failed",
+        message: "merging main into it failed: it conflicts in fleet.ts",
+      });
+      expect(comments).toEqual([
+        "#1: Calder didn't merge this: merging main into it failed: it conflicts in fleet.ts",
+      ]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect(
+    "keeps a request without a comment when its head moved while Calder merged the base into it",
+    () =>
+      Effect.gen(function* () {
+        const { sql, comments, branches, layer } = yield* setup({
+          contained: false,
+          generated: ["packages.aarch64-linux.generated"],
+          updateConflicts: [1],
+          movedWhileMerging: "sha-pushed",
+        });
+
+        yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+        yield* sql`update runs set pr = 1`;
+        yield* sql`insert into merges (project, pr, base, status, message, requested_at) values ('app', 1, 'main', 'waiting', null, 1)`;
+
+        const request = yield* Effect.gen(function* () {
+          const queue = yield* Merges;
+          yield* TestClock.adjust("1 second");
+
+          return (yield* queue.list("app"))[0];
+        }).pipe(Effect.provide(layer));
+
+        expect(request?.status).toBe("waiting");
+        expect(comments).toEqual([]);
+        expect(branches).toEqual([]);
+      }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("moves a retargeted pull request's request to its new base", () =>
+    Effect.gen(function* () {
+      const { sql, generated, layer } = yield* setup({ contained: false, retargeted: [1] });
+      yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+      yield* sql`update runs set pr = 1`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at) values ('app', 1, 'main', 'waiting', null, 1)`;
+      yield* Effect.gen(function* () {
+        yield* Merges;
+        yield* TestClock.adjust("1 second");
+      }).pipe(Effect.provide(layer));
+
+      expect(yield* sql`select base, status from merges where pr = 1`).toEqual([
+        { base: "release", status: "waiting" },
+      ]);
+      // Nothing merged into the old base meanwhile.
+      expect(generated).toEqual([]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  /** A stale green pull request whose update's merge builds its output with `generate`'s answer. */
+  const generating = (generate: JobResult) =>
+    Effect.gen(function* () {
+      const { sql, comments, branches, ran, link, layer } = yield* setup({
+        contained: false,
+        generated: ["packages.aarch64-linux.generated"],
+        generate,
+      });
+
+      yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+      yield* sql`update runs set pr = 1`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at) values ('app', 1, 'main', 'waiting', null, 1)`;
+      yield* Effect.gen(function* () {
+        yield* Merges;
+        yield* TestClock.adjust("1 second");
+      }).pipe(Effect.provide(layer));
+
+      return { comments, branches, ran, link };
+    });
+
+  it.effect(
+    "builds a merge's output in a pull request's worker, and keeps the store path it reports",
+    () =>
+      Effect.gen(function* () {
+        const output = `/nix/store/${"a".repeat(32)}-generated`;
+        const { branches, ran, link } = yield* generating({ _tag: "Generated", output });
+        expect(ran).toEqual([
+          "pr git+file:///mirror?rev=merge-sha-1#packages.aarch64-linux.generated",
+          `nix --extra-experimental-features nix-command build --out-link ${link} -- ${output}`,
+        ]);
+        expect(branches).toEqual(["update-sha-1 refs/heads/pr-1 from sha-1"]);
+      }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("refuses a merge whose output's worker reported no store path", () =>
+    Effect.gen(function* () {
+      const outside = yield* generating({
+        _tag: "Generated",
+        output: `/nix/store/${"a".repeat(32)}-x.drv^out`,
+      });
+
+      expect(outside.ran).toHaveLength(1);
+      expect(outside.branches).toEqual([]);
+      expect(outside.comments).toEqual([
+        `#1: Calder didn't merge this: merging main into it failed: generating packages.aarch64-linux.generated failed: its worker reported /nix/store/${"a".repeat(32)}-x.drv^out, which is no store path`,
+      ]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  /** A stale green pull request whose branch refuses Calder's push of the update. */
+  const refused = (branchRefused: { readonly movedTo?: string }) =>
+    Effect.gen(function* () {
+      const { sql, comments, layer } = yield* setup({
+        contained: false,
+        generated: ["packages.aarch64-linux.generated"],
+        branchRefused,
+      });
+
+      yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+      yield* sql`update runs set pr = 1`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at) values ('app', 1, 'main', 'waiting', null, 1)`;
+
+      const request = yield* Effect.gen(function* () {
+        const queue = yield* Merges;
+        yield* TestClock.adjust("1 second");
+
+        return (yield* queue.list("app"))[0];
+      }).pipe(Effect.provide(layer));
+
+      return { status: request?.status, comments };
+    });
+
+  it.effect("keeps waiting when a push to the branch beat the update's push", () =>
+    Effect.gen(function* () {
+      expect(yield* refused({ movedTo: "sha-pushed" })).toEqual({
+        status: "waiting",
+        comments: [],
+      });
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("ends the request with a comment when the branch refuses the update", () =>
+    Effect.gen(function* () {
+      expect(yield* refused({})).toEqual({
+        status: "failed",
+        comments: [
+          expect.stringContaining(
+            "#1: Calder didn't merge this: pushing the merge of main into it failed",
+          ),
+        ],
+      });
+    }).pipe(Effect.provide(sqlite)),
   );
 
   it.effect("merges one at a time once the base refuses a train's push", () =>

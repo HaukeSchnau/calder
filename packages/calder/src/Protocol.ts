@@ -189,6 +189,11 @@ export const PlanSpec = Schema.Struct({
   schedules: Schema.Array(Schema.String),
   /** The branch patterns of the pipeline's push rules. Older plans lack it. */
   pushes: Schema.optional(Schema.Array(Schema.String)),
+  /**
+   * The attribute paths of the pipeline's `generated` outputs for the run's system, which the merge queue
+   * builds for each merge it makes. Older plans lack it.
+   */
+  generated: Schema.optional(Schema.Array(Schema.String)),
   steps: Schema.Array(PlannedStep),
   /**
    * What the plan evaluated, by attribute: the builds' and dev shells' derivations, which a later plan
@@ -331,7 +336,13 @@ export const StepJob = Schema.TaggedStruct("Step", {
   ),
 });
 
-export const Job = Schema.Union([PlanJob, StepJob]);
+/**
+ * Builds one of a pipeline's `generated` outputs for a merge the merge queue made, whose flake is the pull
+ * request's code, so it runs in the pull-request sandbox and only reports the output's store path.
+ */
+export const GenerateJob = Schema.TaggedStruct("Generate", { run: RunInfo, attr: Schema.String });
+
+export const Job = Schema.Union([PlanJob, StepJob, GenerateJob]);
 
 export type Job = typeof Job.Type;
 
@@ -405,6 +416,8 @@ export const JobResult = Schema.Union([
     errors: Schema.optional(Schema.Record(Schema.String, Schema.String)),
     recorded: Schema.optional(Records),
   }),
+  /** A generate job's output. */
+  Schema.TaggedStruct("Generated", { output: Schema.String }),
   Schema.TaggedStruct("Died", { message: Schema.String }),
   /** A task that didn't do its work: a newer run's same step took the deploy lease, or it exited with its `skipCode`. */
   Schema.TaggedStruct("Skipped", { reason: Schema.String }),
