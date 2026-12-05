@@ -347,6 +347,13 @@ export const migrations = {
     // When a persisted worker wrote its latest log line, which the controller that adopts it shows (Jobs.ts `said`).
     yield* sql`alter table jobs add column said integer`;
   }),
+  "0030_pipeline_generated": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // The `generated` outputs, as a JSON array, that the pipeline of each branch's newest planned own run (a
+    // push, schedule or manual run) names, which the merge queue builds for merges into it (Merges.ts).
+    yield* sql`create table pipeline_generated (project text not null, branch text not null, generated text not null,
+      run_created_at integer not null, primary key (project, branch))`;
+  }),
 };
 
 /**

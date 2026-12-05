@@ -13,6 +13,8 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -271,15 +273,24 @@ describe("Mirror", () => {
           const mirror = yield* Mirror.Mirror;
           yield* mirror.fetch("app");
 
-          const built = yield* mirror.train("app", base, [
-            { pr: 1, sha: one },
-            { pr: 2, sha: clash },
-            { pr: 3, sha: two },
-          ]);
+          const built = yield* mirror.train(
+            "app",
+            base,
+            [
+              { pr: 1, sha: one },
+              { pr: 2, sha: clash },
+              { pr: 3, sha: two },
+            ],
+            [],
+            () => Effect.die("unused"),
+          );
 
           yield* mirror.push("app", built.sha!, "refs/heads/main");
+
           // The next train starts from the landed one, whose tip is a train's merge too.
-          const second = yield* mirror.train("app", built.sha!, [{ pr: 4, sha: three }]);
+          const second = yield* mirror.train("app", built.sha!, [{ pr: 4, sha: three }], [], () =>
+            Effect.die("unused"),
+          );
 
           return {
             built,
@@ -313,6 +324,236 @@ describe("Mirror", () => {
         expect(git("--git-dir", remote, "rev-parse", "refs/heads/main")).toBe(built.sha);
         expect(git("--git-dir", remote, "show", "main:b")).toBe("one");
         expect(git("--git-dir", remote, "show", "main:c")).toBe("two");
+      }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect(
+    "takes the generated files of each merge from its generated outputs, which settle conflicts in their content alone",
+    () =>
+      Effect.gen(function* () {
+        const state = mkdtempSync(join(tmpdir(), "calder-state-"));
+        const forge = mkdtempSync(join(tmpdir(), "calder-forge-"));
+        const work = join(forge, "work");
+        const remote = join(forge, "schnau", "app.git");
+        const mirrorDir = join(state, "mirrors", "app.git");
+
+        const git = (...args: ReadonlyArray<string>) =>
+          execFileSync("git", args, {
+            encoding: "utf8",
+            env: {
+              ...process.env,
+              GIT_CONFIG_GLOBAL: "/dev/null",
+              GIT_AUTHOR_NAME: "t",
+              GIT_AUTHOR_EMAIL: "t@t",
+              GIT_COMMITTER_NAME: "t",
+              GIT_COMMITTER_EMAIL: "t@t",
+            },
+          }).trim();
+
+        // gen/ holds what the project generates from in/: how many items there are, and their names.
+        const commit = (items: Record<string, string>, gen = true) => {
+          rmSync(join(work, "in"), { recursive: true, force: true });
+          mkdirSync(join(work, "in"));
+          mkdirSync(join(work, "gen"), { recursive: true });
+
+          for (const [name, content] of Object.entries(items))
+            writeFileSync(join(work, "in", name), content);
+          const names = Object.keys(items).toSorted();
+
+          if (gen) writeFileSync(join(work, "gen", "count"), `${names.length}\n`);
+          else rmSync(join(work, "gen", "count"));
+          writeFileSync(join(work, "gen", "list"), names.map((n) => `${n}\n`).join(""));
+          git("-C", work, "add", "-A");
+          git("-C", work, "commit", "-q", "-m", "commit");
+
+          return git("-C", work, "rev-parse", "HEAD");
+        };
+
+        git("init", "-q", "--bare", remote);
+        git("init", "-q", "-b", "main", work);
+        const items = { a: "a\n", m: "m\n", z: "z\n" };
+        const base = commit(items);
+
+        const branch = (name: string, change: Record<string, string>, gen = true) => {
+          git("-C", work, "checkout", "-q", "-b", name, base);
+
+          return commit({ ...items, ...change }, gen);
+        };
+
+        // one and two merge cleanly but leave the count stale; three conflicts in the list with one.
+        const one = branch("one", { b: "b\n" });
+        const two = branch("two", { y: "y\n" });
+        const three = branch("three", { c: "c\n" });
+        // edit and clash both change a: a conflict outside the generated files.
+        const edit = branch("edit", { a: "edit\n" });
+        const clash = branch("clash", { a: "clash\n" });
+        // drop deletes the count that one changes: no conflict in content, which no output settles.
+        const drop = branch("drop", {}, false);
+        // rename moves in/ to moved/ and rewrites the list: Git suggests moving one's in/b to moved/b.
+        git("-C", work, "checkout", "-q", "-b", "rename", base);
+        git("-C", work, "mv", "in", "moved");
+        writeFileSync(join(work, "gen", "list"), "renamed\n");
+        git("-C", work, "commit", "-q", "-am", "rename");
+        const rename = git("-C", work, "rev-parse", "HEAD");
+        git(
+          "-C",
+          work,
+          "push",
+          "-q",
+          remote,
+          `${base}:refs/heads/main`,
+          "one",
+          "two",
+          "three",
+          "edit",
+          "clash",
+          "drop",
+          "rename",
+        );
+
+        // A secret of the controller's, which no output may hand to a merge.
+        const secrets = mkdtempSync(join(tmpdir(), "calder-secrets-"));
+        writeFileSync(join(secrets, "token"), "secret\n");
+
+        /**
+         * Builds `generated` from the commit's in/ and `summary` from its gen/count; `broken` fails, `escape`
+         * is a link to the secrets, `collide` puts a file where in/ is a directory, `dotgit` holds a `.git`,
+         * and `all` writes the list, the count and moved/b.
+         */
+        const build: Mirror.Build = (sha, attr, link) =>
+          Effect.gen(function* () {
+            if (attr === "broken") return yield* Effect.fail("error: builder for broken failed");
+            const out = mkdtempSync(join(tmpdir(), "calder-output-"));
+
+            if (attr === "escape") {
+              const escape = join(out, "escape");
+              symlinkSync(secrets, escape);
+              symlinkSync(escape, link);
+
+              return;
+            }
+
+            mkdirSync(join(out, "gen"));
+
+            if (attr === "generated") {
+              const names = git("--git-dir", mirrorDir, "ls-tree", "--name-only", sha, "in/")
+                .split("\n")
+                .map((n) => n.slice("in/".length));
+
+              writeFileSync(join(out, "gen", "list"), names.map((n) => `${n}\n`).join(""));
+              writeFileSync(join(out, "gen", "count"), `${names.length}\n`);
+            }
+
+            if (attr === "summary") {
+              const count = git("--git-dir", mirrorDir, "show", `${sha}:gen/count`);
+              writeFileSync(join(out, "gen", "summary"), `count ${count}\n`);
+            }
+
+            if (attr === "collide") writeFileSync(join(out, "in"), "a file\n");
+
+            if (attr === "dotgit") writeFileSync(join(out, ".git"), "gitdir: /elsewhere\n");
+
+            if (attr === "tab") writeFileSync(join(out, "gen", "a\tb"), "tab\n");
+
+            if (attr === "all") {
+              writeFileSync(join(out, "gen", "list"), "all\n");
+              writeFileSync(join(out, "gen", "count"), "1\n");
+              mkdirSync(join(out, "moved"));
+              writeFileSync(join(out, "moved", "b"), "b\n");
+            }
+
+            symlinkSync(out, link);
+          });
+
+        const projects = Layer.succeed(Projects)({
+          get: (name) => ({
+            name,
+            repo: "schnau/app",
+            defaultBranch: "main",
+            targets: null,
+            secrets: {},
+          }),
+          all: () => [],
+          byRepo: () => Effect.die("unused"),
+        });
+
+        const processes = BunChildProcessSpawner.layer.pipe(
+          Layer.provide([BunFileSystem.layer, BunPath.layer]),
+        );
+
+        const results = yield* Effect.gen(function* () {
+          const mirror = yield* Mirror.Mirror;
+          yield* mirror.fetch("app");
+
+          const merge = (theirs: string, generated: ReadonlyArray<string>) =>
+            mirror.merge("app", one, theirs, "update", generated, build);
+
+          const train = yield* mirror.train(
+            "app",
+            base,
+            [
+              { pr: 1, sha: one },
+              { pr: 2, sha: two },
+              { pr: 3, sha: three },
+              { pr: 4, sha: edit },
+              { pr: 5, sha: clash },
+            ],
+            ["generated", "summary"],
+            build,
+          );
+
+          return {
+            train,
+            of: yield* mirror.trainOf("app", train.sha!),
+            // Every output must build, or the merge isn't made, not even with Git's files.
+            broken: yield* merge(two, ["generated", "broken", "summary"]),
+            plain: yield* merge(three, []),
+            deleted: yield* merge(drop, ["generated"]),
+            escape: yield* merge(two, ["escape"]),
+            collide: yield* merge(two, ["collide"]),
+            dotgit: yield* merge(two, ["dotgit"]),
+            tab: yield* merge(two, ["tab"]),
+            // Every conflicted file is one `all` writes, but Git's directory rename is no conflict in content.
+            renamed: yield* merge(rename, ["all"]),
+          };
+        }).pipe(
+          Effect.provide(
+            Mirror.layer.pipe(
+              Layer.provide([
+                config({
+                  stateDir: state,
+                  gitea: { url: `file://${forge}`, tokenFile: "", webhookSecretFile: "" },
+                }),
+                projects,
+                processes,
+              ]),
+            ),
+          ),
+        );
+
+        const show = (rev: string, file: string) =>
+          git("--git-dir", mirrorDir, "show", `${rev}:${file}`);
+
+        const { train, of } = results;
+        expect(train.conflicts).toEqual([5]);
+        expect(of.heads.map((h) => h.pr)).toEqual([1, 2, 3, 4]);
+        expect(show(train.sha!, "gen/count")).toBe("6");
+        expect(show(train.sha!, "gen/list")).toBe(["a", "b", "c", "m", "y", "z"].join("\n"));
+        expect(show(train.sha!, "gen/summary")).toBe("count 6");
+        expect(show(train.sha!, "in/a")).toBe("edit");
+        expect(results.broken).toEqual({
+          refused: "generating broken failed: error: builder for broken failed",
+        });
+        expect(results.plain).toEqual({ refused: "it conflicts in gen/list" });
+        expect(results.deleted).toEqual({ refused: "it conflicts in gen/count" });
+        expect(results.escape).toEqual({ refused: "the output of escape is no directory" });
+        expect(results.collide).toEqual({
+          refused: "collide would change in/a, in/b, in/m, in/y, in/z, which it holds no file for",
+        });
+        expect(results.dotgit).toEqual({ refused: "dotgit holds .git, which a tree can't hold" });
+        expect("sha" in results.tab && show(results.tab.sha, "gen/a\tb")).toBe("tab");
+        expect(results.renamed).toEqual({ refused: "it conflicts in gen/list, moved/b" });
+        expect(readdirSync(join(state, "generated"))).toEqual([]);
       }).pipe(Effect.provide(sqlite)),
   );
 

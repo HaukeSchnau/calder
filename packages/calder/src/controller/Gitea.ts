@@ -48,6 +48,7 @@ const PullState = Schema.Struct({
   state: Schema.String,
   merged: Schema.Boolean,
   head: Schema.Struct({
+    ref: Schema.String,
     sha: Schema.String,
     repo: Schema.NullOr(Schema.Struct({ full_name: Schema.String })),
   }),
@@ -138,6 +139,8 @@ export class Gitea extends Context.Service<
       readonly open: boolean;
       readonly merged: boolean;
       readonly sha: string;
+      /** The head branch. */
+      readonly head: string;
       readonly base: string;
       readonly fork: boolean;
     }>;
@@ -345,6 +348,7 @@ export const layer = Layer.effect(Gitea)(
             open: p.state === "open",
             merged: p.merged,
             sha: p.head.sha,
+            head: p.head.ref,
             base: p.base.ref,
             fork: p.head.repo?.full_name !== p.base.repo?.full_name,
           })),

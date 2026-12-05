@@ -85,6 +85,7 @@ const world = (pulls: ReadonlyArray<Pull>, headDelay: Duration.Input = 0) =>
             flake: () => "",
             byUrl: () => ({}),
             train: unused,
+            merge: unused,
             trainOf: unused,
             push: unused,
           }),

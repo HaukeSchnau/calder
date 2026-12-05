@@ -49,6 +49,15 @@ export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
       trust: spec.run.trust,
     });
 
+    const generated = project.generated.map((ref) => Flake.attrPath(ref, spec.run.system));
+    const refused = generated.filter((attr) => Flake.components(attr) === null);
+
+    if (refused.length > 0) {
+      return yield* Calder.PlanError.make({
+        message: `generated: ${refused.join(", ")}: not an attribute path Calder builds (letters, digits and _'+- per name, or those and . in double quotes)`,
+      });
+    }
+
     // Nothing to run (a push to a branch no rule names), or only the rules asked for: skip evaluating the flake.
     if (planned.steps.length === 0 || spec.rules === true) {
       const empty: PlanSpec = {
@@ -58,6 +67,7 @@ export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
         reuse: planned.reuse,
         schedules: planned.schedules,
         pushes: planned.pushes,
+        generated,
         steps: [],
       };
 
@@ -71,7 +81,7 @@ export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
       audit: spec.audit,
     });
 
-    return { _tag: "Planned", plan } satisfies JobResult;
+    return { _tag: "Planned", plan: { ...plan, generated } } satisfies JobResult;
   }).pipe(
     Effect.catchTags({
       LoadFailed: (e) =>
@@ -82,6 +92,37 @@ export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
   );
 
 /** An agent's worker extracts the revision's `.calder/` itself, once per revision. */
+/**
+ * Builds one of the pipeline's `generated` outputs for a merge the merge queue made, and reports its store
+ * path, which the controller roots and reads. The flake is the pull request's code, so this runs in the
+ * pull-request pool and not as the controller.
+ */
+export const generate = (spec: Extract<JobSpec, { readonly _tag: "Generate" }>) =>
+  Exec.exec([
+    "nix",
+    "--extra-experimental-features",
+    "nix-command flakes",
+    "build",
+    "--no-link",
+    "--print-out-paths",
+    "--",
+    `${spec.run.flake}#${spec.attr}`,
+  ]).pipe(
+    Effect.map((built): JobResult => {
+      const outputs = built.stdout.trim().split("\n").filter(Boolean);
+
+      if (built.exitCode !== 0) {
+        const tail = built.stderr.trim().split("\n").slice(-20).join("\n");
+
+        return { _tag: "Died", message: `nix build exited with ${built.exitCode}: ${tail}` };
+      }
+
+      return outputs.length === 1
+        ? { _tag: "Generated", output: outputs[0]! }
+        : { _tag: "Died", message: `${spec.attr} has ${outputs.length} outputs, not one` };
+    }),
+  );
+
 const pipelineDir = (spec: Extract<JobSpec, { readonly _tag: "Step" }>) =>
   Effect.gen(function* () {
     const job = yield* Client.Job;
@@ -304,7 +345,11 @@ const job = (id: string, token: string, remote: Client.Remote | null, bridged: b
     };
 
     const result: JobResult = yield* (
-      spec._tag === "Plan" ? withOwnNix(plan(spec)) : step(spec)
+      spec._tag === "Plan"
+        ? withOwnNix(plan(spec))
+        : spec._tag === "Generate"
+          ? withOwnNix(generate(spec))
+          : step(spec)
     ).pipe(
       Effect.provideService(Client.Job, job),
       Effect.catchCause((cause) =>
