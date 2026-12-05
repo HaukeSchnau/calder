@@ -1,11 +1,13 @@
 // Tasks that may run on agents of another Linux system than the controller's (PlannedStep `systems`).
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Schedule from "effect/Schedule";
 import { vi } from "vite-plus/test";
 import type { AgentUsage } from "#/controller/Agents.ts";
 import { compatibility, type PlannedStep } from "#/Protocol.ts";
 import { drive, step } from "./drive.ts";
+import { insertStep } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -46,6 +48,7 @@ const agent = (
   slots,
   running: 0,
   connected: true,
+  graced: false,
   build: "b",
   compatibility,
   current: true,
@@ -443,6 +446,121 @@ describe("a setup whose tasks may run on another Linux system", () => {
 
       expect(status).toBe("passed");
       expect(placements.get("install")).toEqual({ remote: false, offload: false, systems: [] });
+    }),
+  );
+});
+
+describe("a task larger than this host's jobs may hold", () => {
+  const GiB = 1024 ** 3;
+
+  // srv-2's jobs hold 5.5 GiB, the tower's 4.5 GiB and dev-hauke's 7.5 GiB; t3code's `static` peaks above
+  // srv-2's and the tower's.
+  const sized = (name: string, memory: number, free: number, portableOnly = false) => ({
+    ...agent(name, "aarch64-linux", 2, portableOnly, units),
+    memory,
+    free,
+    room: free === 0 ? 0 : memory,
+  });
+
+  /** `app-1`, the run before `app-2`, whose `static` held 6.1 GiB and `lint` 1 GiB. */
+  const measured = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    for (const [name, peak] of [
+      ["static", 6.1 * GiB],
+      ["lint", 1 * GiB],
+    ] as const) {
+      yield* insertStep("app-1", name, { started: 1000, finished: 2000 });
+      yield* sql`update steps set memory_peak = ${Math.round(peak)} where run_id = 'app-1' and name = ${name}`;
+    }
+  });
+
+  it.live(
+    "waits for an agent that holds the whole of it, not a free smaller one or this host's slot",
+    () =>
+      Effect.gen(function* () {
+        const { status, placements } = yield* drive({
+          steps: [task("static", ["aarch64-linux"]), task("lint", ["aarch64-linux"])],
+          seed: measured,
+          jobMemory: 5.5 * GiB,
+          agents: () => [
+            sized("tower", 4.5 * GiB, 2),
+            sized("dev-hauke-tasks", 7.5 * GiB, 0, true),
+          ],
+          event: pullRequest,
+        });
+
+        expect(status).toBe("passed");
+        // To the agents' queue, where Agents gives it to dev-hauke-tasks once it has room (`holdsWhole`).
+        expect(placements.get("static")).toEqual({
+          remote: true,
+          offload: false,
+          systems: ["aarch64-linux"],
+        });
+        expect(placements.get("lint")).toEqual({
+          remote: true,
+          offload: true,
+          systems: ["aarch64-linux"],
+        });
+      }),
+  );
+
+  it.live("doesn't wait for an agent that holds it but offers no slots", () =>
+    Effect.gen(function* () {
+      const { status, placements } = yield* drive({
+        steps: [task("static", ["aarch64-linux"])],
+        seed: measured,
+        jobMemory: 5.5 * GiB,
+        agents: () => [
+          sized("tower", 4.5 * GiB, 2),
+          { ...sized("dev-hauke-tasks", 7.5 * GiB, 0, true), slots: 0 },
+        ],
+        event: pullRequest,
+      });
+
+      expect(status).toBe("passed");
+      expect(placements.get("static")).toEqual({
+        remote: true,
+        offload: true,
+        systems: ["aarch64-linux"],
+      });
+    }),
+  );
+
+  it.live("waits for an agent that holds it and left the controller moments ago", () =>
+    Effect.gen(function* () {
+      const { status, placements } = yield* drive({
+        steps: [task("static", ["aarch64-linux"])],
+        seed: measured,
+        jobMemory: 5.5 * GiB,
+        agents: () => [
+          sized("tower", 4.5 * GiB, 2),
+          { ...sized("dev-hauke-tasks", 7.5 * GiB, 0, true), connected: false, graced: true },
+        ],
+        event: pullRequest,
+      });
+
+      expect(status).toBe("passed");
+      expect(placements.get("static")).toEqual({
+        remote: true,
+        offload: false,
+        systems: ["aarch64-linux"],
+      });
+    }),
+  );
+
+  it.live("runs here while no agent could hold the whole of it", () =>
+    Effect.gen(function* () {
+      const { status, placements } = yield* drive({
+        steps: [task("static", ["aarch64-linux"])],
+        seed: measured,
+        jobMemory: 5.5 * GiB,
+        agents: () => [sized("tower", 4.5 * GiB, 0)],
+        event: pullRequest,
+      });
+
+      expect(status).toBe("passed");
+      expect(placements.get("static")).toEqual({ remote: false, offload: false, systems: [] });
     }),
   );
 });

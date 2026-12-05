@@ -2,10 +2,16 @@
 # agent's that starts its jobs in units (`calder agent --units`, agent.nix): the pool's own user, and
 # for pull requests no network but the egress proxy's socket. `writable` are the pool's home and
 # workspaces; `slice` is the one every job shares.
+#
+# `memory` is what an agent's jobs may hold together (agent.nix `memory`). The controller may give one
+# job all of it, so each job's unit may grow to it, and is killed 1 GiB past it, as the fixed limits
+# below are; a slice above may cap it sooner. At the fixed 6G, t3code's `static` (7.5 GiB) swapped into
+# its 30-minute timeout on dev-hauke, whose agent offers 7.5 GiB (5 Dec).
 {
   pool,
   writable,
   slice ? "calder-jobs.slice",
+  memory ? null,
 }:
 let
   # Pull requests', a fork's or a same repository's; the trusted pool and the default branch's have the network.
@@ -25,8 +31,20 @@ in
   # largeEvaluations). At 3.5G a pull request's desktop build of an Electron app thrashed for 30
   # minutes (61 GB read from disk, 1.5 minutes of CPU).
   Slice = slice;
-  MemoryHigh = if sandboxed then "6G" else "7G";
-  MemoryMax = if sandboxed then "7G" else "8G";
+  MemoryHigh =
+    if memory != null then
+      memory
+    else if sandboxed then
+      "6G"
+    else
+      "7G";
+  MemoryMax =
+    if memory != null then
+      memory + 1024 * 1024 * 1024
+    else if sandboxed then
+      "7G"
+    else
+      "8G";
   MemorySwapMax = "1G";
   # The kernel's OOM killer takes a job before anyone's session, which an agent like T3 runs at 800.
   # A job that died on an agent runs again on the controller (Runs.ts `attempt`).

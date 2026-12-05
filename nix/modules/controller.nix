@@ -100,7 +100,8 @@ let
       jobs = {
         mode = "systemd";
         inherit (cfg) slots;
-      };
+      }
+      // lib.optionalAttrs (cfg.jobMemory != null) { memory = cfg.jobMemory; };
       inherit (cfg) owners untrustedBranches;
       fleet = map (e: if builtins.isString e then e else lib.filterAttrs (_: v: v != null) e) cfg.fleet;
       projects = lib.mapAttrs (
@@ -371,6 +372,13 @@ in
         );
       };
       description = "How many workers of each kind run at once on this host. Agents take what else they can.";
+    };
+
+    jobMemory = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      example = 5905580032;
+      description = "Bytes one of this host's jobs may hold, such as its jobs' slice's MemoryHigh. A task whose step's recorded peak is larger runs on an agent that holds the whole of it while one is connected, instead of swapping here. Null lets every task run here.";
     };
 
     telemetry = {

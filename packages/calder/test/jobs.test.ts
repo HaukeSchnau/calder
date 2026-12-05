@@ -422,6 +422,71 @@ describe("a local job", () => {
   );
 });
 
+describe("a job that waits for an agent that holds it whole", () => {
+  const GiB = 1024 ** 3;
+
+  it.effect(
+    "goes to a busy portable-only agent of another system once it has room, not to a free smaller one",
+    () =>
+      Effect.gen(function* () {
+        const { jobs, agents } = yield* controller();
+
+        // srv-2's `static` waits for dev-hauke-tasks (Runs `place`), which takes only other systems' tasks.
+        const agent = (name: string, info: Partial<Parameters<typeof agents.connect>[1]>) =>
+          Effect.gen(function* () {
+            const orders: Array<AgentOrder> = [];
+
+            yield* agents
+              .connect(
+                { token: "secret", name },
+                {
+                  platform: "x86_64-linux",
+                  slots: 1,
+                  running: [],
+                  build: "b1",
+                  compatibility: 1,
+                  ...info,
+                },
+              )
+              .pipe(
+                Stream.runForEach((order) => Effect.sync(() => orders.push(order))),
+                Effect.forkChild,
+              );
+            yield* ticks;
+
+            return orders;
+          });
+
+        const tasks = yield* agent("dev-hauke-tasks", {
+          platform: "aarch64-linux",
+          portableOnly: true,
+          memory: 7.5 * GiB,
+          running: ["old"],
+        });
+
+        const tower = yield* agent("tower", { memory: 4.5 * GiB });
+
+        yield* Effect.forkChild(
+          jobs.run(testServer, {
+            pool: "trusted",
+            agent: true,
+            systems: ["aarch64-linux"],
+            memory: 6 * GiB,
+            onEvent: () => Effect.void,
+          }),
+        );
+        yield* ticks;
+        expect(tower).toEqual([]);
+
+        // The worker it ran before the controller knew it ends, and the job takes its room.
+        yield* agents.exited({ token: "secret", name: "dev-hauke-tasks" }, "old", 0);
+        yield* ticks;
+        expect(tasks.map((o) => o._tag)).toEqual(["Stop", "Start"]);
+        expect(tower).toEqual([]);
+      }).pipe(Effect.scoped),
+  );
+});
+
 describe("a build evaluation on an evaluator agent of another platform", () => {
   it.effect(
     "keeps the controller's system, under whose evaluation context the controller's plans look its records up",

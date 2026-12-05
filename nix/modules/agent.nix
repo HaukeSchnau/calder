@@ -102,6 +102,7 @@ let
     serviceConfig =
       import ./worker-sandbox.nix {
         inherit pool;
+        inherit (cfg) memory;
         slice = "${jobsSlice}.slice";
         writable = [
           "${jobsState}/workspaces/${pool}"
@@ -196,7 +197,7 @@ in
       type = lib.types.nullOr lib.types.ints.positive;
       default = null;
       example = 10737418240;
-      description = "Bytes its jobs may hold together, such as the jobs' slice's MemoryMax (`--memory`). The controller then gives it a job only while the job's expected peak, its step's largest of its last ten, fits beside what the running jobs reserved; `slots` still caps how many run. Null counts only `slots`.";
+      description = "Bytes its jobs may hold together, such as the jobs' slice's MemoryMax (`--memory`). The controller then gives it a job only while the job's expected peak, its step's largest of its last ten, fits beside what the running jobs reserved; `slots` still caps how many run. Each job's unit may then grow to all of it (worker-sandbox.nix). Null counts only `slots`.";
     };
     each = lib.mkOption {
       type = lib.types.nullOr lib.types.ints.positive;
