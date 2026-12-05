@@ -607,6 +607,27 @@ describe("the merge queue", () => {
       }).pipe(Effect.provide(sqlite)),
   );
 
+  it.effect("doesn't land a train whose member was retargeted while it ran", () =>
+    Effect.gen(function* () {
+      const retargeted: Array<number> = [];
+      const { sql, pushed, layer } = yield* setup({ contained: false, retargeted });
+      yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+      yield* insertRun("app-2", { at: 2, status: "passed", sha: "sha-2" });
+      yield* sql`update runs set pr = substr(id, 5)`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at)
+        values ('app', 1, 'main', 'waiting', null, 1), ('app', 2, 'main', 'waiting', null, 2)`;
+      yield* Effect.gen(function* () {
+        yield* Merges;
+        yield* TestClock.adjust("1 second");
+        retargeted.push(2);
+        yield* sql`update runs set status = 'passed' where id = 'app-t1'`;
+        yield* TestClock.adjust("30 seconds");
+      }).pipe(Effect.provide(layer));
+      expect(pushed).not.toContain("train-1 refs/heads/main");
+      expect(yield* sql`select base from merges where pr = 2`).toEqual([{ base: "release" }]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
   it.effect("moves a retargeted pull request's request to its new base", () =>
     Effect.gen(function* () {
       const { sql, generated, layer } = yield* setup({ contained: false, retargeted: [1] });

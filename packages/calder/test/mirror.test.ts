@@ -455,6 +455,8 @@ describe("Mirror", () => {
 
             if (attr === "tab") writeFileSync(join(out, "gen", "a\tb"), "tab\n");
 
+            if (attr === "cr") writeFileSync(join(out, "gen", "a\r"), "cr\n");
+
             if (attr === "all") {
               writeFileSync(join(out, "gen", "list"), "all\n");
               writeFileSync(join(out, "gen", "count"), "1\n");
@@ -513,6 +515,7 @@ describe("Mirror", () => {
             collide: yield* merge(two, ["collide"]),
             dotgit: yield* merge(two, ["dotgit"]),
             tab: yield* merge(two, ["tab"]),
+            cr: yield* merge(two, ["cr"]),
             // Every conflicted file is one `all` writes, but Git's directory rename is no conflict in content.
             renamed: yield* merge(rename, ["all"]),
           };
@@ -552,6 +555,9 @@ describe("Mirror", () => {
         });
         expect(results.dotgit).toEqual({ refused: "dotgit holds .git, which a tree can't hold" });
         expect("sha" in results.tab && show(results.tab.sha, "gen/a\tb")).toBe("tab");
+        expect(results.cr).toEqual({
+          refused: "the output of cr holds gen/a\r, which are no files Calder takes",
+        });
         expect(results.renamed).toEqual({ refused: "it conflicts in gen/list, moved/b" });
         expect(readdirSync(join(state, "generated"))).toEqual([]);
       }).pipe(Effect.provide(sqlite)),

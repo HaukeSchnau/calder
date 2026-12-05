@@ -40,7 +40,7 @@ const fakeNix = (stdout: string, code: number) =>
       const bin = mkdtempSync(join(tmpdir(), "calder-generate-nix-"));
       writeFileSync(
         join(bin, "nix"),
-        `#!/usr/bin/env bash\necho "$*" >> ${bin}/calls\nprintf '%s' '${stdout}'\necho "error: builder for generated failed" >&2\nexit ${code}\n`,
+        `#!/usr/bin/env bash\necho "$*" >> "$(dirname "$0")/calls"\nprintf '%s' '${stdout}'\necho "error: builder for generated failed" >&2\nexit ${code}\n`,
         { mode: 0o755 },
       );
       const path = process.env.PATH;
