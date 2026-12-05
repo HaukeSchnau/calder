@@ -257,7 +257,8 @@ export const layer = Layer.effect(Merges)(
                 system: config.system,
               },
             },
-            { pool: "pr", onEvent: () => Effect.void },
+            // A build that hangs, such as on a download, ends rather than holding its base's merges.
+            { pool: "pr", onEvent: () => Effect.void, timeout: 20 * 60_000 },
           );
 
           if (result._tag !== "Generated")
@@ -398,7 +399,7 @@ export const layer = Layer.effect(Merges)(
         const current =
           (yield* gitea.head(repo, base)) === train.base &&
           (yield* Effect.forEach(train.heads, (h) => gitea.pull(repo, h.pr))).every(
-            (pull, i) => pull.open && pull.sha === train.heads[i]!.sha,
+            (pull, i) => pull.open && pull.base === base && pull.sha === train.heads[i]!.sha,
           );
 
         if (train.status !== "passed") {

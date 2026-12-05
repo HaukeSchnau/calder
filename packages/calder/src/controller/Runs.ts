@@ -901,7 +901,8 @@ export const layerCore = Layer.effect(RunsCore)(
           yield* rememberPushes(run, tree, spec.pushes);
 
         // What a merge into the branch builds, kept apart from the plan, which retention prunes, and kept also
-        // when the branch's run runs nothing.
+        // when the branch's run runs nothing. A push of a branch other than the default that the push rules don't
+        // name is dropped before it plans, so it records nothing.
         if (
           run.trust === "trusted" &&
           run.branch !== null &&

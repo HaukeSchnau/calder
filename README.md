@@ -860,10 +860,13 @@ order, each for the merge with the files of those before it, and takes their fil
 that each regenerated them merge into files that are neither stale nor conflicting: a conflict in the
 content of those files alone is none. Their flake is the pull request's code, so a pull-request worker
 builds them, in its sandbox, and the controller only reads the store path it reports. Every output has to
-build and may change only its own files, or the merge isn't made and the request ends with why. The base
-branch's pipeline decides, as the newest plan of its pushes, schedules and manual runs says, so a pipeline
-needs a rule for one of those. A pull request's own run still checks its head as pushed, so a pull request
-that didn't regenerate its own change fails before it merges.
+build and may change only its own files, or the merge isn't made: a train leaves that pull request out and
+tries it again in an update of its own, which ends the request with why if it fails too. The base branch's
+pipeline decides, as the newest plan of its pushes, schedules and manual runs says. A push of a branch other
+than the default that no push rule names isn't planned, so merges into such a branch regenerate nothing, and
+neither do merges into a branch none of whose runs a Calder with this has planned yet. A pull request's own run
+still checks its head as pushed, so a pull request that didn't regenerate its own change fails before it
+merges.
 
 A project whose pushes deploy converges on its default branch's head. Its deployed revision is that of the newest
 passed push, or of a passed schedule or manual run that deploys (a nightly that only checks doesn't count).

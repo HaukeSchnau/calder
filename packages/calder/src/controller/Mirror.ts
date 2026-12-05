@@ -342,7 +342,8 @@ export const layer = Layer.effect(Mirror)(
           const path = rel === "" ? entry.name : `${rel}/${entry.name}`;
 
           if (entry.isDirectory()) walk(path);
-          else if (entry.isFile() && !path.includes("\n"))
+          // `hash-object --stdin-paths` reads a path per line and drops a carriage return before the newline.
+          else if (entry.isFile() && !/[\n\r]/.test(path))
             files.push({ path, executable: (lstatSync(join(out, path)).mode & 0o111) !== 0 });
           else odd.push(path);
         }
