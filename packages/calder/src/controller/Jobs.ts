@@ -145,8 +145,10 @@ export class Jobs extends Context.Service<
          */
         readonly evaluation?: boolean;
         /**
-         * An evaluation nobody waits for, such as the nightly audit's (Runs.ts `audit`): an agent runs it
-         * only while no other evaluation waits, and stops it for one (Agents `background`).
+         * Work nobody waits for, such as the nightly audit's (Runs.ts `audit`). An evaluation on an agent
+         * runs only while no other evaluation waits, and stops for a job that would wait for its agent
+         * (Agents `background`). Here a job of the default branch's pool runs in
+         * `calder-job-default-branch-background@`, whose CPU, disk and memory the host keeps small.
          */
         readonly background?: boolean;
         /**
@@ -305,8 +307,8 @@ export const layer = Layer.effect(Jobs)(
     const exec = (argv: ReadonlyArray<string>) =>
       Exec.exec(argv).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 
-    const templateOf = (pool: Pool, large: boolean) =>
-      `calder-job-${pool}${large && sandboxed(pool) ? "-large" : ""}`;
+    const templateOf = (pool: Pool, large: boolean, background = false) =>
+      `calder-job-${pool}${large && sandboxed(pool) ? "-large" : background && pool === "default-branch" ? "-background" : ""}`;
 
     const groupOf = (pool: Pool) => groupId(`calder-${pool}`);
 
@@ -558,6 +560,7 @@ export const layer = Layer.effect(Jobs)(
         "calder-job-fork-large@*.service",
         "calder-job-trusted@*.service",
         "calder-job-default-branch@*.service",
+        "calder-job-default-branch-background@*.service",
       ]);
 
       const kept = new Set(
@@ -611,7 +614,7 @@ export const layer = Layer.effect(Jobs)(
           tokenHash: sha256(token),
           spec,
           pool: options.pool,
-          template: templateOf(options.pool, options.large === true),
+          template: templateOf(options.pool, options.large === true, options.background === true),
           remote,
           persisted,
           running: !remote,

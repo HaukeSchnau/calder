@@ -627,7 +627,22 @@ in
           }
         )
       ) sandboxedPools
-    );
+    )
+    # Default-branch work nobody waits for, such as the nightly audit's evaluation when no agent gave a
+    # result (Runs.ts `audit`): it yields CPU and disk to every other job and keeps to memory of its own
+    # inside the jobs' slice, where on 5 Dec the old audit made srv-2 swap for 90 minutes.
+    // {
+      "calder-job-default-branch-background@" = lib.recursiveUpdate (workerUnit "default-branch") {
+        description = "Calder default-branch background worker %i";
+        serviceConfig = {
+          CPUWeight = 10;
+          IOWeight = 1;
+          Nice = 19;
+          MemoryHigh = "3G";
+          MemoryMax = "4G";
+        };
+      };
+    };
 
     # The controller may start and stop worker units, nothing else.
     security.polkit.enable = true;
@@ -636,7 +651,7 @@ in
         if (action.id === "org.freedesktop.systemd1.manage-units" && subject.user === "calder") {
           var unit = action.lookup("unit");
           var verb = action.lookup("verb");
-          if (unit && /^calder-job-(pr|pr-large|fork|fork-large|trusted|default-branch)@[0-9a-f]+\.service$/.test(unit) && (verb === "start" || verb === "stop")) {
+          if (unit && /^calder-job-(pr|pr-large|fork|fork-large|trusted|default-branch|default-branch-background)@[0-9a-f]+\.service$/.test(unit) && (verb === "start" || verb === "stop")) {
             return polkit.Result.YES;
           }
         }

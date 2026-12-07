@@ -382,11 +382,14 @@ record wrong:` with the runs whose plans took it, those that reused such a plan 
 on that line), and the project's page shows it for two weeks. No run reuses a plan that took a record the
 audit found wrong. Nothing waits for an audit, so it holds nothing a run waits for: a plan job that
 evaluates nothing picks the records, without a plan slot, and an agent that evaluates checks them while no
-run's evaluation waits for one, and stops for the first that does or for a build's hold on its host. An
+run's evaluation waits for one, and stops for any job that would wait for that agent, once stopping it
+gives the job room, or for a build's hold on its host. An
 agent, or a later worker here, whose Nix settings differ from those of the plan job that picked the
 records checks none. What the agent gave no answer for, or
 everything where it gives no result within 45 minutes, the controller evaluates itself, also without a
-slot.
+slot. Its jobs here run in `calder-job-default-branch-background@`, with little CPU and disk weight and 3G
+of memory (4G at most), and what its jobs print goes to the controller's log. `calder audit` asks again
+when its connection drops, and the audit runs on without it.
 
 Calder decides whose code a run holds by its branch alone. The controller's `untrustedBranches` names the
 branches a bot such as `renovate` pushes, as Gitea's branch protection names them (`renovate/**`): a name
