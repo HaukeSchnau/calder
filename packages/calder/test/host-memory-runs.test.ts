@@ -92,6 +92,8 @@ const beside = (
       seed: measured(peaks),
       jobMemory: 16 * GiB,
       hostMemory: { live: () => ({ free: 3 * GiB, pressure: 0 }) },
+      // A build's reserve on its agent is granted at once.
+      hold: () => Effect.void,
       work: (name) =>
         name === first
           ? Deferred.succeed(running, undefined).pipe(Effect.andThen(Deferred.await(done)))
@@ -133,6 +135,38 @@ describe("this host's jobs, which share its memory", () => {
 
       expect(status).toBe("passed");
       expect(together).toBe(false);
+    }),
+  );
+
+  it.live("a build that reserves on an agent holds none of this host's memory", () =>
+    Effect.gen(function* () {
+      // Nix sends it to the agent's host, which its reserve holds; the task's 1 GiB fits here beside it.
+      const drill: PlannedStep = {
+        ...app,
+        build: { ...app.build!, reserve: { agent: "dev-hauke-tasks", memory: 5.5 * GiB } },
+      };
+
+      const { status, together } = yield* beside([drill, task("t")], "app", "t", { t: GiB });
+
+      expect(status).toBe("passed");
+      expect(together).toBe(true);
+    }),
+  );
+
+  it.live("a task that holds a deploy lease starts whatever this host's memory", () =>
+    Effect.gen(function* () {
+      const ship: PlannedStep = { ...task("ship"), task: { ...task("ship").task!, lease: true } };
+      // An action, whose slot is not the task's.
+      const hold: PlannedStep = { ...go, name: "hold", detail: "hold" };
+
+      const { status, together } = yield* beside([hold, ship], "hold", "ship", {
+        hold: 2 * GiB,
+        ship: 2 * GiB,
+      });
+
+      expect(status).toBe("passed");
+      // 2 GiB beside 2 GiB doesn't fit into the 3 GiB free, but a deploy waits for no memory.
+      expect(together).toBe(true);
     }),
   );
 

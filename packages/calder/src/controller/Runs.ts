@@ -410,9 +410,6 @@ export const layerCore = Layer.effect(RunsCore)(
      * `reserve`), or null for the fallback. Its worker's own peak says nothing of it: the build runs under
      * nix-daemon, in another cgroup, and nothing measures it there.
      */
-    const reserving = (build: { readonly reserve?: { readonly memory: number } | undefined }) =>
-      build.reserve?.memory ?? null;
-
     /**
      * The most memory a job of the step is expected to hold: its own last peaks, or for a step never
      * measured, the most any of the project's steps held, so a new step doesn't crowd an agent.
@@ -3100,9 +3097,9 @@ export const layerCore = Layer.effect(RunsCore)(
                   action: false,
                   shard: null,
                   workspace: false,
-                  // What the build declares it holds where it runs (`Nix.build`'s `reserve`), else the
-                  // fallback (`reserving`).
-                  memory: reserving(build),
+                  // A build that reserves on an agent runs on that agent's host (`Nix.build`'s `reserve`),
+                  // so it holds nothing of this host's; any other may build here, at the fallback.
+                  memory: build.reserve === undefined ? null : 0,
                   ...(drv === null
                     ? {}
                     : { flies: drv, stops: stopsBuild(run.project, drv, buildSlots(system)) }),
@@ -3544,6 +3541,8 @@ export const layerCore = Layer.effect(RunsCore)(
                         what: p.remote ? "an agent's slot" : "a task slot",
                         expected: perShard,
                         ...(preview ? { pool: "trusted" as const } : {}),
+                        // A deploy, as an action's (Rows `deploys`).
+                        ...(Rows.leased(task) ? { deploy: true } : {}),
                         action: false,
                         shard: sharded ? index : null,
                         workspace: true,
@@ -3821,6 +3820,7 @@ export const layerCore = Layer.effect(RunsCore)(
                       slots: p.remote ? slots.agents : slots.tasks,
                       what: p.remote ? "an agent's slot" : "a task slot",
                       expected: ms,
+                      ...(Rows.leased(task) ? { deploy: true } : {}),
                       action: false,
                       shard: index,
                       workspace: true,

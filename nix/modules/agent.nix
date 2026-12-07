@@ -594,16 +594,11 @@ in
         systemd.services."calder-job-fork@" = workerUnit "fork" false;
         systemd.services."calder-job-trusted@" = workerUnit "trusted" false;
         systemd.services."calder-job-default-branch@" = workerUnit "default-branch" false;
-        systemd.services."calder-job-pr-uncapped@" = lib.mkIf (cfg.headroom != null) (workerUnit "pr" true);
-        systemd.services."calder-job-fork-uncapped@" = lib.mkIf (cfg.headroom != null) (
-          workerUnit "fork" true
-        );
-        systemd.services."calder-job-trusted-uncapped@" = lib.mkIf (cfg.headroom != null) (
-          workerUnit "trusted" true
-        );
-        systemd.services."calder-job-default-branch-uncapped@" = lib.mkIf (cfg.headroom != null) (
-          workerUnit "default-branch" true
-        );
+        # Also without `headroom`: an agent started with it keeps starting these until it restarts.
+        systemd.services."calder-job-pr-uncapped@" = workerUnit "pr" true;
+        systemd.services."calder-job-fork-uncapped@" = workerUnit "fork" true;
+        systemd.services."calder-job-trusted-uncapped@" = workerUnit "trusted" true;
+        systemd.services."calder-job-default-branch-uncapped@" = workerUnit "default-branch" true;
 
         # One per pool, as the pool's user: it waits for an instant no job of the pool runs, which a
         # busy pool reaches many times a day, and a job that starts meanwhile waits for it.

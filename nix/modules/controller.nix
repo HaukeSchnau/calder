@@ -535,7 +535,14 @@ in
       ++ map (secret: {
         assertion = cfg.secretFiles ? ${secret};
         message = "services.calder.controller.secretFiles has no file for the secret ${secret}, which projects name";
-      }) projectSecrets;
+      }) projectSecrets
+      ++ [
+        {
+          # Otherwise a task without a recorded peak reserves nothing, and many start at once.
+          assertion = cfg.headroom == null || cfg.jobMemory != null;
+          message = "services.calder.controller.headroom needs jobMemory, which sizes a task without a recorded peak";
+        }
+      ];
     users.groups = {
       calder.gid = (idOf "calder").gid or null;
       calder-workers.gid = (idOf "calder-workers").gid or null;
@@ -625,10 +632,9 @@ in
     // lib.listToAttrs (
       map (pool: lib.nameValuePair "calder-job-${pool}@" (workerUnit pool false)) pools
     )
+    # Also without `headroom`: a controller started with it keeps starting these until it restarts.
     // lib.listToAttrs (
-      map (pool: lib.nameValuePair "calder-job-${pool}-uncapped@" (workerUnit pool true)) (
-        lib.optionals (cfg.headroom != null) pools
-      )
+      map (pool: lib.nameValuePair "calder-job-${pool}-uncapped@" (workerUnit pool true)) pools
     )
     # Pull requests' plans and build evaluations of projects with largeEvaluations: the pull-request
     # sandbox with the trusted pool's memory. Calder evaluates one flake per project at a time.
