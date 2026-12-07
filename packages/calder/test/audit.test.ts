@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Logger from "effect/Logger";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import { RunsCore } from "#/controller/Runs.ts";
@@ -106,7 +107,7 @@ describe("the audit", () => {
       expect(mismatches).toEqual([]);
       expect(jobs).toContain("plan");
       expect(evaluations).toEqual(["audit evaluates"]);
-      expect(background).toEqual(["audit evaluates"]);
+      expect(background).toEqual(["audit plan", "audit evaluates"]);
       expect(pools.get("audit plan")).toBe("default-branch");
       expect(sent?.evaluate?.audit).toEqual(held);
       // An older worker would evaluate builds as a run's.
@@ -132,12 +133,23 @@ describe("the audit", () => {
           record: 7,
         };
 
-        const { jobs, evaluations, read } = yield* drive({
+        const logged: Array<string> = [];
+
+        const { jobs, evaluations, background, read } = yield* drive({
           steps: [build],
           evaluator: true,
           seed,
           plans: (job) =>
             Effect.succeed(job.audit === true ? { _tag: "Planned", plan: audited } : undefined),
+          work: (name, emit) =>
+            name === "audit"
+              ? emit({
+                  _tag: "Log",
+                  stream: "stderr",
+                  text: "evaluating 1 attribute",
+                  timestamp: 0,
+                })
+              : Effect.void,
           result: (name) =>
             name !== "audit"
               ? undefined
@@ -146,7 +158,11 @@ describe("the audit", () => {
                 : checked([wrong]),
           meanwhile: Effect.gen(function* () {
             yield* (yield* RunsCore).audit("app");
-          }),
+          }).pipe(
+            Effect.provide(
+              Logger.layer([Logger.make((log) => void logged.push(String(log.message)))]),
+            ),
+          ),
           read: Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
 
@@ -166,6 +182,13 @@ describe("the audit", () => {
           "audit plan",
           "audit evaluates",
           "audit evaluates",
+        ]);
+        // This host's jobs of it are background jobs too, in their own small unit.
+        expect(background).toEqual(["audit plan", "audit evaluates", "audit evaluates"]);
+        // What its jobs said is in the controller's log.
+        expect(logged.filter((l) => l.endsWith(": evaluating 1 attribute"))).toEqual([
+          expect.stringContaining("(evaluating on an agent)"),
+          expect.stringContaining("(evaluating here)"),
         ]);
 
         const { mismatches, records, blocks } = read as {

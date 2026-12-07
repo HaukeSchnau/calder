@@ -12,6 +12,7 @@ import * as Argument from "effect/cli/Argument";
 import * as CliError from "effect/cli/CliError";
 import * as Command from "effect/cli/Command";
 import * as Flag from "effect/cli/Flag";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import * as Agent from "./Agent.ts";
@@ -347,7 +348,10 @@ const audit = Command.make(
   ({ project, url }) =>
     Effect.gen(function* () {
       const client = yield* Remote.client;
-      const mismatches = yield* client.audit({ project });
+      // The controller audits on when the connection drops, and asking again under the same request
+      // follows that audit, or gets its result once it ended.
+      const request = randomUUID();
+      const mismatches = yield* Cli.reconnecting(client.audit({ project, request }));
 
       if (mismatches.length === 0)
         yield* Console.log(
