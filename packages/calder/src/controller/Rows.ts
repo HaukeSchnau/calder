@@ -3,8 +3,9 @@ import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Calder } from "@calder-ci/core";
-import { appAttr, type PlannedStep, type PlanSpec, type Records } from "#/Protocol.ts";
+import { appAttr, type PlannedStep, type PlanSpec, type Pool, type Records } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
+import * as Trust from "./Trust.ts";
 
 /**
  * The controller's one SQLite connection runs a statement at a time (Sqlite.ts). Large writes go in pieces
@@ -358,23 +359,11 @@ export const criticalPath = (
 };
 
 /**
- * Whether a run takes only trusted runs' records, and only plans a trusted run takes (`earlierPlan`). A
- * trusted run and a fork's do, since a pull request's ci.ts runs in the worker that plans and records and
- * could forge either. A same-repo pull request also takes those of same-repo pull requests.
- */
-const trustedOnly = (run: Pick<RunRow, "trust" | "fork">) =>
-  run.trust === "trusted" || run.fork === 1;
-
-/**
- * The newest plan of another commit with the run's tree that the run trusts, with the attributes of it a
- * trusted run may take (`trusted`, `appAttr` among them for the app's name). A same-repo pull request takes
- * the plans of runs that may write records (`writesRecords`): the default branch's, same-repo pull requests'
- * and checks'. A push of another branch runs that branch's ci.ts in the trusted worker, so its plan could be
- * forged.
- *
- * A trusted run and a fork's take every attribute of the default branch's plans, and of a same-repo pull
- * request's plan the attributes the controller marked (`trustedAttrs`): with the same tree, the pull request
- * ran the default branch's ci.ts, in a pool no fork's job writes to. They never take a check's plan.
+ * The newest plan of another commit with the run's tree that the run takes (Trust `planned`), with the
+ * attributes of it a trusted run may take (`trusted`, `appAttr` among them for the app's name). Of a
+ * same-repo pull request's plan those are the attributes the controller marked (`trustedAttrs`): with the
+ * same tree, the pull request ran the default branch's ci.ts, in a pool no fork's job writes to. A check's
+ * has none.
  *
  * No run takes a plan that took a record an audit found wrong. Of the plans a run takes, the newest a trusted
  * run would take whole comes first, so a pull request's plan that reuses it stays one a trusted run takes.
@@ -383,6 +372,7 @@ export const earlierPlan = (run: RunRow, defaultBranch: string | undefined) =>
   Effect.gen(function* () {
     if (run.tree === null || run.tree === undefined) return null;
     const sql = yield* SqlClient.SqlClient;
+    const reader = provenanceOf(run, defaultBranch);
 
     const rows = yield* sql<{
       id: string;
@@ -391,41 +381,42 @@ export const earlierPlan = (run: RunRow, defaultBranch: string | undefined) =>
       event: string;
       trust: Domain.Trust;
       fork: number;
-    }>`select id, sha, plan, event,
-        trust, fork
+      provenance: Pool | null;
+    }>`select id, sha, plan, event, trust, fork, run_plans.provenance
       from runs join run_plans on run_plans.run_id = runs.id where project = ${run.project} and tree = ${run.tree} and sha != ${run.sha}
         and not exists (select 1 from run_records r join audit_mismatches m on m.project = runs.project
           and json_extract(m.detail, '$.record') = r.evaluation where r.run_id = runs.id)
       order by created_at desc limit 20`;
 
-    const candidates = rows
-      .filter((r) => writesRecords(r, defaultBranch))
-      .flatMap((row) => {
-        const spec = JSON.parse(row.plan) as PlanSpec;
+    const candidates = rows.flatMap((row) => {
+      const spec = JSON.parse(row.plan) as PlanSpec;
+      // A plan from before migration 0037 has none: its run's pool as the project's default branch is now.
+      const writer = row.provenance ?? provenanceOf(row, defaultBranch);
+      const takes = Trust.planned(reader, writer);
 
-        if (spec.derivations === undefined) return [];
-        const all = [...Object.keys(spec.derivations), appAttr];
+      if (spec.derivations === undefined || takes === "none") return [];
+      const all = [...Object.keys(spec.derivations), appAttr];
 
-        const trusted =
-          row.trust === "trusted"
-            ? all
-            : (JSON.parse(row.event) as Domain.Event)._tag === "PullRequest"
-              ? (spec.trusted ?? [])
-              : [];
+      const trusted =
+        writer === "default-branch"
+          ? all
+          : (JSON.parse(row.event) as Domain.Event)._tag === "PullRequest"
+            ? (spec.trusted ?? [])
+            : [];
 
-        const whole = all.every((attr) => trusted.includes(attr));
-        const plan = { run: row.id, revision: row.sha, trusted, whole };
+      const whole = all.every((attr) => trusted.includes(attr));
+      const plan = { run: row.id, revision: row.sha, trusted, whole };
 
-        if (!trustedOnly(run)) return [{ ...plan, derivations: spec.derivations, app: spec.app }];
+      if (takes === "whole") return [{ ...plan, derivations: spec.derivations, app: spec.app }];
 
-        const derivations = Object.fromEntries(
-          Object.entries(spec.derivations).filter(([attr]) => trusted.includes(attr)),
-        );
+      const derivations = Object.fromEntries(
+        Object.entries(spec.derivations).filter(([attr]) => trusted.includes(attr)),
+      );
 
-        return Object.keys(derivations).length === 0
-          ? []
-          : [{ ...plan, derivations, ...(trusted.includes(appAttr) ? { app: spec.app } : {}) }];
-      });
+      return Object.keys(derivations).length === 0
+        ? []
+        : [{ ...plan, derivations, ...(trusted.includes(appAttr) ? { app: spec.app } : {}) }];
+    });
 
     return candidates.find((c) => c.whole) ?? candidates[0] ?? null;
   }).pipe(Effect.orDie);
@@ -458,7 +449,9 @@ export const trustedAttrs = (
       ids.length === 0
         ? []
         : (yield* sql<{ id: number }>`select id from evaluations where project = ${project}
-      and trust = 'trusted' and ${sql.in("id", ids)}`).map((row) => row.id),
+      and ${sql.in("provenance", Trust.reusable("trusted", "record"))} and ${sql.in("id", ids)}`).map(
+            (row) => row.id,
+          ),
     );
 
     const { reused } = plan;
@@ -492,7 +485,7 @@ const sameDerivation = (a: Derivation | null, b: Derivation | null) =>
   a === null || b === null ? a === b : a.drv === b.drv && a.out === b.out && a.system === b.system;
 
 /** The footprint records a run may trust (`trustedOnly`), newest first, with their footprints. */
-export const records = (run: Pick<RunRow, "project" | "trust" | "fork">) =>
+export const records = (run: Pick<RunRow, "project">, reader: Pool) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
 
@@ -506,7 +499,7 @@ export const records = (run: Pick<RunRow, "project" | "trust" | "fork">) =>
       app: string | null;
     }>`
       select id, attr, footprint, count, digest, derivation, app from evaluations
-      where project = ${run.project} and (${trustedOnly(run) ? 1 : 0} = 0 or trust = 'trusted')
+      where project = ${run.project} and ${sql.in("provenance", Trust.reusable(reader, "record"))}
       order by created_at desc, id desc`;
 
     if (rows.length === 0) return undefined;
@@ -549,31 +542,33 @@ export const ofDefaultBranch = (event: Domain.Event, defaultBranch: string | und
     event.branch === defaultBranch);
 
 /**
- * Whether a run's records may be kept: a pull request's (same-repo only) as pull-request trust, and of
- * trusted runs only the default branch's (`ofDefaultBranch`), since another branch's ci.ts could forge one.
+ * Who could have written what a run's jobs make (Trust.ts): the pool its jobs run in. A trusted run of the
+ * default branch (`ofDefaultBranch`) runs in the default branch's, one of another branch in the trusted pool,
+ * a same-repo pull request in the pull requests', and a fork's, or a bot branch's, in the forks'.
  */
-export const writesRecords = (
+export const provenanceOf = (
   run: Pick<RunRow, "fork" | "trust" | "event">,
   defaultBranch: string | undefined,
-) => {
-  if (run.fork === 1) return false;
-
-  if (run.trust === "pr") return true;
-
-  return ofDefaultBranch(JSON.parse(run.event) as Domain.Event, defaultBranch);
-};
+): Pool =>
+  run.trust === "trusted"
+    ? ofDefaultBranch(JSON.parse(run.event) as Domain.Event, defaultBranch)
+      ? "default-branch"
+      : "trusted"
+    : run.fork === 1
+      ? "fork"
+      : "pr";
 
 /**
- * Keeps what a plan or build recorded, if its run may write records (`writesRecords`), except records an
+ * Keeps what a plan or build of a run of `provenance`'s pool recorded, if that pool records (Trust `records`), except records an
  * audit blocked, and the newest three records per attribute of the project with them.
  */
 export const keepRecords = (
-  run: Pick<RunRow, "project" | "fork" | "trust" | "id" | "event">,
-  defaultBranch: string | undefined,
+  run: Pick<RunRow, "project" | "trust" | "id">,
+  provenance: Pool,
   recorded: Records,
 ) =>
   Effect.gen(function* () {
-    if (!writesRecords(run, defaultBranch) || recorded.evaluations.length === 0) return;
+    if (!Trust.records(provenance) || recorded.evaluations.length === 0) return;
     const sql = yield* SqlClient.SqlClient;
     const now = Date.now();
 
@@ -600,10 +595,11 @@ export const keepRecords = (
           const footprint = ids.get(e.footprint);
 
           if (footprint === undefined || blocked.has(`${e.attr}\0${e.digest}`)) continue;
-          yield* sql`insert into evaluations (project, attr, footprint, count, digest, derivation, app, trust, run_id, created_at)
+          yield* sql`insert into evaluations (project, attr, footprint, count, digest, derivation, app, trust, run_id, created_at,
+            provenance)
           values (${run.project}, ${e.attr}, ${footprint}, ${e.count}, ${e.digest},
             ${e.derivation === null ? null : JSON.stringify(e.derivation)}, ${e.app === undefined ? null : JSON.stringify(e.app)},
-            ${run.trust}, ${run.id}, ${now})`;
+            ${run.trust}, ${run.id}, ${now}, ${provenance})`;
         }
 
         yield* sql`delete from evaluations where project = ${run.project} and id not in (select id from (

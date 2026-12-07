@@ -1,4 +1,46 @@
 import type { Domain } from "@calder-ci/api";
+import type { PlanSpec, Pool } from "#/Protocol.ts";
+
+// What a run's jobs make carries its provenance: the pool of the run that made it (Rows `provenanceOf`).
+// The default branch's runs run its own code in the trusted pool; a push of another branch runs that
+// branch's ci.ts there; a same-repo pull request's run in the pull requests' pool, whose code the same
+// people push; a fork's or a bot branch's in the forks' pool. Who may take what is decided here alone.
+
+/**
+ * Whether the footprint records and plan of a run of `writer`'s pool count for any run: the default
+ * branch's and a same-repo pull request's. A push of another branch ran that branch's ci.ts in the trusted
+ * worker, which could forge either, and nobody vouches for a fork's code.
+ */
+export const records = (writer: Pool) => writer === "default-branch" || writer === "pr";
+
+/**
+ * The pools whose results, or footprint records (`record`), a run of `reader`'s pool may take. Of results:
+ * trusted runs' always, same-repo pull requests' for a pull request's or a fork's run and for a trusted
+ * run that reuses `all`, and a fork's never. Of records: the default branch's, and a same-repo pull
+ * request's for another same-repo pull request only, since a pull request's ci.ts runs in the worker that
+ * records and could forge one.
+ */
+export const reusable = (
+  reader: Pool,
+  what: "result" | "record",
+  reuse: PlanSpec["reuse"] = "all",
+): ReadonlyArray<Pool> =>
+  what === "result"
+    ? reader === "pr" || reader === "fork" || reuse === "all"
+      ? ["default-branch", "trusted", "pr"]
+      : ["default-branch", "trusted"]
+    : reader === "pr"
+      ? ["default-branch", "pr"]
+      : ["default-branch"];
+
+/**
+ * How much of an earlier plan of `writer`'s pool a run of `reader`'s pool takes: none of a run that
+ * doesn't record (`records`). A same-repo pull request takes the rest whole, and any other run the
+ * attributes a trusted run may take of it: all of the default branch's, and of a same-repo pull request's
+ * those the controller marked (Rows `trustedAttrs`).
+ */
+export const planned = (reader: Pool, writer: Pool): "whole" | "marked" | "none" =>
+  !records(writer) ? "none" : reader === "pr" ? "whole" : "marked";
 
 /**
  * Whether a branch matches a rule name of Gitea's branch protection (`ProtectedBranch.Match` in Gitea's

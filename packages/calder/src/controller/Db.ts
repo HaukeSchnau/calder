@@ -420,6 +420,37 @@ export const migrations = {
     // A setup a task that starts from it asked for (Runs.ts `ready`), which then runs (`asked`).
     yield* sql`alter table steps add column wanted integer not null default 0`;
   }),
+  "0037_provenance": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    // Who could have written each result, plan and footprint record: the pool of the run that made it
+    // (Rows `provenanceOf`), which Trust.ts decides who may take it by. A trusted run's is the default
+    // branch's when it ran for a push to that branch, a manual run on it, or a schedule (Rows `ofDefaultBranch`).
+    // Which branch is the default the configuration says, which a migration can't read: the projects
+    // table's is close enough for results, which every run takes of either trusted pool, and a plan from
+    // before keeps none (Rows `earlierPlan`).
+    const pool = (runs: string) => `case
+      when ${runs}.trust = 'pr' then case when ${runs}.fork = 1 then 'fork' else 'pr' end
+      when json_extract(${runs}.event, '$._tag') = 'Schedule'
+        or (json_extract(${runs}.event, '$._tag') in ('Push', 'Manual')
+          and json_extract(${runs}.event, '$.branch') = (select default_branch from projects where projects.name = ${runs}.project))
+        then 'default-branch'
+      else 'trusted' end`;
+
+    for (const table of ["results", "file_results", "evaluations", "run_plans"])
+      yield* sql.unsafe(`alter table ${table} add column provenance text`);
+
+    for (const [table, run] of [
+      ["results", "run_id"],
+      ["file_results", "run_id"],
+    ] as const)
+      yield* sql.unsafe(
+        `update ${table} set provenance = (select ${pool("runs")} from runs where runs.id = ${table}.${run})`,
+      );
+
+    // Records were only ever kept of the default branch's trusted runs and of same-repo pull requests.
+    yield* sql`update evaluations set provenance = case when trust = 'trusted' then 'default-branch' else 'pr' end`;
+  }),
 };
 
 /**

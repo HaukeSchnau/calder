@@ -283,6 +283,21 @@ describe("a run whose workers ran on while the controller restarted", () => {
       }),
   );
 
+  it.live(
+    "plans anew when the plan job's worker ran in another pool than the run's now, as before its branch became the default",
+    () =>
+      Effect.gen(function* () {
+        const { status, jobs } = yield* drive({
+          steps: [task("lint")],
+          unplanned: true,
+          adoptedPlan: { pool: "trusted" },
+        });
+
+        expect(status).toBe("passed");
+        expect(jobs).toEqual(["plan (abandoned)", "plan", "lint"]);
+      }),
+  );
+
   it.live("takes its plan from the plan job's worker", () =>
     Effect.gen(function* () {
       const { status, jobs } = yield* drive({

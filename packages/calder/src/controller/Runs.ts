@@ -55,6 +55,7 @@ import * as Slots from "./Slots.ts";
 import { Statuses } from "./Statuses.ts";
 import * as Telemetry from "./Telemetry.ts";
 import * as Tests from "./Tests.ts";
+import * as Trust from "./Trust.ts";
 import { deployRefusal, hostLeaseOf, leaseOf } from "./WorkerServer.ts";
 
 const activeStatuses = ["queued", "planning", "running"] as const;
@@ -598,16 +599,7 @@ export const layerCore = Layer.effect(RunsCore)(
 
     /** Who a run's jobs run as. A run of the default branch is one of a commit on it (Workflow `create`). */
     const poolOf = (run: Rows.RunRow): Pool =>
-      run.trust === "trusted"
-        ? Rows.ofDefaultBranch(
-            JSON.parse(run.event) as Domain.Event,
-            projects.get(run.project)?.defaultBranch,
-          )
-          ? "default-branch"
-          : "trusted"
-        : run.fork === 1
-          ? "fork"
-          : "pr";
+      Rows.provenanceOf(run, projects.get(run.project)?.defaultBranch);
 
     /** A background check's run: its jobs take only slots nothing else wants (Slots `background`). */
     const backgroundOf = (run: Rows.RunRow) => {
@@ -790,6 +782,9 @@ export const layerCore = Layer.effect(RunsCore)(
         if (run === undefined || run.status === "cancelled") return null;
 
         const kept = yield* db(Rows.loadPlan(runId));
+        // The pool its plan job runs in, which the plan and its records carry: an adopted worker's, or the
+        // run's as a fresh job is dispatched, since the project's default branch may change while it waits.
+        let pool = poolOf(run);
 
         if (kept !== undefined) {
           // A run that planned before migration 0033, driven again such as by a retry, gets its columns now.
@@ -837,7 +832,9 @@ export const layerCore = Layer.effect(RunsCore)(
         const found = jobs.adopted().find((a) => a.spec._tag === "Plan" && a.spec.run.id === runId);
 
         const adopted =
-          found?.spec._tag === "Plan" && Equal.equals(found.spec.earlier ?? null, handed)
+          found?.spec._tag === "Plan" &&
+          found.pool === pool &&
+          Equal.equals(found.spec.earlier ?? null, handed)
             ? found
             : undefined;
 
@@ -924,7 +921,7 @@ export const layerCore = Layer.effect(RunsCore)(
                         requiredChecks: [],
                         rules: true,
                       },
-                      { pool: poolOf(run), onEvent: log },
+                      { pool, onEvent: log },
                     )
                     .pipe(
                       Effect.timeoutOption(planTimeout),
@@ -998,19 +995,23 @@ export const layerCore = Layer.effect(RunsCore)(
             slots.plans
               .with(
                 claim,
-                Effect.flatMap(db(Rows.records(run)), (records) =>
-                  jobs
-                    .run(
-                      { ...job, ...(records === undefined ? {} : { records }) },
-                      {
-                        pool: poolOf(run),
-                        onEvent: log,
-                        large: largeEvaluations(run),
-                        adoptable: true,
-                      },
-                    )
-                    .pipe(Effect.timeoutOption(planTimeout)),
-                ),
+                Effect.suspend(() => {
+                  pool = poolOf(run);
+
+                  return Effect.flatMap(db(Rows.records(run, pool)), (records) =>
+                    jobs
+                      .run(
+                        { ...job, ...(records === undefined ? {} : { records }) },
+                        {
+                          pool,
+                          onEvent: log,
+                          large: largeEvaluations(run),
+                          adoptable: true,
+                        },
+                      )
+                      .pipe(Effect.timeoutOption(planTimeout)),
+                  );
+                }),
               )
               .pipe(
                 Effect.map((done) =>
@@ -1081,8 +1082,7 @@ export const layerCore = Layer.effect(RunsCore)(
         // Footprints go to their own tables, not into the stored plan, and only the controller says what a trusted run may take.
         const { recorded, held: _, trusted: _claimed, ...planned_ } = result.plan;
 
-        if (recorded !== undefined)
-          yield* db(Rows.keepRecords(run, projects.get(run.project)?.defaultBranch, recorded));
+        if (recorded !== undefined) yield* db(Rows.keepRecords(run, pool, recorded));
 
         for (const [attr, evaluation] of Object.entries(result.plan.fromRecords ?? {})) {
           yield* db(
@@ -1157,8 +1157,8 @@ export const layerCore = Layer.effect(RunsCore)(
           where id = ${runId} and status = 'planning' returning id`;
 
               if (updated.length === 0) return false;
-              yield* sql`insert into run_plans (run_id, plan) values (${runId}, ${JSON.stringify(spec)})
-          on conflict do update set plan = excluded.plan`;
+              yield* sql`insert into run_plans (run_id, plan, provenance) values (${runId}, ${JSON.stringify(spec)}, ${pool})
+          on conflict do update set plan = excluded.plan, provenance = excluded.provenance`;
 
               for (const [position, step] of spec.steps.entries()) {
                 yield* sql`insert into steps (run_id, name, kind, status, spec, position, span_id)
@@ -1441,9 +1441,9 @@ export const layerCore = Layer.effect(RunsCore)(
                   if (updated.length === 0) return false;
 
                   if (outcome !== null)
-                    yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status)
+                    yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status, provenance)
           values (${outcome.key}, ${run.id}, ${row.name}, ${run.trust}, ${JSON.stringify(s.value ?? null)}, ${JSON.stringify(s.outputs ?? {})}, ${now},
-            ${outcome.status})`;
+            ${outcome.status}, ${poolOf(run)})`;
 
                   // The results its jobs reported, which a restart would otherwise take again.
                   yield* Rows.forgetJobs(run.id, { step: row.name });
@@ -2182,7 +2182,7 @@ export const layerCore = Layer.effect(RunsCore)(
                 if (adopted.placement !== null && done.result._tag === "Passed")
                   yield* options.prepared?.(adopted.placement.agent) ?? Effect.void;
 
-                return { ...done, startedAt: adopted.startedAt };
+                return { ...done, startedAt: adopted.startedAt, pool: adopted.pool };
               });
 
         const pool = options.pool ?? poolOf(run);
@@ -2247,7 +2247,7 @@ export const layerCore = Layer.effect(RunsCore)(
             if (agent !== undefined && done.result._tag === "Passed")
               yield* options.prepared?.(agent) ?? Effect.void;
 
-            return { ...done, startedAt };
+            return { ...done, startedAt, pool };
           }),
         );
 
@@ -2291,6 +2291,7 @@ export const layerCore = Layer.effect(RunsCore)(
           usage: { cpuSeconds: null, memoryPeakBytes: null },
           id: "",
           startedAt: null,
+          pool,
         };
 
         const cancelled = Deferred.await(cancelSignal(run.id)).pipe(
@@ -2560,18 +2561,23 @@ export const layerCore = Layer.effect(RunsCore)(
         } satisfies Job;
       });
 
-    /** What evaluations recorded, which counts for their run's trust wherever they ran. */
-    type Kept = ReadonlyArray<Records>;
+    /** What evaluations recorded, with the pool each ran in, which the records carry wherever they ran. */
+    type Kept = ReadonlyArray<{ readonly recorded: Records; readonly pool: Pool }>;
 
-    const recordsOf = (result: JobResult): Kept =>
-      result._tag === "Evaluated" && result.recorded !== undefined ? [result.recorded] : [];
+    const recordsOf = (result: JobResult, pool: Pool): Kept =>
+      result._tag === "Evaluated" && result.recorded !== undefined
+        ? [{ recorded: result.recorded, pool }]
+        : [];
 
-    /** Evaluates builds here, in an evaluation slot; what it records counts for the run's trust. */
+    /**
+     * Evaluates builds here, in an evaluation slot; what it records counts for the pool it ran in, which is
+     * among the `pools` of the evaluations its result comes from.
+     */
     const evaluateLocally = (run: Rows.RunRow, row: Rows.StepRow, job: Job, critical: boolean) =>
       Effect.map(evaluateHere(run, row, job, critical), (r) => {
         const result = sanitized(r.result);
 
-        return { ...r, result, records: recordsOf(result) };
+        return { ...r, result, records: recordsOf(result, r.pool), pools: [r.pool] };
       }).pipe(Effect.tap((r) => measured(run, r.result)));
 
     /**
@@ -2656,7 +2662,7 @@ export const layerCore = Layer.effect(RunsCore)(
           )({ _tag: "Log", stream: "calder", text, timestamp: Date.now() });
 
         // A worker that evaluated across a restart goes on where it runs, and `execute` reattaches to it: a
-        // local one ran in this host's sandbox, so its records count for the run's trust, whatever agent
+        // local one ran in this host's sandbox, so its records count for the pool it ran in, whatever agent
         // connected since; an agent's is checked as any agent's evaluation.
         const adopted = jobs
           .adopted()
@@ -2709,7 +2715,7 @@ export const layerCore = Layer.effect(RunsCore)(
             { tests: [], attempts: 0 },
           );
 
-          if (stopped(r)) return { ...r, records: [] as Kept };
+          if (stopped(r)) return { ...r, records: [] as Kept, pools: [] };
           yield* measured(run, r.result);
 
           const odder =
@@ -2733,7 +2739,7 @@ export const layerCore = Layer.effect(RunsCore)(
             const missing = drvs.length === 0 ? [] : yield* invalid(drvs);
 
             if (missing.length === 0) {
-              const kept = recordsOf(agent);
+              const kept = recordsOf(agent, r.pool);
               const { recorded: _, ...result } = agent;
 
               // What Nix couldn't evaluate there (an error tryEval can't catch, such as an import from another
@@ -2742,7 +2748,8 @@ export const layerCore = Layer.effect(RunsCore)(
                 (b) => b.name in agent.tooLarge || agent.errors?.[b.name] !== undefined,
               );
 
-              if (failed.length === 0) return { ...r, result: result as JobResult, records: kept };
+              if (failed.length === 0)
+                return { ...r, result: result as JobResult, records: kept, pools: [r.pool] };
 
               const reason =
                 agent.tooLarge[failed[0]!.name] ?? agent.errors?.[failed[0]!.name] ?? "it threw";
@@ -2772,13 +2779,14 @@ export const layerCore = Layer.effect(RunsCore)(
               if (local.result._tag !== "Evaluated") {
                 yield* say(`evaluating them here failed too: ${why(local.result)}`);
 
-                return { ...r, result: result as JobResult, records: kept };
+                return { ...r, result: result as JobResult, records: kept, pools: [r.pool] };
               }
 
               return {
                 ...local,
                 result: merged(result as Evaluated, local.result),
                 records: [...kept, ...local.records],
+                pools: [r.pool, ...local.pools],
               };
             }
 
@@ -2788,7 +2796,7 @@ export const layerCore = Layer.effect(RunsCore)(
           } else if (!here && r.startedAt !== null && (yield* agents.evaluating(poolOf(run)))) {
             // An agent ran it and failed, such as at the push: it runs there once more. One that no agent
             // took evaluates here at once.
-            return { ...r, records: [] as Kept };
+            return { ...r, records: [] as Kept, pools: [] };
           } else {
             yield* say(
               `evaluating on an agent failed: ${why(r.result)}; the builds are evaluated here`,
@@ -2807,6 +2815,7 @@ export const layerCore = Layer.effect(RunsCore)(
       run: Rows.RunRow,
       result: Extract<JobResult, { _tag: "Evaluated" }>,
       records: Kept,
+      pools: ReadonlyArray<Pool>,
     ) =>
       Effect.gen(function* () {
         const { derivations, uses } = result;
@@ -2815,8 +2824,7 @@ export const layerCore = Layer.effect(RunsCore)(
           Object.values(derivations).flatMap((d) => (d === null ? [] : [d.drv])),
         );
 
-        for (const recorded of records)
-          yield* db(Rows.keepRecords(run, projects.get(run.project)?.defaultBranch, recorded));
+        for (const { recorded, pool } of records) yield* db(Rows.keepRecords(run, pool, recorded));
 
         const changed = yield* db(
           sql.withTransaction(
@@ -2824,6 +2832,24 @@ export const layerCore = Layer.effect(RunsCore)(
               const plan = yield* Rows.loadPlan(run.id);
 
               if (plan === undefined) return [];
+
+              const [stored] = yield* sql<{
+                provenance: Pool | null;
+              }>`select provenance from run_plans where run_id = ${run.id}`;
+
+              const writer =
+                stored?.provenance ??
+                Rows.provenanceOf(run, projects.get(run.project)?.defaultBranch);
+
+              // An evaluation of another pool than the plan's, as when the default branch changed between them,
+              // leaves a plan no run takes: within a run only the default branch's pool and the trusted one
+              // differ, and the plan is then only as trusted as a push of another branch's. A plan from before
+              // migration 0037 gets its pool as of now, so a later change of the default branch can't promote
+              // what an evaluation added; as the default branch's it stays without one, since it may have
+              // planned while its branch wasn't.
+              const provenance = !pools.every((p) => p === writer)
+                ? "trusted"
+                : (stored?.provenance ?? (writer === "default-branch" ? null : writer));
 
               const deps = new Map(
                 plan.steps.map((s) => [s.name, new Set([...s.needs, ...s.after, ...s.exits])]),
@@ -2884,8 +2910,8 @@ export const layerCore = Layer.effect(RunsCore)(
                   : { trusted: [...new Set([...plan.trusted, ...Object.keys(attrs)])].toSorted() };
 
               const merged = { ...plan.derivations, ...attrs };
-              yield* sql`update run_plans set plan = ${JSON.stringify({ ...plan, steps, derivations: merged, ...trusted })}
-          where run_id = ${run.id}`;
+              yield* sql`update run_plans set plan = ${JSON.stringify({ ...plan, steps, derivations: merged, ...trusted })},
+          provenance = ${provenance} where run_id = ${run.id}`;
               yield* sql`update runs set shells = ${JSON.stringify(Rows.shellsOf({ derivations: merged }))} where id = ${run.id}`;
 
               const updated = steps.filter(
@@ -2997,7 +3023,7 @@ export const layerCore = Layer.effect(RunsCore)(
             return new Map<string, string>();
           }
 
-          yield* applyEvaluated(run, r.result, r.records);
+          yield* applyEvaluated(run, r.result, r.records, r.pools);
 
           return new Map(Object.entries(r.result.tooLarge));
         });
@@ -3349,7 +3375,7 @@ export const layerCore = Layer.effect(RunsCore)(
               if (stopped(alone)) return yield* settle(run, now, { status: "cancelled" });
 
               if (alone.result._tag === "Evaluated")
-                yield* applyEvaluated(run, alone.result, alone.records);
+                yield* applyEvaluated(run, alone.result, alone.records, alone.pools);
               evaluated = Rows.spec((yield* db(Rows.loadStep(runId, name))) ?? now);
               build = evaluated.build ?? build;
 
@@ -3885,20 +3911,16 @@ export const layerCore = Layer.effect(RunsCore)(
         if (again !== undefined) return yield* settle(run, row, again);
 
         const reusable = Rows.reusable(spec, reuse);
-        // Pull-request runs take any result. Trusted runs take trusted ones, and with reuse "all" also
-        // those of same-repo pull requests, which the same people push.
-        const prResults = run.trust === "pr" || reuse === "all";
+        const takes = Trust.reusable(poolOf(run), "result", reuse);
 
         const lookup = (k: string) =>
           db(sql<{
             run_id: string;
             value: string | null;
             outputs: string | null;
-          }>`select results.run_id, results.value,
-            results.outputs from results join runs on runs.id = results.run_id
-          where results.key = ${k} and results.status = 'passed'
-            and (results.trust = 'trusted' or (${prResults ? 1 : 0} = 1 and runs.fork = 0))
-          order by results.created_at desc limit 1`).pipe(
+          }>`select run_id, value, outputs from results
+          where key = ${k} and status = 'passed' and ${sql.in("provenance", takes)}
+          order by created_at desc limit 1`).pipe(
             // A result whose outputs left the store, such as one from before Calder kept them, is no use.
             Effect.map((rows) =>
               rows.find((hit) =>
@@ -4095,9 +4117,9 @@ export const layerCore = Layer.effect(RunsCore)(
               ${r.usage.cpuSeconds}, ${r.usage.memoryPeakBytes})`;
 
                         if (r.result._tag === "Passed")
-                          yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at)
+                          yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, provenance)
               values (${shardKeys[index - 1]!}, ${runId}, ${name}, ${run.trust}, ${JSON.stringify(r.result.value ?? null)},
-                ${JSON.stringify(r.result.outputs ?? {})}, ${now})`;
+                ${JSON.stringify(r.result.outputs ?? {})}, ${now}, ${poolOf(run)})`;
                       }),
                     ),
                   );
@@ -4258,7 +4280,7 @@ export const layerCore = Layer.effect(RunsCore)(
 
         if (again !== undefined) return yield* settle(run, row, again);
         const reusable = Rows.reusable(Rows.spec(row), context.reuse);
-        const prResults = run.trust === "pr" || context.reuse === "all";
+        const takes = Trust.reusable(poolOf(run), "result", context.reuse);
 
         const passed = new Map<string, string>();
 
@@ -4268,10 +4290,9 @@ export const layerCore = Layer.effect(RunsCore)(
               const hits = yield* db(sql<{
                 key: string;
                 run_id: string;
-              }>`select file_results.key, file_results.run_id
-              from file_results join runs on runs.id = file_results.run_id
-              where ${sql.in("file_results.key", wanted.slice(i, i + 400))} and file_results.status in ('passed', 'flaky')
-                and (file_results.trust = 'trusted' or (${prResults ? 1 : 0} = 1 and runs.fork = 0))`);
+              }>`select key, run_id from file_results
+              where ${sql.in("key", wanted.slice(i, i + 400))} and status in ('passed', 'flaky')
+                and ${sql.in("provenance", takes)}`);
 
               for (const hit of hits) passed.set(hit.key, hit.run_id);
             }
@@ -4489,9 +4510,10 @@ export const layerCore = Layer.effect(RunsCore)(
               Effect.forEach(
                 chunk,
                 ([file, o]) =>
-                  sql`insert into file_results (key, project, step, file, run_id, trust, status, duration_ms, created_at, job)
+                  sql`insert into file_results (key, project, step, file, run_id, trust, status, duration_ms, created_at, job,
+              provenance)
             values (${keys.get(file)!}, ${run.project}, ${row.name}, ${file}, ${run.id}, ${run.trust},
-              ${o.status}, ${o.ms}, ${now}, ${jobOf.get(file) ?? null})`,
+              ${o.status}, ${o.ms}, ${now}, ${jobOf.get(file) ?? null}, ${poolOf(run)})`,
                 { discard: true },
               ),
             ),
@@ -5186,7 +5208,7 @@ export const layerCore = Layer.effect(RunsCore)(
               system: config.system,
             };
 
-            const records = yield* db(Rows.records({ project, trust: "trusted", fork: 0 }));
+            const records = yield* db(Rows.records({ project }, "default-branch"));
 
             if (records === undefined) {
               yield* Effect.logInfo(`audited ${short}: it has no records`);
