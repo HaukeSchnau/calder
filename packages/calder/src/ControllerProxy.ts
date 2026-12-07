@@ -1,6 +1,7 @@
 import type { ServerWebSocket } from "bun";
 import * as Effect from "effect/Effect";
 import { existsSync, rmSync } from "node:fs";
+import type { Published } from "./Publish.ts";
 
 /**
  * The controller's routes a worker on an agent uses: its RPC, the mirrors, the store and outputs, each
@@ -75,12 +76,17 @@ const pushBytes = 2 * 1024 ** 2;
  * URL of it, and WebSockets to `/worker` are relayed both ways. With `push`, for an evaluation's worker,
  * `POST /push` with `{ "drvs": [...] }` has the agent push those derivations to the controller's store and
  * answers with `Pushed`, so the store's key never enters the worker's sandbox: one push at a time, which
- * `push` ends once its `signal` aborts, when the scope closes. Closes with the scope.
+ * `push` ends once its `signal` aborts, when the scope closes. With `publish`, for a build's worker, `POST
+ * /publish` has the agent publish the outputs of the derivation the job builds to the binary cache and
+ * answers with `Published`, one publish at a time, which also ends with the scope. Closes with the scope.
  */
 export const serve = (
   path: string,
   controller: string,
-  push: ((drvs: ReadonlyArray<string>, signal: AbortSignal) => Promise<Pushed>) | null = null,
+  routes: {
+    readonly push?: ((drvs: ReadonlyArray<string>, signal: AbortSignal) => Promise<Pushed>) | null;
+    readonly publish?: ((signal: AbortSignal) => Promise<Published>) | null;
+  } = {},
 ) =>
   Effect.acquireRelease(
     Effect.sync(() => {
@@ -89,6 +95,11 @@ export const serve = (
       // The job's push, which runs as the agent and outside the job's limits, ends with the job.
       const ended = new AbortController();
       let pushing = false;
+      // The publish that runs, which the scope waits for once it aborted it: its command still holds the
+      // agent's build slot until it exited.
+      let publishing: Promise<unknown> | null = null;
+      const push = routes.push ?? null;
+      const publish = routes.publish ?? null;
 
       const server = Bun.serve<Peer>({
         unix: path,
@@ -129,6 +140,23 @@ export const serve = (
               })
               .catch((error: unknown) => refuse(400, String(error)))
               .finally(() => (pushing = false));
+          }
+
+          if (url.pathname === "/publish" && publish !== null && request.method === "POST") {
+            if (publishing !== null)
+              return Response.json(
+                { ok: false, message: "a publish of this job's runs already" } satisfies Published,
+                { status: 409 },
+              );
+            // It answers once the cache serves the outputs, minutes later for a large closure.
+            server.timeout(request, 0);
+            const published = publish(ended.signal);
+            publishing = published.then(
+              () => (publishing = null),
+              () => (publishing = null),
+            );
+
+            return published.then((p) => Response.json(p, { status: p.ok ? 200 : 502 }));
           }
 
           if (!forwarded(url.pathname))
@@ -217,10 +245,11 @@ export const serve = (
         },
       });
 
-      return { server, ended };
+      return { server, ended, publishing: () => publishing };
     }),
-    ({ server, ended }) =>
+    ({ server, ended, publishing }) =>
       Effect.sync(() => ended.abort()).pipe(
         Effect.andThen(Effect.promise(() => server.stop(true))),
+        Effect.andThen(Effect.promise(() => publishing() ?? Promise.resolve())),
       ),
   );

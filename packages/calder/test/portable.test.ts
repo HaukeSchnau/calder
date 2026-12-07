@@ -59,6 +59,8 @@ const agent = (
   pools,
   deploys: null,
   free: slots,
+  builds: 0,
+  freeBuilds: 0,
   memory: null,
   each: null,
   room: null,

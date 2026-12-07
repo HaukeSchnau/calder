@@ -253,8 +253,16 @@ export const step = (spec: Extract<JobSpec, { readonly _tag: "Step" }>) =>
     const step = yield* Load.step(project, spec.step);
     const def = step.def;
 
-    if ((yield* Client.Job).remote !== null && def._tag !== "Task" && def._tag !== "Setup") {
-      return { _tag: "Died", message: "agents only run tasks and setups" } satisfies JobResult;
+    if (
+      (yield* Client.Job).remote !== null &&
+      def._tag !== "Task" &&
+      def._tag !== "Setup" &&
+      def._tag !== "Build"
+    ) {
+      return {
+        _tag: "Died",
+        message: "agents only run tasks, setups and builds",
+      } satisfies JobResult;
     }
 
     switch (def._tag) {

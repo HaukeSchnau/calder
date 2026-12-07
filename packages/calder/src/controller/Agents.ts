@@ -45,6 +45,8 @@ interface Connection {
   readonly each: number | null;
   /** The host it runs on, by its hostname; null from older agents. */
   readonly host: string | null;
+  /** Builds of its platform it runs at once, beside `slots` (`calder agent --builds`). */
+  readonly builds: number;
   readonly orders: Queue.Queue<AgentOrder, Cause.Done>;
 }
 
@@ -55,6 +57,8 @@ interface Placed {
   readonly at: number;
   /** A host deploy, which takes none of the agent's slots. */
   readonly deploy: boolean;
+  /** A build, which takes one of the agent's build slots instead of its slots. */
+  readonly build: boolean;
   /** Work nobody waits for, which the agent stops for work that would wait for it (Waiter `background`). */
   readonly background: boolean;
   /** A build evaluation, which a hold on the agent's host waits for (`grantHolds`). */
@@ -90,12 +94,17 @@ interface Waiter {
   readonly background: boolean;
   /** A host deploy, which only the agent that deploys this host takes. */
   readonly host: string | null;
+  /** A build's derivation: only an agent of its platform that builds takes it, in a build slot. */
+  readonly build: string | null;
   /** Bytes it is expected to hold at most, or null when its step has no recorded peak. */
   readonly memory: number | null;
   /** Agents that go first among those that may take it. */
   readonly prefer: ReadonlyArray<string>;
   readonly placed: Deferred.Deferred<Placed>;
-  /** Completes when the job stops waiting without an agent: the last agent that evaluates left. */
+  /**
+   * Completes when the job stops waiting without an agent: the last agent that evaluates left, or for a
+   * build, the last that builds it.
+   */
   readonly abandoned: Deferred.Deferred<void>;
   readonly onWaiting: (reason: string) => Effect.Effect<void>;
   /** What it was last told it waits for, so an evaluation hears only changes. */
@@ -184,8 +193,12 @@ export interface AgentUsage {
   readonly each: number | null;
   /** Its host's name, or null from older agents. */
   readonly host: string | null;
+  /** Builds of its platform it runs at once (`calder agent --builds`). */
+  readonly builds: number;
   /** How many jobs it would take right now: none while it is away, behind or stopping a worker. */
   readonly free: number;
+  /** How many builds it would take right now, as `free` counts jobs. */
+  readonly freeBuilds: number;
   /** Bytes of `memory` its running jobs leave, or null without `memory`. */
   readonly room: number | null;
 }
@@ -307,6 +320,8 @@ export class Agents extends Context.Service<
         readonly memory?: number | null;
         /** Agents that go first among those that may take it, such as the one with its prepared workspace. */
         readonly prefer?: ReadonlyArray<string>;
+        /** A build of this derivation: only an agent of `platform` that builds takes it, in a build slot. */
+        readonly build?: string;
       },
     ) => Effect.Effect<number>;
     /**
@@ -347,6 +362,7 @@ export class Agents extends Context.Service<
         readonly memory?: number | null;
         readonly each?: number | null;
         readonly host?: string | null;
+        readonly builds?: number;
       },
     ) => Stream.Stream<AgentOrder, Unauthorized>;
     readonly exited: (
@@ -367,6 +383,8 @@ export class Agents extends Context.Service<
     readonly evaluating: (pool: Pool) => Effect.Effect<boolean>;
     /** The agent that took the job, until its worker exited or was lost. */
     readonly agentOf: (job: string) => string | undefined;
+    /** How many builds of `platform` in `pool` wait for an agent that builds (`run`'s `build`). */
+    readonly waitingBuilds: (platform: string, pool: Pool) => number;
     /**
      * Wakes the hosts of `platform`'s sleepers that are away, as a job waiting for an agent of it does,
      * for work that waits here but an agent of it could take (Runs `spill`).
@@ -432,6 +450,7 @@ export const make = (
       readonly memory: number | null;
       readonly each: number | null;
       readonly host: string | null;
+      readonly builds: number;
     }
   >();
 
@@ -589,8 +608,32 @@ export const make = (
   const on = (agent: string) =>
     [...placed.values()].filter((p) => p.agent === agent && !(p.background && without === agent));
 
-  /** The jobs that take the agent's slots: all but deploys. */
-  const slotted = (agent: string) => on(agent).filter((p) => !p.deploy);
+  /** The jobs that take the agent's slots: all but deploys and builds. */
+  const slotted = (agent: string) => on(agent).filter((p) => !p.deploy && !p.build);
+
+  /** The builds the agent runs, each in one of its build slots. */
+  const building = (agent: string) => on(agent).filter((p) => p.build).length;
+
+  /**
+   * Whether an agent that takes the build is connected, or away for less than `reconnectGrace`: once none
+   * is, the build stops waiting, and the controller builds it itself.
+   */
+  const buildable = (w: Pick<Waiter, "platform" | "also" | "evaluation" | "pool" | "build">) =>
+    [...seen].some(
+      ([name, a]) =>
+        (connections.has(name) || graced.has(name)) &&
+        a.compatibility === version &&
+        runsKind(a, w),
+    );
+
+  /** Gives back the waiting builds that no agent takes any more (`buildable`). */
+  const unbuildable = Effect.suspend(() =>
+    Effect.forEach(
+      waiters.filter((w) => w.build !== null && !buildable(w)),
+      (w) => Deferred.succeed(w.abandoned, undefined),
+      { discard: true },
+    ),
+  );
 
   /** Tells the job's agent to stop its worker; the agent takes no new job until it reports the worker gone. */
   const stopJob = (job: string, p: Placed) => {
@@ -641,14 +684,23 @@ export const make = (
 
   /** Whether the agent runs the waiter's kind of job at all, busy or not. */
   const runsKind = (
-    c: Pick<Connection, "evaluator" | "evaluates" | "pools" | "portableOnly" | "platform">,
-    waiter: Pick<Waiter, "platform" | "also" | "evaluation" | "pool">,
+    c: Pick<
+      Connection,
+      "evaluator" | "evaluates" | "pools" | "portableOnly" | "platform" | "builds"
+    >,
+    waiter: Pick<Waiter, "platform" | "also" | "evaluation" | "pool" | "build">,
   ) =>
     waiter.evaluation
       ? takesEvaluation(c, waiter.pool)
-      : !c.evaluator &&
-        c.pools.includes(waiter.pool) &&
-        (c.portableOnly ? waiter.also : [waiter.platform, ...waiter.also]).includes(c.platform);
+      : // Nix builds it on the agent's host, which has to be of its system.
+        waiter.build !== null
+        ? !c.evaluator &&
+          c.builds > 0 &&
+          c.platform === waiter.platform &&
+          c.pools.includes(waiter.pool)
+        : !c.evaluator &&
+          c.pools.includes(waiter.pool) &&
+          (c.portableOnly ? waiter.also : [waiter.platform, ...waiter.also]).includes(c.platform);
 
   /**
    * Agents that hold the whole of the waiter's expected peak (`holdsWhole`), any of its kind for a job
@@ -658,7 +710,7 @@ export const make = (
    * agent's memory instead of swapping, slower but no worse for the jobs beside it (Resolve.ts `evaluate`).
    */
   const holders = (w: Waiter) =>
-    w.host !== null || w.evaluation
+    w.host !== null || w.evaluation || w.build !== null
       ? []
       : [...seen]
           .filter(
@@ -864,7 +916,15 @@ export const make = (
     c: Connection,
     waiter: Pick<
       Waiter,
-      "platform" | "also" | "evaluation" | "background" | "pool" | "host" | "memory" | "order"
+      | "platform"
+      | "also"
+      | "evaluation"
+      | "background"
+      | "pool"
+      | "host"
+      | "memory"
+      | "order"
+      | "build"
     >,
     drain: Drain | null = null,
   ) => {
@@ -873,6 +933,15 @@ export const make = (
     if (waiter.host !== null)
       return (
         c.deploys === waiter.host && c.compatibility === version && !jobs.some((p) => p.stopping)
+      );
+
+    // Nix's daemon builds it, outside the agent's jobs and their memory.
+    if (waiter.build !== null)
+      return (
+        runsKind(c, waiter) &&
+        c.compatibility === version &&
+        building(c.name) < c.builds &&
+        !jobs.some((p) => p.stopping)
       );
 
     return (
@@ -908,7 +977,7 @@ export const make = (
 
   /** The room the oldest job that no agent takes keeps, as `assign` sees it (`drainFor`). */
   const drained = () => {
-    for (const w of waiters.filter((w) => !w.background))
+    for (const w of waiters.filter((w) => !w.background && w.build === null))
       if (pick(candidates(w, null), w) === undefined) {
         const drain = drainFor(w);
 
@@ -937,12 +1006,15 @@ export const make = (
       const agent = pick(candidates(waiter, drain), waiter);
 
       if (agent === undefined) {
-        drain ??= waiter.background ? null : drainFor(waiter);
+        drain ??= waiter.background || waiter.build !== null ? null : drainFor(waiter);
         continue;
       }
 
       waiters.splice(waiters.indexOf(waiter), 1);
-      const reserves = waiter.host === null ? reservation(agent, waiter.memory) : 0;
+
+      const reserves =
+        waiter.host === null && waiter.build === null ? reservation(agent, waiter.memory) : 0;
+
       waiter.assigned({ name: agent.name, platform: agent.platform });
 
       const p: Placed = {
@@ -950,6 +1022,7 @@ export const make = (
         exited: Deferred.makeUnsafe<number>(),
         at: now,
         deploy: waiter.host !== null,
+        build: waiter.build !== null,
         background: waiter.background,
         evaluation: waiter.evaluation,
         reserves,
@@ -965,6 +1038,7 @@ export const make = (
         ...(sandboxed(waiter.pool) ? { egress: egress ?? { allow: [], allowPrivate: [] } } : {}),
         ...(waiter.host === null ? {} : { deploy: true }),
         ...(waiter.evaluation ? { evaluation: true } : {}),
+        ...(waiter.build === null ? {} : { build: waiter.build }),
       });
       yield* Deferred.succeed(waiter.placed, p);
     }
@@ -1018,6 +1092,7 @@ export const make = (
     platform: string,
     evaluation: number | null = null,
     memory: number | null = null,
+    build = false,
   ) =>
     evaluation !== null
       ? [
@@ -1029,10 +1104,12 @@ export const make = (
           }),
         ].join("; ")
       : [
-          // Said where some agents are too small for it, so a job that waits beside free slots says why.
-          memory !== null && [...connections.values()].some((c) => !holdsWhole(c, memory))
-            ? `an agent of ${platform} with room for its ${gib(memory)} to take it`
-            : `an agent of ${platform} to take it`,
+          build
+            ? `an agent of ${platform} that builds to take it`
+            : // Said where some agents are too small for it, so a job that waits beside free slots says why.
+              memory !== null && [...connections.values()].some((c) => !holdsWhole(c, memory))
+              ? `an agent of ${platform} with room for its ${gib(memory)} to take it`
+              : `an agent of ${platform} to take it`,
           ...sleepers.flatMap((s) => {
             const wake = wakes.get(s.name);
 
@@ -1061,7 +1138,10 @@ export const make = (
         Effect.suspend(() =>
           // A job an agent took meanwhile no longer waits.
           waiters.includes(w)
-            ? Effect.andThen(w.onLog(text), w.onWaiting(reason(platform, null, w.memory)))
+            ? Effect.andThen(
+                w.onLog(text),
+                w.onWaiting(reason(platform, null, w.memory, w.build !== null)),
+              )
             : Effect.void,
         ),
       { discard: true },
@@ -1144,6 +1224,7 @@ export const make = (
           evaluation: options?.evaluation === true,
           background: options?.evaluation === true && options.background === true,
           host: options?.host ?? null,
+          build: options?.build ?? null,
           memory: options?.memory ?? null,
           prefer: options?.prefer ?? [],
           placed: Deferred.makeUnsafe<Placed>(),
@@ -1163,7 +1244,9 @@ export const make = (
 
         if (
           waits &&
-          (options?.wait === false || (waiter.evaluation && !evaluatorAround(now, waiter.pool)))
+          (options?.wait === false ||
+            (waiter.evaluation && !evaluatorAround(now, waiter.pool)) ||
+            (waiter.build !== null && !buildable(waiter)))
         ) {
           waiters.splice(waiters.indexOf(waiter), 1);
 
@@ -1174,7 +1257,12 @@ export const make = (
           waiter.told =
             waiter.host !== null
               ? hostReason(waiter.host)
-              : reason(platform, waiter.evaluation ? waiter.order : null, waiter.memory);
+              : reason(
+                  platform,
+                  waiter.evaluation ? waiter.order : null,
+                  waiter.memory,
+                  waiter.build !== null,
+                );
           yield* waiter.onWaiting(waiter.told);
         }
 
@@ -1340,6 +1428,7 @@ export const make = (
               const memory = bytes(agent.memory);
               const each = bytes(agent.each);
               const host = agent.host ?? null;
+              const builds = Math.max(0, agent.builds ?? 0);
 
               const connection: Connection = {
                 name: auth.name,
@@ -1354,6 +1443,7 @@ export const make = (
                 memory,
                 each,
                 host,
+                builds,
                 orders,
               };
 
@@ -1383,6 +1473,7 @@ export const make = (
                 memory,
                 each,
                 host,
+                builds,
               });
               const unknown = agent.running.filter((job) => !placed.has(job));
 
@@ -1392,6 +1483,7 @@ export const make = (
                   exited: Deferred.makeUnsafe<number>(),
                   at: 0,
                   deploy: false,
+                  build: false,
                   background: false,
                   evaluation: false,
                   // Its size is unknown, and no job goes to the agent until it stopped.
@@ -1411,7 +1503,7 @@ export const make = (
               yield* Effect.logInfo(
                 `agent ${auth.name} (${agent.platform}, ${agent.slots} slots${memory === null ? "" : ` in ${gib(memory)}`}${evaluator ? ", evaluations only" : portableOnly ? ", other systems' tasks only" : ""}${
                   evaluating ? ", evaluates" : ""
-                }${pools.some(sandboxed) ? ", pull requests sandboxed" : ""}${
+                }${builds === 0 ? "" : `, ${builds} builds`}${pools.some(sandboxed) ? ", pull requests sandboxed" : ""}${
                   deploys === null ? "" : `, deploys ${deploys}`
                 }) connected`,
               );
@@ -1437,6 +1529,8 @@ export const make = (
                 );
               }
 
+              // It may have come back without the builds it took before, or of another version.
+              yield* unbuildable;
               yield* assign;
               yield* Effect.addFinalizer(() =>
                 Effect.gen(function* () {
@@ -1460,8 +1554,12 @@ export const make = (
                       for (const [job, p] of Array.from(placed))
                         if (p.agent === auth.name && p.deploy === deploys) yield* finish(job, -1);
 
-                      // A job that waited for it may now run on a smaller agent.
-                      if (!deploys && graced.delete(auth.name)) yield* assign;
+                      // A job that waited for it may now run on a smaller agent, and a build that has no
+                      // agent left builds on the controller.
+                      if (!deploys && graced.delete(auth.name)) {
+                        yield* unbuildable;
+                        yield* assign;
+                      }
                     });
 
                   yield* Effect.sleep(reconnectGrace).pipe(
@@ -1521,6 +1619,7 @@ export const make = (
           graced: graced.has(name),
           current: a.compatibility === version,
           free: taking ? Math.max(0, a.slots - slots.length) : 0,
+          freeBuilds: taking ? Math.max(0, a.builds - building(name)) : 0,
           // As `fits` sees it: what the waiting holds and the oldest waiting job keep is no job's room.
           room:
             a.memory === null
@@ -1540,6 +1639,8 @@ export const make = (
     evaluating: (pool) => Effect.map(Clock.currentTimeMillis, (now) => evaluatorAround(now, pool)),
     started: Effect.flatMap(Clock.currentTimeMillis, (now) => evaluatorGone(now)),
     agentOf: (job) => placed.get(job)?.agent,
+    waitingBuilds: (platform, pool) =>
+      waiters.filter((w) => w.build !== null && w.platform === platform && w.pool === pool).length,
     rouse,
   };
 };

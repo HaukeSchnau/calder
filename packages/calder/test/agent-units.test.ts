@@ -83,6 +83,14 @@ describe("an agent's units", () => {
       expect(result.evaluation.found.pushedOther).toBe(
         `502 ${JSON.stringify({ ok: false, message: "\"/nix/store/00000000000000000000000000000000-secret\" isn't a derivation's store path" })}`,
       );
+      // Only a build's agent publishes, and only the outputs of the derivation its job builds.
+      expect(result.pr.published).toBe("404 not a worker's route\n");
+      expect(result.evaluation.found.published).toBe("404 not a worker's route\n");
+      expect(result.build.code).toBe(0);
+      expect(result.build.publishEnded).toBe(true);
+      expect(result.build.found.published).toBe(
+        `200 ${JSON.stringify({ ok: true, message: "published /nix/store/00000000000000000000000000000000-app.drv's outputs" })}`,
+      );
       // A trusted job's unit has the network, and no egress proxy.
       expect(result.trusted.egress).toBeNull();
       // A job's unit is stopped however the job ends, also when the job is stopped; its directory goes with it.

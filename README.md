@@ -42,6 +42,19 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   Builds for another system than the controller's, which Nix sends to remote builders, take build
   slots of their own per system, as many per builder host of it (`/etc/nix/machines`) as the
   controller has, so a remote builder that admits nothing stalls only its system's builds.
+  An agent with `--builds n` builds too: up to `n` builds of its platform at once, beside its `--slots`,
+  since its host's Nix daemon builds them outside the jobs' units and `--memory`. A build of another
+  system than the controller's waits for such an agent while one that takes its run's pool is connected,
+  rather than for a slot here, from which Nix would send it to the same hosts through this host's store.
+  One of the controller's system goes to such an agent while one has a free build slot, and waits here
+  otherwise. The agent's Nix substitutes the derivation from the binary cache, into which the controller
+  copies it with its closure when the agent's store lacks it, and after the build the agent's `--publish
+  <command>`, such as fleet's `nix-cache-publish`, puts the outputs there. The step passes once the cache
+  serves the output, which later steps read it from, here or on other hosts. What goes wrong on the agent
+  other than the build itself, such as an agent that went away, a derivation it couldn't get, a system
+  feature none of its host's builders has, a publish that failed or a cache that lacks the output after
+  all, builds it here instead. A build with `reserve` stays here, since Nix picks its builder, and so does
+  every build while the controller has no `cache.publish`.
   `reserve: { agent, memory }` is for a build that holds much memory on the host Nix builds it on, which
   an agent with `--memory` shares with its jobs, such as fleet's rebuild drill, whose VMs lock 5 GiB of
   dev-hauke's memory. Once it has its slot, the build waits until `memory` bytes fit beside the agent's
@@ -706,6 +719,7 @@ calder agent --url <controller> --token-file <f> --name <n> --workspaces <dir> [
   [--evaluator <store>]              # with --evaluator, evaluates builds for the controller instead
   [--units <dir> [--sandbox <cmd>] [--pools pr,trusted]]  # also pull requests' jobs, sandboxed
   [--deploys <host> --switch <cmd>]  # also this host's deploys (Deploy.host); --slots 0 only deploys
+  [--builds <n> --publish <cmd>]     # also n builds of this platform at once, published to the cache
                                      # runs the controller's jobs for this host's platform
 ```
 

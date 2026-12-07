@@ -30,7 +30,9 @@ const connect = (
     memory = null,
     each = null,
     host,
+    builds,
   }: {
+    builds?: number;
     memory?: number | null;
     each?: number | null;
     host?: string | null;
@@ -66,6 +68,7 @@ const connect = (
           memory,
           each,
           ...(host === undefined ? {} : { host }),
+          ...(builds === undefined ? {} : { builds }),
         },
       )
       .pipe(
@@ -169,7 +172,9 @@ describe("Agents", () => {
           memory: null,
           each: null,
           host: null,
+          builds: 0,
           free: 0,
+          freeBuilds: 0,
           room: null,
         },
       ]);
@@ -1142,6 +1147,208 @@ describe("host deploys", () => {
         expect(yield* Fiber.join(deploy)).toBe(0);
       }),
   );
+
+  describe("builds", () => {
+    const drv = (n: number) => `/nix/store/${String(n).repeat(32)}-host.drv`;
+
+    const build = (agents: Agents.Agents["Service"], id: string, n: number, pool?: Pool) =>
+      Effect.forkChild(
+        agents.run({ id, token: `t${id}` }, "x86_64-linux", {
+          build: drv(n),
+          ...(pool === undefined ? {} : { pool }),
+        }),
+      );
+
+    const started = (orders: ReadonlyArray<AgentOrder>) =>
+      orders.flatMap((o) => (o._tag === "Start" ? [o.job] : []));
+
+    it.effect(
+      "go to an agent of their system that builds, in its build slots beside its slots",
+      () =>
+        Effect.gen(function* () {
+          const agents = Agents.make("secret", 1);
+
+          // Takes other systems' tasks only, and no builds: its host's Nix builds nothing for the controller.
+          const tasks = yield* connect(agents, {
+            name: "dev-hauke-tasks",
+            platform: "x86_64-linux",
+            slots: 2,
+            portableOnly: true,
+          });
+
+          const tower = yield* connect(agents, {
+            name: "tower",
+            platform: "x86_64-linux",
+            builds: 1,
+          });
+
+          yield* Effect.forkChild(agents.run({ id: "t", token: "tt" }, "x86_64-linux"));
+          yield* build(agents, "b1", 1);
+          const second = yield* build(agents, "b2", 2);
+          yield* ticks;
+
+          // The task fills the tower's one slot, and the first build its one build slot.
+          expect(tower.orders).toEqual([
+            { _tag: "Start", job: "t", token: "tt", pool: "trusted" },
+            { _tag: "Start", job: "b1", token: "tb1", pool: "trusted", build: drv(1) },
+          ]);
+          expect(started(tasks.orders)).toEqual([]);
+          expect(agents.usage().find((a) => a.name === "tower")).toMatchObject({
+            builds: 1,
+            freeBuilds: 0,
+            free: 0,
+          });
+
+          yield* agents.exited({ ...auth, name: "tower" }, "b1", 0);
+          yield* ticks;
+          expect(started(tower.orders)).toEqual(["t", "b1", "b2"]);
+          yield* agents.exited({ ...auth, name: "tower" }, "b2", 0);
+          expect(yield* Fiber.join(second)).toBe(0);
+        }),
+    );
+
+    it.effect("go only to an agent of their system and pool, and wait for a busy one", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const reasons: Array<string> = [];
+
+        const m1 = yield* connect(agents, {
+          name: "m1",
+          builds: 1,
+          pools: ["pr", "default-branch"],
+        });
+
+        // No agent builds x86_64-linux, and m1 takes no trusted job.
+        expect(
+          yield* agents.run({ id: "x86", token: "tx" }, "x86_64-linux", { build: drv(1) }),
+        ).toBe(-2);
+        expect(
+          yield* agents.run({ id: "trusted", token: "tt" }, "aarch64-darwin", { build: drv(2) }),
+        ).toBe(-2);
+
+        yield* Effect.forkChild(
+          agents.run({ id: "pr", token: "tp" }, "aarch64-darwin", { build: drv(3), pool: "pr" }),
+        );
+        yield* Effect.forkChild(
+          agents.run({ id: "next", token: "tn" }, "aarch64-darwin", {
+            build: drv(4),
+            pool: "pr",
+            onWaiting: (reason) => Effect.sync(() => void reasons.push(reason)),
+          }),
+        );
+        yield* ticks;
+
+        expect(started(m1.orders)).toEqual(["pr"]);
+        expect(reasons).toEqual(["an agent of aarch64-darwin that builds to take it"]);
+      }),
+    );
+
+    it.effect("hold none of the agent's memory", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+
+        const tower = yield* connect(agents, {
+          name: "tower",
+          platform: "x86_64-linux",
+          builds: 1,
+          memory: 4 * 1024 ** 3,
+        });
+
+        yield* build(agents, "b", 1);
+        yield* Effect.forkChild(
+          agents.run({ id: "t", token: "tt" }, "x86_64-linux", { memory: 4 * 1024 ** 3 }),
+        );
+        yield* ticks;
+
+        expect(started(tower.orders)).toEqual(["b", "t"]);
+      }),
+    );
+
+    it.effect(
+      "stop waiting once no agent that builds their system is left, and come back at once without one",
+      () =>
+        Effect.gen(function* () {
+          const agents = Agents.make("secret", 1);
+
+          const tower = yield* connect(agents, {
+            name: "tower",
+            platform: "x86_64-linux",
+            builds: 1,
+          });
+
+          const first = yield* build(agents, "b1", 1);
+          const second = yield* build(agents, "b2", 2);
+          yield* ticks;
+          yield* Fiber.interrupt(tower.fiber);
+
+          // Away for less than its grace, it may come back.
+          yield* later("4 minutes");
+          expect(second.pollUnsafe()).toBeUndefined();
+
+          yield* later("1 minute");
+          expect(yield* Fiber.join(second)).toBe(-2);
+          expect(yield* Fiber.join(first)).toBe(-1);
+          expect(
+            yield* agents.run({ id: "b3", token: "tb3" }, "x86_64-linux", { build: drv(3) }),
+          ).toBe(-2);
+        }),
+    );
+
+    it.effect("stop waiting once the last agent that builds them came back without builds", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+
+        const tower = yield* connect(agents, {
+          name: "tower",
+          platform: "x86_64-linux",
+          builds: 1,
+        });
+
+        yield* build(agents, "b1", 1);
+        const second = yield* build(agents, "b2", 2);
+        yield* ticks;
+        yield* Fiber.interrupt(tower.fiber);
+        yield* connect(agents, { name: "tower", platform: "x86_64-linux", running: ["b1"] });
+
+        expect(yield* Fiber.join(second)).toBe(-2);
+      }),
+    );
+
+    it.effect("count as waiting for the agents of their system and pool only", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        yield* connect(agents, {
+          name: "tower",
+          platform: "x86_64-linux",
+          builds: 1,
+          pools: ["trusted", "pr"],
+        });
+        yield* build(agents, "b1", 1);
+        yield* build(agents, "b2", 2, "pr");
+        yield* ticks;
+
+        expect(agents.waitingBuilds("x86_64-linux", "pr")).toBe(1);
+        expect(agents.waitingBuilds("x86_64-linux", "trusted")).toBe(0);
+        expect(agents.waitingBuilds("aarch64-darwin", "pr")).toBe(0);
+      }),
+    );
+
+    it.effect("offloaded, come back at once when no agent has a free build slot", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        yield* connect(agents, { name: "tower", platform: "x86_64-linux", builds: 1 });
+        yield* build(agents, "b1", 1);
+        yield* ticks;
+
+        expect(
+          yield* agents.run({ id: "b2", token: "tb2" }, "x86_64-linux", {
+            build: drv(2),
+            wait: false,
+          }),
+        ).toBe(-2);
+      }),
+    );
+  });
 
   it.effect("a running deploy takes none of the agent's slots", () =>
     Effect.gen(function* () {

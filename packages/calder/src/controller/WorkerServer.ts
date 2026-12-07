@@ -298,6 +298,10 @@ export const handlers = WorkerRpcs.toLayer(
               ? Cache.pinName(`${project}-${active.spec.step}-${artifact}`)
               : undefined;
 
+          // What an agent built is in the binary cache and was never here: without a pin to set, there is
+          // nothing to publish, and fetching it into this store first would only copy it back.
+          if (pin === undefined && !existsSync(path) && (yield* cache.has(path))) return;
+
           // Publishing signs what this store holds. A build reused from the binary cache, such as one this store
           // lost to its nightly collection, comes back from there first and stays until the run ends. The job holds
           // its deploy lease meanwhile, so a substituter that stalls gives up after a few minutes.
@@ -336,6 +340,27 @@ export const handlers = WorkerRpcs.toLayer(
             return yield* Effect.die(
               new Error(`${path} is not in the binary cache after publishing`),
             );
+        }),
+      // A derivation's closure holds derivations and sources, which are content-addressed, so whoever asks for
+      // it gets nothing the agent's Nix would take on trust; only its own build's, so a job can't fill the cache.
+      cacheDerivation: ({ job, token }) =>
+        Effect.gen(function* () {
+          const active = yield* jobs.authorize(job, token);
+
+          if (!active.remote || active.spec._tag !== "Step" || active.spec.derivation === null)
+            return yield* refuse("only a build on an agent publishes its derivation");
+          const drv = active.spec.derivation;
+
+          if (Cache.hashOf(drv) === undefined)
+            return yield* Effect.die(new Error(`not a store path: ${drv}`));
+
+          // Its build waits for it, so it doesn't queue behind outputs that only share their builds.
+          yield* cache.publish(drv, { urgent: true }).pipe(
+            Effect.mapError(
+              (e) => new Error(`publishing ${drv} to the binary cache failed: ${e.message}`),
+            ),
+            Effect.orDie,
+          );
         }),
       pullRequestComment: ({ job, token, markdown }) =>
         Effect.gen(function* () {

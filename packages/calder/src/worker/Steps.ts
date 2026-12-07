@@ -39,6 +39,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import * as Exec from "#/Exec.ts";
+import * as Publish from "#/Publish.ts";
 import { only } from "#/StorePaths.ts";
 import { nixSettings } from "#/NixSettings.ts";
 import { link, sdkPath } from "#/Gen.ts";
@@ -123,12 +124,20 @@ const tailLines = 25;
 
 export const build = (job: StepJob, step: Step.Any, attr: string) =>
   Effect.gen(function* () {
-    const { emit, log } = yield* Job;
+    const self = yield* Job;
+    const { emit, log, remote } = self;
     // The controller sends a build only once it has its derivation (Runs.ts `evaluation`).
     const drv = job.derivation;
 
     if (drv === null)
       return { _tag: "Died", message: `${attr} has no derivation to build` } satisfies JobResult;
+
+    if (remote !== null) {
+      const missing = yield* derivationHere(self, drv);
+
+      if (missing !== null) return missing;
+    }
+
     yield* log("calder", `nix build ${attr}`);
     const ref = `${drv}^*`;
     let lost = false;
@@ -218,9 +227,11 @@ export const build = (job: StepJob, step: Step.Any, attr: string) =>
     // The controller roots a run's derivations once its plan or evaluation has them (Runs.ts
     // `rootDerivations`), so this is for a derivation the store lost anyway: one evaluated before the
     // controller rooted it, or one whose root couldn't be made. Evaluating the attribute again writes it back.
+    // An agent's worker evaluates nothing: a derivation its store lost again stays an infrastructure failure,
+    // which the controller builds itself.
     const again = Effect.catchIf(
       attempt,
-      () => lost,
+      () => lost && remote === null,
       () =>
         Effect.gen(function* () {
           lost = false;
@@ -252,8 +263,120 @@ export const build = (job: StepJob, step: Step.Any, attr: string) =>
     );
 
     const exit = yield* Effect.exit(Policies.apply(again, step.policies));
+    const result = toResult(exit, { key: drv });
 
-    return toResult(exit, { key: drv });
+    if (remote === null) return result;
+
+    // What kept this host's Nix from building, rather than the build itself, such as a feature none of its
+    // builders has, ends the job without a build result, and the controller builds it itself.
+    if (result._tag === "Failed" && result.tag === "Infrastructure")
+      return { _tag: "Died", message: `on this agent: ${result.message}` } satisfies JobResult;
+
+    if (result._tag !== "Passed") return result;
+
+    return yield* published(self, drv, result);
+  });
+
+/**
+ * On an agent: makes sure this host's store has the derivation to build, which the controller's plan or an
+ * agent's evaluation made in the controller's store. One it lacks the controller puts into the binary cache
+ * (`cacheDerivation`), with its closure, and Nix substitutes it from there: `nix build` of a derivation's own
+ * path fetches the derivation and builds nothing. Returns the job's result when that failed, or null.
+ */
+const derivationHere = (self: Job["Service"], drv: string) =>
+  Effect.gen(function* () {
+    if ((yield* Exec.exec(["nix-store", "--check-validity", ...only([drv])])).exitCode === 0)
+      return null;
+    yield* self.log(
+      "calder",
+      `this host's store lacks ${drv}, so it comes from the binary cache, which the controller puts it in`,
+    );
+    const started = Date.now();
+    const seconds = () => Math.round((Date.now() - started) / 1000);
+
+    const asked = yield* reconnecting(
+      self.client.cacheDerivation({ job: self.id, token: self.token }),
+    ).pipe(Effect.exit);
+
+    if (Exit.isFailure(asked))
+      return {
+        _tag: "Died",
+        message: `the controller couldn't put ${drv} in the binary cache: ${Cause.pretty(asked.cause).split("\n")[0]}`,
+      } satisfies JobResult;
+
+    const fetched = yield* Exec.exec([
+      "nix",
+      "--extra-experimental-features",
+      "nix-command",
+      "build",
+      "--no-link",
+      "--",
+      drv,
+    ]);
+
+    if (fetched.exitCode !== 0)
+      return {
+        _tag: "Died",
+        message: `this host couldn't fetch ${drv} from the binary cache: ${fetched.stderr.trim().split("\n").at(-1) ?? `exit code ${fetched.exitCode}`}`,
+      } satisfies JobResult;
+
+    yield* self.log("calder", `fetched it in ${seconds()} s`);
+
+    return null;
+  });
+
+/**
+ * On an agent: puts a passed build's outputs into the binary cache, which every later step reads them from,
+ * and passes once it serves them. The agent's host publishes them (`calder agent --publish`): a worker the
+ * agent started runs its command itself, one in a unit asks the agent to (ControllerProxy `serve`). A publish
+ * that failed ends the job without a result, and the controller builds it itself.
+ */
+const published = (
+  self: Job["Service"],
+  drv: string,
+  result: Extract<JobResult, { readonly _tag: "Passed" }>,
+) =>
+  Effect.gen(function* () {
+    const remote = self.remote!;
+
+    const answer: Publish.Published =
+      remote.publish !== undefined
+        ? yield* Publish.outputs(remote.publish, drv)
+        : remote.bridged === true
+          ? yield* Effect.tryPromise(() =>
+              fetch(`${remote.url}/publish`, { method: "POST" }).then(async (response) => {
+                const body = (await response.json().catch(() => null)) as {
+                  readonly ok?: unknown;
+                  readonly message?: unknown;
+                } | null;
+
+                return {
+                  ok: response.ok && body?.ok === true,
+                  message:
+                    typeof body?.message === "string"
+                      ? body.message
+                      : `the agent answered ${response.status}`,
+                };
+              }),
+            ).pipe(
+              Effect.catch((error) =>
+                Effect.succeed({
+                  ok: false,
+                  message: `the agent couldn't be asked: ${error.message}`,
+                }),
+              ),
+            )
+          : { ok: false, message: "this agent publishes nothing (calder agent --publish)" };
+
+    if (!answer.ok)
+      return {
+        _tag: "Died",
+        message: `publishing the outputs to the binary cache failed: ${answer.message}`,
+      } satisfies JobResult;
+
+    yield* self.log("calder", answer.message);
+
+    return result;
   });
 
 /**
