@@ -109,11 +109,22 @@ export const stream = <E = never, R = never>(
         }),
       );
 
-      // After a non-zero exit the platform only signals the process group and returns: a service the
-      // command started would still be stopping when the caller removes its files. A finalizer, so an
-      // interrupted caller waits for it too.
+      // The platform's release waits for the process group of a running command or one that succeeded,
+      // but after a non-zero exit only signals it: a service the failed command started would still be
+      // stopping when the caller removes its files. This waits in that case alone, so each group gets one
+      // bounded wait, and in a finalizer, so an interrupted caller waits too. The exit is recorded as it
+      // happens, also while the output stays open or the caller gives up.
+      let failed = false;
+
       yield* Effect.addFinalizer(() =>
-        Effect.ignore(handle.kill({ forceKillAfter: "10 seconds" })),
+        failed ? Effect.ignore(handle.kill({ forceKillAfter: "10 seconds" })) : Effect.void,
+      );
+
+      yield* Effect.forkScoped(
+        handle.exitCode.pipe(
+          Effect.tap((code) => Effect.sync(() => void (failed = code !== 0))),
+          Effect.ignore,
+        ),
       );
 
       const lines = (
@@ -133,6 +144,8 @@ export const stream = <E = never, R = never>(
         ),
         Effect.andThen(watch(handle.pid), Effect.never),
       );
+
+      failed = exitCode !== 0;
 
       return exitCode as number;
     }),

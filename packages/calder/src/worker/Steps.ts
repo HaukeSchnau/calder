@@ -493,8 +493,11 @@ const preserved = (workspace: string): ReadonlyArray<string> => {
     .filter((l) => l !== "" && !l.startsWith("#"));
 };
 
-/** Checks out the revision in the slot's checkout and removes everything `keep` doesn't name. */
-const checkout = (job: StepJob, src: string, keep: ReadonlyArray<string>) =>
+/**
+ * Checks out the revision in the slot's checkout and removes everything `keep` doesn't name, or, when
+ * what to keep couldn't be read, nothing.
+ */
+const checkout = (job: StepJob, src: string, keep: Exit.Exit<ReadonlyArray<string>, unknown>) =>
   Effect.gen(function* () {
     const self = yield* Job;
     const { log } = self;
@@ -537,7 +540,14 @@ const checkout = (job: StepJob, src: string, keep: ReadonlyArray<string>) =>
       "--detach",
       job.run.revision,
     ]);
-    yield* git(["clean", "-q", "-ffdx", ...keep.flatMap((p) => ["-e", p])]);
+
+    if (Exit.isSuccess(keep))
+      yield* git(["clean", "-q", "-ffdx", ...keep.value.flatMap((p) => ["-e", p])]);
+    else
+      yield* log(
+        "calder",
+        `kept what earlier jobs left in the checkout: ${Cause.pretty(keep.cause)}`,
+      );
 
     // What `calder gen` sets up locally, so the repository's own tools (type-aware lint) resolve ci.ts too.
     if (existsSync(join(src, ".calder"))) link(join(src, ".calder", "node_modules"), sdkPath);
@@ -715,13 +725,16 @@ const prepare = (
     if (slot.restored)
       yield* log("calder", `cloned a prepared workspace in ${Date.now() - opened} ms`);
     const workspace = slot.src;
-    yield* checkout(job, workspace, setup === undefined ? preserved(workspace) : setup.keep);
-    const tmp = freshTmp(slot.root);
 
-    // The checked-out revision's list, which the slot's next checkout keeps too.
-    const keep = yield* Effect.exit(
+    // What the slot's checkout keeps, or why it couldn't be read, such as a .ci/preserve that is a directory.
+    const kept = Effect.exit(
       setup === undefined ? Effect.try(() => preserved(workspace)) : Effect.succeed(setup.keep),
     );
+
+    yield* checkout(job, workspace, yield* kept);
+    const tmp = freshTmp(slot.root);
+    // The checked-out revision's list, which the slot's next checkout keeps too.
+    const keep = yield* kept;
 
     yield* Effect.addFinalizer(() => tidy(workspace, keep, tmp, log));
     const profile = join(yield* shellRoots(slot.root), "shell");

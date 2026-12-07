@@ -26,7 +26,7 @@ const processes = BunChildProcessSpawner.layer.pipe(
 
 /**
  * A mirror with one commit of a repository whose `.ci/setup` installs `deps`, which `.ci/preserve` keeps,
- * or, `unreadable`, where `.ci/preserve` is a directory.
+ * or, `unreadable`, where `.ci/preserve` is a directory, which its next commit, `repaired`, makes a file.
  */
 const repository = (unreadable = false) => {
   const work = mkdtempSync(join(tmpdir(), "calder-tidy-work-"));
@@ -53,10 +53,19 @@ const repository = (unreadable = false) => {
   writeFileSync(join(work, "tracked"), "");
   git("add", ".");
   git("commit", "-q", "-m", "x");
+  const revision = git("rev-parse", "HEAD");
+
+  if (unreadable) {
+    git("rm", "-q", "-r", ".ci/preserve");
+    writeFileSync(join(work, ".ci/preserve"), "deps\n");
+    git("add", ".");
+    git("commit", "-q", "-m", "repaired");
+  }
+
   const mirror = `${work}.git`;
   execFileSync("git", ["clone", "-q", "--bare", work, mirror]);
 
-  return { mirror, revision: git("rev-parse", "HEAD") };
+  return { mirror, revision, repaired: git("rev-parse", "HEAD") };
 };
 
 /**
@@ -171,6 +180,28 @@ describe("a slot between jobs", () => {
         expect(existsSync(readFileSync(seen, "utf8").trim())).toBe(false);
         expect(existsSync(join(slot, "src/dist"))).toBe(true);
         expect(ran.logs.some((line) => line.startsWith("could not tidy the slot"))).toBe(true);
+      }),
+  );
+
+  it.live(
+    "checks out a revision that repairs .ci/preserve in a slot whose checkout has it unreadable",
+    () =>
+      Effect.gen(function* () {
+        const repo = repository(true);
+        const slot = join(mkdtempSync(join(tmpdir(), "calder-tidy-slot-")), "slot-0");
+
+        expect((yield* job(repo, slot, "true")).result._tag).toBe("Passed");
+
+        const repairing = yield* job(
+          { ...repo, revision: repo.repaired },
+          slot,
+          "test -f .ci/preserve",
+        );
+
+        expect(repairing.result._tag).toBe("Passed");
+        expect(repairing.logs.some((line) => line.startsWith("kept what earlier jobs left"))).toBe(
+          true,
+        );
       }),
   );
 
