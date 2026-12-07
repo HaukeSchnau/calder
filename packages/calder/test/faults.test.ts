@@ -1,0 +1,363 @@
+import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import { vi } from "vite-plus/test";
+import * as Workflow from "#/controller/Workflow.ts";
+import { m1, type Outcome, type Scenario, simulate, storePath, task } from "./faults.ts";
+
+vi.mock("@effect/sql-sqlite-bun", () => ({}));
+
+const push = { _tag: "Push", branch: "main" } as const;
+
+const pullRequest = {
+  _tag: "PullRequest",
+  number: 7,
+  base: "main",
+  head: "feature",
+  fork: false,
+} as const;
+
+let outputs = 0;
+
+/**
+ * A push that checks and deploys, a pull request whose lint has the push's key, and a newer push whose
+ * migration takes the project's lease beside the first push's deploy. srv-2 has a slot for every job, so
+ * the two leased steps start together and one waits for the other.
+ */
+const sweep: Scenario = {
+  runs: [
+    {
+      id: "app-2",
+      event: push,
+      steps: [
+        task("lint"),
+        task("test", { needs: ["lint"], outputs: ["report"] }),
+        task("deploy", { lease: true, neverReuse: true }),
+      ],
+    },
+    { id: "app-3", event: pullRequest, steps: [task("lint")] },
+    {
+      id: "app-4",
+      event: push,
+      steps: [task("lint"), task("migrate", { lease: true, neverReuse: true })],
+    },
+  ],
+  tasks: 6,
+  // Every worker's output is a path of its own, as a build of new inputs would be.
+  outputs: (step) => (step === "test" ? { report: storePath(`report-${++outputs}`) } : undefined),
+  duration: (step) => (step === "deploy" || step === "migrate" ? 80 : 20),
+};
+
+/** The statements at which a run's state moves on: a step, a result, a run or a lease changes, or commits. */
+const boundary =
+  /^\s*(update steps set\s+status|insert into results|update runs|insert or replace into lease_holders|delete from lease_holders|insert into lease_steps|commit)/i;
+
+/** The sweep without faults, then with the controller killed after each step boundary that run passed. */
+const sweeps = Effect.gen(function* () {
+  const clean = yield* simulate(sweep);
+  // The two leased steps wait for each other, and the push's test makes the report.
+  expect(clean.contended.length).toBeGreaterThan(0);
+  expect(clean.steps.get("app-2 test")).toBe("passed");
+
+  // Each boundary as the how-manieth statement with its text, which holds however the runs interleave.
+  const counted = new Map<string, number>();
+
+  const points = clean.statements.flatMap((sql) => {
+    const seen = (counted.get(sql) ?? 0) + 1;
+    counted.set(sql, seen);
+
+    return boundary.test(sql) ? [{ sql, seen }] : [];
+  });
+
+  expect(points.length).toBeGreaterThan(20);
+
+  const killed = yield* Effect.forEach(points, (point) =>
+    simulate({
+      ...sweep,
+      faults: {
+        kill: ({ sql, seen }) => (sql === point.sql && seen === point.seen ? "after" : undefined),
+      },
+    }),
+  );
+
+  // A replay whose runs interleave otherwise may not reach its point, and runs to its end unharmed.
+  expect(killed.filter((o) => o.controllers === 2).length).toBeGreaterThan(points.length / 2);
+
+  return { clean, killed: [clean, ...killed] };
+}).pipe(Effect.cached, Effect.runSync);
+
+const violated = (outcomes: ReadonlyArray<Outcome>, invariants: ReadonlyArray<string>) =>
+  outcomes.flatMap((outcome) =>
+    outcome.violations
+      .filter((v) => invariants.includes(v.invariant))
+      .map((v) => `killed after ${outcome.killed.join(", ")}: ${v.invariant}: ${v.detail}`),
+  );
+
+/** Kills the first controller after the first statement that matches `statement`. */
+const once = (statement: RegExp) => {
+  let killed = false;
+
+  return ({ sql }: { readonly sql: string }) => {
+    if (killed || !statement.test(sql)) return undefined;
+    killed = true;
+
+    return "after" as const;
+  };
+};
+
+describe("the controller killed at a step boundary", () => {
+  it.live(
+    "ends every run, loses no worker and gives each lease one holder",
+    () =>
+      Effect.gen(function* () {
+        const { killed } = yield* sweeps;
+        expect(violated(killed, ["unended", "lost", "lease"])).toEqual([]);
+      }),
+    120_000,
+  );
+
+  // A task looks for its key's result and marks the key in flight in separate steps, and waits for its
+  // setups in between: the pull request's and the newer push's lint find nothing yet and run the key too.
+  it.live.fails(
+    "runs no key twice, nor at once",
+    () =>
+      Effect.gen(function* () {
+        const { clean, killed } = yield* sweeps;
+        expect(clean.started.filter((s) => s.endsWith(" lint"))).toHaveLength(1);
+        expect(violated(killed, ["twice"])).toEqual([]);
+      }),
+    120_000,
+  );
+
+  // settle writes the step's row and its result before it roots their outputs, so a controller that dies
+  // in between leaves rows naming outputs the nightly collection may delete.
+  it.live.fails(
+    "leaves no output a row names without a root",
+    () =>
+      Effect.gen(function* () {
+        expect(violated((yield* sweeps).killed, ["unpinned"])).toEqual([]);
+      }),
+    120_000,
+  );
+});
+
+describe("an agent's worker, which outlives the controller", () => {
+  /** m1's worker runs while the controller is killed as it marks the step running. */
+  const ios = simulate({
+    runs: [{ id: "app-2", event: push, steps: [task("ios", { platform: "aarch64-darwin" })] }],
+    agents: [m1],
+    duration: () => 120,
+    reconnect: 30,
+    faults: { kill: once(/^\s*update steps set status = 'running'/) },
+  }).pipe(Effect.cached, Effect.runSync);
+
+  /**
+   * m1's worker deploys under the project's lease while a migration on this host waits for it, and the
+   * controller is killed once the migration's step says so (WorkerServer `fleetAcquire`).
+   */
+  const ship = Effect.suspend(() => {
+    let killed = false;
+
+    return simulate({
+      runs: [
+        {
+          id: "app-2",
+          event: push,
+          steps: [task("ship", { platform: "aarch64-darwin", lease: true, neverReuse: true })],
+        },
+        {
+          id: "app-4",
+          event: push,
+          steps: [
+            task("prep", { neverReuse: true }),
+            task("migrate", { needs: ["prep"], lease: true, neverReuse: true }),
+          ],
+        },
+      ],
+      agents: [m1],
+      tasks: 3,
+      duration: (step) => (step === "ship" ? 150 : 20),
+      // m1's worker deploys until the migration asked the next controller for the lease, and a while more
+      // for that controller to answer; m1 connects again only then, so a controller that keeps m1's
+      // worker's lease makes the migration wait.
+      until: (step, { asked, granted }) => {
+        const ask = asked.find((a) => a.worker === "app-4 migrate" && a.controller === 2);
+
+        return (
+          step !== "ship" ||
+          (ask !== undefined &&
+            (granted.some((g) => g.worker === "app-4 migrate" && g.controller === 2) ||
+              Date.now() - ask.at > 100))
+        );
+      },
+      reconnect: ({ asked }) =>
+        asked.some(
+          (a) => a.worker === "app-4 migrate" && a.controller === 2 && Date.now() - a.at > 150,
+        ),
+      faults: {
+        kill: ({ sql }, { contended }) => {
+          if (killed || contended.length === 0 || !sql.startsWith("update steps set waiting = ?"))
+            return undefined;
+          killed = true;
+
+          return "after";
+        },
+      },
+    });
+  }).pipe(Effect.cached, Effect.runSync);
+
+  it.live("dies with the controller in the scenarios below", () =>
+    Effect.gen(function* () {
+      const [running, waiting] = [yield* ios, yield* ship];
+      expect(running.controllers).toBe(2);
+      expect(waiting.controllers).toBe(2);
+      expect(waiting.contended).toContain("app-4 migrate");
+      // m1's worker still held the lease when the migration asked the next controller.
+      expect(waiting.asked).toContainEqual(
+        expect.objectContaining({ worker: "app-4 migrate", controller: 2, held: true }),
+      );
+      expect(waiting.killed[0]).toContain("update steps set waiting");
+    }),
+  );
+
+  // Agents' jobs aren't journaled: when m1 connects again, the next controller doesn't know its worker,
+  // stops it and runs the step anew.
+  it.live.fails("runs on for the next controller, which takes its result", () =>
+    Effect.gen(function* () {
+      expect((yield* ios).violations).toEqual([]);
+    }),
+  );
+
+  // The next controller lets go of a holder whose worker it didn't adopt, and hands the lease to a deploy
+  // on this host while m1's worker still deploys under it.
+  it.live.fails("keeps its deploy lease from a deploy on another host", () =>
+    Effect.gen(function* () {
+      expect((yield* ship).violations.filter((v) => v.invariant === "lease")).toEqual([]);
+    }),
+  );
+});
+
+describe("statements that let other fibers run, as on a SQLite thread", () => {
+  // `landing`, the result lookup and `flying` are three steps: two runs can both look, find nothing
+  // in flight or passed, and both run the key (the spike's background.test.ts failure).
+  it.live.fails("run each key once at a time across runs", () =>
+    Effect.gen(function* () {
+      const outcome = yield* simulate({
+        runs: [
+          { id: "app-2", event: push, steps: [task("lint")] },
+          { id: "app-3", event: pullRequest, steps: [task("lint")] },
+          { id: "app-4", event: { ...pullRequest, number: 8 }, steps: [task("lint")] },
+        ],
+        statements: "yielding",
+        tasks: 3,
+        // A cold read of the results, which every run's lookup of the key makes.
+        faults: { slow: (sql) => (/from results join runs/.test(sql) ? 20 : 0) },
+      });
+
+      expect(outcome.violations).toEqual([]);
+    }),
+  );
+
+  /**
+   * A run whose cancel comes while `finish` reads its steps: after the step settled, the driver reads the
+   * steps to find blocked ones, then `finish` reads the run and the steps.
+   */
+  const cancelling = Effect.suspend(() => {
+    const cancel = Deferred.makeUnsafe<void>();
+    let settled = false;
+    let reads = 0;
+    let cancelled = false;
+
+    return simulate({
+      runs: [{ id: "app-2", event: push, steps: [task("lint")] }],
+      statements: "yielding",
+      faults: {
+        slow: (sql) => {
+          if (/^\s*update steps set\s+status = \?,\s+finished_at/.test(sql)) settled = true;
+
+          if (!settled || !sql.startsWith("select * from steps where run_id = ? order by position"))
+            return 0;
+
+          if (++reads !== 2) return 0;
+          Deferred.doneUnsafe(cancel, Effect.void);
+
+          return 20;
+        },
+      },
+      meanwhile: Deferred.await(cancel).pipe(
+        Effect.andThen(
+          Workflow.Runs.use((runs) => runs.cancel("app-2", "cancelled as it finished")),
+        ),
+        Effect.andThen(Effect.sync(() => (cancelled = true))),
+      ),
+    }).pipe(Effect.map((outcome) => ({ outcome, reads, cancelled })));
+  }).pipe(Effect.cached, Effect.runSync);
+
+  it.live("cancel a run while it finishes in the scenario below", () =>
+    Effect.gen(function* () {
+      const { outcome, reads, cancelled } = yield* cancelling;
+      expect(reads).toBeGreaterThanOrEqual(2);
+      expect(cancelled).toBe(true);
+      expect(outcome.violations).toEqual([]);
+    }),
+  );
+
+  // `finish` reads the run, decides its status and writes it in separate statements; a cancel that
+  // lands in between is overwritten, and the run passes with the cancel's reason.
+  it.live.fails("keep a cancel that lands while the run finishes", () =>
+    Effect.gen(function* () {
+      const { outcome } = yield* cancelling;
+      // The cancel either lands before the run's status is decided, or finds it ended and changes nothing.
+      expect([outcome.runs.get("app-2"), outcome.errors.get("app-2")]).toSatisfy(
+        ([status, error]: ReadonlyArray<string | null | undefined>) =>
+          (status === "cancelled" && error === "cancelled as it finished") ||
+          (status === "passed" && error === null),
+      );
+    }),
+  );
+});
+
+describe("a Gitea that doesn't answer", () => {
+  // Statuses are awaited as a step starts and inside its settle, so every step waits for Gitea.
+  it.live.fails("holds up no run", () =>
+    Effect.gen(function* () {
+      const outcome = yield* simulate({
+        runs: [
+          {
+            id: "app-2",
+            event: push,
+            steps: [task("a"), task("b", { needs: ["a"] }), task("c", { needs: ["b"] })],
+          },
+        ],
+        faults: { gitea: () => "never" },
+        patience: 2_000,
+      });
+
+      expect(outcome.violations).toEqual([]);
+      expect(outcome.runs.get("app-2")).toBe("passed");
+    }),
+  );
+});
+
+describe("a run's progress", () => {
+  const reads = (steps: number) =>
+    simulate({
+      runs: [
+        {
+          id: "app-2",
+          event: push,
+          steps: Array.from({ length: steps }, (_, i) =>
+            task(`step-${i}`, { needs: i === 0 ? [] : [`step-${i - 1}`] }),
+          ),
+        },
+      ],
+      duration: () => 1,
+    }).pipe(Effect.map((o) => o.statements.filter((s) => /\brun_plans\b/.test(s)).length));
+
+  // `loadRun` joins the plan, up to 1.4 MB, and every step transition publishes the step through it.
+  it.live.fails("reads the plan no more often for more steps", () =>
+    Effect.gen(function* () {
+      expect(yield* reads(8)).toBe(yield* reads(2));
+    }),
+  );
+});
