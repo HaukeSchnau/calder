@@ -108,3 +108,35 @@ lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
         touch "$out"
       '';
 }
+// lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+  # A deploy-only agent's idle check counts only its own deploys: srv-2's job units are the controller's,
+  # and counting them kept srv-2's agent on an old Calder for 2.5 hours on 6 Dec.
+  calder-agent-idle =
+    let
+      idle =
+        (pkgs.nixos {
+          imports = [ (import ./agent.nix { self = null; }) ];
+          services.calder.agent = {
+            enable = true;
+            name = "srv-2";
+            url = "https://ci.example";
+            agentsUrl = "https://ci.example/agents.json";
+            tokenFile = "/run/token";
+            slots = 0;
+            deploys.enable = true;
+          };
+          system.stateVersion = "26.11";
+        }).config.services.calder.agent.idle;
+    in
+    pkgs.runCommand "calder-agent-idle-tests" { } ''
+      if grep -q list-units ${idle}; then
+        echo "a deploy-only agent's idle check counts the host's job units" >&2
+        exit 1
+      fi
+      grep -q "pgrep -u calder-agent -f 'main.ts worker'" ${idle} || {
+        echo "a deploy-only agent's idle check doesn't count its deploys" >&2
+        exit 1
+      }
+      touch "$out"
+    '';
+}

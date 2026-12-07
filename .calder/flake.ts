@@ -3,6 +3,6 @@ import { Flake } from "@calder-ci/core"
 
 export const flake = Flake.make({
   packages: ["calder", "default", "site"],
-  checks: ["calder-agent-retention", "calder-agent-slots", "calder-linux-vm", "calder-workspace-retention", "package", "site"],
+  checks: ["calder-agent-idle", "calder-agent-retention", "calder-agent-slots", "calder-linux-vm", "calder-switch", "calder-workspace-retention", "package", "site"],
   devShells: ["default"],
 })
