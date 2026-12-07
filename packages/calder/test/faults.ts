@@ -910,8 +910,21 @@ export const simulate = (scenario: Scenario) =>
 
       all(
         `insert into runs (id, project, number, event, sha, branch, pr, commit_title, author, commit_time, trust, status,
-          created_at, started_at, trace_id, span_id, fork) values (?, 'app', ?, ?, ?, 'main', ?, 'title', 'hauke', 2, ?, 'running', ?, ?, 't', 's', 0)`,
-        [run.id, number, JSON.stringify(run.event), sha, pr, trust, 10 + i, 10 + i],
+          created_at, started_at, trace_id, span_id, fork, reuse, app, shells)
+          values (?, 'app', ?, ?, ?, 'main', ?, 'title', 'hauke', 2, ?, 'running', ?, ?, 't', 's', 0, ?, ?, ?)`,
+        [
+          run.id,
+          number,
+          JSON.stringify(run.event),
+          sha,
+          pr,
+          trust,
+          10 + i,
+          10 + i,
+          plan.reuse,
+          plan.app ?? null,
+          JSON.stringify(Rows.shellsOf(plan)),
+        ],
       );
       all("insert into run_plans (run_id, plan) values (?, ?)", [run.id, JSON.stringify(plan)]);
 

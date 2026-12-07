@@ -679,7 +679,19 @@ export const layerCore = Layer.effect(RunsCore)(
 
         if (run === undefined || run.status === "cancelled") return null;
 
-        if (run.plan !== null) return JSON.parse(run.plan) as PlanSpec;
+        const kept = yield* db(Rows.loadPlan(runId));
+
+        if (kept !== undefined) {
+          // A run that planned before migration 0032, driven again such as by a retry, gets its columns now.
+          if (run.reuse === null || run.reuse === undefined)
+            yield* db(
+              sql`update runs set reuse = ${kept.reuse}, app = ${kept.app}, shells = ${JSON.stringify(Rows.shellsOf(kept))}
+              where id = ${runId}`,
+            );
+
+          return kept;
+        }
+
         const now = Date.now();
 
         // A cancel that came since the read wins: the driver then finishes the run.
@@ -973,7 +985,8 @@ export const layerCore = Layer.effect(RunsCore)(
           sql.withTransaction(
             Effect.gen(function* () {
               const updated =
-                yield* sql`update runs set status = 'running', planned_at = ${Date.now()}
+                yield* sql`update runs set status = 'running', planned_at = ${Date.now()}, reuse = ${spec.reuse},
+            app = ${spec.app}, shells = ${JSON.stringify(Rows.shellsOf(spec))}
           where id = ${runId} and status = 'planning' returning id`;
 
               if (updated.length === 0) return false;
@@ -2082,8 +2095,12 @@ export const layerCore = Layer.effect(RunsCore)(
      * waits for the first of them, or until all of them settled without asking. It runs at once when one
      * of them runs whatever earlier results exist, or when another kind of step waits for it.
      */
-    const asked = (run: Rows.PlannedRunRow, setup: string, steps: ReadonlyArray<Rows.StepRow>) => {
-      const reuse = (JSON.parse(run.plan ?? "{}") as PlanSpec).reuse;
+    const asked = (
+      run: Rows.RunRow,
+      reuse: PlanSpec["reuse"],
+      setup: string,
+      steps: ReadonlyArray<Rows.StepRow>,
+    ) => {
       const kinds = new Map(steps.map((s) => [s.name, s.kind]));
 
       const dependents = steps
@@ -2514,10 +2531,9 @@ export const layerCore = Layer.effect(RunsCore)(
         const changed = yield* db(
           sql.withTransaction(
             Effect.gen(function* () {
-              const stored = (yield* Rows.loadRun(run.id))?.plan;
+              const plan = yield* Rows.loadPlan(run.id);
 
-              if (stored === null || stored === undefined) return [];
-              const plan = JSON.parse(stored) as PlanSpec;
+              if (plan === undefined) return [];
 
               const deps = new Map(
                 plan.steps.map((s) => [s.name, new Set([...s.needs, ...s.after, ...s.exits])]),
@@ -2577,8 +2593,10 @@ export const layerCore = Layer.effect(RunsCore)(
                   ? {}
                   : { trusted: [...new Set([...plan.trusted, ...Object.keys(attrs)])].toSorted() };
 
-              yield* sql`update run_plans set plan = ${JSON.stringify({ ...plan, steps, derivations: { ...plan.derivations, ...attrs }, ...trusted })}
+              const merged = { ...plan.derivations, ...attrs };
+              yield* sql`update run_plans set plan = ${JSON.stringify({ ...plan, steps, derivations: merged, ...trusted })}
           where run_id = ${run.id}`;
+              yield* sql`update runs set shells = ${JSON.stringify(Rows.shellsOf({ derivations: merged }))} where id = ${run.id}`;
 
               const updated = steps.filter(
                 // oxlint-disable-next-line schnau/no-json-stringify-equality -- a step changed when the spec its row stores as JSON would
@@ -2633,9 +2651,7 @@ export const layerCore = Layer.effect(RunsCore)(
               : [{ name: s.name, build: s.build, critical: s.critical === true }],
           );
 
-          const order =
-            (JSON.parse((yield* db(Rows.loadRun(run.id)))?.plan ?? "{}") as PlanSpec).deferred ??
-            [];
+          const order = (yield* db(Rows.loadPlan(run.id)))?.deferred ?? [];
 
           const rank = (attr: string) =>
             order.includes(attr) ? order.indexOf(attr) : order.length;
@@ -2923,7 +2939,10 @@ export const layerCore = Layer.effect(RunsCore)(
           });
         }
 
-        if (spec.setup !== null && !(yield* asked(run, name, all))) {
+        // What the step needs of the run's plan, from its columns: the plan itself is up to 1.4 MB.
+        const { reuse, shells: planShells } = Rows.planned(run);
+
+        if (spec.setup !== null && !(yield* asked(run, reuse, name, all))) {
           const cancelled = (yield* db(Rows.loadRun(runId)))?.status === "cancelled";
 
           return yield* settle(
@@ -2948,19 +2967,8 @@ export const layerCore = Layer.effect(RunsCore)(
 
         const inputs = Object.fromEntries(read.map((n) => [n, outcomeOf(byName.get(n)!)]));
         const expected = Estimates.of(yield* estimates.steps(run.project), name);
-        const plan = JSON.parse(run.plan ?? "{}") as PlanSpec;
-
         // The dev shells the plan evaluated, which a task or setup enters without evaluating the flake again.
-        const shells =
-          spec.task === null && spec.setup === null
-            ? {}
-            : {
-                shells: Object.fromEntries(
-                  Object.entries(plan.derivations ?? {}).flatMap(([attr, d]) =>
-                    attr.startsWith("devShells.") && d !== null ? [[attr, d.drv]] : [],
-                  ),
-                ),
-              };
+        const shells = spec.task === null && spec.setup === null ? {} : { shells: planShells };
 
         const pipelineDir = yield* mirror.pipelineDir(run.project, run.sha).pipe(Effect.orDie);
         const info = runInfo(run, pipelineDir);
@@ -3428,7 +3436,7 @@ export const layerCore = Layer.effect(RunsCore)(
 
         if (task.each !== null)
           return yield* eachTask(run, row, task, task.each, values, {
-            plan,
+            reuse,
             info,
             stepJob,
             collect,
@@ -3471,10 +3479,10 @@ export const layerCore = Layer.effect(RunsCore)(
 
         if (again !== undefined) return yield* settle(run, row, again);
 
-        const reusable = Rows.reusable(spec, plan.reuse);
+        const reusable = Rows.reusable(spec, reuse);
         // Pull-request runs take any result. Trusted runs take trusted ones, and with reuse "all" also
         // those of same-repo pull requests, which the same people push.
-        const prResults = run.trust === "pr" || plan.reuse === "all";
+        const prResults = run.trust === "pr" || reuse === "all";
 
         const lookup = (k: string) =>
           db(sql<{
@@ -3823,7 +3831,7 @@ export const layerCore = Layer.effect(RunsCore)(
       each: NonNullable<TaskSpec["each"]>,
       values: Record<string, unknown>,
       context: {
-        readonly plan: PlanSpec;
+        readonly reuse: PlanSpec["reuse"];
         readonly info: RunInfo;
         readonly stepJob: (extra: Partial<Extract<Job, { _tag: "Step" }>>) => Job;
         readonly collect: { tests: Array<TestRow>; attempts: number };
@@ -3851,8 +3859,8 @@ export const layerCore = Layer.effect(RunsCore)(
         const again = yield* fromRerun(run, row.name, { key }, { secrets, lease });
 
         if (again !== undefined) return yield* settle(run, row, again);
-        const reusable = Rows.reusable(Rows.spec(row), context.plan.reuse);
-        const prResults = run.trust === "pr" || context.plan.reuse === "all";
+        const reusable = Rows.reusable(Rows.spec(row), context.reuse);
+        const prResults = run.trust === "pr" || context.reuse === "all";
 
         const passed = new Map<string, string>();
 
@@ -4395,7 +4403,8 @@ export const layerCore = Layer.effect(RunsCore)(
       Effect.gen(function* () {
         const run = yield* db(Rows.loadRun(runId));
 
-        if (run === undefined || run.plan === null || run.status === "cancelled") return [];
+        if (run === undefined || run.status === "cancelled" || !(yield* db(Rows.hasPlan(runId))))
+          return [];
         const ended = (yield* db(Rows.loadSteps(runId))).filter((r) => Rows.terminal(r.status));
 
         const again =

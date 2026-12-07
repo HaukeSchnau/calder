@@ -102,14 +102,13 @@ export const handlers = UiRpcs.toLayer(
     /** The app the project's latest planned release deploys as. */
     const appOf = (project: string) =>
       Effect.map(
-        db(sql<{
-          plan: string;
-        }>`select plan from runs join run_plans on run_plans.run_id = runs.id where project = ${project}
-        order by created_at desc limit 1`),
-        (rows) =>
-          (rows[0] === undefined
-            ? null
-            : (JSON.parse(rows[0].plan) as { app?: string | null }).app) ?? project,
+        db(
+          sql<{
+            app: string | null;
+          }>`select runs.app from runs join run_plans on run_plans.run_id = runs.id where project = ${project}
+          order by created_at desc, number desc limit 1`,
+        ),
+        (rows) => rows[0]?.app ?? project,
       );
 
     const deployments = (project: Project) =>

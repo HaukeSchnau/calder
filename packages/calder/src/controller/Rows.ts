@@ -53,11 +53,14 @@ export interface RunRow {
   readonly rerun_of?: string | null;
   /** How often the run ran its failed steps again in place; absent in rows read before migration 0023. */
   readonly retries?: number;
-}
-
-/** A run with its plan, which lives in `run_plans`: kept out of `runs`, it can't slow a read of runs that don't need it. */
-export interface PlannedRunRow extends RunRow {
-  readonly plan: string | null;
+  /**
+   * What its steps need of its plan, which lives in `run_plans`, up to 1.4 MB: its `reuse`, its `app` and its
+   * dev shells' derivations by attribute, as JSON. Null before it planned; a run that planned before
+   * migration 0032 gets them as it is driven again (Runs.ts `plan`).
+   */
+  readonly reuse?: PlanSpec["reuse"] | null;
+  readonly app?: string | null;
+  readonly shells?: string | null;
 }
 
 export interface StepRow {
@@ -588,13 +591,41 @@ export const keepRecords = (
 export const loadRun = (id: string) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-
-    const rows =
-      yield* sql<PlannedRunRow>`select runs.*, run_plans.plan from runs left join run_plans on run_plans.run_id = runs.id
-      where runs.id = ${id}`;
+    const rows = yield* sql<RunRow>`select * from runs where id = ${id}`;
 
     return rows[0];
   }).pipe(Effect.orDie);
+
+/** A run's plan, read only where a run plans or its evaluation changes it. */
+export const loadPlan = (runId: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{ plan: string }>`select plan from run_plans where run_id = ${runId}`;
+
+    return rows[0] === undefined ? undefined : (JSON.parse(rows[0].plan) as PlanSpec);
+  }).pipe(Effect.orDie);
+
+/** Whether a run planned, from its plan's key alone. */
+export const hasPlan = (runId: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    return (yield* sql`select 1 from run_plans where run_id = ${runId}`).length > 0;
+  }).pipe(Effect.orDie);
+
+/** The dev shells a plan evaluated, by attribute, which a task or setup enters without evaluating the flake. */
+export const shellsOf = (plan: Pick<PlanSpec, "derivations">) =>
+  Object.fromEntries(
+    Object.entries(plan.derivations ?? {}).flatMap(([attr, d]) =>
+      attr.startsWith("devShells.") && d !== null ? [[attr, d.drv]] : [],
+    ),
+  );
+
+/** What the steps of a run that planned need of its plan. */
+export const planned = (run: RunRow) => ({
+  reuse: run.reuse ?? "all",
+  shells: JSON.parse(run.shells ?? "{}") as Record<string, string>,
+});
 
 export const loadSteps = (runId: string) =>
   Effect.gen(function* () {

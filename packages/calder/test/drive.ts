@@ -257,9 +257,10 @@ export const drive = ({
 
     const fork = event._tag === "PullRequest" && event.fork ? 1 : 0;
     yield* sql`insert into runs (id, project, number, event, sha, branch, pr, commit_title, author, commit_time, trust, status, created_at,
-        started_at, trace_id, span_id, rerun_of, fork)
+        started_at, trace_id, span_id, rerun_of, fork, reuse, app, shells)
       values ('app-2', 'app', ${number}, ${JSON.stringify(event)}, ${sha}, 'main', ${pr}, 'title', 'hauke', 2, ${trust}, ${unplanned ? "queued" : "running"},
-        2, 2, 't', 's', ${rerunOf === undefined ? null : "app-1"}, ${fork})`;
+        2, 2, 't', 's', ${rerunOf === undefined ? null : "app-1"}, ${fork}, ${unplanned ? null : plan.reuse}, ${unplanned ? null : plan.app},
+        ${unplanned ? null : JSON.stringify(Rows.shellsOf(plan))})`;
 
     if (!unplanned)
       yield* sql`insert into run_plans (run_id, plan) values ('app-2', ${JSON.stringify(plan)})`;
@@ -727,7 +728,7 @@ export const drive = ({
       Effect.timeout("5 seconds"),
     );
 
-    const stored = JSON.parse((yield* Rows.loadRun("app-2"))?.plan ?? "null") as PlanSpec;
+    const stored = ((yield* Rows.loadPlan("app-2")) ?? null) as PlanSpec;
 
     const records = yield* sql<{
       attr: string;
