@@ -340,13 +340,17 @@ export const layer = Layer.effect(Jobs)(
         const cpuStart = 0;
         let cpuLast: { usec: number; at: number } | null = null;
         let cgroup: string | undefined;
+        // What the unit was read to hold (MemoryNeed `add`).
+        let samples: MemoryNeed.Samples | null = null;
 
         const sample = Effect.gen(function* () {
           cgroup ??= yield* cgroupOf(job.template, job.id);
 
           if (cgroup === undefined) return;
           const usec = parseCpuUsec(readText(join(cgroup, "cpu.stat")) ?? "");
-          const memory = readNumber(join(cgroup, "memory.current")) ?? 0;
+          const read = MemoryNeed.reading(cgroup);
+          const memory = read?.current ?? readNumber(join(cgroup, "memory.current")) ?? 0;
+          samples = MemoryNeed.add(samples, read);
           const now = Date.now();
 
           const percent =
@@ -369,8 +373,8 @@ export const layer = Layer.effect(Jobs)(
         const finalUsage = Effect.sync((): Usage => {
           if (cgroup !== undefined)
             memoryPeak =
-              MemoryNeed.of(cgroup.slice(cgroups.length), Date.now() - start, cgroups)?.bytes ??
-              memoryPeak;
+              MemoryNeed.of(cgroup.slice(cgroups.length), Date.now() - start, cgroups, samples)
+                ?.bytes ?? memoryPeak;
           const cpuSeconds = cpuLast === null ? null : (cpuLast.usec - cpuStart) / 1e6;
 
           return {
