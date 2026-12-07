@@ -428,6 +428,30 @@ describe("evaluating a run's builds with an evaluator agent connected", () => {
       }),
   );
 
+  it.live(
+    "goes on in an agent's worker a restart left running, whose derivations this host's store must have as any agent's",
+    () =>
+      Effect.gen(function* () {
+        const { status, jobs, evaluations } = yield* drive({
+          steps: [deferred("srv-1")],
+          event: pullRequest,
+          evaluator: true,
+          adoptedEvaluations: ["srv-1"],
+          adoptedOn: "dev-hauke",
+          // The agent's push of its derivations never reached this host.
+          valid: () => false,
+          result: (_step, job) => (job.evaluate === undefined ? undefined : evaluated),
+        });
+
+        expect(status).toBe("passed");
+        expect(evaluations).toEqual([]);
+        expect(jobs.slice(0, 2)).toEqual([
+          "srv-1 evaluates (adopted on dev-hauke)",
+          "srv-1 evaluates",
+        ]);
+      }),
+  );
+
   it.live("stays here when a derivation of the plan the agent would get isn't a store path", () =>
     Effect.gen(function* () {
       const planned: PlannedStep = {

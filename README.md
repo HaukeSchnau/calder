@@ -798,12 +798,19 @@ An agent gets jobs only while it has the controller's compatibility version (`co
 `packages/calder/src/Protocol.ts`), so deploying the controller stalls agents only when that version
 changed. The UI lists each agent's version and Calder build and marks an agent of another version as
 incompatible. A reconnecting agent reports the workers it still runs, and the controller stops those it
-doesn't know, such as jobs from before its restart, before it gives that agent new jobs. An agent that
-restarts stops the workers its earlier run left behind before it takes jobs, from the pids it keeps in
-`<workspaces>/.workers`. A controller that stops leaves its own workers running too: the next one adopts
-the steps' workers and stops the others, such as plans. Stopping them itself would wait on `systemctl stop`,
-which needs polkit, and the host switch that restarts the controller stops polkit at the same moment, so
-srv-2's controller hung until systemd killed it two minutes later.
+doesn't know before it gives that agent new jobs. An agent that restarts stops the workers its earlier run
+left behind before it takes jobs, from the pids it keeps in `<workspaces>/.workers`.
+
+A controller that stops leaves its workers running, and the next one takes them over from its journal
+(the `jobs` table): steps' and plans' workers on its own host, and every step's worker on an agent, deploys
+and evaluations included. A job on an agent is journaled with the agent that took it before that agent
+hears of it, so the next controller knows every worker an agent reports. An adopted worker keeps its
+slot, its workspace and the deploy lease it holds, and its step takes its result. An agent that comes back
+without the worker, or stays away for 5 minutes (30 for a deploy), lost it, and its step runs it again.
+The next controller stops the workers it doesn't know, and those no step took over within 10 minutes.
+Stopping them itself would wait on `systemctl stop`, which needs polkit, and the host switch that restarts
+the controller stops polkit at the same moment, so srv-2's controller hung until systemd killed it two
+minutes later.
 
 A job whose worker ended without a result runs again, three times in all: an agent lost it, its agent was
 away for 5 minutes, or its worker exited on the agent before it sent one. It waits for the controller's slot
@@ -812,11 +819,12 @@ the step with the reason and `(attempt 3 of 3)`. A worker that died on an agent 
 controller's host, or on an agent of its platform where it needs one. A step shows running only while one of its jobs runs, and queued otherwise until it ends.
 
 `GET /idle` on `listen` says whether a restart of the controller would cut anything off: `200 idle` while
-every job is a local step's worker that the next controller adopts and none holds a deploy lease, or 503
-with a line for each job it would cut off, such as `infra-912 plan starts over` or `infra-912 deploy-srv-1
-holds the deploy lease infra`. Plans, actions and agents' jobs start over; a job that still waits for an
-agent only waits again. srv-2's switch leaves the controller running, and infra's deferred restarts restart
-it once `/idle` answers 200, or a day later.
+the next controller would adopt every job's worker and none holds a deploy lease, or 503 with a line for
+each job it would cut off, such as `infra-912 plan starts over` or `infra-912 deploy-srv-1 holds the deploy
+lease infra`. What nobody adopts starts over, such as a push's plan that only reads ci.ts, the nightly
+audit and a merge's generate job; a job that still waits for an agent only waits again. srv-2's switch
+leaves the controller running, and infra's deferred restarts restart it once `/idle` answers 200, or a day
+later.
 
 The controller wakes agents whose hosts sleep while idle. Its config's `agents.wake` lists them, each
 with its `name`, `platform` and the `command` that wakes its host, such as

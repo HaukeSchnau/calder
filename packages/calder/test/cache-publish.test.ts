@@ -6,6 +6,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
@@ -39,6 +40,7 @@ const preview = Effect.gen(function* () {
   const active: ActiveJob = {
     id: "preview@987",
     tokenHash: "",
+    delivering: Semaphore.makeUnsafe(1),
     spec: {
       _tag: "Step",
       run: {

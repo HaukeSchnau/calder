@@ -623,6 +623,32 @@ export const loadRun = (id: string) =>
     return rows[0];
   }).pipe(Effect.orDie);
 
+/**
+ * Drops the journal rows of the run's jobs whose results it committed (Jobs `finished`): the step's, or of
+ * the step's `shard` only (null for an unsharded step's), the plan's (`"plan"`), or with neither, all of
+ * the run's.
+ */
+export const forgetJobs = (
+  runId: string,
+  of?: { readonly step: string; readonly shard?: number | null } | "plan",
+) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    if (of === undefined)
+      yield* sql`delete from jobs where result is not null and json_extract(spec, '$.run.id') = ${runId}`;
+    else if (of === "plan")
+      yield* sql`delete from jobs where result is not null and json_extract(spec, '$.run.id') = ${runId}
+        and json_extract(spec, '$._tag') = 'Plan'`;
+    else if (of.shard === undefined)
+      yield* sql`delete from jobs where result is not null and json_extract(spec, '$.run.id') = ${runId}
+        and json_extract(spec, '$._tag') = 'Step' and json_extract(spec, '$.step') = ${of.step}`;
+    else
+      yield* sql`delete from jobs where result is not null and json_extract(spec, '$.run.id') = ${runId}
+        and json_extract(spec, '$._tag') = 'Step' and json_extract(spec, '$.step') = ${of.step}
+        and coalesce(json_extract(spec, '$.shard.index'), 0) = ${of.shard ?? 0}`;
+  });
+
 /** A run's plan, read only where a run plans or its evaluation changes it. */
 export const loadPlan = (runId: string) =>
   Effect.gen(function* () {
