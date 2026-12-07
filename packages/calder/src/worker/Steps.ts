@@ -1360,6 +1360,7 @@ const secretFiles = (job: StepJob, step: string, names: ReadonlyArray<string>) =
     if (missing.length > 0) {
       const list = missing.map((name) => `"${name}"`).join(", ");
 
+      // Delivery.ts `missingSecret` reads this message: a deploy that died of it starts no rerun.
       return yield* Effect.die(
         new Error(
           `${step} needs the secret ${list}, but project ${job.run.project} has none by that name ` +
