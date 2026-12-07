@@ -51,6 +51,7 @@ import * as Outputs from "./Outputs.ts";
 import { Projects } from "./Projects.ts";
 import * as Rows from "./Rows.ts";
 import * as Slots from "./Slots.ts";
+import { Statuses } from "./Statuses.ts";
 import * as Telemetry from "./Telemetry.ts";
 import * as Tests from "./Tests.ts";
 import { deployRefusal, hostLeaseOf, leaseOf } from "./WorkerServer.ts";
@@ -246,6 +247,7 @@ export const layerCore = Layer.effect(RunsCore)(
     const agents = yield* Agents;
     const mirror = yield* Mirror;
     const gitea = yield* Gitea;
+    const statuses = yield* Statuses;
     const live = yield* Live;
     const telemetry = yield* Telemetry.Telemetry;
     const projects = yield* Projects;
@@ -552,8 +554,9 @@ export const layerCore = Layer.effect(RunsCore)(
         yield* comments.touch(runId);
       });
 
+    /** Sends Gitea a status of the run's commit, without waiting for it (Statuses.ts). */
     const status = (run: Rows.RunRow, context: string, state: StatusState, description: string) =>
-      gitea.status(repoOf(run.project), run.sha, {
+      statuses.post(repoOf(run.project), run.sha, {
         context,
         state,
         description,
@@ -1286,6 +1289,12 @@ export const layerCore = Layer.effect(RunsCore)(
                     yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status)
           values (${outcome.key}, ${run.id}, ${row.name}, ${run.trust}, ${JSON.stringify(s.value ?? null)}, ${JSON.stringify(s.outputs ?? {})}, ${now},
             ${outcome.status})`;
+
+                  // What Gitea hears is queued with what it reports (Statuses.ts).
+                  if (row.kind !== "output") {
+                    const [state, description] = describe(s, row);
+                    yield* status(run, `calder/${row.name}`, state, description);
+                  }
                 }),
               ),
             );
@@ -1324,11 +1333,6 @@ export const layerCore = Layer.effect(RunsCore)(
         yield* keepForDeploy(run, row, s.status);
         live.finish(run.id, row.name);
         yield* publishStep(run.id, row.name);
-
-        if (row.kind !== "output") {
-          const [state, description] = describe(s, row);
-          yield* status(run, `calder/${row.name}`, state, description);
-        }
 
         // Gitea's combined state fails with the first failed step; the run's own status says it goes on.
         if (failed) {
@@ -4456,39 +4460,41 @@ export const layerCore = Layer.effect(RunsCore)(
               }>`update steps set status = 'cancelled', finished_at = ${now}
               where run_id = ${runId} and status in ('pending', 'queued', 'running') returning name, kind`;
 
-              return { run, steps, final, now, left };
+              // What Gitea hears is queued with what it reports (Statuses.ts).
+              for (const s of left)
+                if (s.kind !== "output")
+                  yield* status(run, `calder/${s.name}`, "error", "cancelled");
+
+              const failing = steps
+                .filter((s) => s.status === "failed" || s.status === "died")
+                .map((s) => s.name);
+
+              yield* status(
+                run,
+                "calder",
+                final === "passed" ? "success" : final === "failed" ? "failure" : "error",
+                final === "passed"
+                  ? `passed in ${duration(now - (run.started_at ?? run.created_at))}`
+                  : failing.length > 0
+                    ? `failed: ${failing.join(", ")}`
+                    : final,
+              );
+
+              return { run, final, now, left };
             }),
           ),
         );
 
         if (decided === undefined) return;
-        const { run, steps, final, now, left } = decided;
+        const { run, final, now, left } = decided;
 
         yield* Effect.forEach(
           left,
           (s) =>
-            Effect.gen(function* () {
-              live.finish(runId, s.name);
-              yield* publishStep(runId, s.name);
-
-              if (s.kind !== "output") yield* status(run, `calder/${s.name}`, "error", "cancelled");
-            }),
+            Effect.sync(() => live.finish(runId, s.name)).pipe(
+              Effect.andThen(publishStep(runId, s.name)),
+            ),
           { concurrency: 4, discard: true },
-        );
-
-        const failing = steps
-          .filter((s) => s.status === "failed" || s.status === "died")
-          .map((s) => s.name);
-
-        yield* status(
-          run,
-          "calder",
-          final === "passed" ? "success" : final === "failed" ? "failure" : "error",
-          final === "passed"
-            ? `passed in ${duration(now - (run.started_at ?? run.created_at))}`
-            : failing.length > 0
-              ? `failed: ${failing.join(", ")}`
-              : final,
         );
         yield* telemetry.exportSpan({
           traceId: run.trace_id,

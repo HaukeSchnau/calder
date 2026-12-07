@@ -102,6 +102,7 @@ const matches = (pattern: string, branch: string) =>
 export class Gitea extends Context.Service<
   Gitea,
   {
+    /** Tries once: fails when Gitea doesn't answer, logs one it refuses (Statuses.ts tries again). */
     readonly status: (
       repo: string,
       sha: string,
@@ -111,7 +112,7 @@ export class Gitea extends Context.Service<
         readonly description: string;
         readonly targetUrl: string;
       },
-    ) => Effect.Effect<void>;
+    ) => Effect.Effect<void, HttpClientError.HttpClientError>;
     readonly requiredChecks: (repo: string, branch: string) => Effect.Effect<ReadonlyArray<string>>;
     readonly head: (repo: string, branch: string) => Effect.Effect<string>;
     readonly pullTitle: (repo: string, number: number) => Effect.Effect<string | null>;
@@ -260,17 +261,19 @@ export const layer = Layer.effect(Gitea)(
           target_url: s.targetUrl,
         }).pipe(
           Effect.asVoid,
-          // A lost status stays pending in Gitea for good. Later statuses of the step wait, so they keep their order.
-          Effect.retry(transient),
-          Effect.catch((e) => {
-            const away = e.reason._tag === "StatusCodeError" && e.reason.response.status < 400;
+          // One Gitea refuses stays refused; one it couldn't take is tried again (Statuses.ts).
+          Effect.catchIf(
+            (e) => !transient.while(e),
+            (e) => {
+              const away = e.reason._tag === "StatusCodeError" && e.reason.response.status < 400;
 
-            if (away && moved.has(repo)) return Effect.void;
+              if (away && moved.has(repo)) return Effect.void;
 
-            if (away) moved.add(repo);
+              if (away) moved.add(repo);
 
-            return Effect.logWarning(`status for ${repo}@${sha} failed`, e);
-          }),
+              return Effect.logWarning(`Gitea refused a status for ${repo}@${sha}`, e);
+            },
+          ),
         ),
       requiredChecks: (repo, branch) =>
         get(`/repos/${repo}/branch_protections`, Schema.Array(Protection)).pipe(

@@ -22,6 +22,7 @@ import * as Mirror from "./Mirror.ts";
 import * as Projects from "./Projects.ts";
 import * as Runs from "./Runs.ts";
 import * as Scheduler from "./Scheduler.ts";
+import * as Statuses from "./Statuses.ts";
 import { named, reportWhileStopping } from "./Stopping.ts";
 import * as Telemetry from "./Telemetry.ts";
 import * as Web from "./Web.ts";
@@ -55,6 +56,7 @@ export const layer = (configPath: string) => {
     named("Fleet", Fleet.layer),
     named("Leases", Leases.layer),
     named("Mirror", Mirror.layer),
+    named("Statuses", Statuses.layer),
   ).pipe(Layer.provideMerge(projects));
 
   const core = named("Runs", Runs.layerCore).pipe(Layer.provideMerge(fleet));

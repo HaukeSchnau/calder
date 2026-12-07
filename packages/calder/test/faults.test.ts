@@ -316,8 +316,8 @@ describe("statements on the SQLite thread, between which other fibers run", () =
 });
 
 describe("a Gitea that doesn't answer", () => {
-  // Statuses are awaited as a step starts and inside its settle, so every step waits for Gitea.
-  it.live.fails("holds up no run", () =>
+  // Statuses wait in the journal for Gitea (Statuses.ts).
+  it.live("holds up no run", () =>
     Effect.gen(function* () {
       const outcome = yield* simulate({
         runs: [
