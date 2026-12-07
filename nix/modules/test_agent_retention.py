@@ -116,9 +116,9 @@ class Retention(unittest.TestCase):
 
     def test_counts_every_process_of_the_user_but_those_waiting_for_the_lock(self):
         sleep = "import time; time.sleep(30)"
-        waiting = f"open('/proc/self/comm', 'w').write('flock'); {sleep}"
-        job, waiter = (subprocess.Popen([sys.executable, "-c", code]) for code in (sleep, waiting))
-        for child in (job, waiter):
+        waiting = [f"open('/proc/self/comm', 'w').write('{name}'); {sleep}" for name in ("flock", "tini")]
+        job, *waiters = (subprocess.Popen([sys.executable, "-c", code]) for code in (sleep, *waiting))
+        for child in (job, *waiters):
             self.addCleanup(child.wait)
             self.addCleanup(child.kill)
         time.sleep(0.5)
@@ -126,7 +126,8 @@ class Retention(unittest.TestCase):
         found = unlocked()
 
         self.assertIn(job.pid, found)
-        self.assertNotIn(waiter.pid, found)
+        for waiter in waiters:
+            self.assertNotIn(waiter.pid, found)
 
     def test_prunes_the_store_files_no_slot_links(self):
         self.slot("t3code", 0, 0.5, packages=["kept"])

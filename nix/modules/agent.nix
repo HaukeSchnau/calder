@@ -122,9 +122,11 @@ let
         Type = "exec";
         # Effect's runtime exits with 130 when a signal stops it: a clean stop, not a failure.
         SuccessExitStatus = [ 130 ];
-        # The agent's Calder (agent-follow), so the worker matches the agent and the controller.
+        # The agent's Calder (agent-follow), so the worker matches the agent and the controller, under
+        # tini, the init of the job's PID namespace (worker-sandbox.nix).
         ExecStart =
-          lib.optionalString cfg.retention.enable "${pkgs.util-linux}/bin/flock --shared --no-fork ${poolLock pool} "
+          "${pkgs.tini}/bin/tini -- "
+          + lib.optionalString cfg.retention.enable "${pkgs.util-linux}/bin/flock --shared --no-fork ${poolLock pool} "
           + "${state}/calder/bin/calder worker %i";
         WorkingDirectory = "${jobsState}/home/${pool}";
         # Only the job's own directory: its pool's group may enter those of the pool's other jobs, and
@@ -185,7 +187,7 @@ in
     };
     tokenFile = lib.mkOption {
       type = lib.types.str;
-      description = "File with the token agents authenticate with, loaded as a systemd credential.";
+      description = "File with the agent's token (controller.nix `agentKeyFile`), loaded as a systemd credential.";
     };
     service = lib.mkOption {
       type = lib.types.str;

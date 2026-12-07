@@ -89,7 +89,8 @@ let
       promotion.tokenFile = "${credentials}/promotion-token";
       placementKeyFile = if cfg.placementKeyFile == null then null else "${credentials}/placement-key";
       agents = {
-        tokenFile = "${credentials}/agent-token";
+        tokenFile = if cfg.agentTokenFile == null then null else "${credentials}/agent-token";
+        keyFile = if cfg.agentKeyFile == null then null else "${credentials}/agent-key";
         wake = cfg.agentWake;
         deploys = cfg.agentDeploys;
       };
@@ -175,10 +176,15 @@ let
         # Effect's runtime exits with 130 when a signal stops it: a clean stop, not a failure.
         SuccessExitStatus = [ 130 ];
         SupplementaryGroups = [ "calder-workers" ];
+        # tini is the init of the job's PID namespace (worker-sandbox.nix).
         ExecStart =
-          lib.optionalString cfg.retention.enable "${pkgs.util-linux}/bin/flock --shared --no-fork /run/lock/calder-workspaces.lock "
+          "${pkgs.tini}/bin/tini -- "
+          + lib.optionalString cfg.retention.enable "${pkgs.util-linux}/bin/flock --shared --no-fork /run/lock/calder-workspaces.lock "
           + "${worker} %i";
         WorkingDirectory = "${stateDir}/home/${pool}";
+        # Only the job's own token: its pool's group may read those of the pool's other jobs.
+        TemporaryFileSystem = "${runtimeDir}/jobs:ro";
+        BindReadOnlyPaths = "${runtimeDir}/jobs/%i.token";
       };
   };
 
@@ -332,9 +338,16 @@ in
       description = "File with the key Calder derives each project's placement token (its secret placement-token) with.";
     };
 
+    agentKeyFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "File with the key each agent's token derives from: the hex HMAC-SHA256 of the agent's name (`--name`) under it. The controller accepts an agent's name only with its token.";
+    };
+
     agentTokenFile = lib.mkOption {
-      type = lib.types.str;
-      description = "File with the token agents on other hosts (calder agent) authenticate with.";
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "File with the token every agent authenticated with before each had its own (`agentKeyFile`). The controller accepts it from any agent, under any name, until this is null.";
     };
 
     secretFiles = lib.mkOption {
@@ -601,9 +614,10 @@ in
             "gitea-token:${cfg.gitea.tokenFile}"
             "webhook-secret:${cfg.gitea.webhookSecretFile}"
             "promotion-token:${cfg.promotionTokenFile}"
-            "agent-token:${cfg.agentTokenFile}"
             "oauth-client-secret:${cfg.web.oauthClientSecretFile}"
           ]
+          ++ lib.optionals (cfg.agentTokenFile != null) [ "agent-token:${cfg.agentTokenFile}" ]
+          ++ lib.optionals (cfg.agentKeyFile != null) [ "agent-key:${cfg.agentKeyFile}" ]
           ++ lib.optionals (cfg.placementKeyFile != null) [
             "placement-key:${cfg.placementKeyFile}"
           ]

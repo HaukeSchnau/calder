@@ -35,7 +35,7 @@ the controller's egress proxy, which allows `egress.allow` on public addresses a
     web = { port = 18111; oauthClientId = "…"; oauthClientSecretFile = "/run/secrets/oauth"; users = [ "alice" ]; };
     gitea = { url = "https://git.example.org"; tokenFile = "/run/secrets/gitea-token"; webhookSecretFile = "/run/secrets/webhook"; };
     promotionTokenFile = "/run/secrets/promotion-token";
-    agentTokenFile = "/run/secrets/agent-token";
+    agentKeyFile = "/run/secrets/agent-key";
     owners = [ "alice" ];
     cache.url = "https://cache.example.org";
     slots = { plans = 2; builds = 2; tasks = 2; actions = 4; };
@@ -95,4 +95,5 @@ job. On a Mac the agent's plist names a fixed start script, so a switch leaves i
 
 `checks.<system>.calder-agent-retention`, `calder-agent-slots`, `calder-linux-vm` and `calder-workspace-retention` run the
 helpers' unit tests. `checks.x86_64-linux.calder-switch` boots a VM whose agent user switches through
-`calder-switch` and back, and needs KVM.
+`calder-switch` and back, and `calder-job-tokens` one whose job reads its own token and no other job's
+of its pool; both need KVM.

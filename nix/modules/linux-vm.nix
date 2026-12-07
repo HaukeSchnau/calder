@@ -276,7 +276,7 @@ in
     };
     tokenFile = lib.mkOption {
       type = lib.types.str;
-      description = "File with the token agents authenticate with, which the primary user reads; the governor hands it to the guest.";
+      description = "File with the guest agent's token (controller.nix `agentKeyFile`), which the primary user reads; the governor hands it to the guest.";
     };
     label = lib.mkOption {
       type = lib.types.str;
