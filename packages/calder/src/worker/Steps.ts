@@ -493,8 +493,11 @@ const preserved = (workspace: string): ReadonlyArray<string> => {
     .filter((l) => l !== "" && !l.startsWith("#"));
 };
 
-/** Checks out the revision in the slot's checkout and removes everything `keep` doesn't name. */
-const checkout = (job: StepJob, src: string, keep: ReadonlyArray<string>) =>
+/**
+ * Checks out the revision in the slot's checkout and removes everything `keep` doesn't name, or, when
+ * what to keep couldn't be read, nothing.
+ */
+const checkout = (job: StepJob, src: string, keep: Exit.Exit<ReadonlyArray<string>, unknown>) =>
   Effect.gen(function* () {
     const self = yield* Job;
     const { log } = self;
@@ -537,7 +540,14 @@ const checkout = (job: StepJob, src: string, keep: ReadonlyArray<string>) =>
       "--detach",
       job.run.revision,
     ]);
-    yield* git(["clean", "-q", "-ffdx", ...keep.flatMap((p) => ["-e", p])]);
+
+    if (Exit.isSuccess(keep))
+      yield* git(["clean", "-q", "-ffdx", ...keep.value.flatMap((p) => ["-e", p])]);
+    else
+      yield* log(
+        "calder",
+        `kept what earlier jobs left in the checkout: ${Cause.pretty(keep.cause)}`,
+      );
 
     // What `calder gen` sets up locally, so the repository's own tools (type-aware lint) resolve ci.ts too.
     if (existsSync(join(src, ".calder"))) link(join(src, ".calder", "node_modules"), sdkPath);
@@ -545,6 +555,47 @@ const checkout = (job: StepJob, src: string, keep: ReadonlyArray<string>) =>
       "calder",
       `checked out ${job.run.revision.slice(0, 12)} in ${Date.now() - started} ms`,
     );
+  });
+
+/**
+ * Removes what the slot's next checkout would, and its TMPDIR, once the job ends and its outputs are
+ * stored. Until then they took a host's disk for nothing: on m1 each t3code slot kept about 750 MB of
+ * built apps between jobs, and m1's cleanup, short of disk, removed whole slots with their installs.
+ * `keep` is what the checkout keeps, or why it couldn't be read, which leaves the checkout as it is.
+ * Both parts run before either failure is logged, best effort: the job's result stands.
+ */
+const tidy = (
+  src: string,
+  keep: Exit.Exit<ReadonlyArray<string>, unknown>,
+  tmp: string,
+  log: Job["Service"]["log"],
+) =>
+  Effect.gen(function* () {
+    const cleaned = Exit.isSuccess(keep)
+      ? yield* Effect.exit(
+          Exec.run([
+            "git",
+            "-C",
+            src,
+            "clean",
+            "-q",
+            "-ffdx",
+            ...keep.value.flatMap((p) => ["-e", p]),
+          ]),
+        )
+      : keep;
+
+    const removed = yield* Effect.exit(
+      Effect.try(() => rmSync(tmp, { recursive: true, force: true })),
+    );
+
+    const parts: ReadonlyArray<Exit.Exit<unknown, unknown>> = [cleaned, removed];
+
+    for (const exit of parts)
+      if (Exit.isFailure(exit))
+        yield* log("calder", `could not tidy the slot: ${Cause.pretty(exit.cause)}`).pipe(
+          Effect.ignoreCause,
+        );
   });
 
 /** A snapshot only saves the next slot an install; failing to take one never fails the task. */
@@ -648,6 +699,29 @@ export const inShell = (
   });
 
 /**
+ * The bash that runs a setup's or task's command, its arguments; `legacy` sources `.ci/environment`.
+ *
+ * A step's stdout and stderr are sockets that every program of the step shares, and a program that ends
+ * its own stdio shuts them down for all of them. Alchemy's CLI does so as it exits since 2.0.0-beta.88,
+ * and whatever wrote after it in the step then died of a broken pipe without a word. The command writes
+ * into pipes instead, which `cat` copies to the sockets, and a pipe ignores a shutdown. The `cat`s ignore
+ * the SIGTERM the spawner sends the step's process group once the command exits nonzero, so they still
+ * copy what is left in the pipes, and end once nothing holds them open.
+ */
+export const stepScript = (legacy: boolean) =>
+  [
+    "set -euo pipefail",
+    `if [ -n "\${CALDER_PATH:-}" ]; then export PATH="$CALDER_PATH:$PATH"; fi`,
+    ...(legacy ? ["if [ -f .ci/environment ]; then source .ci/environment; fi"] : []),
+    "hash cat",
+    // Ignored before they start, so a command that fails at once can't beat them to it.
+    "trap '' TERM",
+    "exec > >(exec cat) 2> >(exec cat >&2)",
+    "trap - TERM",
+    'exec "$@"',
+  ].join("; ");
+
+/**
  * Opens the job's slot for its key, checks out the revision keeping what the setup made, and runs
  * the setup when the slot doesn't start from a prepared copy, which then becomes the copy others
  * clone. Without a setup, the repository's `.ci/` stands in for it.
@@ -674,17 +748,21 @@ const prepare = (
     if (slot.restored)
       yield* log("calder", `cloned a prepared workspace in ${Date.now() - opened} ms`);
     const workspace = slot.src;
-    yield* checkout(job, workspace, setup === undefined ? preserved(workspace) : setup.keep);
+
+    // What the slot's checkout keeps, or why it couldn't be read, such as a .ci/preserve that is a directory.
+    const kept = Effect.exit(
+      setup === undefined ? Effect.try(() => preserved(workspace)) : Effect.succeed(setup.keep),
+    );
+
+    yield* checkout(job, workspace, yield* kept);
     const tmp = freshTmp(slot.root);
+    // The checked-out revision's list, which the slot's next checkout keeps too.
+    const keep = yield* kept;
+
+    yield* Effect.addFinalizer(() => tidy(workspace, keep, tmp, log));
     const profile = join(yield* shellRoots(slot.root), "shell");
 
-    const prelude = [
-      "set -euo pipefail",
-      `if [ -n "\${CALDER_PATH:-}" ]; then export PATH="$CALDER_PATH:$PATH"; fi`,
-      ...(setup === undefined
-        ? ["if [ -f .ci/environment ]; then source .ci/environment; fi"]
-        : []),
-    ].join("; ");
+    const script = stepScript(setup === undefined);
 
     const extraEnv: Record<string, string> = {
       ...setup?.env,
@@ -716,7 +794,7 @@ const prepare = (
           job,
           workspace,
           setup === undefined ? legacyShell : setup.shell,
-          ["bash", "-c", `${prelude}; exec "$@"`, "calder-setup", ...command],
+          ["bash", "-c", script, "calder-setup", ...command],
           profile,
         ),
         { cwd: workspace, env: env(job.run, name, extraEnv) },
@@ -744,7 +822,7 @@ const prepare = (
       _tag: "Ready",
       slot,
       workspace,
-      prelude,
+      script,
       extraEnv,
       profile,
       fresh: slot.fresh && command !== null,
@@ -982,7 +1060,7 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
     const prepared = yield* prepare(job, step.name, setup, def.shell);
 
     if (prepared._tag === "Failed") return prepared.result;
-    const { workspace, prelude, extraEnv, profile } = prepared;
+    const { workspace, script, extraEnv, profile } = prepared;
 
     if (remote !== null) yield* fetchInputs(self, values);
 
@@ -1032,7 +1110,7 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
       job,
       workspace,
       def.shell,
-      ["bash", "-c", `${prelude}; exec "$@"`, "calder-task", ...argv],
+      ["bash", "-c", script, "calder-task", ...argv],
       profile,
     );
 

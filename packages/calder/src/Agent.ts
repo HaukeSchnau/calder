@@ -402,17 +402,22 @@ export const runInUnit = (
       // However the job ends, nothing of it outlives its directory or runs beside the pool's next job.
       const stop = sandbox.stop(pool, order.job);
 
-      return yield* Effect.gen(function* () {
-        const handle = yield* spawner.spawn(
-          ChildProcess.make(sandbox.command, ["run", pool, order.job, dir, ...sandbox.calder], {
-            stdin: "ignore",
-            stdout: "inherit",
-            stderr: "inherit",
-          }),
-        );
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          const handle = yield* spawner.spawn(
+            ChildProcess.make(sandbox.command, ["run", pool, order.job, dir, ...sandbox.calder], {
+              stdin: "ignore",
+              stdout: "inherit",
+              stderr: "inherit",
+              // A cancelled worker gets this long to end its task and tidy its slot, still under the
+              // pool's lock, before the host's stop kills whatever is left.
+              forceKillAfter: "30 seconds",
+            }),
+          );
 
-        return yield* handle.exitCode;
-      }).pipe(Effect.ensuring(stop));
+          return yield* handle.exitCode;
+        }),
+      ).pipe(Effect.ensuring(stop));
     }
 
     const unit = unitOf(pool, order.job, options.uncapped === true);

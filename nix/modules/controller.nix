@@ -399,17 +399,17 @@ in
         example = "http://127.0.0.1:4318";
         description = "The OpenTelemetry collector the controller sends its traces to.";
       };
-      victoriaLogs = lib.mkOption {
+      logs = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        example = "http://logs.example.org:9428";
-        description = "The VictoriaLogs the controller reads job logs back from.";
+        example = "http://vitals.example.org:8351";
+        description = "The vitals hub the controller reads job logs back from (`GET /api/logs`).";
       };
-      tempo = lib.mkOption {
+      traces = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        example = "http://traces.example.org:3200";
-        description = "The Tempo the controller reads traces back from.";
+        example = "http://vitals.example.org:8351";
+        description = "The vitals hub the controller reads traces back from (`GET /api/traces/<id>`).";
       };
     };
 

@@ -93,8 +93,10 @@ export const ConfigSchema = Schema.Struct({
   host: Schema.String,
   telemetry: Schema.Struct({
     otlp: Schema.NullOr(Schema.String),
-    victoriaLogs: Schema.NullOr(Schema.String),
-    tempo: Schema.NullOr(Schema.String),
+    /** vitals' hub, which answers `GET /api/logs` with a run's step output. */
+    logs: Schema.NullOr(Schema.String),
+    /** vitals' hub, which answers `GET /api/traces/<id>` in Tempo's OTLP JSON. */
+    traces: Schema.NullOr(Schema.String),
   }),
   jobs: Schema.Struct({
     /** systemd: template units per pool (`calder-job-pr@`, `-fork@`, `-trusted@`) with their own users. process: child processes, for development. */

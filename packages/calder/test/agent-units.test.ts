@@ -111,7 +111,11 @@ describe("an agent's units", () => {
         "stop pr 0b0b",
         "run pr 0c0c <units>/0c0c calder main.ts",
         "stop pr 0c0c",
+        "run pr 0d0d <units>/0d0d calder main.ts",
+        "stop pr 0d0d",
       ]);
+      // A cancelled job's worker stops on SIGTERM, which lets it tidy its slot, before the host's stop.
+      expect(result.sandbox.stoppedAfterWorker).toBe(true);
       // A stop ends everything of the pool's user, so a pool's jobs run one at a time.
       expect(result.sandbox.whileFirstRan.at(-1)).toBe("run pr 0b0b <units>/0b0b calder main.ts");
     },
