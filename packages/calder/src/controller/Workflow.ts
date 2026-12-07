@@ -444,7 +444,7 @@ export const layer = Layer.effect(Runs)(
           // A run whose code Calder no longer trusts doesn't run again as it was: a new run of it does.
           if (
             options.force !== true &&
-            row.plan !== null &&
+            (yield* db(Rows.hasPlan(runId))) &&
             row.status !== "cancelled" &&
             distrusted(row) === null
           ) {

@@ -352,8 +352,8 @@ describe("a run's progress", () => {
       duration: () => 1,
     }).pipe(Effect.map((o) => o.statements.filter((s) => /\brun_plans\b/.test(s)).length));
 
-  // `loadRun` joins the plan, up to 1.4 MB, and every step transition publishes the step through it.
-  it.live.fails("reads the plan no more often for more steps", () =>
+  // A plan is up to 1.4 MB: a run reads it as it plans and as its evaluation changes it, no more.
+  it.live("reads the plan no more often for more steps", () =>
     Effect.gen(function* () {
       expect(yield* reads(8)).toBe(yield* reads(2));
     }),

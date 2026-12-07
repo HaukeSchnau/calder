@@ -367,6 +367,26 @@ export const migrations = {
     // The tests that failed, whose passes the tests table keeps (Tests.ts `kept`).
     yield* sql`create index tests_failed on tests (project, suite, name) where status in ('failed', 'timeout')`;
   }),
+  "0033_plan_columns": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // What a run's steps need of its plan as they move on: whether they take other runs' results, the dev
+    // shells they enter, and the app its release deploys as. Each step transition read the whole plan for
+    // them, up to 1.4 MB (Runs.ts `step`).
+    yield* sql`alter table runs add column reuse text`;
+    yield* sql`alter table runs add column app text`;
+    yield* sql`alter table runs add column shells text`;
+    // Runs that go on, and each project's newest plan, which names its app. Older runs get them if they run
+    // again (Runs.ts `plan`).
+    yield* sql`update runs set
+      reuse = (select json_extract(plan, '$.reuse') from run_plans where run_id = runs.id),
+      app = (select json_extract(plan, '$.app') from run_plans where run_id = runs.id),
+      shells = (select json_group_object(d.key, json_extract(d.value, '$.drv'))
+        from run_plans, json_each(run_plans.plan, '$.derivations') as d
+        where run_plans.run_id = runs.id and d.key glob 'devShells.*' and d.type = 'object')
+      where id in (select run_id from run_plans) and (status in ('queued', 'planning', 'running') or id in (
+        select id from (select runs.id, row_number() over (partition by project order by created_at desc, number desc) as n
+          from runs join run_plans on run_plans.run_id = runs.id) where n = 1))`;
+  }),
 };
 
 /**
@@ -394,7 +414,7 @@ export const prune = (days: number, now = Date.now()) =>
       select id, project, event, json_extract(event, '$._tag') as tag, fork, created_at from runs
       where finished_at < ${cutoff} and status not in ('queued', 'planning', 'running')
         and id not in (select id from (
-          select id, row_number() over (partition by project order by created_at desc) as n from runs join run_plans on run_plans.run_id = runs.id
+          select id, row_number() over (partition by project order by created_at desc, number desc) as n from runs join run_plans on run_plans.run_id = runs.id
         ) where n = 1)
       order by finished_at`;
 
