@@ -309,6 +309,83 @@ describe("an agent's worker, which outlives the controller", () => {
   );
 });
 
+describe("a rerun of a failed step, which only resets rows", () => {
+  /**
+   * app-2's lint fails once while its bundle still builds; a rerun runs the lint again, and then the test
+   * that needs it.
+   */
+  const rerun: Scenario = {
+    runs: [
+      {
+        id: "app-2",
+        event: push,
+        steps: [
+          task("lint", { neverReuse: true }),
+          task("test", { needs: ["lint"] }),
+          task("bundle"),
+        ],
+      },
+    ],
+    tasks: 2,
+    duration: (step) => (step === "bundle" ? 300 : 20),
+    fails: (step, n) => step === "lint" && n === 1,
+    // As soon as the lint failed, as `calder rerun` would.
+    meanwhile: Workflow.Runs.use((runs) => runs.rerun("app-2")).pipe(
+      Effect.retry({ schedule: Schedule.spaced("5 millis") }),
+      Effect.ignore,
+    ),
+  };
+
+  const reruns = Effect.gen(function* () {
+    const clean = yield* simulate(rerun);
+    expect(clean.runs.get("app-2")).toBe("passed");
+    expect(clean.started.filter((s) => s !== "app-2 bundle")).toEqual([
+      "app-2 lint",
+      "app-2 lint",
+      "app-2 test",
+    ]);
+
+    const counted = new Map<string, number>();
+
+    const points = clean.statements.flatMap((sql) => {
+      const seen = (counted.get(sql) ?? 0) + 1;
+      counted.set(sql, seen);
+
+      return boundary.test(sql) ? [{ sql, seen }] : [];
+    });
+
+    return yield* Effect.forEach(points, (point) =>
+      simulate({
+        ...rerun,
+        faults: {
+          kill: ({ sql, seen }) => (sql === point.sql && seen === point.seen ? "after" : undefined),
+        },
+      }),
+    );
+  }).pipe(Effect.cached, Effect.runSync);
+
+  it.live(
+    "ends every run, runs nothing twice, and runs the test once the lint passed",
+    () =>
+      Effect.gen(function* () {
+        const killed = yield* reruns;
+        expect(violated(killed, ["unended", "lost", "twice", "redone"])).toEqual([]);
+
+        // A controller that died before the rerun's reset leaves the run failed; after it, it passes.
+        for (const outcome of killed)
+          expect([outcome.runs.get("app-2"), outcome.steps.get("app-2 test")]).toSatisfy(
+            ([run, test]: ReadonlyArray<string | undefined>) =>
+              (run === "passed" && test === "passed") || (run === "failed" && test === "blocked"),
+          );
+
+        expect(killed.some((o) => o.runs.get("app-2") === "passed" && o.controllers === 2)).toBe(
+          true,
+        );
+      }),
+    120_000,
+  );
+});
+
 describe("statements on the SQLite thread, between which other fibers run", () => {
   // `landing`, the result lookup and `flying` are three steps: two runs can both look, find nothing
   // in flight or passed, and both run the key (the spike's background.test.ts failure).

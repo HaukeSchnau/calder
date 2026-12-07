@@ -162,6 +162,8 @@ export interface Scenario {
   readonly until?: (step: string, world: World) => boolean;
   /** The outputs a step's worker passes with. */
   readonly outputs?: (step: string) => Readonly<Record<string, string>> | undefined;
+  /** Whether the `n`th worker of a step fails, none by default. */
+  readonly fails?: (step: string, n: number) => boolean;
   /**
    * When agents connect again to the next controller: so many ms after it started, 50 by default, or once
    * the world says so. It stops the workers they still run that it doesn't know, and gives them work only
@@ -556,8 +558,9 @@ export const simulate = (scenario: Scenario) =>
           if (!answered) return yield* report(proc, result);
         }
 
-        // A job that keeps its result never runs again once it arrived; others may.
-        if (proc.keepsResult) reported.add(which(proc.spec));
+        // A job that keeps its result never runs again once it passed; others may, and a failed one runs
+        // again on a retry.
+        if (proc.keepsResult && result._tag === "Passed") reported.add(which(proc.spec));
         end(proc, result);
       });
 
@@ -633,7 +636,14 @@ export const simulate = (scenario: Scenario) =>
               scenario.until!(spec.step, { contended, asked, granted }),
             ).pipe(Effect.repeat({ until: (done) => done, schedule: Schedule.spaced("5 millis") }));
 
-          yield* report(proc, { _tag: "Passed", value: null, outputs: { ...outputs }, key: null });
+          const n = started.filter((s) => s === label(proc)).length;
+
+          yield* report(
+            proc,
+            scenario.fails?.(spec.step, n) === true
+              ? { _tag: "Failed", tag: "Exit", message: "it failed", error: null, key: null }
+              : { _tag: "Passed", value: null, outputs: { ...outputs }, key: null },
+          );
         }),
       );
 

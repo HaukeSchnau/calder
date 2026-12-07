@@ -158,7 +158,7 @@ export class RunsCore extends Context.Service<
     /**
      * Puts steps of a planned run back to pending so the run runs them again, in place: `only`, or every
      * failed or died step with what ended without success downstream of it (`retryable`). Reopens a run
-     * that ended. Returns the steps it reset; its driver has to run them (Workflow.ts).
+     * that ended. Returns the steps it reset, which the run's driver runs (Workflow.ts).
      */
     readonly retry: (
       runId: string,
@@ -167,10 +167,19 @@ export class RunsCore extends Context.Service<
         readonly only?: ReadonlyArray<string>;
         /** Neither counts as a retry of the run nor tells Gitea and the step's log, such as for a step the driver runs again itself. */
         readonly quiet?: boolean;
+        /** Waits until the `step`s of the steps it is about to reset returned, which still report after their rows ended. */
+        readonly settled?: (names: ReadonlyArray<string>) => Effect.Effect<void>;
       },
     ) => Effect.Effect<ReadonlyArray<string>>;
     /** Blocked steps none of whose dependencies failed, died or is blocked any more, such as after a retry passed. */
     readonly unblocked: (runId: string) => Effect.Effect<ReadonlyArray<string>>;
+    /**
+     * Completes once a step of the run changes after the call: its row, or what `changed` says. Taken
+     * before reading the rows, it misses no change that comes after the read.
+     */
+    readonly changes: (runId: string) => Effect.Effect<void>;
+    /** Says a step of the run changed, such as that its `step` returned, to what waits for `changes`. */
+    readonly changed: (runId: string) => Effect.Effect<void>;
   }
 >()("calder/controller/RunsCore") {}
 
@@ -352,37 +361,32 @@ export const layerCore = Layer.effect(RunsCore)(
     const supersedes = new Map<string, Deferred.Deferred<string>>();
     const supersedeSignal = signal(supersedes);
 
-    /** One latch per run and step, dropped when the run finishes. */
-    const latches = () => {
-      const runs = new Map<string, Map<string, Deferred.Deferred<void>>>();
+    /** Per run, what completes once one of its steps changes next (`changes`), replaced then. */
+    const changing = new Map<string, Deferred.Deferred<void>>();
 
-      return {
-        get: (runId: string, name: string) => {
-          const steps = runs.get(runId) ?? new Map<string, Deferred.Deferred<void>>();
-          runs.set(runId, steps);
-          let latch = steps.get(name);
+    /**
+     * Completes once a step of the run changes after the call: its row, as `publishStep` says, or what
+     * `changed` says. Taken before reading the rows, it misses no change that comes after the read.
+     */
+    const changes = (runId: string) => {
+      let change = changing.get(runId);
 
-          if (latch === undefined) {
-            latch = Deferred.makeUnsafe<void>();
-            steps.set(name, latch);
-          }
+      if (change === undefined) {
+        change = Deferred.makeUnsafe<void>();
+        changing.set(runId, change);
+      }
 
-          return latch;
-        },
-        drop: (runId: string) => runs.delete(runId),
-        /** The latch if one exists, without making one. */
-        peek: (runId: string, name: string) => runs.get(runId)?.get(name),
-        /** A step that runs again opens its latch anew. */
-        reset: (runId: string, name: string) => void runs.get(runId)?.delete(name),
-      };
+      return Deferred.await(change);
     };
 
-    /** Opens when `step` of the step returned. */
-    const stepped = latches();
-    /** The latch of each step whose `step` runs right now, by run and step. */
-    const attempts = new Map<string, Deferred.Deferred<void>>();
-    /** Opens when a task that starts from the setup runs. */
-    const wanted = latches();
+    const changed = (runId: string) =>
+      Effect.sync(() => {
+        const change = changing.get(runId);
+
+        if (change === undefined) return;
+        changing.delete(runId);
+        Deferred.doneUnsafe(change, Effect.void);
+      });
 
     /** Each builder host of another system gets as many build slots as this host. */
     const builders = buildersOf(
@@ -533,6 +537,45 @@ export const layerCore = Layer.effect(RunsCore)(
     const db = <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
       effect.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
 
+    /** Reads the run's steps `names` whenever a step of the run changes, until `done` says what they came to. */
+    const until = <A>(
+      runId: string,
+      names: ReadonlyArray<string>,
+      done: (
+        rows: ReadonlyArray<{
+          readonly name: string;
+          readonly status: Domain.StepStatus;
+          readonly wanted: number;
+        }>,
+      ) => A | undefined,
+    ) =>
+      Effect.gen(function* () {
+        while (true) {
+          const change = changes(runId);
+
+          const rows = yield* db(
+            sql<{
+              name: string;
+              status: Domain.StepStatus;
+              wanted: number;
+            }>`select name, status, wanted from steps where run_id = ${runId} and ${sql.in("name", names)}`,
+          );
+
+          const outcome = done(rows);
+
+          if (outcome !== undefined) return outcome;
+          yield* change;
+        }
+      });
+
+    /** Waits until the run's steps `names` ended. */
+    const ended = (runId: string, names: ReadonlyArray<string>) =>
+      names.length === 0
+        ? Effect.void
+        : until(runId, names, (rows) =>
+            rows.every((r) => Rows.terminal(r.status)) ? true : undefined,
+          ).pipe(Effect.asVoid);
+
     // Runs that ended while the controller was down keep no roots for their derivations.
     const active = yield* db(
       sql<{ id: string }>`select id from runs where ${sql.in("status", activeStatuses)}`,
@@ -587,6 +630,7 @@ export const layerCore = Layer.effect(RunsCore)(
 
     const publishStep = (runId: string, name: string) =>
       Effect.gen(function* () {
+        yield* changed(runId);
         const row = yield* db(Rows.loadStep(runId, name));
         const run = yield* db(Rows.loadRun(runId));
 
@@ -1360,16 +1404,16 @@ export const layerCore = Layer.effect(RunsCore)(
         where key = ${outcome.key} and status != ${outcome.status} and run_id != ${run.id} order by created_at desc limit 1`);
 
         // Outputs are rooted before rows name them, under `rooting`, which the output sweep waits for.
-        yield* Outputs.rooting.withPermits(1)(
+        const applied = yield* Outputs.rooting.withPermits(1)(
           Effect.gen(function* () {
             yield* keep(s.outputs);
 
             // The step's row and its result commit together: a passed step whose result went missing would leave
-            // other runs nothing to reuse.
-            yield* db(
+            // other runs nothing to reuse. Only a row that hasn't ended takes an outcome.
+            return yield* db(
               sql.withTransaction(
                 Effect.gen(function* () {
-                  yield* sql`update steps set
+                  const updated = yield* sql`update steps set
         status = ${s.status},
         finished_at = ${now},
         value = ${s.value === undefined ? null : JSON.stringify(s.value)},
@@ -1391,7 +1435,10 @@ export const layerCore = Layer.effect(RunsCore)(
         files_ran = ${s.files?.ran ?? null},
         files_flaky = ${s.files?.flaky ?? null},
         contradicts = ${contradicts?.run_id ?? null}
-        where run_id = ${run.id} and name = ${row.name}`;
+        where run_id = ${run.id} and name = ${row.name} and status in ('pending', 'queued', 'running')
+        returning name`;
+
+                  if (updated.length === 0) return false;
 
                   if (outcome !== null)
                     yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status)
@@ -1406,11 +1453,16 @@ export const layerCore = Layer.effect(RunsCore)(
                     const [state, description] = describe(s, row);
                     yield* status(run, `calder/${row.name}`, state, description);
                   }
+
+                  return true;
                 }),
               ),
             );
           }),
         );
+
+        // Another outcome came first, such as the cancel a run's end gives what never settled: it stands.
+        if (!applied) return (yield* db(Rows.loadStep(run.id, row.name)))?.status ?? s.status;
 
         yield* recorded;
 
@@ -1442,6 +1494,18 @@ export const layerCore = Layer.effect(RunsCore)(
         }
 
         yield* keepForDeploy(run, row, s.status);
+
+        // Workers of the step a restart left running that it settled without, such as an `each` task's
+        // whose files all passed elsewhere since, are of no use.
+        yield* Effect.forEach(
+          jobs
+            .adopted()
+            .filter(
+              (a) => a.spec._tag === "Step" && a.spec.run.id === run.id && a.spec.step === row.name,
+            ),
+          (a) => jobs.abandon(a.id),
+          { discard: true },
+        );
         live.finish(run.id, row.name);
         yield* publishStep(run.id, row.name);
 
@@ -2063,8 +2127,14 @@ export const layerCore = Layer.effect(RunsCore)(
 
           if (options.flies !== undefined && landed === null)
             landed = yield* builds.mark([options.flies]);
-          yield* db(sql`update steps set status = 'running', started_at = coalesce(started_at, ${Date.now()}), attempts = max(attempts, 1),
-          waiting = null where run_id = ${run.id} and name = ${row.name}`);
+
+          // Only a step that hasn't ended runs: an outcome that came first, such as a cancel, stands.
+          const running =
+            yield* db(sql`update steps set status = 'running', started_at = coalesce(started_at, ${Date.now()}), attempts = max(attempts, 1),
+          waiting = null where run_id = ${run.id} and name = ${row.name} and status in ('pending', 'queued', 'running')
+          returning name`);
+
+          if (running.length === 0) return;
           yield* publishStep(run.id, row.name);
           yield* status(run, `calder/${row.name}`, "pending", "running");
         });
@@ -2333,11 +2403,12 @@ export const layerCore = Layer.effect(RunsCore)(
 
       if (eager) return Effect.succeed(true);
 
-      return Effect.raceFirst(
-        Deferred.await(wanted.get(run.id, setup)).pipe(Effect.as(true)),
-        Effect.forEach(starters, (s) => Deferred.await(stepped.get(run.id, s.name)), {
-          discard: true,
-        }).pipe(Effect.as(false)),
+      return until(run.id, [setup, ...starters.map((s) => s.name)], (rows) =>
+        rows.some((r) => r.name === setup && r.wanted === 1)
+          ? true
+          : rows.every((r) => r.name === setup || Rows.terminal(r.status))
+            ? false
+            : undefined,
       );
     };
 
@@ -2348,9 +2419,10 @@ export const layerCore = Layer.effect(RunsCore)(
     const ready = (run: Rows.RunRow, row: Rows.StepRow, setups: ReadonlyArray<string>) =>
       Effect.gen(function* () {
         if (setups.length === 0) return null;
-        yield* Effect.forEach(setups, (s) => Deferred.succeed(wanted.get(run.id, s), undefined), {
-          discard: true,
-        });
+        yield* db(
+          sql`update steps set wanted = 1 where run_id = ${run.id} and ${sql.in("name", setups)} and wanted = 0`,
+        );
+        yield* changed(run.id);
 
         // A task whose setup still runs isn't waiting for a slot yet, so its queue time starts after.
         const waits = (yield* db(Rows.loadSteps(run.id))).some(
@@ -2359,18 +2431,18 @@ export const layerCore = Layer.effect(RunsCore)(
 
         if (waits) {
           yield* db(
-            sql`update steps set status = 'pending', waiting = ${`setup ${setups.join(", ")}`} where run_id = ${run.id} and name = ${row.name}`,
+            sql`update steps set status = 'pending', waiting = ${`setup ${setups.join(", ")}`} where run_id = ${run.id} and name = ${row.name}
+            and status in ('pending', 'queued', 'running')`,
           );
           yield* publishStep(run.id, row.name);
         }
 
-        yield* Effect.forEach(setups, (s) => Deferred.await(stepped.get(run.id, s)), {
-          discard: true,
-        });
+        yield* ended(run.id, setups);
 
         if (waits) {
           yield* db(
-            sql`update steps set status = 'queued', queued_at = ${Date.now()}, waiting = null where run_id = ${run.id} and name = ${row.name}`,
+            sql`update steps set status = 'queued', queued_at = ${Date.now()}, waiting = null where run_id = ${run.id} and name = ${row.name}
+            and status in ('pending', 'queued', 'running')`,
           );
           yield* publishStep(run.id, row.name);
         }
@@ -3091,14 +3163,8 @@ export const layerCore = Layer.effect(RunsCore)(
         }
       });
 
-    const step = (runId: string, name: string) => {
-      // The latch of this attempt. A step's row ends before its Gitea status and telemetry do, so a retry
-      // (`retry`) waits for this attempt to return before it puts the step back and opens a new latch.
-      const latch = stepped.get(runId, name);
-      const attempt = `${runId}\0${name}`;
-
-      return Effect.gen(function* () {
-        attempts.set(attempt, latch);
+    const step = (runId: string, name: string) =>
+      Effect.gen(function* () {
         const run = yield* db(Rows.loadRun(runId));
         const row = yield* db(Rows.loadStep(runId, name));
 
@@ -3145,9 +3211,7 @@ export const layerCore = Layer.effect(RunsCore)(
         );
 
         if (late.length > 0) {
-          yield* Effect.forEach(late, (n) => Deferred.await(stepped.get(runId, n)), {
-            discard: true,
-          });
+          yield* ended(runId, late);
           all = yield* db(Rows.loadSteps(runId));
           byName = new Map(all.map((s) => [s.name, s]));
         }
@@ -3186,7 +3250,8 @@ export const layerCore = Layer.effect(RunsCore)(
         }
 
         yield* db(
-          sql`update steps set status = 'queued', queued_at = ${Date.now()} where run_id = ${runId} and name = ${name}`,
+          sql`update steps set status = 'queued', queued_at = ${Date.now()} where run_id = ${runId} and name = ${name}
+          and status in ('pending', 'queued', 'running')`,
         );
         yield* publishStep(runId, name);
 
@@ -3308,9 +3373,7 @@ export const layerCore = Layer.effect(RunsCore)(
 
             // The builds it turned out to use, as a plan that evaluated it would have had it wait for.
             const uses = evaluated.needs.filter((n) => !spec.needs.includes(n));
-            yield* Effect.forEach(uses, (n) => Deferred.await(stepped.get(runId, n)), {
-              discard: true,
-            });
+            yield* ended(runId, uses);
 
             const after = new Map(
               (yield* db(Rows.loadSteps(runId))).map((s) => [s.name, s.status]),
@@ -3526,7 +3589,8 @@ export const layerCore = Layer.effect(RunsCore)(
               null,
             )({ _tag: "Log", stream: "calder", text, timestamp: Date.now() });
             yield* db(sql`update steps set status = 'queued', waiting = ${`another attempt after an infrastructure failure: ${cause}`},
-            attempts = max(attempts, ${attempt}) where run_id = ${runId} and name = ${name}`);
+            attempts = max(attempts, ${attempt}) where run_id = ${runId} and name = ${name}
+            and status in ('pending', 'queued', 'running')`);
             yield* publishStep(runId, name);
 
             const ended = yield* Effect.raceFirst(
@@ -4146,15 +4210,7 @@ export const layerCore = Layer.effect(RunsCore)(
             });
           }),
         ),
-        Effect.ensuring(
-          Effect.suspend(() => {
-            if (attempts.get(attempt) === latch) attempts.delete(attempt);
-
-            return Deferred.succeed(latch, undefined);
-          }),
-        ),
       );
-    };
 
     type TaskSpec = NonNullable<PlannedStep["task"]>;
 
@@ -4807,6 +4863,8 @@ export const layerCore = Layer.effect(RunsCore)(
 
               const now = Date.now();
               yield* sql`update runs set status = ${final}, finished_at = coalesce(finished_at, ${now}) where id = ${runId}`;
+              // A rerun's tasks ask for their setups anew: one that reuses its result wants none.
+              yield* sql`update steps set wanted = 0 where run_id = ${runId} and wanted = 1`;
 
               // A run cancelled across a restart or while planning can leave steps that never settled.
               const left = yield* sql<{
@@ -4868,11 +4926,10 @@ export const layerCore = Layer.effect(RunsCore)(
         });
         cancels.delete(runId);
         supersedes.delete(runId);
-        stepped.drop(runId);
-        wanted.drop(runId);
         evaluations.delete(runId);
         // What none of its steps committed, such as a job of a step a cancel ended.
         yield* db(Rows.forgetJobs(runId));
+        yield* changed(runId);
         yield* Outputs.unrootDerivations(config.stateDir, runId).pipe(
           Effect.catch((e) => Effect.logWarning(`could not drop ${runId}'s derivation roots`, e)),
         );
@@ -4926,7 +4983,11 @@ export const layerCore = Layer.effect(RunsCore)(
     const retry = (
       runId: string,
       reason: string,
-      options: { readonly only?: ReadonlyArray<string>; readonly quiet?: boolean } = {},
+      options: {
+        readonly only?: ReadonlyArray<string>;
+        readonly quiet?: boolean;
+        readonly settled?: (names: ReadonlyArray<string>) => Effect.Effect<void>;
+      } = {},
     ) =>
       Effect.gen(function* () {
         const run = yield* db(Rows.loadRun(runId));
@@ -4978,16 +5039,8 @@ export const layerCore = Layer.effect(RunsCore)(
         }
 
         const names = [...again, ...gone.keys()];
-        // An attempt whose row ended still reports it; its status would land after the retry's.
-        yield* Effect.forEach(
-          names,
-          (n) => {
-            const tail = attempts.get(`${runId}\0${n}`);
-
-            return tail === undefined ? Effect.void : Deferred.await(tail);
-          },
-          { discard: true },
-        );
+        // An attempt whose row ended still reports it, such as its tests; that would land after the reset.
+        yield* options.settled?.(names) ?? Effect.void;
 
         const reset = yield* db(
           sql.withTransaction(
@@ -5027,7 +5080,6 @@ export const layerCore = Layer.effect(RunsCore)(
         if (evaluated !== undefined && Deferred.isDoneUnsafe(evaluated)) evaluations.delete(runId);
 
         for (const r of reset) {
-          stepped.reset(runId, r.name);
           yield* publishStep(runId, r.name);
 
           if (options.quiet === true) continue;
@@ -5401,6 +5453,8 @@ export const layerCore = Layer.effect(RunsCore)(
       audit,
       retry,
       unblocked,
+      changes,
+      changed,
     };
   }),
 ).pipe(Layer.provideMerge(Estimates.layer));

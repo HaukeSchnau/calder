@@ -415,6 +415,11 @@ export const migrations = {
       delete from job_events where job_id = old.id;
     end`;
   }),
+  "0036_wanted_setups": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // A setup a task that starts from it asked for (Runs.ts `ready`), which then runs (`asked`).
+    yield* sql`alter table steps add column wanted integer not null default 0`;
+  }),
 };
 
 /**

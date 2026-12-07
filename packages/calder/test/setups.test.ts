@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import type { PlannedStep } from "#/Protocol.ts";
 import { drive, step } from "./drive.ts";
@@ -80,5 +81,23 @@ describe("setups", () => {
       ]).toEqual(["passed", "reused", "passed"]);
       expect(statuses.get("calder/install")).toMatch(/^success: passed/);
     }),
+  );
+
+  it.live(
+    "a setup a task wanted isn't wanted any more once the run ended, as by a rerun's tasks that reuse",
+    () =>
+      Effect.gen(function* () {
+        const { read } = yield* drive({
+          steps: plan,
+          passed: ["lint"],
+          value,
+          read: Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`select name from steps where run_id = 'app-2' and wanted = 1`,
+          ),
+        });
+
+        expect(read).toEqual([]);
+      }),
   );
 });
