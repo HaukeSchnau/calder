@@ -97,6 +97,38 @@ describe("Slots", () => {
   );
 
   it.effect(
+    "gives a step that follows a default-branch deploy an hour's head start, after critical work",
+    () =>
+      Effect.gen(function* () {
+        let at = 0;
+        const slots = Slots.make({ capacity: 1, now: () => at });
+        const { order, hold, job } = yield* harness(slots);
+        yield* job("busy", { project: "t3code", expected: 0, run: 0 });
+        yield* Effect.yieldNow;
+        // t3code-1973's mobile-update, which TestFlight waits for, behind newer runs' tests on 3 Dec.
+        yield* job("mobile-update", {
+          project: "t3code",
+          expected: minutes(10),
+          run: 10,
+          follows: true,
+        });
+        yield* job("pr-test", { project: "t3code", expected: minutes(1), run: 30 });
+        yield* job("deploy", { project: "infra", expected: minutes(5), run: 40, critical: true });
+        yield* Effect.yieldNow;
+        // A step that would score first otherwise still waits for both.
+        expect(slots.waitsFor({ project: "studienbuch", expected: 0, run: 50 })).toContain(
+          "2 ahead",
+        );
+        // A pull request's step that waited more than an hour longer goes first, though.
+        at = minutes(70);
+        yield* job("tidy", { project: "t3code", expected: minutes(1), run: 60, follows: true });
+        yield* Deferred.succeed(hold, undefined);
+        yield* Effect.yieldNow;
+        expect(order).toEqual(["busy", "deploy", "mobile-update", "pr-test", "tidy"]);
+      }),
+  );
+
+  it.effect(
     "runs a newer run's short step of a project before an older run's long one, and the older run first when they score the same",
     () =>
       Effect.gen(function* () {

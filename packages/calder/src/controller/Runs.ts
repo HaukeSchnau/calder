@@ -1912,6 +1912,14 @@ export const layerCore = Layer.effect(RunsCore)(
           run: run.created_at,
           background: backgroundOf(run),
           critical: options.critical ?? Rows.spec(row).critical === true,
+          // A task's: a build or evaluation that follows a deploy is shared with work that doesn't.
+          follows:
+            row.kind === "task" &&
+            Rows.spec(row).afterDeploy === true &&
+            Rows.ofDefaultBranch(
+              JSON.parse(run.event) as Domain.Event,
+              projects.get(run.project)?.defaultBranch,
+            ),
           label: `${run.id} ${row.name}`,
           // An action waits on after its run was superseded, since nothing interrupts it.
           ...(options.action ? {} : { owner: run.id }),

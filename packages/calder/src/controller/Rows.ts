@@ -303,8 +303,9 @@ export const deploys = (step: PlannedStep) =>
 /**
  * Marks the steps that deploy, those whose values they read, and those they are gated on (a task's
  * `gate`, such as a preview's smoke test) as `critical`: they take the latency lane. Checks a deploy
- * only waits for (`after`) are not, or a push's every check would be. The controller decides this
- * rather than taking the plan's word, and a fork's run has no critical steps.
+ * only waits for (`after`) are not, or a push's every check would be. Steps that wait for a deploy, by
+ * any edge and through other steps, and aren't critical are `afterDeploy`. The controller decides both
+ * rather than taking the plan's word, and a fork's run has neither.
  */
 export const criticalPath = (
   steps: ReadonlyArray<PlannedStep>,
@@ -324,7 +325,33 @@ export const criticalPath = (
 
   if (!fork) for (const step of steps) if (deploys(step)) visit(step.name);
 
-  return steps.map((step) => ({ ...step, critical: critical.has(step.name) }));
+  const waits = new Map<string, boolean>();
+
+  const follows = (name: string): boolean => {
+    const known = waits.get(name);
+
+    if (known !== undefined) return known;
+    const step = byName.get(name);
+    waits.set(name, false);
+
+    const found =
+      step !== undefined &&
+      [...step.needs, ...step.after, ...step.exits].some((dep) => {
+        const d = byName.get(dep);
+
+        return d !== undefined && (deploys(d) || follows(dep));
+      });
+
+    waits.set(name, found);
+
+    return found;
+  };
+
+  return steps.map(({ afterDeploy: _, ...step }) => ({
+    ...step,
+    critical: critical.has(step.name),
+    ...(!fork && !critical.has(step.name) && follows(step.name) ? { afterDeploy: true } : {}),
+  }));
 };
 
 /**
