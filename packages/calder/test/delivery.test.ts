@@ -1,6 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import { backoff, converge, tick } from "#/controller/Delivery.ts";
@@ -181,6 +184,54 @@ describe("delivery", () => {
       expect(comments.map((c) => c.pr)).toEqual([7]);
     }).pipe(Effect.provide(Layer.merge(layer, services)));
   });
+
+  it.effect.each([
+    [301, 1],
+    [307, 2],
+    [502, 2],
+  ] as const)(
+    "asks again after Gitea answered a comment with %i only if that may change (%i tries)",
+    ([status, tries]) => {
+      const { services } = fakes();
+      let tried = 0;
+
+      const request = HttpClientRequest.post(
+        "http://gitea.test/api/v1/repos/o/p/issues/7/comments",
+      );
+
+      // As a renamed repository answers: hummel's comments failed every minute for days.
+      const refusing = {
+        mergedPull: () => Effect.succeed(7),
+        comment: () =>
+          Effect.suspend(() => {
+            tried++;
+
+            return Effect.die(
+              new HttpClientError.HttpClientError({
+                reason: new HttpClientError.StatusCodeError({
+                  request,
+                  response: HttpClientResponse.fromWeb(request, new Response(null, { status })),
+                }),
+              }),
+            );
+          }),
+      } as unknown as Gitea["Service"];
+
+      return Effect.gen(function* () {
+        yield* insertRun("p-1", {
+          at: 1,
+          branch: "main",
+          sha: "m1",
+          status: "failed",
+          planned: true,
+        });
+        const looked = new Set<string>();
+        yield* Effect.provideService(tick(10, looked), Gitea, refusing);
+        yield* Effect.provideService(tick(20, looked), Gitea, refusing);
+        expect(tried).toBe(tries);
+      }).pipe(Effect.provide(Layer.merge(layer, services)));
+    },
+  );
 });
 
 describe("converge", () => {
@@ -196,6 +247,8 @@ describe("converge", () => {
       readonly exitCode?: number;
       readonly noRetryCode?: number;
       readonly errorTag?: string;
+      readonly error?: string;
+      readonly status?: string;
     } = {},
   ) =>
     Effect.gen(function* () {
@@ -210,10 +263,11 @@ describe("converge", () => {
       });
       yield* insertStep("p-2", "deploy", {
         critical: true,
-        status: options.check === true ? "blocked" : "failed",
+        status: options.status ?? (options.check === true ? "blocked" : "failed"),
         ...(options.exitCode === undefined ? {} : { exitCode: options.exitCode }),
         ...(options.noRetryCode === undefined ? {} : { noRetryCode: options.noRetryCode }),
         ...(options.errorTag === undefined ? {} : { errorTag: options.errorTag }),
+        ...(options.error === undefined ? {} : { error: options.error }),
       });
       yield* insertStep("p-2", "test", { status: options.check === true ? "failed" : "passed" });
     });
@@ -405,6 +459,30 @@ describe("converge", () => {
         yield* failedHead({ errorTag: tag });
         expect(yield* converge(project, 10 * hour)).toMatchObject({ stalled: true, retry: null });
         expect(reruns).toEqual([]);
+      }).pipe(Effect.provide(Layer.merge(layer, services)));
+    },
+  );
+
+  it.effect.each([
+    ["died", []],
+    ["failed", ["p-2"]],
+  ] as const)(
+    "leaves a deploy whose worker died for a secret its project lacks to people, not one that %s quoting it (reruns %j)",
+    ([status, rerun]) => {
+      const { reruns, services } = fakes();
+
+      return Effect.gen(function* () {
+        // As hummel's testflight died, 108 reruns in 9 days.
+        yield* failedHead({
+          status,
+          errorTag: status === "died" ? "Died" : "Failed",
+          error:
+            'Error: testflight needs the secret "app-store-connect", but project hummel has none by that name ' +
+            "(the NixOS module's vps.services.calder.projects.hummel.secrets)\n" +
+            "    at <anonymous> (/nix/store/calder/lib/calder/packages/calder/src/worker/Steps.ts:1303:13)",
+        });
+        yield* converge(project, 10 * hour);
+        expect(reruns).toEqual(rerun);
       }).pipe(Effect.provide(Layer.merge(layer, services)));
     },
   );
