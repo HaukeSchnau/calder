@@ -1956,6 +1956,45 @@ describe("a hold on an agent's memory", () => {
         }),
     );
 
+    it.effect(
+      "stops for a task that waits for its agent, and only where the task would run without it",
+      () =>
+        Effect.gen(function* () {
+          const agents = Agents.make("secret", 1);
+
+          // Since 6 Dec every agent with room evaluates, and the audit takes tower's only slot.
+          const tower = yield* connect(agents, {
+            name: "tower",
+            platform: "x86_64-linux",
+            evaluates: true,
+            pools: ["trusted", "default-branch"],
+          });
+
+          const audit = yield* auditing(agents);
+          expect(started(tower.orders)).toEqual(["audit"]);
+
+          // m1's task can't run on tower anyway: the audit goes on.
+          yield* Effect.forkChild(agents.run({ id: "mac", token: "mac" }, "aarch64-darwin"));
+          yield* ticks;
+          expect(tower.orders.map((o) => o._tag)).toEqual(["Start"]);
+
+          const task = yield* Effect.forkChild(
+            agents.run({ id: "test", token: "test" }, "x86_64-linux"),
+          );
+
+          yield* ticks;
+          expect(tower.orders.at(-1)).toEqual({ _tag: "Stop", job: "audit" });
+
+          yield* agents
+            .exited({ ...auth, name: "tower" }, "audit", 143)
+            .pipe(Effect.andThen(ticks));
+          expect(yield* Fiber.join(audit)).toBe(143);
+          expect(started(tower.orders)).toEqual(["audit", "test"]);
+          yield* agents.exited({ ...auth, name: "tower" }, "test", 0).pipe(Effect.andThen(ticks));
+          expect(yield* Fiber.join(task)).toBe(0);
+        }),
+    );
+
     it.effect("waits behind every other evaluation, also those that asked after it", () =>
       Effect.gen(function* () {
         const agents = Agents.make("secret", 1);

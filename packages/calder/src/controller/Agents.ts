@@ -577,7 +577,11 @@ export const make = (
         evaluatorsBeside(h.agent).includes(evaluator),
     );
 
-  const on = (agent: string) => [...placed.values()].filter((p) => p.agent === agent);
+  /** An agent whose background evaluations `on` leaves out, to see whether a job would fit without them. */
+  let without: string | null = null;
+
+  const on = (agent: string) =>
+    [...placed.values()].filter((p) => p.agent === agent && !(p.background && without === agent));
 
   /** The jobs that take the agent's slots: all but deploys. */
   const slotted = (agent: string) => on(agent).filter((p) => !p.deploy);
@@ -959,9 +963,23 @@ export const make = (
       yield* Deferred.succeed(waiter.placed, p);
     }
 
-    // An evaluation that still waits stops the background ones, whose agents then take it.
-    if (waiters.some((w) => w.evaluation && !w.background))
-      preempt(evaluators().map((c) => c.name));
+    // A job that still waits stops the background evaluations of an agent that would take it without them.
+    for (const w of waiters.filter((w) => !w.background)) {
+      const freed = [...connections.values()].filter((c) => {
+        if (!on(c.name).some((p) => p.background && !p.stopping)) return false;
+        without = c.name;
+
+        try {
+          return candidates(w, null).includes(c);
+        } finally {
+          without = null;
+        }
+      });
+
+      const agent = pick(freed, w);
+
+      if (agent !== undefined) preempt([agent.name]);
+    }
 
     // The jobs placed just now change what the waiting holds wait for.
     yield* grantHolds;
