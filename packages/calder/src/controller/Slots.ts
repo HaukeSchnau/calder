@@ -71,6 +71,8 @@ interface Holder {
 interface Gated {
   readonly next: () => Waiter | undefined;
   readonly admit: (waiter: Waiter) => void;
+  /** Its waiting claims that have a slot of the pool and wait only for the host's memory. */
+  readonly waiting: () => ReadonlyArray<Waiter>;
 }
 
 /**
@@ -296,7 +298,8 @@ export const make = (options: {
     for (let waiter = next(); waiter !== undefined; waiter = next()) admit(waiter);
   };
 
-  gate?.pools.add({ next, admit });
+  const gated: Gated = { next, admit, waiting: () => waiters.filter(free) };
+  gate?.pools.add(gated);
 
   const release = (holder: Holder) =>
     Effect.sync(() => {
@@ -395,16 +398,24 @@ export const make = (options: {
       granted: undefined as never,
     };
 
-    // With `memory`, in the order the pool grants them (`admittedBefore`).
-    const ahead = waiters.filter(
-      (w) =>
-        w !== mine &&
-        (gate !== undefined
-          ? admittedBefore(w, self)
-          : (w.critical === true) !== (self.critical === true)
-            ? w.critical === true
-            : before(w, self, at) < 0),
-    ).length;
+    // With `memory`, in the order the pool grants them (`admittedBefore`), and the claims of the host's
+    // other pools that go first for its memory (`ahead`).
+    const queued =
+      waiters.filter(
+        (w) =>
+          w !== mine &&
+          (gate !== undefined
+            ? admittedBefore(w, self)
+            : (w.critical === true) !== (self.critical === true)
+              ? w.critical === true
+              : before(w, self, at) < 0),
+      ).length +
+      (gate === undefined
+        ? 0
+        : [...gate.pools]
+            .filter((pool) => pool !== gated)
+            .flatMap((pool) => pool.waiting())
+            .filter((w) => ahead(w, self)).length);
 
     // A check doesn't count the critical work in the lane, since the lane is beyond the capacity.
     const inLane = Math.min(lane, holders.filter((h) => h.critical).length);
@@ -439,7 +450,7 @@ export const make = (options: {
             ? `; the host stalls on memory (${Math.round(live.pressure)}%)`
             : `; the host has ${gib(Math.max(0, HostMemory.room(live, gate!.reserved)))} free for its ${gib(reservation(claim))}`;
 
-    return `${busy}${who === "" ? "" : `: ${who}`}${ahead > 0 ? `; ${ahead} ahead` : ""}${yielding}${memory}`;
+    return `${busy}${who === "" ? "" : `: ${who}`}${queued > 0 ? `; ${queued} ahead` : ""}${yielding}${memory}`;
   };
 
   /** Waits for a slot, telling `onWaiting` why whenever that changes, from the first moment it has to wait. */

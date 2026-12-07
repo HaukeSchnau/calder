@@ -720,6 +720,22 @@ describe("pools that share this host's memory", () => {
     }),
   );
 
+  it.effect("count the claims of the host's other pools that go first", () =>
+    Effect.gen(function* () {
+      // Sol's case: an older plan waits for the host's only room beside the task's.
+      const { plans, tasks } = pools(2, { free: 20 * GiB, pressure: 70 });
+      const plan = yield* harness(plans);
+      const task = yield* harness(tasks);
+      yield* task.job("running", { project: "app", expected: minutes(1), run: 0 });
+      yield* Effect.yieldNow;
+      yield* plan.job("plan", { project: "studienbuch", expected: minutes(1), run: 0 });
+      const waiting: Slots.Claim = { project: "fleet", expected: minutes(1), run: 0 };
+      yield* task.job("waiting", waiting);
+      yield* Effect.yieldNow;
+      expect(tasks.waitsFor(waiting)).toMatch(/; 1 ahead;/);
+    }),
+  );
+
   it.effect("start only the first job while the host can't read its memory", () =>
     Effect.gen(function* () {
       const { tasks } = pools(2, null);
