@@ -5,15 +5,13 @@ import { flake } from "./flake.ts";
 const shell = flake.devShells.default;
 
 /**
- * calder-switch's VM test (nix/modules/checks.nix) boots a VM, which needs KVM: the controller sends
- * x86_64-linux builds to a builder that has it. Only x86_64-linux has the check, so it stays out of the
- * controller's system's checks, where a `calder gen` on x86_64-linux would list it.
+ * The VM tests (nix/modules/checks.nix) boot a VM, which needs KVM: the controller sends x86_64-linux
+ * builds to a builder that has it. Only x86_64-linux has them, so they stay out of the controller's
+ * system's checks, where a `calder gen` on x86_64-linux would list them.
  */
-const switchTest = Nix.build(Flake.attr("checks.x86_64-linux.calder-switch"), {
-  name: "calder-switch",
-});
+const vmTests = ["calder-switch", "calder-job-tokens"];
 const checks = Object.fromEntries(
-  Object.entries(flake.checks).filter(([name]) => name !== "calder-switch"),
+  Object.entries(flake.checks).filter(([name]) => !vmTests.includes(name)),
 );
 
 /**
@@ -23,7 +21,7 @@ const checks = Object.fromEntries(
  */
 export default Project.standard({
   flake: { ...flake, checks },
-  checks: [switchTest],
+  checks: vmTests.map((name) => Nix.build(Flake.attr(`checks.x86_64-linux.${name}`), { name })),
   vp: {
     shell,
     setup: Pnpm.install({ shell }),

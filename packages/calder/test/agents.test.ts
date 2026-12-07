@@ -6,6 +6,7 @@ import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Agents from "#/controller/Agents.ts";
+import { agentToken } from "#/Keys.ts";
 import type { AgentOrder, Pool } from "#/Protocol.ts";
 
 const auth = { token: "secret", name: "mac-a" };
@@ -1056,6 +1057,37 @@ describe("Agents", () => {
       expect(refused._tag).toBe("Unauthorized");
     }),
   );
+
+  it.effect(
+    "an agent's own token admits its name and no other, so no other agent takes its deploys",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make(null, 1, [], null, { tower: "tower" }, "key");
+
+        const tower = {
+          platform: "x86_64-linux",
+          slots: 0,
+          running: [],
+          build: "b1",
+          compatibility: 1,
+          deploys: "tower",
+        };
+
+        for (const token of [agentToken("key", "m1"), "secret"]) {
+          const refused = yield* agents
+            .connect({ token, name: "tower" }, tower)
+            .pipe(Stream.runDrain, Effect.flip);
+
+          expect(refused._tag).toBe("Unauthorized");
+        }
+
+        yield* agents
+          .connect({ token: agentToken("key", "tower"), name: "tower" }, tower)
+          .pipe(Stream.runDrain, Effect.forkChild);
+        yield* ticks;
+        expect(agents.usage().map((a) => [a.name, a.connected])).toEqual([["tower", true]]);
+      }),
+  );
 });
 
 describe("host deploys", () => {
@@ -1101,6 +1133,10 @@ describe("host deploys", () => {
           running: 1,
           free: 0,
         });
+
+        // Only tower ends it.
+        yield* agents.exited({ ...auth, name: "dev" }, "d", 0);
+        expect(agents.agentOf("d")).toBe("tower");
 
         yield* agents.exited({ ...auth, name: "tower" }, "d", 0);
         expect(yield* Fiber.join(deploy)).toBe(0);

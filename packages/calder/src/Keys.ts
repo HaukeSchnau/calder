@@ -4,6 +4,10 @@ import { createHash, createHmac } from "node:crypto";
 export const placementToken = (key: string, project: string): string =>
   createHmac("sha256", key).update(project).digest("hex");
 
+/** An agent's token: the controller accepts the agent's name only with it. */
+export const agentToken = (key: string, name: string): string =>
+  createHmac("sha256", key).update(name).digest("hex");
+
 /**
  * What a rerun compares a step's secrets by (Runs.ts `fromRerun`): an HMAC under the controller's secret
  * key, so the journal holds nothing that tells a short secret, such as a passcode, from a guess.
