@@ -1,10 +1,18 @@
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 
-/** A job that holds keys: `landed` completes when it ends, `raised` raises its claim (Slots `raised`). */
+/** A key a job holds: `landed` completes when it lets go, `raised` raises its job's claim (Slots `raised`). */
 interface Flight {
   readonly landed: Deferred.Deferred<void>;
   readonly raised?: Deferred.Deferred<void> | undefined;
+}
+
+/** Keys a job holds until it lets go of them, each on its own or all at once. */
+export interface Claim {
+  /** Completes once a run that waits for one of the keys raised it (`claim`'s `raise`). */
+  readonly raised: Deferred.Deferred<void>;
+  /** Lets go of `keys` that this claim still holds, or of all of them. */
+  readonly release: (keys?: ReadonlyArray<string>) => Effect.Effect<void>;
 }
 
 /**
@@ -16,75 +24,120 @@ export const make = () => {
   /** How many jobs hold each key `mark` marked. */
   const holders = new Map<string, number>();
 
+  /** Holds the keys of `wanted` that nobody holds, at once: nothing runs between looking and taking. */
+  const hold = (wanted: ReadonlyArray<string>): Claim => {
+    const raised = Deferred.makeUnsafe<void>();
+    const mine = new Map<string, Flight>();
+
+    for (const k of new Set(wanted)) {
+      if (keys.has(k)) continue;
+      const flight = { landed: Deferred.makeUnsafe<void>(), raised };
+      keys.set(k, flight);
+      mine.set(k, flight);
+    }
+
+    return {
+      raised,
+      release: (some) =>
+        Effect.sync(() => {
+          for (const k of some ?? [...mine.keys()]) {
+            const flight = mine.get(k);
+
+            if (flight === undefined) continue;
+            mine.delete(k);
+
+            if (keys.get(k) === flight) keys.delete(k);
+            Deferred.doneUnsafe(flight.landed, Effect.void);
+          }
+        }),
+    };
+  };
+
+  /** Waits until none of `wanted` is in flight any more, raising the jobs it waits for with `raise`. */
+  const landing = (wanted: ReadonlyArray<string>, options: { readonly raise?: boolean } = {}) =>
+    Effect.suspend(() => {
+      const flights = [...new Set(wanted.flatMap((k) => keys.get(k) ?? []))];
+
+      if (options.raise === true)
+        for (const f of flights)
+          if (f.raised !== undefined) Deferred.doneUnsafe(f.raised, Effect.void);
+
+      return Effect.forEach(flights, (f) => Deferred.await(f.landed), { discard: true });
+    });
+
+  const claim = (
+    wanted: ReadonlyArray<string>,
+    options: { readonly raise?: boolean } = {},
+  ): Effect.Effect<Claim> =>
+    Effect.suspend(() =>
+      wanted.some((k) => keys.has(k))
+        ? landing(wanted, options).pipe(Effect.andThen(claim(wanted, options)))
+        : Effect.succeed(hold(wanted)),
+    );
+
+  /**
+   * Marks `wanted` as in flight from now on, beside other jobs that hold them: each stays in flight until
+   * the last of its jobs lands. Returns what lands them for this job.
+   */
+  const mark = (wanted: ReadonlyArray<string>) =>
+    Effect.sync(() => {
+      for (const k of wanted) {
+        if (!keys.has(k)) keys.set(k, { landed: Deferred.makeUnsafe<void>() });
+        holders.set(k, (holders.get(k) ?? 0) + 1);
+      }
+
+      return Effect.sync(() => {
+        for (const k of wanted) {
+          const left = (holders.get(k) ?? 1) - 1;
+
+          if (left > 0) {
+            holders.set(k, left);
+            continue;
+          }
+
+          holders.delete(k);
+          const flight = keys.get(k);
+          keys.delete(k);
+
+          if (flight !== undefined) Deferred.doneUnsafe(flight.landed, Effect.void);
+        }
+      });
+    });
+
   return {
     has: (key: string) => keys.has(key),
     /**
-     * Runs `effect` with `wanted` marked as in flight, unless another job already holds them. `raised` is
-     * the background claim of `effect`'s job, which a run that waits for these keys raises (`landing`).
+     * Holds `wanted` once no other job does, waiting for those that do. A run takes its keys before it
+     * looks for their results, so another run that looks meanwhile waits instead of running them too. With
+     * `raise`, for work that isn't background work, the jobs it waits for no longer yield to other work
+     * while they wait for a slot.
      */
-    flying: <A, E, R>(
-      wanted: ReadonlyArray<string>,
-      effect: Effect.Effect<A, E, R>,
-      raised?: Deferred.Deferred<void>,
-    ) =>
-      Effect.suspend(() => {
-        const mine = wanted.filter((k) => !keys.has(k));
-        const flight: Flight = { landed: Deferred.makeUnsafe<void>(), raised };
+    claim,
+    /** Holds those of `wanted` nobody holds, without waiting for the others: work that runs regardless. */
+    take: (wanted: ReadonlyArray<string>) => Effect.sync(() => hold(wanted)),
+    /** `take`, at once, for a caller that has just looked whether the keys are free. */
+    takeNow: hold,
+    /** Marks keys in flight once a job started, such as the derivation a build builds (`mark`). */
+    mark,
+    landing,
+    /**
+     * Holds `wanted` beside any other job that holds them, such as each of the workers a restart adopted
+     * with the same key: a key stays held until the last of them lets go.
+     */
+    hold: (wanted: ReadonlyArray<string>) =>
+      Effect.map(mark(wanted), (landed): Claim => {
+        let left = true;
 
-        for (const k of mine) keys.set(k, flight);
-
-        return effect.pipe(
-          Effect.ensuring(
+        return {
+          raised: Deferred.makeUnsafe<void>(),
+          release: () =>
             Effect.suspend(() => {
-              for (const k of mine) if (keys.get(k) === flight) keys.delete(k);
+              if (!left) return Effect.void;
+              left = false;
 
-              return Deferred.succeed(flight.landed, undefined);
+              return landed;
             }),
-          ),
-        );
-      }),
-    /**
-     * Marks `wanted` as in flight from now on, such as once a job started rather than while it waits for a
-     * slot, also beside other jobs that hold them: each stays in flight until the last of its jobs lands.
-     * Returns what lands them for this job.
-     */
-    mark: (wanted: ReadonlyArray<string>) =>
-      Effect.sync(() => {
-        for (const k of wanted) {
-          if (!keys.has(k)) keys.set(k, { landed: Deferred.makeUnsafe<void>() });
-          holders.set(k, (holders.get(k) ?? 0) + 1);
-        }
-
-        return Effect.sync(() => {
-          for (const k of wanted) {
-            const left = (holders.get(k) ?? 1) - 1;
-
-            if (left > 0) {
-              holders.set(k, left);
-              continue;
-            }
-
-            holders.delete(k);
-            const flight = keys.get(k);
-            keys.delete(k);
-
-            if (flight !== undefined) Deferred.doneUnsafe(flight.landed, Effect.void);
-          }
-        });
-      }),
-    /**
-     * Waits until none of `wanted` is in flight any more. With `raise`, for work that isn't background work,
-     * the jobs it waits for no longer yield to other work while they wait for a slot.
-     */
-    landing: (wanted: ReadonlyArray<string>, options: { readonly raise?: boolean } = {}) =>
-      Effect.suspend(() => {
-        const flights = [...new Set(wanted.flatMap((k) => keys.get(k) ?? []))];
-
-        if (options.raise === true)
-          for (const f of flights)
-            if (f.raised !== undefined) Deferred.doneUnsafe(f.raised, Effect.void);
-
-        return Effect.forEach(flights, (f) => Deferred.await(f.landed), { discard: true });
+        };
       }),
   };
 };

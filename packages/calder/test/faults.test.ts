@@ -118,7 +118,7 @@ describe("the controller killed at a step boundary", () => {
 
   // A task looks for its key's result and marks the key in flight in separate steps, and waits for its
   // setups in between: the pull request's and the newer push's lint find nothing yet and run the key too.
-  it.live.fails(
+  it.live(
     "runs no key twice, nor at once",
     () =>
       Effect.gen(function* () {
@@ -131,7 +131,7 @@ describe("the controller killed at a step boundary", () => {
 
   // settle writes the step's row and its result before it roots their outputs, so a controller that dies
   // in between leaves rows naming outputs the nightly collection may delete.
-  it.live.fails(
+  it.live(
     "leaves no output a row names without a root",
     () =>
       Effect.gen(function* () {
@@ -240,7 +240,7 @@ describe("an agent's worker, which outlives the controller", () => {
 describe("statements that let other fibers run, as on a SQLite thread", () => {
   // `landing`, the result lookup and `flying` are three steps: two runs can both look, find nothing
   // in flight or passed, and both run the key (the spike's background.test.ts failure).
-  it.live.fails("run each key once at a time across runs", () =>
+  it.live("run each key once at a time across runs", () =>
     Effect.gen(function* () {
       const outcome = yield* simulate({
         runs: [
@@ -304,7 +304,7 @@ describe("statements that let other fibers run, as on a SQLite thread", () => {
 
   // `finish` reads the run, decides its status and writes it in separate statements; a cancel that
   // lands in between is overwritten, and the run passes with the cancel's reason.
-  it.live.fails("keep a cancel that lands while the run finishes", () =>
+  it.live("keep a cancel that lands while the run finishes", () =>
     Effect.gen(function* () {
       const { outcome } = yield* cancelling;
       // The cancel either lands before the run's status is decided, or finds it ended and changes nothing.
