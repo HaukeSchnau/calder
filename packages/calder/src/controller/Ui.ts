@@ -277,7 +277,7 @@ export const handlers = UiRpcs.toLayer(
         } satisfies Domain.RunDetail;
       });
 
-    /** Spans from the journal, for when Tempo hasn't ingested the trace yet. */
+    /** Spans from the journal, for when the hub hasn't got the trace yet. */
     const journalSpans = (id: string) =>
       Effect.gen(function* () {
         const row = yield* db(Rows.loadRun(id));
