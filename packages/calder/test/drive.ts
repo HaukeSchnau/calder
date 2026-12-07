@@ -29,6 +29,7 @@ import {
   type RunsCore,
   SpillEvery,
 } from "#/controller/Runs.ts";
+import * as Statuses from "#/controller/Statuses.ts";
 import { Telemetry } from "#/controller/Telemetry.ts";
 import * as Workflow from "#/controller/Workflow.ts";
 import { taskKey } from "#/Keys.ts";
@@ -726,10 +727,18 @@ export const drive = ({
       yield* Fiber.join(beside);
 
       // What runs beside may run the run again, such as a rerun once it ended.
-      return yield* ended;
+      const final = yield* ended;
+      // Gitea hears of the run after it ended (Statuses.ts).
+      yield* Statuses.Statuses.use((s) => s.drained).pipe(Effect.timeout("5 seconds"));
+
+      return final;
     }).pipe(
       Effect.provide(
-        Workflow.layer.pipe(Layer.provideMerge(layerCore), Layer.provideMerge(services)),
+        Workflow.layer.pipe(
+          Layer.provideMerge(layerCore),
+          Layer.provideMerge(Statuses.layer),
+          Layer.provideMerge(services),
+        ),
       ),
     );
 

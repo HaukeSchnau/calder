@@ -3,6 +3,7 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import { createServer } from "node:http";
@@ -99,21 +100,23 @@ describe("a write to a renamed repository", () => {
     ({ server }) => Effect.promise(() => new Promise((closed) => server.close(closed))),
   );
 
+  const giteaAt = (url: string) =>
+    Effect.provide(
+      Effect.service(Gitea),
+      layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            config({ gitea: { url, tokenFile: "", webhookSecretFile: "" } }),
+            FetchHttpClient.layer,
+          ),
+        ),
+      ),
+    );
+
   it.effect("fails a POST, naming where Gitea moved it, rather than reading a GET's answer", () =>
     Effect.gen(function* () {
       const { requests, url } = yield* renamed;
-
-      const gitea = yield* Effect.provide(
-        Effect.service(Gitea),
-        layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              config({ gitea: { url, tokenFile: "", webhookSecretFile: "" } }),
-              FetchHttpClient.layer,
-            ),
-          ),
-        ),
-      );
+      const gitea = yield* giteaAt(url);
 
       const exit = yield* Effect.exit(gitea.comment("o/old", 5, "body", null));
       expect(Exit.isFailure(exit) && String(Cause.squash(exit.cause))).toContain(
@@ -126,6 +129,26 @@ describe("a write to a renamed repository", () => {
         "PATCH /api/v1/repos/o/old/issues/comments/42",
         "PATCH /api/v1/repos/o/new/issues/comments/42",
       ]);
+    }).pipe(Effect.scoped),
+  );
+
+  // The status outbox drops a status once `status` succeeds and tries a failed one again for a day.
+  it.effect("takes a status as refused, and says so once per repository", () =>
+    Effect.gen(function* () {
+      const { requests, url } = yield* renamed;
+      const gitea = yield* giteaAt(url);
+      const logged: Array<string> = [];
+      const sent = { context: "calder", state: "success", description: "", targetUrl: "" } as const;
+
+      yield* Effect.forEach(["a", "b"], (sha) => gitea.status("o/old", sha, sent)).pipe(
+        Effect.provide(Logger.layer([Logger.make((log) => void logged.push(String(log.message)))])),
+      );
+
+      expect(requests).toEqual([
+        "POST /api/v1/repos/o/old/statuses/a",
+        "POST /api/v1/repos/o/old/statuses/b",
+      ]);
+      expect(logged).toHaveLength(1);
     }).pipe(Effect.scoped),
   );
 });

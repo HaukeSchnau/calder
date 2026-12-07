@@ -44,6 +44,7 @@ import {
   RouseAfterStart,
   SpillEvery,
 } from "#/controller/Runs.ts";
+import * as Statuses from "#/controller/Statuses.ts";
 import { Telemetry } from "#/controller/Telemetry.ts";
 import * as Workflow from "#/controller/Workflow.ts";
 import { taskKey } from "#/Keys.ts";
@@ -882,6 +883,7 @@ export const simulate = (scenario: Scenario) =>
 
       return Workflow.layer.pipe(
         Layer.provideMerge(layerCore),
+        Layer.provideMerge(Statuses.layer),
         Layer.provideMerge(leases),
         Layer.provideMerge(Layer.mergeAll(services, Layer.succeed(Jobs)(jobsOf(incarnation)))),
         Layer.provideMerge(sql),

@@ -387,6 +387,16 @@ export const migrations = {
         select id from (select runs.id, row_number() over (partition by project order by created_at desc, number desc) as n
           from runs join run_plans on run_plans.run_id = runs.id) where n = 1))`;
   }),
+  "0034_statuses": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Commit statuses on their way to Gitea (Statuses.ts), each context's sent in the order of its ids, and
+    // tried again from `due_at` after `attempts` failed, the first at `failing_since`.
+    yield* sql`create table statuses (id integer primary key autoincrement, repo text not null, sha text not null,
+      context text not null, state text not null, description text not null, target_url text not null,
+      created_at integer not null, attempts integer not null default 0, due_at integer not null default 0,
+      failing_since integer)`;
+    yield* sql`create index statuses_context on statuses (repo, sha, context, id)`;
+  }),
 };
 
 /**
