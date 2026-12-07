@@ -41,7 +41,7 @@ export const combine = (
 
 /**
  * What only exists while it happens: output of running steps and the change feed. Finished output
- * lives in VictoriaLogs; this keeps it a while after a step ends so the UI doesn't wait for ingestion.
+ * lives in vitals' ClickHouse; this keeps it a while after a step ends so the UI doesn't wait for ingestion.
  */
 type Unsequenced<C> = C extends unknown ? Omit<C, "seq"> : never;
 

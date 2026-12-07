@@ -18,7 +18,7 @@ export const config = (overrides: Partial<Config["Service"]> = {}) =>
     promotion: { tokenFile: "" },
     cache: { url: "http://cache.test", publish: null },
     host: "test",
-    telemetry: { otlp: null, victoriaLogs: null, tempo: null },
+    telemetry: { otlp: null, logs: null, traces: null },
     jobs: { mode: "process", slots: { plans: 1, builds: 1, tasks: 1, actions: 1 } },
     owners: [],
     untrustedBranches: [],

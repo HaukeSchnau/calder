@@ -1,13 +1,15 @@
-import type { Domain } from "@calder-ci/api";
+import { Domain } from "@calder-ci/api";
 import type * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import type * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { randomBytes } from "node:crypto";
 import { Config } from "./Config.ts";
 
@@ -40,7 +42,7 @@ export const spanId = () => randomBytes(8).toString("hex");
 
 /**
  * Calder's runs, steps, Nix builds and deploy calls as OTLP spans, and step output as OTLP logs, sent to
- * the host's collector. History is read back from Tempo and VictoriaLogs, which keep the only copy.
+ * the host's collector. History is read back from vitals' hub, whose ClickHouse keeps the only copy.
  */
 export class Telemetry extends Context.Service<
   Telemetry,
@@ -79,7 +81,7 @@ const severity = { debug: 5, info: 9, warn: 13, error: 17 } as const;
 
 /**
  * Retries an export for up to ten minutes, so a collector restart loses nothing; the UI holds a step's
- * output for fifteen minutes before it reads it back from VictoriaLogs.
+ * output for fifteen minutes before it reads it back from the hub.
  */
 const retrying = Schedule.min([
   Schedule.exponential("2 seconds"),
@@ -108,9 +110,29 @@ export const layer = Layer.effect(Telemetry)(
     };
 
     let spans: Array<SpanData> = [];
-    let logs: Array<LogRecord> = [];
+    let logs: Array<LogRecord & { readonly timeUnixNano: string }> = [];
 
-    const collector = client.pipe(HttpClient.filterStatusOk);
+    /**
+     * How many lines each of the latest 10,000 milliseconds had. A worker sends its output in bursts
+     * of one millisecond, and the store sorts by time alone, so each line gets a nanosecond of its own
+     * in the order it came.
+     */
+    const ticks = new Map<number, number>();
+
+    const lineNanos = (ms: number) => {
+      const tick = ticks.get(ms) ?? 0;
+      ticks.set(ms, tick + 1);
+
+      if (ticks.size > 10_000) {
+        const [oldest] = ticks.keys();
+
+        if (oldest !== undefined) ticks.delete(oldest);
+      }
+
+      return `${BigInt(Math.round(ms)) * 1_000_000n + BigInt(tick)}`;
+    };
+
+    const ok = client.pipe(HttpClient.filterStatusOk);
 
     /** Sends a batch, retrying on `schedule` unless the collector refused it, and says what it drops. */
     const post = (
@@ -121,7 +143,7 @@ export const layer = Layer.effect(Telemetry)(
     ) =>
       config.telemetry.otlp === null
         ? Effect.void
-        : collector
+        : ok
             .execute(
               HttpClientRequest.post(`${config.telemetry.otlp}${path}`).pipe(
                 HttpClientRequest.bodyJsonUnsafe(body),
@@ -185,7 +207,7 @@ export const layer = Layer.effect(Telemetry)(
                           {
                             scope: { name: "calder" },
                             logRecords: l.map((r) => ({
-                              timeUnixNano: nanos(r.timestamp),
+                              timeUnixNano: r.timeUnixNano,
                               severityNumber: severity[r.level],
                               severityText: r.level.toUpperCase(),
                               body: { stringValue: r.text },
@@ -213,84 +235,56 @@ export const layer = Layer.effect(Telemetry)(
     const exportSpan = (span: SpanData) => Effect.sync(() => void spans.push(span));
 
     const logs_: Telemetry["Service"]["logs"] = (query) =>
-      config.telemetry.victoriaLogs === null
+      config.telemetry.logs === null
         ? Effect.succeed([])
-        : Effect.gen(function* () {
-            const filter = [
-              `"calder.run":=${JSON.stringify(query.run)}`,
-              ...(query.step === undefined ? [] : [`"calder.step":=${JSON.stringify(query.step)}`]),
-            ];
+        : ok
+            .get(`${config.telemetry.logs}/api/logs`, {
+              urlParams: { run: query.run, step: query.step },
+            })
+            .pipe(
+              Effect.flatMap(HttpClientResponse.schemaBodyJson(Schema.Array(HubLogLine))),
+              Effect.map((lines) =>
+                lines.map((line): Domain.LogLine => {
+                  const shard = line.attributes["calder.shard"];
+                  const level = line.severity.toLowerCase();
 
-            const response = yield* client.execute(
-              HttpClientRequest.post(`${config.telemetry.victoriaLogs}/select/logsql/query`).pipe(
-                HttpClientRequest.bodyUrlParams({
-                  query: `${filter.join(" ")} | sort by (_time)`,
-                  limit: "50000",
+                  return {
+                    step: line.attributes["calder.step"] ?? "",
+                    shard: shard === undefined || shard === "" ? null : Number(shard),
+                    stream: streams.find((s) => s === line.attributes["calder.stream"]) ?? "stdout",
+                    level: levels.find((l) => l === level) ?? "info",
+                    timestamp: line.timestamp,
+                    text: line.body,
+                  };
                 }),
               ),
+              Effect.timeout("15 seconds"),
+              Effect.orElseSucceed(() => []),
             );
 
-            const text = yield* response.text;
-
-            return text
-              .split("\n")
-              .filter(Boolean)
-              .map((line): Domain.LogLine => {
-                const row = JSON.parse(line) as Record<string, string>;
-                const shard = row["calder.shard"];
-
-                return {
-                  step: row["calder.step"] ?? "",
-                  shard: shard === undefined || shard === "" ? null : Number(shard),
-                  stream:
-                    (row["calder.stream"] as Domain.LogLine["stream"] | undefined) ?? "stdout",
-                  level: (
-                    row.severity ??
-                    row.level ??
-                    "info"
-                  ).toLowerCase() as Domain.LogLine["level"],
-                  timestamp: Date.parse(row._time ?? "") || 0,
-                  text: row._msg ?? "",
-                };
-              });
-          }).pipe(
-            Effect.timeout("15 seconds"),
-            Effect.orElseSucceed(() => []),
-          );
-
     const trace: Telemetry["Service"]["trace"] = (id) =>
-      config.telemetry.tempo === null
+      config.telemetry.traces === null
         ? Effect.succeed([])
         : Effect.gen(function* () {
-            const response = yield* client.get(`${config.telemetry.tempo}/api/traces/${id}`, {
-              headers: { Accept: "application/json" },
-            });
+            const response = yield* client.get(`${config.telemetry.traces}/api/traces/${id}`);
 
+            // The hub answers 404 until the collector has written one of the trace's spans.
             if (response.status !== 200) return [];
 
             const json = (yield* response.json) as {
-              batches?: ReadonlyArray<OtlpResourceSpans>;
-              trace?: { resourceSpans?: ReadonlyArray<OtlpResourceSpans> };
               resourceSpans?: ReadonlyArray<OtlpResourceSpans>;
             };
 
-            const batches = json.batches ?? json.trace?.resourceSpans ?? json.resourceSpans ?? [];
-
-            return batches
+            return (json.resourceSpans ?? [])
               .flatMap((b) =>
-                (b.scopeSpans ?? b.instrumentationLibrarySpans ?? []).flatMap((s) =>
+                (b.scopeSpans ?? []).flatMap((s) =>
                   (s.spans ?? []).map((span): Domain.Span => ({
-                    spanId: hex(span.spanId),
-                    parentId: span.parentSpanId ? hex(span.parentSpanId) : null,
+                    spanId: span.spanId,
+                    parentId: span.parentSpanId ? span.parentSpanId : null,
                     name: span.name ?? "",
                     start: Number(BigInt(span.startTimeUnixNano ?? "0") / 1_000_000n),
                     end: Number(BigInt(span.endTimeUnixNano ?? "0") / 1_000_000n),
-                    status:
-                      span.status?.code === 2 || span.status?.code === "STATUS_CODE_ERROR"
-                        ? "error"
-                        : span.status?.code
-                          ? "ok"
-                          : "unset",
+                    status: span.status?.code === 2 ? "error" : span.status?.code ? "ok" : "unset",
                     attributes: Object.fromEntries(
                       (span.attributes ?? []).map((a) => [
                         a.key,
@@ -308,7 +302,8 @@ export const layer = Layer.effect(Telemetry)(
 
     return {
       exportSpan,
-      log: (record) => Effect.sync(() => void logs.push(record)),
+      log: (record) =>
+        Effect.sync(() => void logs.push({ ...record, timeUnixNano: lineNanos(record.timestamp) })),
       gauge: (name, description, points) => {
         if (points.length === 0) return Effect.void;
         const timeUnixNano = nanos(Date.now());
@@ -367,9 +362,19 @@ export const layer = Layer.effect(Telemetry)(
   }),
 );
 
+/** A line as the hub's `GET /api/logs` answers it, with its time in Unix ms. */
+const HubLogLine = Schema.Struct({
+  timestamp: Schema.Number,
+  severity: Schema.String,
+  body: Schema.String,
+  attributes: Schema.Record(Schema.String, Schema.String),
+});
+
+const streams = Domain.LogLine.fields.stream.literals;
+const levels = Domain.LogLine.fields.level.literals;
+
 interface OtlpResourceSpans {
   readonly scopeSpans?: ReadonlyArray<OtlpScopeSpans>;
-  readonly instrumentationLibrarySpans?: ReadonlyArray<OtlpScopeSpans>;
 }
 
 interface OtlpScopeSpans {
@@ -379,14 +384,10 @@ interface OtlpScopeSpans {
     readonly name?: string;
     readonly startTimeUnixNano?: string;
     readonly endTimeUnixNano?: string;
-    readonly status?: { readonly code?: number | string };
+    readonly status?: { readonly code?: number };
     readonly attributes?: ReadonlyArray<{
       readonly key: string;
       readonly value?: Record<string, unknown>;
     }>;
   }>;
 }
-
-/** Tempo returns ids as base64 in some versions and hex in others. */
-const hex = (id: string) =>
-  /^[0-9a-f]+$/i.test(id) ? id.toLowerCase() : Buffer.from(id, "base64").toString("hex");

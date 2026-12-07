@@ -4,6 +4,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as UrlParams from "effect/http/UrlParams";
 import * as TestClock from "effect/testing/TestClock";
 import * as Telemetry from "#/controller/Telemetry.ts";
 import { config } from "./config.ts";
@@ -53,7 +54,7 @@ const logTwice = (statuses: Array<number>) =>
       Effect.provide(
         Telemetry.layer.pipe(
           Layer.provide([
-            config({ telemetry: { otlp: "http://otlp.test", victoriaLogs: null, tempo: null } }),
+            config({ telemetry: { otlp: "http://otlp.test", logs: null, traces: null } }),
             otlp.layer,
           ]),
         ),
@@ -64,7 +65,192 @@ const logTwice = (statuses: Array<number>) =>
     return otlp.answered;
   });
 
+/** A collector and hub that keep what was sent to them and answer the hub's paths with `answers`. */
+const fake = (answers: Record<string, unknown>) => {
+  const requests: Array<{ readonly url: string; readonly body: unknown }> = [];
+
+  const client = HttpClient.make((request) =>
+    Effect.sync(() => {
+      const url = new URL(request.url);
+      requests.push({
+        url: `${url.pathname}?${UrlParams.toString(request.urlParams)}`,
+        body:
+          request.body._tag === "Uint8Array"
+            ? JSON.parse(new TextDecoder().decode(request.body.body))
+            : null,
+      });
+
+      const answer = answers[url.pathname];
+
+      return HttpClientResponse.fromWeb(
+        request,
+        answer === undefined
+          ? new Response(null, { status: url.pathname.startsWith("/v1/") ? 200 : 404 })
+          : Response.json(answer),
+      );
+    }),
+  );
+
+  const layer = Telemetry.layer.pipe(
+    Layer.provide([
+      config({
+        telemetry: { otlp: "http://otlp.test", logs: "http://hub.test", traces: "http://hub.test" },
+      }),
+      Layer.succeed(HttpClient.HttpClient)(client),
+    ]),
+  );
+
+  return { requests, layer };
+};
+
 describe("Telemetry", () => {
+  it.effect("gives lines of one millisecond a nanosecond each, in the order they came", () =>
+    Effect.gen(function* () {
+      const hub = fake({});
+      yield* Effect.gen(function* () {
+        const telemetry = yield* Telemetry.Telemetry;
+
+        for (const [text, timestamp] of [
+          ["a", 1_000],
+          ["b", 1_000],
+          ["c", 999],
+          ["d", 1_000],
+        ] as const) {
+          yield* telemetry.log({ ...record(text), timestamp });
+        }
+
+        yield* TestClock.adjust("3 seconds");
+      }).pipe(Effect.provide(hub.layer));
+
+      const records = hub.requests.flatMap(
+        (r) =>
+          (
+            r.body as {
+              resourceLogs: Array<{
+                scopeLogs: Array<{
+                  logRecords: Array<{ timeUnixNano: string; body: { stringValue: string } }>;
+                }>;
+              }>;
+            }
+          ).resourceLogs[0]!.scopeLogs[0]!.logRecords,
+      );
+
+      expect(records.map((r) => [r.body.stringValue, r.timeUnixNano])).toEqual([
+        ["a", "1000000000"],
+        ["b", "1000000001"],
+        ["c", "999000000"],
+        ["d", "1000000002"],
+      ]);
+    }),
+  );
+
+  it.effect("reads a step's lines and a run's trace from vitals' hub", () =>
+    Effect.gen(function* () {
+      const hub = fake({
+        "/api/logs": [
+          {
+            timestamp: 1_000,
+            severity: "INFO",
+            body: "building",
+            attributes: { "calder.step": "build", "calder.stream": "stdout" },
+          },
+          {
+            timestamp: 1_000,
+            severity: "ERROR",
+            body: "failed",
+            attributes: { "calder.step": "build", "calder.stream": "stderr", "calder.shard": "2" },
+          },
+        ],
+        "/api/traces/0af7651916cd43dd8448eb211c80319c": {
+          resourceSpans: [
+            {
+              resource: { attributes: [] },
+              scopeSpans: [
+                {
+                  spans: [
+                    {
+                      traceId: "0af7651916cd43dd8448eb211c80319c",
+                      spanId: "00f067aa0ba902b7",
+                      parentSpanId: "b7ad6b7169203331",
+                      name: "build",
+                      kind: 1,
+                      startTimeUnixNano: "2000000000",
+                      endTimeUnixNano: "3000000000",
+                      status: { code: 2 },
+                      attributes: [{ key: "calder.step", value: { stringValue: "build" } }],
+                    },
+                    {
+                      traceId: "0af7651916cd43dd8448eb211c80319c",
+                      spanId: "b7ad6b7169203331",
+                      parentSpanId: "",
+                      name: "run",
+                      kind: 2,
+                      startTimeUnixNano: "1000000000",
+                      endTimeUnixNano: "4000000000",
+                      status: { code: 1 },
+                      attributes: [],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      });
+
+      const [logs, trace, missing] = yield* Effect.gen(function* () {
+        const telemetry = yield* Telemetry.Telemetry;
+
+        return [
+          yield* telemetry.logs({ run: "fleet-7", step: "build" }),
+          yield* telemetry.trace("0af7651916cd43dd8448eb211c80319c"),
+          yield* telemetry.trace("ffffffffffffffffffffffffffffffff"),
+        ] as const;
+      }).pipe(Effect.provide(hub.layer));
+
+      expect(hub.requests[0]?.url).toBe("/api/logs?run=fleet-7&step=build");
+      expect(logs).toEqual([
+        {
+          step: "build",
+          shard: null,
+          stream: "stdout",
+          level: "info",
+          timestamp: 1_000,
+          text: "building",
+        },
+        {
+          step: "build",
+          shard: 2,
+          stream: "stderr",
+          level: "error",
+          timestamp: 1_000,
+          text: "failed",
+        },
+      ]);
+      expect(trace).toEqual([
+        {
+          spanId: "b7ad6b7169203331",
+          parentId: null,
+          name: "run",
+          start: 1_000,
+          end: 4_000,
+          status: "ok",
+          attributes: {},
+        },
+        {
+          spanId: "00f067aa0ba902b7",
+          parentId: "b7ad6b7169203331",
+          name: "build",
+          start: 2_000,
+          end: 3_000,
+          status: "error",
+          attributes: { "calder.step": "build" },
+        },
+      ]);
+      expect(missing).toEqual([]);
+    }),
+  );
+
   it.effect("retries a batch until the collector takes it", () =>
     Effect.gen(function* () {
       expect(yield* logTwice([503, 503, 503])).toEqual([503, 503, 503, 200]);
