@@ -260,5 +260,7 @@ describe("calder agent", () => {
         "/nonexistent-token",
       );
     },
+    // Six starts of the CLI, which took 16 s on a busy CI host.
+    60_000,
   );
 });
