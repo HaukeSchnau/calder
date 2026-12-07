@@ -648,6 +648,22 @@ export const inShell = (
   });
 
 /**
+ * The bash every setup and task runs before its command; `legacy` sources `.ci/environment`.
+ *
+ * A step's stdout and stderr are sockets that every program of the step shares, and a program that ends
+ * its own stdio shuts them down for all of them. Alchemy's CLI does so as it exits since 2.0.0-beta.88,
+ * and whatever wrote after it in the step then died of a broken pipe without a word. The command writes
+ * into pipes instead, which `cat` copies to the sockets, and a pipe ignores a shutdown.
+ */
+export const preludeOf = (legacy: boolean) =>
+  [
+    "set -euo pipefail",
+    `if [ -n "\${CALDER_PATH:-}" ]; then export PATH="$CALDER_PATH:$PATH"; fi`,
+    ...(legacy ? ["if [ -f .ci/environment ]; then source .ci/environment; fi"] : []),
+    "exec > >(exec cat) 2> >(exec cat >&2)",
+  ].join("; ");
+
+/**
  * Opens the job's slot for its key, checks out the revision keeping what the setup made, and runs
  * the setup when the slot doesn't start from a prepared copy, which then becomes the copy others
  * clone. Without a setup, the repository's `.ci/` stands in for it.
@@ -678,13 +694,7 @@ const prepare = (
     const tmp = freshTmp(slot.root);
     const profile = join(yield* shellRoots(slot.root), "shell");
 
-    const prelude = [
-      "set -euo pipefail",
-      `if [ -n "\${CALDER_PATH:-}" ]; then export PATH="$CALDER_PATH:$PATH"; fi`,
-      ...(setup === undefined
-        ? ["if [ -f .ci/environment ]; then source .ci/environment; fi"]
-        : []),
-    ].join("; ");
+    const prelude = preludeOf(setup === undefined);
 
     const extraEnv: Record<string, string> = {
       ...setup?.env,
