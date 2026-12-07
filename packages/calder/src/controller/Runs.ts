@@ -1205,8 +1205,9 @@ export const layerCore = Layer.effect(RunsCore)(
         where run_id = ${run.id} and name = ${row.name}`);
 
         if (counts !== null) {
+          const stored = yield* db(Tests.kept(run.project, tests));
           yield* db(
-            Rows.inChunks(tests, (chunk) =>
+            Rows.inChunks(stored, (chunk) =>
               sql.withTransaction(
                 Effect.forEach(
                   chunk,
