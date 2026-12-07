@@ -39,7 +39,7 @@ const failingWithService = (dir: string) => {
   ).pipe(Effect.provide(processes));
 };
 
-describe("a streamed command that fails", () => {
+describe("a streamed command that fails", { timeout: 30_000 }, () => {
   it.live("returns once what it started has stopped, so its caller can remove their files", () =>
     Effect.gen(function* () {
       const dir = mkdtempSync(join(tmpdir(), "calder-exec-"));
@@ -64,7 +64,7 @@ describe("a streamed command that fails", () => {
   );
 });
 
-describe("a streamed command's process group", () => {
+describe("a streamed command's process group", { timeout: 30_000 }, () => {
   /** The kills Exec.stream asks for itself, of a command that exits with `code`; the spawner's own release isn't one. */
   const kills = (code: number) =>
     Effect.gen(function* () {

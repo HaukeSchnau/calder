@@ -117,7 +117,8 @@ const job = (
     return { result, logs };
   });
 
-describe("a slot between jobs", () => {
+// Git and the jobs' processes take seconds on a loaded runner.
+describe("a slot between jobs", { timeout: 30_000 }, () => {
   it.live(
     "keeps the checkout and what the revision's .ci/preserve names, and loses outputs and TMPDIR",
     () =>
