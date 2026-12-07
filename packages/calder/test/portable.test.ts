@@ -300,6 +300,25 @@ describe("a pull request's task", () => {
     }),
   );
 
+  it.live("of another platform waits for an agent of it to connect again after a restart", () =>
+    Effect.gen(function* () {
+      const pinned = task("android");
+      const started = Date.now();
+
+      const { status, steps } = yield* drive({
+        steps: [{ ...pinned, task: { ...pinned.task!, platform: "aarch64-linux" } }],
+        // The controller drives its runs before its agents had a chance to connect again.
+        agents: () =>
+          Date.now() - started > 300 ? [agent("tower", "aarch64-linux", 2, false, units)] : [],
+        refuseAfterStart: "1 minute",
+        event: pullRequest,
+      });
+
+      expect(status).toBe("passed");
+      expect(steps.get("android")).toMatchObject({ status: "passed" });
+    }),
+  );
+
   it.live("doesn't wake an agent's host that said it runs no pull requests' jobs", () =>
     Effect.gen(function* () {
       const ran = new Set<string>();

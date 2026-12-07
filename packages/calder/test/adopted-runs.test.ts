@@ -2,10 +2,13 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import type { AgentUsage } from "#/controller/Agents.ts";
 import { notStarted } from "#/controller/Jobs.ts";
+import * as Rows from "#/controller/Rows.ts";
+import { RunsCore } from "#/controller/Runs.ts";
 import { compatibility, type JobResult, type PlannedStep } from "#/Protocol.ts";
 import { drive, step } from "./drive.ts";
 
@@ -56,6 +59,28 @@ const m1: AgentUsage = {
   builds: 0,
   freeBuilds: 0,
 };
+
+/** `app-2` was cancelled before the restart, with its step `running` still running. */
+const cancelled = (running: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`update runs set status = 'cancelled', error = 'superseded by #3' where id = 'app-2'`;
+    yield* sql`update steps set status = 'running', started_at = 2 where run_id = 'app-2' and name = ${running}`;
+  });
+
+/** Waits until `app-2`'s driver finished it: a run cancelled before the restart is `cancelled` already. */
+const finished = Effect.flatMap(
+  SqlClient.SqlClient,
+  (sql) => sql<{ finished_at: number | null }>`select finished_at from runs where id = 'app-2'`,
+).pipe(
+  Effect.repeat({
+    until: (rows) => rows[0]?.finished_at !== null,
+    schedule: Schedule.spaced("10 millis"),
+  }),
+  Effect.timeout("5 seconds"),
+  Effect.orDie,
+  Effect.asVoid,
+);
 
 describe("a run whose workers ran on while the controller restarted", () => {
   it.live("goes on with an agent's worker, which holds no slot of this host's", () =>
@@ -268,6 +293,114 @@ describe("a run whose workers ran on while the controller restarted", () => {
 
       expect(status).toBe("passed");
       expect(jobs).toEqual(["plan (adopted)", "lint"]);
+    }),
+  );
+
+  // Superseded while it deployed, which a deploy finishes: the run's driver hadn't finished it.
+  it.live("takes the result of a cancelled run's deploy from the worker that deploys", () =>
+    Effect.gen(function* () {
+      const deploy = task("deploy", "aarch64-darwin");
+
+      const { status, jobs, steps } = yield* drive({
+        steps: [{ ...deploy, neverReuse: true, task: { ...deploy.task!, lease: true } }],
+        agents: () => [m1],
+        adoptedSteps: [{ step: "deploy", agent: "m1", keeps: true }],
+        resume: cancelled("deploy"),
+        result: () => passed,
+        meanwhile: finished,
+      });
+
+      expect(status).toBe("cancelled");
+      expect(jobs).toEqual(["deploy (adopted on m1)"]);
+      expect(steps.get("deploy")?.status).toBe("passed");
+    }),
+  );
+
+  it.live("stops a cancelled run's other workers and its plan job at once", () =>
+    Effect.gen(function* () {
+      const { status, jobs, steps } = yield* drive({
+        steps: [task("lint")],
+        adoptedSteps: [{ step: "lint" }],
+        adoptedPlan: true,
+        resume: cancelled("lint"),
+        meanwhile: finished,
+      });
+
+      expect(status).toBe("cancelled");
+      expect(jobs).toEqual(["plan (abandoned)", "lint (abandoned)"]);
+      expect(steps.get("lint")?.status).toBe("cancelled");
+    }),
+  );
+
+  it.live("takes the result of a deploy whose run a newer push superseded since the restart", () =>
+    Effect.gen(function* () {
+      const deploy = task("deploy", "aarch64-darwin");
+      const superseded = yield* Deferred.make<void>();
+
+      const { status, jobs, steps } = yield* drive({
+        steps: [
+          task("lint"),
+          { ...deploy, needs: ["lint"], neverReuse: true, task: { ...deploy.task!, lease: true } },
+        ],
+        agents: () => [m1],
+        adoptedSteps: [{ step: "deploy", agent: "m1", keeps: true }],
+        // The deploy's step reattaches its worker only once lint ended, after the supersede.
+        work: (name) => (name === "lint" ? Deferred.await(superseded) : Effect.void),
+        result: () => passed,
+        meanwhile: Effect.gen(function* () {
+          yield* Rows.loadStep("app-2", "lint").pipe(
+            Effect.repeat({
+              until: (row) => row?.status === "running",
+              schedule: Schedule.spaced("5 millis"),
+            }),
+          );
+          yield* RunsCore.use((core) => core.supersede("app-2", "superseded by #3"));
+          yield* Deferred.succeed(superseded, undefined);
+          yield* finished;
+        }).pipe(Effect.orDie),
+      });
+
+      expect(status).toBe("cancelled");
+      expect(jobs).toEqual(["lint", "deploy (adopted on m1)"]);
+      expect(steps.get("deploy")?.status).toBe("passed");
+    }),
+  );
+
+  it.live("leaves a cancelled run's sharded deploy to cancel, though a shard's worker passed", () =>
+    Effect.gen(function* () {
+      const deploy = task("deploy", "aarch64-darwin");
+
+      const { jobs, steps } = yield* drive({
+        steps: [{ ...deploy, neverReuse: true, task: { ...deploy.task!, lease: true, shards: 2 } }],
+        agents: () => [m1],
+        adoptedSteps: [{ step: "deploy", agent: "m1", keeps: true, shard: { index: 1, count: 2 } }],
+        resume: cancelled("deploy"),
+        result: () => passed,
+        meanwhile: finished,
+      });
+
+      expect(jobs).toEqual(["deploy (adopted on m1)"]);
+      expect(steps.get("deploy")?.status).toBe("cancelled");
+    }),
+  );
+
+  it.live("stops the deploy of a run Calder no longer trusts", () =>
+    Effect.gen(function* () {
+      const deploy = task("deploy", "aarch64-darwin");
+
+      const { status, jobs, steps } = yield* drive({
+        steps: [{ ...deploy, neverReuse: true, task: { ...deploy.task!, lease: true } }],
+        event: { _tag: "Push", branch: "renovate/effect" },
+        untrustedBranches: ["renovate/**"],
+        agents: () => [m1],
+        adoptedSteps: [{ step: "deploy", agent: "m1", keeps: true }],
+        result: () => passed,
+        meanwhile: finished,
+      });
+
+      expect(status).toBe("cancelled");
+      expect(jobs).toEqual(["deploy (abandoned)"]);
+      expect(steps.get("deploy")?.status).toBe("cancelled");
     }),
   );
 });

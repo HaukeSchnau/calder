@@ -34,12 +34,13 @@ export const busy = (
 /**
  * Whether a job's agent has been away for longer than agents drop out under load: neither connected nor
  * `graced`. A sleeping laptop must not hold Calder up: mbp, which wakes for two minutes every quarter hour,
- * kept a deploy and its lease placed through whole nights, and `/idle` busy with them. A restart cuts such a
- * deploy off, in its switch too: once the agent is back, the next controller stops the worker, and the host
- * stays as the switch left it, unprobed. Another deploy of the host is expected, since the newer run that
- * superseded the cut-off one waits for the host already, and a run that wasn't superseded starts the step
- * over. One that gets as far as the switch reads the host's pending record (worker/Deploy.ts) and goes back
- * or on.
+ * kept a deploy and its lease placed through whole nights, and `/idle` busy with them. The next controller
+ * adopts such a deploy, which goes on with its lease once the agent is back, unless the agent stays away for
+ * 30 minutes from the restart (Agents `deployGrace`). Then the deploy is lost, in its switch too: once the
+ * agent is back, the controller stops the worker, and the host stays as the switch left it, unprobed.
+ * Another deploy of the host is expected, since the newer run that superseded the lost one waits for the
+ * host already, and a run that wasn't superseded starts the step over. One that gets as far as the switch
+ * reads the host's pending record (worker/Deploy.ts) and goes back or on.
  */
 export const away = (agents: Pick<Agents["Service"], "usage" | "agentOf">) => {
   const usage = agents.usage();

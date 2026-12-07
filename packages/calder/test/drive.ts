@@ -26,6 +26,7 @@ import {
   CacheLooks,
   InfrastructureRetries,
   layerCore,
+  RefuseAfterStart,
   RouseAfterStart,
   type RunsCore,
   SpillEvery,
@@ -163,6 +164,8 @@ export interface Drive {
     /** A shard of a task with `each`, with the files it checks. */
     readonly shard?: { readonly index: number; readonly count: number };
     readonly files?: ReadonlyArray<string>;
+    /** Its result is journaled (Jobs `keepsResult`), as an action's, a host deploy's or a leased task's is. */
+    readonly keeps?: boolean;
   }>;
   /**
    * `app-2`'s plan job's worker, which this controller adopted, with the earlier plan it was handed (none by
@@ -182,6 +185,8 @@ export interface Drive {
   readonly takes?: (step: string) => Effect.Effect<boolean>;
   /** RouseAfterStart: none, unless a test asks for the controller's hold. */
   readonly rouseAfterStart?: Duration.Input;
+  /** RefuseAfterStart: none, unless a test asks for the controller's wait for agents. */
+  readonly refuseAfterStart?: Duration.Input;
   /**
    * What `nix-store --check-validity --print-invalid` finds valid, such as an evaluator agent's derivations, and
    * what `nix-store --realise` can make valid; without it, the store answers nothing.
@@ -242,6 +247,7 @@ export const drive = ({
   hold,
   takes = () => Effect.succeed(true),
   rouseAfterStart = "0 millis",
+  refuseAfterStart = "0 millis",
   adoptedEvaluations = [],
   adoptedOn,
   adoptedBuild,
@@ -342,6 +348,7 @@ export const drive = ({
               pool: adoptedPool,
               finished: false,
               placement: adoptedOn === undefined ? null : { ...on(adoptedOn)!, evaluation: true },
+              keepsResult: false,
               spec: {
                 _tag: "Step",
                 run: { id: "app-2", project: "app", trust },
@@ -364,6 +371,7 @@ export const drive = ({
               pool: adoptedPool,
               finished: false,
               placement: null,
+              keepsResult: false,
               spec: {
                 _tag: "Step",
                 run: { id: "app-2", project: "app", trust },
@@ -374,12 +382,13 @@ export const drive = ({
               } as unknown as Extract<Job, { _tag: "Step" }>,
             },
           ]),
-      ...adoptedSteps.map(({ step, agent, build, shard, files }) => ({
+      ...adoptedSteps.map(({ step, agent, build, shard, files, keeps }) => ({
         id: `adopted-${step}-${shard?.index ?? 0}`,
         startedAt: 1,
         pool: adoptedPool,
         finished: false,
         placement: agent === undefined ? null : { ...on(agent)!, build: build === true },
+        keepsResult: keeps === true,
         spec: {
           _tag: "Step",
           run: { id: "app-2", project: "app", trust },
@@ -397,6 +406,7 @@ export const drive = ({
               pool: adoptedPool,
               finished: false,
               placement: null,
+              keepsResult: false,
               spec: {
                 _tag: "Plan",
                 run: { id: "app-2", project: "app", trust },
@@ -494,6 +504,7 @@ export const drive = ({
       Layer.succeed(CacheLooks)(["0 millis", "5 millis"]),
       Layer.succeed(SpillEvery)("10 millis"),
       Layer.succeed(RouseAfterStart)(rouseAfterStart),
+      Layer.succeed(RefuseAfterStart)(refuseAfterStart),
       Live.layer,
       Layer.succeed(Agents)({
         ...makeAgents(null),
@@ -772,7 +783,7 @@ export const drive = ({
               id: `job-${jobs.length}`,
             };
           }),
-        adopted: () => adopted,
+        adopted: () => [...adopted],
         reattach: (id, onEvent) =>
           Effect.gen(function* () {
             const job = adopted.find((a) => a.id === id)!;

@@ -43,6 +43,7 @@ import { Live } from "#/controller/Live.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
 import * as Rows from "#/controller/Rows.ts";
+import type { RunsCore } from "#/controller/Runs.ts";
 import {
   InfrastructureRetries,
   layerCore,
@@ -139,7 +140,7 @@ interface Incarnation {
   readonly sql: Deferred.Deferred<SqlClient.SqlClient>;
   /** The workers it started or adopted, whose calls it takes (WorkerServer `authorize`). */
   readonly known: Set<string>;
-  /** Adopted workers a step reattached. */
+  /** Adopted workers a step reattached, or that it abandoned. */
   readonly reattached: Set<string>;
 }
 
@@ -174,7 +175,7 @@ export interface Scenario {
   /** srv-2's task slots, 1 by default. */
   readonly tasks?: number;
   /** Runs beside the first controller once it started, such as a cancel through its Runs. */
-  readonly meanwhile?: Effect.Effect<void, never, Workflow.Runs>;
+  readonly meanwhile?: Effect.Effect<void, never, Workflow.Runs | RunsCore | SqlClient.SqlClient>;
   /** Called once the runs are in the database, as the first controller starts. */
   readonly onStart?: () => void;
   /**
@@ -663,12 +664,13 @@ export const simulate = (scenario: Scenario) =>
       // controller doesn't know, which it stops, and it gives them work only once those stopped (Agents
       // `connect`).
       const journaled = new Map(
-        all("select id, remote, placed, result from jobs").map((r) => [
+        all("select id, remote, placed, result, keeps from jobs").map((r) => [
           r.id as string,
           {
             remote: r.remote === 1,
             placement: r.placed === null ? null : (JSON.parse(r.placed as string) as Placement),
             finished: r.result !== null,
+            keepsResult: r.keeps === 1,
           },
         ]),
       );
@@ -733,6 +735,7 @@ export const simulate = (scenario: Scenario) =>
                 proc: p,
                 placement: journaled.get(p.id)!.placement,
                 finished: journaled.get(p.id)!.finished,
+                keepsResult: journaled.get(p.id)!.keepsResult,
                 entry: { id: p.id, lease: undefined, scope },
               },
             ] as const;
@@ -790,9 +793,11 @@ export const simulate = (scenario: Scenario) =>
             if (persisted)
               yield* journal(
                 incarnation,
-                (sql) => sql`insert into jobs (id, token_hash, pool, spec, created_at, remote)
+                (
+                  sql,
+                ) => sql`insert into jobs (id, token_hash, pool, spec, created_at, remote, keeps)
                 values (${id}, 'hash', ${options.pool}, ${JSON.stringify({ _tag: "Step", run: { id: job.run.id }, step: job.step, shard: job.shard })},
-                  ${Date.now()}, ${where === "agent" ? 1 : 0})`,
+                  ${Date.now()}, ${where === "agent" ? 1 : 0}, ${options.keepsResult === true ? 1 : 0})`,
               );
 
             // A local job's start is recorded before its worker starts; an agent's once the agent took it,
@@ -840,13 +845,14 @@ export const simulate = (scenario: Scenario) =>
         adopted: () =>
           [...adopted.values()]
             .filter(({ proc }) => !incarnation.reattached.has(proc.id))
-            .map(({ proc, placement, finished }): Adopted => ({
+            .map(({ proc, placement, finished, keepsResult }): Adopted => ({
               id: proc.id,
               spec: proc.spec,
               pool: proc.pool,
               startedAt: proc.startedAt,
               placement,
               finished,
+              keepsResult,
             })),
         reattach: (id) =>
           Effect.gen(function* () {
@@ -866,7 +872,17 @@ export const simulate = (scenario: Scenario) =>
             return { result, usage, id };
           }),
         settled: (id) => Deferred.await(procs.get(id)!.result).pipe(Effect.asVoid),
-        abandon: unused,
+        // Stops the worker: one that keeps its result, such as a deploy, is cut off in what it did.
+        abandon: (id) =>
+          Effect.sync(() => {
+            const proc = adopted.get(id)?.proc;
+
+            if (proc === undefined || incarnation.reattached.has(id)) return;
+            incarnation.reattached.add(id);
+
+            if (proc.keepsResult) lose(proc, incarnation, "the controller abandoned it");
+            else stop(proc, "abandoned");
+          }),
         authorize: unused,
         // Only Leases asks, for the holders of adopted workers.
         get: (id) => adopted.get(id)?.entry as unknown as ActiveJob | undefined,

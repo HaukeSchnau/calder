@@ -1,7 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
+import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
+import { RunsCore } from "#/controller/Runs.ts";
 import * as Workflow from "#/controller/Workflow.ts";
 import { m1, type Outcome, type Scenario, simulate, storePath, task } from "./faults.ts";
 
@@ -253,6 +256,56 @@ describe("an agent's worker, which outlives the controller", () => {
     Effect.gen(function* () {
       expect((yield* ship).violations.filter((v) => v.invariant === "lease")).toEqual([]);
     }),
+  );
+
+  /**
+   * m1's worker deploys for a push that a newer one supersedes once the deploy runs, which lets the deploy
+   * finish, and the controller is killed after `statement`: the run is cancelled, but its driver hadn't
+   * finished it.
+   */
+  const superseded = (statement: RegExp) =>
+    simulate({
+      runs: [
+        {
+          id: "app-2",
+          event: push,
+          steps: [task("ship", { platform: "aarch64-darwin", lease: true, neverReuse: true })],
+        },
+      ],
+      agents: [m1],
+      duration: () => 150,
+      meanwhile: Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+
+        yield* sql<{
+          status: string;
+        }>`select status from steps where run_id = 'app-2' and name = 'ship'`.pipe(
+          Effect.repeat({
+            until: (rows) => rows[0]?.status === "running",
+            schedule: Schedule.spaced("5 millis"),
+          }),
+        );
+        yield* RunsCore.use((core) => core.supersede("app-2", "superseded by #3"));
+      }).pipe(Effect.ignore),
+      faults: { kill: once(statement) },
+    });
+
+  it.live(
+    "runs on for the next controller after its run was superseded, which keeps its result",
+    () =>
+      Effect.gen(function* () {
+        for (const statement of [
+          /^\s*update runs set status = 'cancelled'/,
+          /^\s*update jobs set result/,
+        ]) {
+          const outcome = yield* superseded(statement);
+          expect(outcome.controllers).toBe(2);
+          expect(outcome.violations).toEqual([]);
+          expect(outcome.runs.get("app-2")).toBe("cancelled");
+          expect(outcome.steps.get("app-2 ship")).toBe("passed");
+          expect(outcome.journal).toBe(0);
+        }
+      }),
   );
 });
 

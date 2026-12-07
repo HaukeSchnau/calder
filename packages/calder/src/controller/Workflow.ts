@@ -127,6 +127,8 @@ export const layer = Layer.effect(Runs)(
         const plan = yield* core.plan(runId);
 
         if (plan === null) {
+          // Outside the lock: an adopted deploy may take a while.
+          yield* core.settleAdopted(runId);
           yield* lock(runId).withPermits(1)(
             Effect.gen(function* () {
               const row = yield* db(Rows.loadRun(runId));
@@ -294,7 +296,9 @@ export const layer = Layer.effect(Runs)(
 
     // A restart interrupted these; their steps that were running start over, unless Calder no longer
     // trusts the run's code, or its commit isn't on the default branch it claims, as a run from before Calder
-    // checked that might not be. Cancelled ones only finish.
+    // checked that might not be: those stop what still runs for them. Cancelled ones only finish. Each run
+    // on its own and beside the controller's start: Gitea, which the check asks, may take minutes, and
+    // neither the agents connecting nor the adopted workers Jobs gives up after 10 minutes wait for it.
     const unfinished = yield* db(sql<Rows.RunRow>`select * from runs
     where status in ('queued', 'planning', 'running') or (status = 'cancelled' and finished_at is null) order by created_at`);
 
@@ -310,11 +314,15 @@ export const layer = Layer.effect(Runs)(
               ? null
               : yield* offDefaultBranch(project, JSON.parse(r.event) as Domain.Event, r.sha));
 
-          if (why !== null) yield* core.cancel(r.id, why);
+          if (why !== null) {
+            yield* core.cancel(r.id, why);
+            yield* core.settleAdopted(r.id, { stop: true });
+          }
+
           yield* start(r.id);
         }),
-      { discard: true },
-    );
+      { concurrency: "unbounded", discard: true },
+    ).pipe(Effect.forkScoped);
 
     const create: Runs["Service"]["create"] = (input) =>
       Effect.gen(function* () {

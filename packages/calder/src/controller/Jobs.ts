@@ -110,6 +110,8 @@ export interface Adopted {
   readonly placement: Placement | null;
   /** Its worker reported its result before the restart (WorkerServer `finish`), which reattaching returns. */
   readonly finished: boolean;
+  /** Its worker's result is journaled before the controller answers it (`run`'s `keepsResult`). */
+  readonly keepsResult: boolean;
 }
 
 /**
@@ -673,6 +675,7 @@ export const layer = Layer.effect(Jobs)(
         startedAt: row.created_at,
         placement,
         finished: finished !== null,
+        keepsResult: row.keeps === 1,
       });
       jobs.set(row.id, {
         id: row.id,
