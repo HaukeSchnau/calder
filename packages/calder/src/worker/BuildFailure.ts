@@ -9,7 +9,7 @@
 export const infrastructure = (lines: ReadonlyArray<string>): string | null => {
   // A derivation that ran and failed, also when an unreachable builder shows up beside it.
   const built =
-    /builder for '[^']*' failed|build of '[^']*' on '[^']*' failed|Reason: builder failed|hash mismatch in fixed-output derivation|timed out after \d+ seconds|cycle detected in build of|no output reference for/;
+    /builder for '[^']*' failed|build of '[^']*' on '[^']*' failed|Reason: builder failed|hash mismatch in fixed-output derivation|timed out after \d+ seconds|cycle detected in build of|no output reference for|killed after writing more than/;
 
   // A connection to a Nix daemon that drops in the middle of a build, such as srv-2's to the Mac builder:
   // Nix says the daemon disconnected, and the build hook, which exits 1 after that, makes the goal report
@@ -73,6 +73,32 @@ export const infrastructure = (lines: ReadonlyArray<string>): string | null => {
       const found = cause(line);
 
       if (found !== null) return found;
+    }
+  }
+
+  return null;
+};
+
+/**
+ * The first derivation that Nix says failed to build itself, rather than because a dependency failed,
+ * or null when it names none. `lines` are as `infrastructure` takes them.
+ */
+export const failedDerivation = (lines: ReadonlyArray<string>): string | null => {
+  const own = [
+    // Any reason but a dependency that failed, such as a builder that failed or a log over its limit.
+    /Cannot build '([^']+\.drv)'\.\s+Reason: (?!\d+ dependenc)/,
+    /build of '([^']+\.drv)' on '[^']*' failed/,
+    // Older Nix and Lix word it so.
+    /builder for '([^']+\.drv)' failed/,
+    /hash mismatch in fixed-output derivation '([^']+\.drv)'/,
+    /building derivation '([^']+\.drv)' killed after writing more than/,
+  ];
+
+  for (const line of lines) {
+    for (const pattern of own) {
+      const m = pattern.exec(line);
+
+      if (m !== null) return m[1]!;
     }
   }
 

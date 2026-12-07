@@ -115,9 +115,13 @@ export class TaskFailed extends Failure<TaskFailed>("@calder-ci/core")("TaskFail
 export class BuildFailed extends Failure<BuildFailed>("@calder-ci/core")("BuildFailed", {
   attr: Schema.String,
   drv: Schema.optional(Schema.String),
+  /** The dependency that failed to build, when the build failed because of it. */
+  failed: Schema.optional(Schema.String),
 }) {
   override get message() {
-    return `nix build ${this.attr} failed`;
+    return this.failed === undefined
+      ? `nix build ${this.attr} failed`
+      : `nix build ${this.attr} failed: ${this.failed} failed to build`;
   }
 }
 
