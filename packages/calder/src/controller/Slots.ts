@@ -42,6 +42,11 @@ export interface Claim {
   };
   /** Bytes the job is expected to hold at most, which a pool with `memory` needs room for here. */
   readonly memory?: number | null;
+  /**
+   * A deploy, which a pool with `memory` starts whatever the host's memory, like the first of its jobs:
+   * a deploy that waits for CI's memory holds back the change everything else waits for.
+   */
+  readonly deploy?: boolean;
 }
 
 interface Waiter extends Claim {
@@ -61,6 +66,36 @@ interface Holder {
   /** Bytes of the host's memory it holds a place for, in a pool with `memory`. */
   readonly reserves: number;
 }
+
+/**
+ * This host's memory, which every pool whose jobs run here shares (`make`'s `memory`): a claim starts
+ * beside the jobs it admitted only while what the host has free has room for its expected peak and every
+ * running job's whole reservation, and the host doesn't stall on memory (HostMemory `admits`). The first
+ * job of all its pools starts whatever the host holds, so CI always moves, and so does a deploy
+ * (`Claim.deploy`). Without the host's memory, only those start. `poke` looks again once memory came free.
+ */
+export const hostGate = (options: {
+  /** The host's memory now, or null where it can't be read. */
+  readonly live: () => HostMemory.Live | null;
+  /** Bytes a claim reserves that has no expected peak. */
+  readonly each: number;
+}) => {
+  const grants = new Set<() => void>();
+
+  return {
+    ...options,
+    /** The running claims of its pools, and the bytes they reserved together. */
+    admitted: 0,
+    reserved: 0,
+    /** Each pool's grant, which `poke` and every release run, since the room they share changed. */
+    grants,
+    poke: () => {
+      for (const grant of grants) grant();
+    },
+  };
+};
+
+export type HostGate = ReturnType<typeof hostGate>;
 
 /**
  * A pool of slots. The waiting step expected to finish soonest goes first, minus the time it has waited,
@@ -84,17 +119,8 @@ export const make = (options: {
   readonly now?: () => number;
   /** How often a waiting claim's reason is read again, for `with`'s `onWaiting`. */
   readonly refresh?: Duration.Input;
-  /**
-   * For a pool whose jobs run on this host: a claim that isn't critical starts beside the pool's others only
-   * while the host has room for what it is expected to hold (HostMemory `admits`), each running claim
-   * counted at all it reserved; one starts whenever none runs. `poke` looks again once memory came free.
-   */
-  readonly memory?: {
-    /** The host's memory now, or null where it can't be read. */
-    readonly live: () => HostMemory.Live | null;
-    /** Bytes a claim reserves that has no expected peak. */
-    readonly each: number;
-  };
+  /** For a pool whose jobs run on this host: the host's memory, which its other such pools share (`hostGate`). */
+  readonly memory?: HostGate | undefined;
 }) => {
   const now = options.now ?? Date.now;
   const lane = options.lane ?? 0;
@@ -111,28 +137,18 @@ export const make = (options: {
   const under = (project: string) =>
     options.maxPerProject === undefined || (byProject.get(project) ?? 0) < options.maxPerProject;
 
+  const gate = options.memory;
+
   /** Bytes of the host's memory a claim reserves in a pool with `memory`. */
   const reservation = (claim: { readonly memory?: number | null | undefined }) =>
-    options.memory === undefined ? 0 : (claim.memory ?? options.memory.each);
+    gate === undefined ? 0 : (claim.memory ?? gate.each);
 
-  /** The host's memory where it limits the claim: in a pool with `memory`, beside others, not critical. */
-  const limiting = (w: Claim) =>
-    options.memory === undefined || w.critical === true || holders.length === 0
-      ? null
-      : options.memory.live();
-
-  /** Whether the host has room for the claim (`memory`). */
+  /** Whether the host has room for the claim (`hostGate`). */
   const roomy = (w: Claim) => {
-    const live = limiting(w);
+    if (gate === undefined || w.deploy === true || gate.admitted === 0) return true;
+    const live = gate.live();
 
-    return (
-      live === null ||
-      HostMemory.admits(
-        live,
-        holders.reduce((sum, h) => sum + h.reserves, 0),
-        reservation(w),
-      )
-    );
+    return live !== null && HostMemory.admits(live, gate.reserved, reservation(w));
   };
 
   const take = (claim: {
@@ -147,6 +163,11 @@ export const make = (options: {
       critical: claim.critical === true,
       reserves: reservation(claim),
     };
+
+    if (gate !== undefined) {
+      gate.admitted++;
+      gate.reserved += holder.reserves;
+    }
 
     holders.push(holder);
     byProject.set(claim.project, (byProject.get(claim.project) ?? 0) + 1);
@@ -214,6 +235,8 @@ export const make = (options: {
     }
   };
 
+  gate?.grants.add(grant);
+
   const release = (holder: Holder) =>
     Effect.sync(() => {
       const index = holders.indexOf(holder);
@@ -221,6 +244,14 @@ export const make = (options: {
       if (index < 0) return;
       holders.splice(index, 1);
       byProject.set(holder.project, (byProject.get(holder.project) ?? 1) - 1);
+
+      if (gate !== undefined) {
+        gate.admitted--;
+        gate.reserved -= holder.reserves;
+        // The room every pool of the host shares came free, not only this pool's slot.
+        gate.poke();
+      }
+
       grant();
     });
 
@@ -326,22 +357,16 @@ export const make = (options: {
       ? "; background work starts only while another slot stays free"
       : "";
 
-    const live = free(claim) ? limiting(claim) : null;
+    const live = gate === undefined || !free(claim) || roomy(claim) ? undefined : gate.live();
 
     const memory =
-      live === null || roomy(claim)
+      live === undefined
         ? ""
-        : live.pressure >= HostMemory.pressureLimit
-          ? `; the host stalls on memory (${Math.round(live.pressure)}%)`
-          : `; the host has ${gib(
-              Math.max(
-                0,
-                HostMemory.room(
-                  live,
-                  holders.reduce((sum, h) => sum + h.reserves, 0),
-                ),
-              ),
-            )} free for its ${gib(reservation(claim))}`;
+        : live === null
+          ? "; the host can't read its memory, so only its first job starts"
+          : live.pressure >= HostMemory.pressureLimit
+            ? `; the host stalls on memory (${Math.round(live.pressure)}%)`
+            : `; the host has ${gib(Math.max(0, HostMemory.room(live, gate!.reserved)))} free for its ${gib(reservation(claim))}`;
 
     return `${busy}${who === "" ? "" : `: ${who}`}${ahead > 0 ? `; ${ahead} ahead` : ""}${yielding}${memory}`;
   };
@@ -392,8 +417,7 @@ export const make = (options: {
     reserve: (project: string, label?: string) =>
       release(take({ project, label: label ?? `${project} (adopted)` })),
     usage: () => ({ running: holders.length, waiting: waiters.length, capacity: options.capacity }),
-    /** Grants what waits for room on the host (`memory`), which came free without a slot doing so. */
-    poke: () => grant(),
+
     /**
      * Takes the waiting claims of run `owner` out of the queue at once, so no slot goes to them and none
      * counts as waiting. Their callers still wait until interrupted.

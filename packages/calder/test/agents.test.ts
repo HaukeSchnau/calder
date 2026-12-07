@@ -6,7 +6,7 @@ import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Agents from "#/controller/Agents.ts";
-import type * as HostMemory from "#/HostMemory.ts";
+import * as HostMemory from "#/HostMemory.ts";
 import type { AgentOrder, Pool } from "#/Protocol.ts";
 
 const auth = { token: "secret", name: "mac-a" };
@@ -30,11 +30,15 @@ const connect = (
     memory = null,
     each = null,
     host,
+    headroom = null,
+    reach = null,
     room = null,
   }: {
     memory?: number | null;
     each?: number | null;
     host?: string | null;
+    headroom?: number | null;
+    reach?: number | null;
     room?: HostMemory.Live | null;
     deploys?: string | null;
     evaluator?: boolean;
@@ -68,6 +72,8 @@ const connect = (
           memory,
           each,
           ...(host === undefined ? {} : { host }),
+          headroom,
+          reach,
           room,
         },
       )
@@ -1494,145 +1500,201 @@ describe("an agent with memory", () => {
   );
 });
 
-describe("an agent that reports its host's memory", () => {
+describe("an agent that admits by its host's memory", () => {
   const GiB = 1024 ** 3;
 
   const started = (agent: { readonly orders: ReadonlyArray<AgentOrder> }) =>
     agent.orders.flatMap((o) => (o._tag === "Start" ? [o.job] : []));
 
-  const job = (agents: Agents.Agents["Service"], id: string, memory: number) =>
-    Effect.forkChild(agents.run({ id, token: id }, "x86_64-linux", { memory }));
+  const job = (agents: Agents.Agents["Service"], id: string, memory?: number) =>
+    Effect.forkChild(
+      agents.run({ id, token: id }, "x86_64-linux", memory === undefined ? {} : { memory }),
+    );
+
+  /** dev-hauke's task agent: 4 slots, its floor as `memory` for older controllers, its reach. */
+  const devHauke = (room: HostMemory.Live | null) => ({
+    name: "dev-hauke-tasks",
+    platform: "x86_64-linux",
+    slots: 4,
+    memory: 5 * GiB,
+    each: 2.5 * GiB,
+    headroom: 8 * GiB,
+    reach: 30 * GiB,
+    room,
+  });
+
+  const offer = (agents: Agents.Agents["Service"], room: HostMemory.Live | null) =>
+    agents.offer({ ...auth, name: "dev-hauke-tasks" }, 4, room);
 
   it.effect("always runs one job when nothing runs, however full the host", () =>
     Effect.gen(function* () {
       const agents = Agents.make("secret", 1);
-
       // Interactive agents hold everything and the host stalls: CI still moves.
-      const agent = yield* connect(agents, {
-        platform: "x86_64-linux",
-        slots: 3,
-        memory: 30 * GiB,
-        each: 2.5 * GiB,
-        room: { free: -2 * GiB, pressure: 80, held: 0 },
-      });
-
+      const agent = yield* connect(agents, devHauke({ free: -2 * GiB, pressure: 80 }));
       yield* job(agents, "a", 4 * GiB);
       yield* job(agents, "b", 1 * GiB);
       yield* ticks;
       expect(started(agent)).toEqual(["a"]);
-      expect(agents.usage()[0]).toMatchObject({ free: 2, room: 0 });
+      expect(agents.usage()[0]).toMatchObject({ free: 3, room: 0 });
     }),
   );
 
   it.effect("starts no job beside others past the host's free memory", () =>
     Effect.gen(function* () {
       const agents = Agents.make("secret", 1);
-      const name = "dev-hauke-tasks";
-
-      const agent = yield* connect(agents, {
-        name,
-        platform: "x86_64-linux",
-        slots: 3,
-        memory: 30 * GiB,
-        room: { free: 20 * GiB, pressure: 0, held: 0 },
-      });
-
+      const agent = yield* connect(agents, devHauke({ free: 20 * GiB, pressure: 0 }));
       yield* job(agents, "a", 3 * GiB);
       yield* ticks;
-      // Its slots and its memory have room, but a's 3 GiB, which it holds only half of yet, and b's 3 GiB
-      // are more than the 4 GiB the host has free now.
-      yield* agents.offer({ ...auth, name }, 3, { free: 4 * GiB, pressure: 0, held: 1.5 * GiB });
+      // a's 3 GiB and b's 3 GiB are more than the 5 GiB the host has free now.
+      yield* offer(agents, { free: 5 * GiB, pressure: 0 });
       yield* job(agents, "b", 3 * GiB);
       yield* ticks;
       expect(started(agent)).toEqual(["a"]);
-
-      // Once a holds what it is expected to, the same 4 GiB free have room for b.
-      yield* agents.offer({ ...auth, name }, 3, { free: 4 * GiB, pressure: 0, held: 3 * GiB });
+      yield* offer(agents, { free: 6 * GiB, pressure: 0 });
       yield* ticks;
       expect(started(agent)).toEqual(["a", "b"]);
+    }),
+  );
+
+  it.effect("counts what its jobs reserved in full, whatever they hold already", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      // Sol's case: 6 GiB available, a running job that reserved 4 GiB and holds it only as page cache,
+      // which MemAvailable counts too. A 5 GiB job doesn't fit.
+      const agent = yield* connect(agents, devHauke({ free: 6 * GiB, pressure: 0 }));
+      yield* job(agents, "a", 4 * GiB);
+      yield* job(agents, "b", 5 * GiB);
+      yield* ticks;
+      expect(started(agent)).toEqual(["a"]);
     }),
   );
 
   it.effect("starts no job beside others while the host stalls on memory", () =>
     Effect.gen(function* () {
       const agents = Agents.make("secret", 1);
-      const name = "tower";
-
-      const agent = yield* connect(agents, {
-        name,
-        platform: "x86_64-linux",
-        slots: 2,
-        memory: 9 * GiB,
-        room: { free: 8 * GiB, pressure: 12, held: 0 },
-      });
-
+      const agent = yield* connect(agents, devHauke({ free: 20 * GiB, pressure: 12 }));
       yield* job(agents, "a", 1 * GiB);
       yield* job(agents, "b", 1 * GiB);
       yield* ticks;
       expect(started(agent)).toEqual(["a"]);
-
-      yield* agents.offer({ ...auth, name }, 2, { free: 8 * GiB, pressure: 3, held: 1 * GiB });
+      yield* offer(agents, { free: 20 * GiB, pressure: 3 });
       yield* ticks;
       expect(started(agent)).toEqual(["a", "b"]);
     }),
   );
 
-  it.effect("holds memory for a build on its host only while the host has room for it", () =>
+  it.effect("lets the host's memory, not its reach, say how many jobs run", () =>
     Effect.gen(function* () {
       const agents = Agents.make("secret", 1);
-      const name = "dev-hauke-tasks";
 
-      yield* connect(agents, {
-        name,
+      // The tower: 3 slots and a reach of 5.6 GiB. Three jobs of `each` reserve 7.5 GiB, which an idle
+      // tower has free.
+      const tower = yield* connect(agents, {
+        name: "tower",
         platform: "x86_64-linux",
         slots: 3,
-        memory: 30 * GiB,
-        room: { free: 3 * GiB, pressure: 0, held: 2 * GiB },
+        memory: 4 * GiB,
+        each: 2.5 * GiB,
+        headroom: 4 * GiB,
+        reach: 5.5625 * GiB,
+        room: { free: 9 * GiB, pressure: 0 },
       });
-      yield* job(agents, "a", 2 * GiB);
+
+      for (const id of ["a", "b", "c"]) yield* job(agents, id);
       yield* ticks;
-
-      const reasons: Array<string> = [];
-
-      const drill = yield* Effect.forkChild(
-        Effect.scoped(
-          agents.hold(name, 5 * GiB, {
-            label: "the drill",
-            onWaiting: (reason) => Effect.sync(() => void reasons.push(reason)),
-          }),
-        ),
-      );
-
-      yield* ticks;
-      expect(reasons).toEqual([
-        "5.0 GiB of dev-hauke-tasks's host, which has 3.0 GiB free beside its jobs",
-      ]);
-
-      yield* agents.offer({ ...auth, name }, 3, { free: 6 * GiB, pressure: 0, held: 2 * GiB });
-      yield* ticks;
-      yield* Fiber.join(drill);
+      expect(started(tower)).toEqual(["a", "b", "c"]);
+      // Its reach, not the floor an older controller fills, places jobs.
+      expect(agents.usage()[0]).toMatchObject({ memory: 5.5625 * GiB });
     }),
   );
 
-  it.effect("goes by its memory alone once it stops reporting the host's", () =>
+  it.effect("takes only its first job while it can't read its host's memory", () =>
     Effect.gen(function* () {
       const agents = Agents.make("secret", 1);
-      const name = "tower";
-
-      const agent = yield* connect(agents, {
-        name,
-        platform: "x86_64-linux",
-        slots: 2,
-        memory: 9 * GiB,
-        room: { free: 0, pressure: 0, held: 0 },
-      });
-
+      const agent = yield* connect(agents, devHauke(null));
       yield* job(agents, "a", 1 * GiB);
       yield* job(agents, "b", 1 * GiB);
       yield* ticks;
       expect(started(agent)).toEqual(["a"]);
+      yield* offer(agents, { free: 20 * GiB, pressure: 0 });
+      yield* ticks;
+      expect(started(agent)).toEqual(["a", "b"]);
+    }),
+  );
 
-      yield* agents.offer({ ...auth, name }, 2, null);
+  it.effect("takes only its first job once what it said of its host's memory is old", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      const agent = yield* connect(agents, devHauke({ free: 20 * GiB, pressure: 0 }));
+      yield* job(agents, "a", 1 * GiB);
+      yield* ticks;
+      // Its reports stopped: 31 s later the 20 GiB it said no longer count.
+      yield* later(HostMemory.freshFor + 1000);
+      yield* job(agents, "b", 1 * GiB);
+      yield* ticks;
+      expect(started(agent)).toEqual(["a"]);
+      yield* offer(agents, { free: 20 * GiB, pressure: 0 });
+      yield* ticks;
+      expect(started(agent)).toEqual(["a", "b"]);
+    }),
+  );
+
+  it.effect("grants one hold whatever the host holds, and another only beside it with room", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      const name = "dev-hauke-tasks";
+      // No worker runs; the drill and host-deploys each hold 5.5 GiB of the 8 GiB the host has free.
+      const agent = yield* connect(agents, devHauke({ free: 8 * GiB, pressure: 0 }));
+      const granted: Array<string> = [];
+      const reasons: Array<string> = [];
+      const release = { drill: Deferred.makeUnsafe<void>(), deploys: Deferred.makeUnsafe<void>() };
+
+      for (const label of ["drill", "deploys"] as const)
+        yield* Effect.forkChild(
+          Effect.scoped(
+            agents
+              .hold(name, 5.5 * GiB, {
+                label,
+                onWaiting: (reason) => Effect.sync(() => void reasons.push(reason)),
+              })
+              .pipe(
+                Effect.andThen(Effect.sync(() => void granted.push(label))),
+                Effect.andThen(Deferred.await(release[label])),
+              ),
+          ),
+        );
+      yield* ticks;
+      expect(granted).toEqual(["drill"]);
+      expect(reasons).toEqual([
+        "5.5 GiB of dev-hauke-tasks's host, which has 2.5 GiB free beside its work",
+      ]);
+
+      // Granted holds count as work on the host, so a job waits beside the drill too.
+      yield* job(agents, "a", 3 * GiB);
+      yield* ticks;
+      expect(started(agent)).toEqual([]);
+
+      yield* Deferred.succeed(release.drill, undefined);
+      yield* ticks;
+      expect(granted).toEqual(["drill", "deploys"]);
+    }),
+  );
+
+  it.effect("an agent without a headroom goes by its memory alone", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+
+      const agent = yield* connect(agents, {
+        name: "tower",
+        platform: "x86_64-linux",
+        slots: 3,
+        memory: 5 * GiB,
+        each: 2.5 * GiB,
+        // An older Calder's agent ignores what it doesn't know, and a room it sends counts for nothing.
+        room: { free: 0, pressure: 90 },
+      });
+
+      for (const id of ["a", "b", "c"]) yield* job(agents, id);
       yield* ticks;
       expect(started(agent)).toEqual(["a", "b"]);
     }),

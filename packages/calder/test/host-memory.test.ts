@@ -23,41 +23,29 @@ const proc = (available: number, avg10: number, avg60: number) => {
 };
 
 describe("a host's memory", () => {
-  it("is what is available beyond the headroom, the larger pressure, and what the jobs hold", () => {
-    const root = proc(28, 0.5, 2.25);
-    const jobs = join(root, "jobs");
-    mkdirSync(jobs);
-    writeFileSync(join(jobs, "memory.current"), `${3 * GiB}\n`);
-
-    expect(HostMemory.now(4 * GiB, jobs, root)).toEqual({
+  it("is what is available beyond the headroom, with the larger pressure", () => {
+    expect(HostMemory.now(4 * GiB, proc(28, 0.5, 2.25))).toEqual({
       free: 24 * GiB,
       pressure: 2.25,
-      held: 3 * GiB,
     });
   });
 
-  it("is unknown where /proc doesn't say, and the jobs hold nothing where their cgroup doesn't", () => {
-    expect(HostMemory.now(0, null, mkdtempSync(join(tmpdir(), "calder-host-memory-")))).toBeNull();
-    expect(HostMemory.now(1 * GiB, "/nonexistent", proc(2, 0, 0))).toEqual({
-      free: 1 * GiB,
-      pressure: 0,
-      held: 0,
-    });
+  it("is unknown where /proc doesn't say", () => {
+    expect(HostMemory.now(0, mkdtempSync(join(tmpdir(), "calder-host-memory-")))).toBeNull();
   });
 
-  it("admits work that fits beside what the running work has yet to grow into", () => {
-    const live = { free: 4 * GiB, pressure: 0, held: 1.5 * GiB };
+  it("admits work that fits beside all the running work reserved", () => {
+    const live = { free: 6 * GiB, pressure: 0 };
 
-    // 3 GiB reserved, 1.5 of it held: 1.5 still to come, so 2.5 GiB are left.
-    expect(HostMemory.room(live, 3 * GiB)).toBe(2.5 * GiB);
-    expect(HostMemory.admits(live, 3 * GiB, 2.5 * GiB)).toBe(true);
-    expect(HostMemory.admits(live, 3 * GiB, 3 * GiB)).toBe(false);
-    // Work that took more than it reserved leaves only what is free.
-    expect(HostMemory.room({ ...live, held: 5 * GiB }, 3 * GiB)).toBe(4 * GiB);
+    expect(HostMemory.room(live, 4 * GiB)).toBe(2 * GiB);
+    expect(HostMemory.admits(live, 4 * GiB, 2 * GiB)).toBe(true);
+    // Sol's case: the 4 GiB reservation is held as page cache, which MemAvailable counts too; a 5 GiB
+    // job still doesn't fit.
+    expect(HostMemory.admits(live, 4 * GiB, 5 * GiB)).toBe(false);
   });
 
   it("admits nothing while the host stalls on memory", () => {
-    const live = { free: 20 * GiB, pressure: HostMemory.pressureLimit, held: 0 };
+    const live = { free: 20 * GiB, pressure: HostMemory.pressureLimit };
 
     expect(HostMemory.room(live, 0)).toBe(0);
     expect(HostMemory.admits(live, 0, 0)).toBe(false);

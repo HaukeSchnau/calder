@@ -89,8 +89,8 @@ describe("an agent's units", () => {
       expect(result.calls).toEqual([
         "start --wait calder-job-pr@0a1b.service",
         "stop calder-job-pr@0a1b.service",
-        "start --wait calder-job-trusted@5709.service",
-        "stop calder-job-trusted@5709.service",
+        "start --wait calder-job-trusted-uncapped@5709.service",
+        "stop calder-job-trusted-uncapped@5709.service",
       ]);
       expect([result.kept, result.keptStopped]).toEqual([false, false]);
       // A host without systemd runs the job through its sandbox command, as the pool's user, with the same

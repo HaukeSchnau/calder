@@ -122,14 +122,16 @@ const agent = Command.make(
     ),
     headroom: Flag.Int("headroom").pipe(
       Flag.withDescription(
-        "Bytes of the host's available memory to leave to its other work, with --memory: it reports the host's memory to the controller, which gives it a job beside others only while what is available beyond this has room for it and the host doesn't stall on memory",
+        "Bytes of the host's available memory to leave to its other work: it reports the host's memory to the controller, which gives it a job beside others only while what is available beyond this has room for it and the host doesn't stall on memory, and starts each job in its pool's uncapped unit. Default: $CALDER_HEADROOM",
       ),
+      Flag.withFallbackConfig(Config.Int("CALDER_HEADROOM")),
       Flag.optional,
     ),
-    jobsCgroup: Flag.String("jobs-cgroup").pipe(
+    reach: Flag.Int("reach").pipe(
       Flag.withDescription(
-        "The cgroup directory that holds its jobs' units, with --headroom, whose memory.current says what they hold",
+        "With --headroom, the most its jobs could hold on the host, which the controller places jobs by instead of --memory; --memory stays what a controller without --headroom fills. Default: $CALDER_REACH",
       ),
+      Flag.withFallbackConfig(Config.Int("CALDER_REACH")),
       Flag.optional,
     ),
     workspaces: Flag.String("workspaces").pipe(
@@ -233,7 +235,7 @@ const agent = Command.make(
                     memory: Option.getOrNull(flags.memory),
                     each: Option.getOrNull(flags.each),
                     headroom: Option.getOrNull(flags.headroom),
-                    jobsCgroup: Option.getOrNull(flags.jobsCgroup),
+                    reach: Option.getOrNull(flags.reach),
                     admission: Option.getOrNull(flags.admission),
                     evaluator: Option.getOrNull(flags.evaluator),
                     evaluationStore: Option.getOrNull(flags.evaluationStore),

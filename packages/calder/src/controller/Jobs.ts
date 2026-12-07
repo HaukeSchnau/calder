@@ -305,8 +305,13 @@ export const layer = Layer.effect(Jobs)(
     const exec = (argv: ReadonlyArray<string>) =>
       Exec.exec(argv).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 
+    // With a headroom, this host admits its jobs by its memory (Runs `hostMemory`), and they run in their
+    // pool's uncapped unit, which the host defines only then: an older controller, whose config lacks it,
+    // starts the capped ones. An uncapped unit is as large as a large one.
     const templateOf = (pool: Pool, large: boolean) =>
-      `calder-job-${pool}${large && sandboxed(pool) ? "-large" : ""}`;
+      config.jobs.headroom !== undefined
+        ? `calder-job-${pool}-uncapped`
+        : `calder-job-${pool}${large && sandboxed(pool) ? "-large" : ""}`;
 
     const groupOf = (pool: Pool) => groupId(`calder-${pool}`);
 
@@ -558,6 +563,7 @@ export const layer = Layer.effect(Jobs)(
         "calder-job-fork-large@*.service",
         "calder-job-trusted@*.service",
         "calder-job-default-branch@*.service",
+        "calder-job-*-uncapped@*.service",
       ]);
 
       const kept = new Set(

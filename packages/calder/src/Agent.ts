@@ -54,13 +54,13 @@ export interface Options {
   readonly each: number | null;
   /**
    * Bytes of the host's available memory it leaves to the host's other work: it tells the controller,
-   * at connect and every `reportEvery`, what is available beyond them, the host's memory pressure and
-   * what its jobs hold, and takes a job beside others only while that has room for it (HostMemory
-   * `admits`). Null where only `memory` counts.
+   * at connect and every `reportEvery`, what is available beyond them and the host's memory pressure,
+   * and takes a job beside others only while that has room for it (HostMemory `admits`). Its jobs then
+   * run in their pool's uncapped unit (`unitOf`). Null where only `memory` counts.
    */
   readonly headroom: number | null;
-  /** The cgroup directory that holds every job's unit, whose memory.current says what its jobs hold. */
-  readonly jobsCgroup: string | null;
+  /** With `headroom`, the most its jobs could hold on the host, which the controller places jobs by (`work`'s `reach`). */
+  readonly reach: number | null;
   /** Where workers keep their task slots and extracted `.calder/` directories. */
   readonly workspaces: string;
   /** argv that starts this calder, before `worker <job>`. */
@@ -204,8 +204,13 @@ export const poolsOf = (
   return pools;
 };
 
-/** The host's unit that runs a job of `pool` (`calder agent --units`), like the controller's. */
-export const unitOf = (pool: Pool, job: string) => `calder-job-${pool}@${job}.service`;
+/**
+ * The host's unit that runs a job of `pool` (`calder agent --units`), like the controller's. An agent that
+ * admits jobs by its host's memory (`headroom`) starts the pool's uncapped unit, which a host defines
+ * beside the capped one: an older Calder, which agent-follow may still run, starts only the capped one.
+ */
+export const unitOf = (pool: Pool, job: string, uncapped = false) =>
+  `calder-job-${pool}${uncapped ? "-uncapped" : ""}@${job}.service`;
 
 /** A derivation's store path, which an evaluation's worker may ask its agent to push (`push`). */
 export const drvPath = /^\/nix\/store\/[0-9a-df-np-sv-z]{32}-[A-Za-z0-9+._?=-]+\.drv$/;
@@ -342,6 +347,8 @@ export const runInUnit = (
     readonly push?:
       | ((drvs: ReadonlyArray<string>, signal: AbortSignal) => Promise<ControllerProxy.Pushed>)
       | null;
+    /** Starts the pool's uncapped unit (`unitOf`). */
+    readonly uncapped?: boolean;
   },
   order: Extract<AgentOrder, { readonly _tag: "Start" }>,
 ) => {
@@ -408,7 +415,7 @@ export const runInUnit = (
       }).pipe(Effect.ensuring(stop));
     }
 
-    const unit = unitOf(pool, order.job);
+    const unit = unitOf(pool, order.job, options.uncapped === true);
 
     // However the wait ends, the unit doesn't outlive the job's directory: systemctl may lose systemd
     // while the unit runs on.
@@ -456,8 +463,7 @@ export const run = (options: Options) =>
 
     let offering = offered();
 
-    const room = () =>
-      options.headroom === null ? null : HostMemory.now(options.headroom, options.jobsCgroup);
+    const room = () => (options.headroom === null ? null : HostMemory.now(options.headroom));
 
     // An evaluation's worker in a unit asks the agent to push what it evaluated, since only the agent may
     // read the store's key.
@@ -513,7 +519,7 @@ export const run = (options: Options) =>
         "--plain",
         "--no-legend",
         "--state=active,activating,deactivating",
-        ...unitPools.map((pool) => unitOf(pool, "*")),
+        ...unitPools.flatMap((pool) => [unitOf(pool, "*"), unitOf(pool, "*", true)]),
       ]);
 
       const left = listed.stdout
@@ -563,7 +569,13 @@ export const run = (options: Options) =>
             (host === null || sandboxed(order.pool ?? "trusted"))
           ) {
             return yield* runInUnit(
-              { units: options.units, url: options.url, sandbox: host, push: pushes },
+              {
+                units: options.units,
+                url: options.url,
+                sandbox: host,
+                push: pushes,
+                uncapped: options.headroom !== null,
+              },
               order,
             );
           }
@@ -673,6 +685,8 @@ export const run = (options: Options) =>
           memory: options.memory,
           each: options.each,
           host: hostname(),
+          headroom: options.headroom,
+          reach: options.reach,
           room: room(),
         })
         .pipe(Stream.runForEach(obey));

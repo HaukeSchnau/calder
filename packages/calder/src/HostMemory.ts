@@ -3,16 +3,14 @@ import { join } from "node:path";
 
 /**
  * A host's memory as an agent sees it now: what is free beyond the headroom it keeps for everything else,
- * how much the host stalls on memory, and what its jobs hold. The host's other work, such as interactive
- * agents and Nix builds, takes what it needs from the same memory, so nothing here is reserved for jobs.
+ * and how much the host stalls on memory. The host's other work, such as interactive agents and Nix
+ * builds, takes what it needs from the same memory, so nothing here is reserved for jobs.
  */
 export interface Live {
   /** Bytes MemAvailable holds beyond the headroom; negative once the host is below the headroom. */
   readonly free: number;
   /** The share of the last 10 and 60 seconds some task stalled on memory, the larger of the two, in percent. */
   readonly pressure: number;
-  /** Bytes the jobs hold now (their slice's memory.current), 0 where unknown. */
-  readonly held: number;
 }
 
 /**
@@ -21,6 +19,12 @@ export interface Live {
  * host: on 7 Dec srv-2 read 67 while its agents swapped at their ceiling.
  */
 export const pressureLimit = 10;
+
+/**
+ * How long a host's memory as an agent last said it counts. Agents say it every 5 seconds; one that
+ * stopped saying it gets no job beside its others until it says it again.
+ */
+export const freshFor = 30_000;
 
 const read = (file: string) => {
   try {
@@ -44,35 +48,29 @@ export const parsePressure = (text: string): number | undefined => {
   return match === null ? undefined : Math.max(Number(match[1]), Number(match[2]));
 };
 
-/**
- * The host's memory now, keeping `headroom` bytes free, with what the jobs in cgroup `jobs` (a directory
- * below /sys/fs/cgroup) hold. Null where /proc doesn't say, as on macOS.
- */
-export const now = (headroom: number, jobs: string | null, proc = "/proc"): Live | null => {
+/** The host's memory now, keeping `headroom` bytes free. Null where /proc doesn't say, as on macOS. */
+export const now = (headroom: number, proc = "/proc"): Live | null => {
   const available = parseAvailable(read(join(proc, "meminfo")) ?? "");
   const pressure = parsePressure(read(join(proc, "pressure/memory")) ?? "");
 
-  if (available === undefined || pressure === undefined) return null;
-  const held = jobs === null ? undefined : Number(read(join(jobs, "memory.current"))?.trim());
-
-  return {
-    free: available - headroom,
-    pressure,
-    held: held !== undefined && Number.isSafeInteger(held) && held > 0 ? held : 0,
-  };
+  return available === undefined || pressure === undefined
+    ? null
+    : { free: available - headroom, pressure };
 };
 
 /**
- * Bytes free for new work beside work that reserved `reserved` bytes, of which `live.held` is already in
- * use: what is free less what the running work has yet to grow into. None while the host stalls on memory.
+ * Bytes free for new work beside work that reserved `reserved` bytes: what is free less all of what the
+ * running work reserved. What that work already holds counts twice, once in MemAvailable and once in its
+ * reservation, since nothing says which of it MemAvailable still counts: a job's page cache does, and a
+ * finished job's cgroup keeps its charge. None while the host stalls on memory.
  */
 export const room = (live: Live, reserved: number) =>
-  live.pressure >= pressureLimit ? 0 : live.free - Math.max(0, reserved - live.held);
+  live.pressure >= pressureLimit ? 0 : live.free - reserved;
 
 /**
- * Whether work of `bytes` may start now beside work that reserved `reserved` (`room`). Callers let a job
+ * Whether work of `bytes` may start now beside work that reserved `reserved` (`room`). Callers let work
  * start whatever this says while none of theirs runs, so CI always moves, however much the host's other
  * work holds.
  */
 export const admits = (live: Live, reserved: number, bytes: number) =>
-  live.pressure < pressureLimit && bytes <= room(live, reserved);
+  live.pressure < pressureLimit && reserved + bytes <= live.free;
