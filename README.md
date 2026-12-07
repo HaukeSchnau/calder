@@ -694,6 +694,7 @@ calder controller --config <file>      # the service
 calder worker <job>                    # started by the controller in a systemd unit, or by an agent
 calder agent --url <controller> --token-file <f> --name <n> --workspaces <dir> [--slots n] [--admission cmd]
   [--memory <bytes> [--each <bytes>]]  # takes a job only while its expected peak fits beside the running jobs'
+  [--headroom <bytes> --jobs-cgroup <dir>]  # and while the host's free memory has room for it
   [--evaluation-store <store>]       # also evaluates builds for the controller, pushing to its store
   [--evaluator <store>]              # with --evaluator, evaluates builds for the controller instead
   [--units <dir> [--sandbox <cmd>] [--pools pr,trusted]]  # also pull requests' jobs, sandboxed
@@ -719,6 +720,17 @@ on one agent, so jobs that queued after it don't take that room meanwhile. A job
 holds whole runs alone on one. So `--slots` can follow the size most jobs have rather than the largest: with
 10 GiB and room for two jobs at their 4.5 GiB worst case, an agent left its cores idle while half its jobs
 held under 2 GiB.
+
+An agent with `--headroom` also takes jobs by its host's memory now, which other work on the host, such as
+interactive agents, takes from too: every 5 seconds it tells the controller what MemAvailable holds beyond
+the headroom, the host's memory pressure (PSI's `some`, the larger of avg10 and avg60) and what its jobs
+hold (`--jobs-cgroup`'s memory.current). The controller then gives it a job beside its running ones only
+while the pressure is under 10 % and what is free has room for the job and for what the running jobs have
+yet to grow into, their reservations less what they hold. A job starts whenever the agent runs none, so CI
+always moves, whatever the host's other work holds. The controller's `jobs.headroom` does the same for the
+tasks it runs itself, counting each running task at all it reserved. With a headroom, a job's unit has no
+memory limits of its own (worker-sandbox.nix): admission is what keeps the host from running out, and when
+it does anyway the kernel kills jobs first.
 
 An agent with `--evaluation-store <store>` takes the controller's build evaluations too, the job the first
 build a plan left unevaluated starts, and an evaluator agent (`--evaluator <store>`) only those: no task or

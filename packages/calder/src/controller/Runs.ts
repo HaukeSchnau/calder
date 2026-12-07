@@ -13,6 +13,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import * as Exec from "#/Exec.ts";
+import * as HostMemory from "#/HostMemory.ts";
 import { nixSettings } from "#/NixSettings.ts";
 import { malformed, only, storeDrv, storePath } from "#/StorePaths.ts";
 import { placementToken, secretsDigest, sha256, taskKey } from "#/Keys.ts";
@@ -272,6 +273,14 @@ export const layerCore = Layer.effect(RunsCore)(
         capacity: config.jobs.slots.tasks,
         perProject: Math.max(1, config.jobs.slots.tasks - 1),
         lane,
+        ...(config.jobs.headroom === undefined
+          ? {}
+          : {
+              memory: {
+                live: () => HostMemory.now(config.jobs.headroom!, null),
+                each: Math.floor((config.jobs.memory ?? 0) / Math.max(1, config.jobs.slots.tasks)),
+              },
+            }),
       }),
       actions: Slots.make({ capacity: config.jobs.slots.actions, lane }),
       // Agents limit themselves; this only orders their jobs.
@@ -1917,6 +1926,7 @@ export const layerCore = Layer.effect(RunsCore)(
           ...(options.action ? {} : { owner: run.id }),
           ...(options.spill === undefined ? {} : { spill: options.spill }),
           ...(options.raised === undefined ? {} : { raised: options.raised }),
+          memory: options.memory ?? null,
         };
 
         const work = (
@@ -4592,6 +4602,9 @@ export const layerCore = Layer.effect(RunsCore)(
       );
 
       if (Date.now() >= rouseFrom) for (const platform of wanted) yield* agents.rouse(platform);
+
+      // Tasks that wait here for room on this host start once it came free (Slots `memory`).
+      slots.tasks.poke();
     }).pipe(Effect.andThen(Effect.sleep(spillEvery)), Effect.forever, Effect.forkScoped);
 
     return { plan, step, built, finish, cancel, supersede, audit, retry, unblocked };

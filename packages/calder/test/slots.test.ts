@@ -483,6 +483,78 @@ describe("Slots", () => {
   );
 });
 
+describe("slots of a pool that runs on this host's memory", () => {
+  const GiB = 1024 ** 3;
+
+  /** A pool of `capacity` whose host's memory is `host.live`, which a test changes. */
+  const pool = (capacity: number, live: { free: number; pressure: number }) => {
+    const host = { live: { ...live, held: 0 } };
+
+    return {
+      host,
+      slots: Slots.make({ capacity, memory: { live: () => host.live, each: 2 * GiB } }),
+    };
+  };
+
+  it.effect("always starts one task when none runs, however full the host", () =>
+    Effect.gen(function* () {
+      const { slots } = pool(2, { free: -3 * GiB, pressure: 70 });
+      const { order, job } = yield* harness(slots);
+      yield* job("test", { project: "t3code", expected: minutes(5), run: 0, memory: 4 * GiB });
+      yield* job("lint", { project: "t3code", expected: minutes(1), run: 0, memory: 1 * GiB });
+      yield* Effect.yieldNow;
+      expect(order).toEqual(["test"]);
+      expect(slots.waitsFor({ project: "t3code", expected: 0, run: 0 })).toMatch(
+        /the host stalls on memory \(70%\)$/,
+      );
+    }),
+  );
+
+  it.effect(
+    "starts no task beside others past the host's free memory, and one once it came free",
+    () =>
+      Effect.gen(function* () {
+        const { host, slots } = pool(3, { free: 6 * GiB, pressure: 0 });
+        const { order, job } = yield* harness(slots);
+        yield* job("a", { project: "t3code", expected: minutes(5), run: 0, memory: 3 * GiB });
+        yield* Effect.yieldNow;
+        // a's 3 GiB count in full beside what is free: 3 more fit into 6, 4 don't.
+        yield* job("b", { project: "t3code", expected: minutes(5), run: 0, memory: 4 * GiB });
+        yield* Effect.yieldNow;
+        expect(order).toEqual(["a"]);
+        expect(
+          slots.waitsFor({ project: "hopwatch", expected: 0, run: 0, memory: 4 * GiB }),
+        ).toMatch(/the host has 3\.0 GiB free for its 4\.0 GiB$/);
+
+        host.live = { free: 8 * GiB, pressure: 0, held: 0 };
+        slots.poke();
+        yield* Effect.yieldNow;
+        expect(order).toEqual(["a", "b"]);
+        // A task without an expected peak reserves the pool's `each`: 3 + 4 + 2 is past 8.
+        yield* job("c", { project: "hopwatch", expected: minutes(1), run: 0 });
+        yield* Effect.yieldNow;
+        expect(order).toEqual(["a", "b"]);
+      }),
+  );
+
+  it.effect("lets critical work through whatever the host's memory", () =>
+    Effect.gen(function* () {
+      const { slots } = pool(2, { free: 0, pressure: 0 });
+      const { order, job } = yield* harness(slots);
+      yield* job("test", { project: "t3code", expected: minutes(5), run: 0, memory: 4 * GiB });
+      yield* job("deploy", {
+        project: "fleet",
+        expected: minutes(1),
+        run: 0,
+        critical: true,
+        memory: 1 * GiB,
+      });
+      yield* Effect.yieldNow;
+      expect(order).toEqual(["test", "deploy"]);
+    }),
+  );
+});
+
 describe("a build's expected time", () => {
   it("follows how many derivations it would build against how many the step usually builds, never above its usual time", () => {
     const usual = minutes(50);

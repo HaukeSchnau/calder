@@ -10,6 +10,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { readFileSync } from "node:fs";
 import * as Exec from "#/Exec.ts";
+import * as HostMemory from "#/HostMemory.ts";
 import {
   type AgentOrder,
   compatibility,
@@ -44,6 +45,11 @@ interface Connection {
   readonly each: number | null;
   /** The host it runs on, by its hostname; null from older agents. */
   readonly host: string | null;
+  /**
+   * Its host's memory as it last said (`calder agent --headroom`): a job also needs room there, beside
+   * whatever else the host runs. Null where only `memory` counts.
+   */
+  live: HostMemory.Live | null;
   readonly orders: Queue.Queue<AgentOrder, Cause.Done>;
 }
 
@@ -219,6 +225,16 @@ export const holdsWhole = (agent: { readonly memory: number | null }, expected: 
 const bytes = (value: number | null | undefined) =>
   value !== null && value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : null;
 
+/** The host memory an agent sent, or null when it isn't one. */
+const liveOf = (room: HostMemory.Live | null | undefined): HostMemory.Live | null =>
+  room !== null &&
+  room !== undefined &&
+  [room.free, room.pressure, room.held].every(Number.isFinite) &&
+  room.pressure >= 0 &&
+  room.held >= 0
+    ? { free: room.free, pressure: room.pressure, held: room.held }
+    : null;
+
 /**
  * How long an agent's evaluation may run before the controller stops it (Jobs `expire`), so a hung one
  * frees the agent for the evaluations waiting behind it. From 1 to 4 Dec, fleet's 80 builds
@@ -346,6 +362,7 @@ export class Agents extends Context.Service<
         readonly memory?: number | null;
         readonly each?: number | null;
         readonly host?: string | null;
+        readonly room?: HostMemory.Live | null;
       },
     ) => Stream.Stream<AgentOrder, Unauthorized>;
     readonly exited: (
@@ -356,6 +373,7 @@ export class Agents extends Context.Service<
     readonly offer: (
       auth: { readonly token: string; readonly name: string },
       slots: number,
+      room?: HostMemory.Live | null,
     ) => Effect.Effect<void, Unauthorized>;
     readonly usage: () => ReadonlyArray<AgentUsage>;
     /**
@@ -613,9 +631,11 @@ export const make = (
       0,
     );
 
+  /** Bytes of the agent's `memory` its running jobs hold places for. */
+  const jobsReserved = (agent: string) => slotted(agent).reduce((sum, p) => sum + p.reserves, 0);
+
   /** Bytes of the agent's `memory` its running jobs and granted holds hold places for. */
-  const reserved = (agent: string) =>
-    slotted(agent).reduce((sum, p) => sum + p.reserves, 0) + holding(agent, true);
+  const reserved = (agent: string) => jobsReserved(agent) + holding(agent, true);
 
   /**
    * Bytes the holds that wait for the agent will take, which no job may take from them meanwhile; for an
@@ -737,19 +757,61 @@ export const make = (
     );
   };
 
-  /** Whether a job expected to hold `expected` bytes fits beside the agent's running jobs, holds and drain. */
+  /**
+   * Bytes the agent's granted and waiting holds and its drain keep beside its jobs, and a job of `bytes`:
+   * what must fit beside the jobs' own reservations.
+   */
+  const beside = (c: Connection, bytes: number, drain: Drain | null, before: number) =>
+    holding(c.name, true) +
+    awaited(c.name, before) +
+    (drain?.agent === c.name ? drain.bytes : 0) +
+    bytes;
+
+  /**
+   * The agent's host's memory, where the agent says it and runs a job: its first job starts whatever the
+   * host holds, so CI always moves.
+   */
+  const limiting = (c: Connection) =>
+    c.live !== null && slotted(c.name).length > 0 ? c.live : null;
+
+  /**
+   * Whether a job expected to hold `expected` bytes fits beside the agent's running jobs, holds and drain:
+   * in its `memory`, and where its host's memory limits it (`limiting`), there too.
+   */
   const fits = (
     c: Connection,
     expected: number | null,
     drain: Drain | null,
     before = Number.POSITIVE_INFINITY,
-  ) =>
-    c.memory === null ||
-    reserved(c.name) +
-      awaited(c.name, before) +
-      (drain?.agent === c.name ? drain.bytes : 0) +
-      reservation(c, expected) <=
-      c.memory;
+  ) => {
+    if (c.memory === null) return true;
+    const jobs = jobsReserved(c.name);
+    const kept = beside(c, reservation(c, expected), drain, before);
+    const live = limiting(c);
+
+    return jobs + kept <= c.memory && (live === null || HostMemory.admits(live, jobs, kept));
+  };
+
+  /** Bytes a job may still take on the agent (`fits`), which has `memory`. */
+  const roomOn = (c: Connection, drain: Drain | null) => {
+    const jobs = jobsReserved(c.name);
+    const kept = beside(c, 0, drain, Number.POSITIVE_INFINITY);
+    const live = limiting(c);
+    const own = c.memory! - jobs - kept;
+
+    return live === null ? own : Math.min(own, HostMemory.room(live, jobs) - kept);
+  };
+
+  /** Whether the agent's host has room for the hold beside its jobs and granted holds (`limiting`). */
+  const roomFor = (h: Hold) => {
+    const c = connections.get(h.agent);
+    const live = c === undefined ? null : limiting(c);
+
+    return (
+      live === null ||
+      HostMemory.admits(live, jobsReserved(h.agent), holding(h.agent, true) + holdSize(h))
+    );
+  };
 
   const grant = (h: Hold, now: number) => {
     h.state = { since: now };
@@ -800,7 +862,15 @@ export const make = (
       else if (on(h.agent).some((p) => p.stopping)) reason = `${h.agent} to stop a worker`;
       else if (memory !== null && (behind.has(h.agent) || reserved(h.agent) + holdSize(h) > memory))
         reason = holdReason(h, memory);
-      else {
+      // Where the host's memory limits the agent (`limiting`), the hold needs room there too.
+      else if (memory !== null && !roomFor(h)) {
+        const live = limiting(connections.get(h.agent)!)!;
+
+        reason =
+          live.pressure >= HostMemory.pressureLimit
+            ? `${gib(holdSize(h))} of ${h.agent}'s host, which stalls on memory (${Math.round(live.pressure)}%)`
+            : `${gib(holdSize(h))} of ${h.agent}'s host, which has ${gib(Math.max(0, HostMemory.room(live, jobsReserved(h.agent)) - holding(h.agent, true)))} free beside its jobs`;
+      } else {
         // An evaluation on the host may take more than it reserved, and an evaluator agent's reserves
         // nothing here: dev-hauke's evaluator was OOM-killed beside a rebuild drill's locked VMs
         // (fleet-751). So the hold waits for the running ones, and for those that asked first, and no
@@ -1315,6 +1385,7 @@ export const make = (
               const memory = bytes(agent.memory);
               const each = bytes(agent.each);
               const host = agent.host ?? null;
+              const live = liveOf(agent.room);
 
               const connection: Connection = {
                 name: auth.name,
@@ -1329,6 +1400,7 @@ export const make = (
                 memory,
                 each,
                 host,
+                live,
                 orders,
               };
 
@@ -1454,18 +1526,27 @@ export const make = (
         }),
       ),
     exited: (auth, job, code) => check(auth).pipe(Effect.andThen(finish(job, code))),
-    offer: (auth, slots) =>
+    offer: (auth, slots, room) =>
       check(auth).pipe(
         Effect.andThen(
           Effect.gen(function* () {
             const connection = connections.get(auth.name);
             const known = seen.get(auth.name);
 
-            if (connection === undefined || known === undefined || connection.slots === slots)
-              return;
-            connection.slots = slots;
-            known.slots = slots;
-            yield* Effect.logInfo(`agent ${auth.name} offers ${slots} slots`);
+            if (connection === undefined || known === undefined) return;
+            const live = liveOf(room);
+            const changed = connection.slots !== slots;
+
+            if (!changed && live === null && connection.live === null) return;
+            connection.live = live;
+
+            if (changed) {
+              connection.slots = slots;
+              known.slots = slots;
+              yield* Effect.logInfo(`agent ${auth.name} offers ${slots} slots`);
+            }
+
+            // What is free changes all the time, so a job that waits for room looks again at every report.
             yield* assign;
           }),
         ),
@@ -1493,13 +1574,7 @@ export const make = (
             a.memory === null
               ? null
               : taking
-                ? Math.max(
-                    0,
-                    a.memory -
-                      reserved(name) -
-                      awaited(name) -
-                      (drain?.agent === name ? drain.bytes : 0),
-                  )
+                ? Math.max(0, roomOn(connections.get(name)!, drain))
                 : 0,
         };
       });

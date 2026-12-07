@@ -101,7 +101,8 @@ let
         mode = "systemd";
         inherit (cfg) slots;
       }
-      // lib.optionalAttrs (cfg.jobMemory != null) { memory = cfg.jobMemory; };
+      // lib.optionalAttrs (cfg.jobMemory != null) { memory = cfg.jobMemory; }
+      // lib.optionalAttrs (cfg.headroom != null) { inherit (cfg) headroom; };
       inherit (cfg) owners untrustedBranches;
       fleet = map (e: if builtins.isString e then e else lib.filterAttrs (_: v: v != null) e) cfg.fleet;
       projects = lib.mapAttrs (
@@ -164,6 +165,7 @@ let
     serviceConfig =
       import ./worker-sandbox.nix {
         inherit pool;
+        limits = cfg.headroom == null;
         slice = "${jobsSlice}.slice";
         writable = [
           "${stateDir}/workspaces/${pool}"
@@ -372,6 +374,13 @@ in
         );
       };
       description = "How many workers of each kind run at once on this host. Agents take what else they can.";
+    };
+
+    headroom = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      example = 4294967296;
+      description = "Bytes of the host's available memory this host's tasks leave to its other work. A task then starts beside others only while what is available beyond it has room for the task's expected peak, or `jobMemory` over the task slots for one without, and the host doesn't stall on memory; one starts whenever none runs. The workers' units then have no memory limits of their own: one may grow into what is free, and the kernel kills jobs first when the host runs out.";
     };
 
     jobMemory = lib.mkOption {
@@ -620,7 +629,7 @@ in
         lib.nameValuePair "calder-job-${pool}-large@" (
           lib.recursiveUpdate (workerUnit pool) {
             description = "Calder ${pool} worker %i with more memory";
-            serviceConfig = {
+            serviceConfig = lib.optionalAttrs (cfg.headroom == null) {
               MemoryHigh = "7G";
               MemoryMax = "8G";
             };

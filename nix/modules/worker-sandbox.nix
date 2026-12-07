@@ -7,11 +7,16 @@
 # job all of it, so each job's unit may grow to it, and is killed 1 GiB past it, as the fixed limits
 # below are; a slice above may cap it sooner. At the fixed 6G, t3code's `static` (7.5 GiB) swapped into
 # its 30-minute timeout on dev-hauke, whose agent offers 7.5 GiB (5 Dec).
+#
+# Without `limits`, a job's unit has no memory limits of its own: the host admits jobs by its free memory
+# (agent.nix and controller.nix `headroom`), and one may grow into whatever is free. When the host runs out
+# anyway, the kernel kills a job first (OOMScoreAdjust below).
 {
   pool,
   writable,
   slice ? "calder-jobs.slice",
   memory ? null,
+  limits ? true,
 }:
 let
   # Pull requests', a fork's or a same repository's; the trusted pool and the default branch's have the network.
@@ -19,33 +24,40 @@ let
     "pr"
     "fork"
   ];
+  # An evaluator stops at 80% of MemoryHigh and a new one goes on; a large flake's pull requests evaluate
+  # in calder-job-pr-large@ (a project's largeEvaluations). At 3.5G a pull request's desktop build of an
+  # Electron app thrashed for 30 minutes (61 GB read from disk, 1.5 minutes of CPU).
+  memoryLimits =
+    if !limits then
+      { }
+    else
+      {
+        MemoryHigh =
+          if memory != null then
+            memory
+          else if sandboxed then
+            "6G"
+          else
+            "7G";
+        MemoryMax =
+          if memory != null then
+            memory + 1024 * 1024 * 1024
+          else if sandboxed then
+            "7G"
+          else
+            "8G";
+        MemorySwapMax = "1G";
+      };
 in
-{
+memoryLimits
+// {
   User = "calder-${pool}";
   Group = "calder-${pool}";
   KillMode = "control-group";
   TimeoutStopSec = 30;
   RuntimeMaxSec = "4h";
-  # All jobs share one slice, which the host sizes. An evaluator stops at 80% of MemoryHigh and a new
-  # one goes on; a large flake's pull requests evaluate in calder-job-pr-large@ (a project's
-  # largeEvaluations). At 3.5G a pull request's desktop build of an Electron app thrashed for 30
-  # minutes (61 GB read from disk, 1.5 minutes of CPU).
+  # All jobs share one slice, which the host sizes.
   Slice = slice;
-  MemoryHigh =
-    if memory != null then
-      memory
-    else if sandboxed then
-      "6G"
-    else
-      "7G";
-  MemoryMax =
-    if memory != null then
-      memory + 1024 * 1024 * 1024
-    else if sandboxed then
-      "7G"
-    else
-      "8G";
-  MemorySwapMax = "1G";
   # The kernel's OOM killer takes a job before anyone's session, which an agent like T3 runs at 800.
   # A job that died on an agent runs again on the controller (Runs.ts `attempt`).
   OOMScoreAdjust = 1000;

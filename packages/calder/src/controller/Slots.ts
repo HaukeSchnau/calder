@@ -1,6 +1,7 @@
 import type * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as HostMemory from "#/HostMemory.ts";
 import type { Pool } from "#/Protocol.ts";
 
 /** What a step asks the pool for. */
@@ -39,6 +40,8 @@ export interface Claim {
     /** Bytes the job is expected to hold at most, which the agent needs room for (Agents `reservation`). */
     readonly memory?: number | null;
   };
+  /** Bytes the job is expected to hold at most, which a pool with `memory` needs room for here. */
+  readonly memory?: number | null;
 }
 
 interface Waiter extends Claim {
@@ -55,6 +58,8 @@ interface Holder {
   readonly project: string;
   readonly label: string;
   readonly critical: boolean;
+  /** Bytes of the host's memory it holds a place for, in a pool with `memory`. */
+  readonly reserves: number;
 }
 
 /**
@@ -67,6 +72,8 @@ interface Holder {
  * `maxPerProject` holds even then. Critical claims go before all others and have `lane` slots beyond
  * `capacity` to themselves.
  */
+const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+
 export const make = (options: {
   readonly capacity: number;
   readonly perProject?: number;
@@ -77,6 +84,17 @@ export const make = (options: {
   readonly now?: () => number;
   /** How often a waiting claim's reason is read again, for `with`'s `onWaiting`. */
   readonly refresh?: Duration.Input;
+  /**
+   * For a pool whose jobs run on this host: a claim that isn't critical starts beside the pool's others only
+   * while the host has room for what it is expected to hold (HostMemory `admits`), each running claim
+   * counted at all it reserved; one starts whenever none runs. `poke` looks again once memory came free.
+   */
+  readonly memory?: {
+    /** The host's memory now, or null where it can't be read. */
+    readonly live: () => HostMemory.Live | null;
+    /** Bytes a claim reserves that has no expected peak. */
+    readonly each: number;
+  };
 }) => {
   const now = options.now ?? Date.now;
   const lane = options.lane ?? 0;
@@ -93,15 +111,41 @@ export const make = (options: {
   const under = (project: string) =>
     options.maxPerProject === undefined || (byProject.get(project) ?? 0) < options.maxPerProject;
 
+  /** Bytes of the host's memory a claim reserves in a pool with `memory`. */
+  const reservation = (claim: { readonly memory?: number | null | undefined }) =>
+    options.memory === undefined ? 0 : (claim.memory ?? options.memory.each);
+
+  /** The host's memory where it limits the claim: in a pool with `memory`, beside others, not critical. */
+  const limiting = (w: Claim) =>
+    options.memory === undefined || w.critical === true || holders.length === 0
+      ? null
+      : options.memory.live();
+
+  /** Whether the host has room for the claim (`memory`). */
+  const roomy = (w: Claim) => {
+    const live = limiting(w);
+
+    return (
+      live === null ||
+      HostMemory.admits(
+        live,
+        holders.reduce((sum, h) => sum + h.reserves, 0),
+        reservation(w),
+      )
+    );
+  };
+
   const take = (claim: {
     readonly project: string;
     readonly label?: string | undefined;
     readonly critical?: boolean | undefined;
+    readonly memory?: number | null | undefined;
   }) => {
     const holder: Holder = {
       project: claim.project,
       label: claim.label ?? claim.project,
       critical: claim.critical === true,
+      reserves: reservation(claim),
     };
 
     holders.push(holder);
@@ -122,7 +166,7 @@ export const make = (options: {
    * Whether a claim may have a slot now: background work leaves one free and yields to the rest, critical
    * work has the lane. Critical work fills the lane first, so the lane never counts against other work.
    */
-  const eligible = (w: Claim) => {
+  const free = (w: Claim) => {
     if (!under(w.project)) return false;
     const running = holders.length;
     const regular = running - Math.min(lane, holders.filter((h) => h.critical).length);
@@ -133,6 +177,9 @@ export const make = (options: {
 
     return regular < options.capacity;
   };
+
+  /** Whether a claim may have a slot now: a free one, and room on the host for it (`memory`). */
+  const eligible = (w: Claim) => free(w) && roomy(w);
 
   const grant = () => {
     while (true) {
@@ -279,7 +326,24 @@ export const make = (options: {
       ? "; background work starts only while another slot stays free"
       : "";
 
-    return `${busy}${who === "" ? "" : `: ${who}`}${ahead > 0 ? `; ${ahead} ahead` : ""}${yielding}`;
+    const live = free(claim) ? limiting(claim) : null;
+
+    const memory =
+      live === null || roomy(claim)
+        ? ""
+        : live.pressure >= HostMemory.pressureLimit
+          ? `; the host stalls on memory (${Math.round(live.pressure)}%)`
+          : `; the host has ${gib(
+              Math.max(
+                0,
+                HostMemory.room(
+                  live,
+                  holders.reduce((sum, h) => sum + h.reserves, 0),
+                ),
+              ),
+            )} free for its ${gib(reservation(claim))}`;
+
+    return `${busy}${who === "" ? "" : `: ${who}`}${ahead > 0 ? `; ${ahead} ahead` : ""}${yielding}${memory}`;
   };
 
   /** Waits for a slot, telling `onWaiting` why whenever that changes, from the first moment it has to wait. */
@@ -328,6 +392,8 @@ export const make = (options: {
     reserve: (project: string, label?: string) =>
       release(take({ project, label: label ?? `${project} (adopted)` })),
     usage: () => ({ running: holders.length, waiting: waiters.length, capacity: options.capacity }),
+    /** Grants what waits for room on the host (`memory`), which came free without a slot doing so. */
+    poke: () => grant(),
     /**
      * Takes the waiting claims of run `owner` out of the queue at once, so no slot goes to them and none
      * counts as waiting. Their callers still wait until interrupted.

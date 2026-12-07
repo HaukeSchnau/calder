@@ -111,6 +111,13 @@ export const ConfigSchema = Schema.Struct({
      * swapping here. Absent, every task may run here.
      */
     memory: Schema.optional(Schema.Number),
+    /**
+     * Bytes of the host's available memory its tasks leave to its other work: a task starts beside others
+     * only while what is available beyond this has room for its expected peak, or `memory` over the task
+     * slots for one without, and the host doesn't stall on memory (HostMemory `admits`). Absent, only the
+     * slots count.
+     */
+    headroom: Schema.optional(Schema.Number),
   }),
   /** Gitea owners whose repositories are enrolled when they carry `.calder/ci.ts`. */
   owners: Schema.Array(Schema.String),

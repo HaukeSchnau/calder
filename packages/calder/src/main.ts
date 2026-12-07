@@ -120,6 +120,18 @@ const agent = Command.make(
       ),
       Flag.optional,
     ),
+    headroom: Flag.Int("headroom").pipe(
+      Flag.withDescription(
+        "Bytes of the host's available memory to leave to its other work, with --memory: it reports the host's memory to the controller, which gives it a job beside others only while what is available beyond this has room for it and the host doesn't stall on memory",
+      ),
+      Flag.optional,
+    ),
+    jobsCgroup: Flag.String("jobs-cgroup").pipe(
+      Flag.withDescription(
+        "The cgroup directory that holds its jobs' units, with --headroom, whose memory.current says what they hold",
+      ),
+      Flag.optional,
+    ),
     workspaces: Flag.String("workspaces").pipe(
       Flag.withDescription("Where workers keep task slots and extracted .calder/ directories"),
     ),
@@ -220,6 +232,8 @@ const agent = Command.make(
                     slotsFile: Option.getOrNull(flags.slotsFile),
                     memory: Option.getOrNull(flags.memory),
                     each: Option.getOrNull(flags.each),
+                    headroom: Option.getOrNull(flags.headroom),
+                    jobsCgroup: Option.getOrNull(flags.jobsCgroup),
                     admission: Option.getOrNull(flags.admission),
                     evaluator: Option.getOrNull(flags.evaluator),
                     evaluationStore: Option.getOrNull(flags.evaluationStore),

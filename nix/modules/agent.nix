@@ -112,6 +112,7 @@ let
       import ./worker-sandbox.nix {
         inherit pool;
         inherit (cfg) memory;
+        limits = cfg.headroom == null;
         slice = "${jobsSlice}.slice";
         writable = [
           "${jobsState}/workspaces/${pool}"
@@ -213,6 +214,12 @@ in
       default = null;
       example = 2684354560;
       description = "Bytes a job reserves with `memory` when the controller knows no peak of its project's steps (`--each`); `memory / slots` when null.";
+    };
+    headroom = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      example = 4294967296;
+      description = "Bytes of the host's available memory its jobs leave to the host's other work, with `memory` (`--headroom`). The agent then tells the controller what is available beyond it, the host's memory pressure and what its jobs hold, every few seconds, and the controller gives it a job beside its running ones only while that has room for the job's expected peak and the host doesn't stall on memory; one job starts whenever none runs. Its jobs' units then have no memory limits of their own: one may grow into what is free, and the kernel kills jobs first when the host runs out.";
     };
     memoryGate = lib.mkOption {
       type = lib.types.nullOr (
@@ -354,6 +361,10 @@ in
             message = "a Calder agent evaluates in its jobs' units: give services.calder.agent slots";
           }
           {
+            assertion = cfg.headroom == null || (cfg.memory != null && runsJobs && cfg.memoryGate == null);
+            message = "a Calder agent's headroom admits its jobs by the host's memory beside `memory`, in its jobs' units: give services.calder.agent memory and slots, and no memoryGate";
+          }
+          {
             # Only the iptables firewall loads the rules below, which keep jobs off the host and its LAN.
             assertion =
               !runsJobs
@@ -446,6 +457,12 @@ in
               ++ lib.optionals (cfg.each != null) [
                 "--each"
                 (toString cfg.each)
+              ]
+              ++ lib.optionals (cfg.headroom != null) [
+                "--headroom"
+                (toString cfg.headroom)
+                "--jobs-cgroup"
+                "/sys/fs/cgroup/${cgroupOf jobsSlice}"
               ]
               ++ [
                 "--workspaces"

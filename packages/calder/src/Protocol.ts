@@ -606,6 +606,14 @@ export type AgentOrder = typeof AgentOrder.Type;
 
 const agentAuth = { token: Schema.String, name: Schema.String };
 
+/**
+ * The agent's host's memory now (`calder agent --headroom`, HostMemory `Live`): it takes a job only while
+ * that has room for it too. Older agents, and agents without a headroom, send none.
+ */
+const room = Schema.NullOr(
+  Schema.Struct({ free: Schema.Number, pressure: Schema.Number, held: Schema.Number }),
+).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null)));
+
 export class AgentRpcs extends RpcGroup.make(
   /**
    * The agent's orders while it is connected. `running` lists the jobs whose workers it still runs, so
@@ -665,6 +673,7 @@ export class AgentRpcs extends RpcGroup.make(
       host: Schema.NullOr(Schema.String).pipe(
         Schema.withDecodingDefaultKey(Effect.succeed<string | null>(null)),
       ),
+      room,
     },
     success: AgentOrder,
     error: Unauthorized,
@@ -674,6 +683,12 @@ export class AgentRpcs extends RpcGroup.make(
     payload: { ...agentAuth, job: Schema.String, code: Schema.Number },
     error: Unauthorized,
   }),
-  /** How many jobs the agent takes from now on; workers already running go on. */
-  Rpc.make("offer", { payload: { ...agentAuth, slots: Schema.Number }, error: Unauthorized }),
+  /**
+   * How many jobs the agent takes from now on, and its host's memory now; workers already running go on.
+   * An older controller ignores `room`.
+   */
+  Rpc.make("offer", {
+    payload: { ...agentAuth, slots: Schema.Number, room },
+    error: Unauthorized,
+  }),
 ) {}

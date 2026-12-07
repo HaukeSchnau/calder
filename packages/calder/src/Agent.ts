@@ -27,7 +27,14 @@ import * as ControllerProxy from "./ControllerProxy.ts";
 import * as Egress from "./controller/Egress.ts";
 import * as Exec from "./Exec.ts";
 import { groupId } from "./Groups.ts";
+import * as HostMemory from "./HostMemory.ts";
 import { type AgentOrder, AgentRpcs, compatibility, type Pool, sandboxed } from "./Protocol.ts";
+
+/**
+ * How often an agent with a headroom tells the controller its host's memory: a job that waits for room
+ * starts within this of the room coming free, and one large job's growth shows within it.
+ */
+const reportEvery = "5 seconds";
 
 export interface Options {
   /** The controller's URL. */
@@ -45,6 +52,15 @@ export interface Options {
   readonly memory: number | null;
   /** Bytes a job without a recorded peak reserves (`work`'s `each`). */
   readonly each: number | null;
+  /**
+   * Bytes of the host's available memory it leaves to the host's other work: it tells the controller,
+   * at connect and every `reportEvery`, what is available beyond them, the host's memory pressure and
+   * what its jobs hold, and takes a job beside others only while that has room for it (HostMemory
+   * `admits`). Null where only `memory` counts.
+   */
+  readonly headroom: number | null;
+  /** The cgroup directory that holds every job's unit, whose memory.current says what its jobs hold. */
+  readonly jobsCgroup: string | null;
   /** Where workers keep their task slots and extracted `.calder/` directories. */
   readonly workspaces: string;
   /** argv that starts this calder, before `worker <job>`. */
@@ -440,6 +456,9 @@ export const run = (options: Options) =>
 
     let offering = offered();
 
+    const room = () =>
+      options.headroom === null ? null : HostMemory.now(options.headroom, options.jobsCgroup);
+
     // An evaluation's worker in a unit asks the agent to push what it evaluated, since only the agent may
     // read the store's key.
     const store = options.evaluator ?? options.evaluationStore;
@@ -612,14 +631,18 @@ export const run = (options: Options) =>
         }
       });
 
-    if (options.slotsFile !== null) {
+    if (options.slotsFile !== null || options.headroom !== null) {
       yield* Effect.gen(function* () {
         const slots = offered();
 
-        if (slots === offering) return;
-        yield* client.offer({ ...auth, slots });
+        if (slots === offering && options.headroom === null) return;
+        yield* client.offer({ ...auth, slots, room: room() });
         offering = slots;
-      }).pipe(Effect.ignore, Effect.repeat(Schedule.spaced("10 seconds")), Effect.forkScoped);
+      }).pipe(
+        Effect.ignore,
+        Effect.repeat(Schedule.spaced(options.headroom === null ? "10 seconds" : reportEvery)),
+        Effect.forkScoped,
+      );
     }
 
     yield* Effect.logInfo(
@@ -650,6 +673,7 @@ export const run = (options: Options) =>
           memory: options.memory,
           each: options.each,
           host: hostname(),
+          room: room(),
         })
         .pipe(Stream.runForEach(obey));
     }).pipe(
