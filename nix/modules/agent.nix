@@ -55,7 +55,11 @@ let
   systemctl = "${config.systemd.package}/bin/systemctl";
   runsJobs = cfg.slots > 0;
   # Its jobs' units, and the workers it runs as its own user: deploys. A systemctl that fails counts as busy.
-  busy = "! jobs=$(${systemctl} list-units --state=active,activating --no-legend --plain 'calder-job-*@*.service') || [[ -n $jobs ]] || ${pkgs.procps}/bin/pgrep -u ${cfg.user} -f 'main.ts worker'";
+  # An agent without slots starts no units, and the units on its host are someone else's, such as srv-2's
+  # controller's, so only its deploys count.
+  busy =
+    lib.optionalString runsJobs "! jobs=$(${systemctl} list-units --state=active,activating --no-legend --plain 'calder-job-*@*.service') || [[ -n $jobs ]] || "
+    + "${pkgs.procps}/bin/pgrep -u ${cfg.user} -f 'main.ts worker'";
   follow = import ./agent-follow.nix {
     inherit lib pkgs busy;
     inherit (cfg) agentsUrl;
