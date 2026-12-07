@@ -51,7 +51,7 @@ export class UiRpcs extends RpcGroup.make(
   }),
   Rpc.make("run", { payload: { id: Schema.String }, success: RunDetail, error: NotFound }),
   /**
-   * History from VictoriaLogs, then live lines while the step runs. `limit` keeps the last lines of the
+   * History from vitals' hub, then live lines while the step runs. `limit` keeps the last lines of the
    * history (default 5000); `before` pages back from a line's `index`.
    */
   Rpc.make("logs", {
@@ -66,7 +66,7 @@ export class UiRpcs extends RpcGroup.make(
     error: NotFound,
     stream: true,
   }),
-  /** The run's trace from Tempo: steps, Nix builds, HTTP calls of deploys. */
+  /** The run's trace from vitals' hub: steps, Nix builds, HTTP calls of deploys. */
   Rpc.make("trace", {
     payload: { runId: Schema.String },
     success: Schema.Array(Span),
