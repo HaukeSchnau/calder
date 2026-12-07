@@ -12,6 +12,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { vi } from "vite-plus/test";
 import * as Rows from "#/controller/Rows.ts";
+import * as Trust from "#/controller/Trust.ts";
 import { appAttr, type Records, type RunInfo } from "#/Protocol.ts";
 import * as Footprint from "#/worker/Footprint.ts";
 import {
@@ -313,10 +314,14 @@ describe("records", () => {
           derivation: typeof drv,
           event = push("main"),
         ) =>
-          Rows.keepRecords({ project: "app", id, trust, fork, event }, "main", {
-            ...records,
-            evaluations: [{ ...records.evaluations[0]!, derivation }],
-          });
+          Rows.keepRecords(
+            { project: "app", id, trust },
+            Rows.provenanceOf({ trust, fork, event }, "main"),
+            {
+              ...records,
+              evaluations: [{ ...records.evaluations[0]!, derivation }],
+            },
+          );
 
         yield* keep("app-1", "trusted", 0, drv);
         yield* keep(
@@ -355,7 +360,9 @@ describe("records", () => {
         ).toEqual(["app-1", "app-2"]);
 
         const keeps = (event: unknown) =>
-          Rows.writesRecords({ fork: 0, trust: "trusted", event: JSON.stringify(event) }, "main");
+          Trust.records(
+            Rows.provenanceOf({ fork: 0, trust: "trusted", event: JSON.stringify(event) }, "main"),
+          );
 
         expect(keeps({ _tag: "Schedule", cron: "0 * * * *" })).toBe(true);
         // A manual run without a branch is from before runs recorded it, and counts as the default branch's.
@@ -364,8 +371,12 @@ describe("records", () => {
         expect(keeps({ _tag: "Manual", inputs: {}, branch: "main" })).toBe(true);
 
         const newest = (trust: "pr" | "trusted", fork: 0 | 1) =>
-          Effect.map(Rows.records({ project: "app", trust, fork }), (r) =>
-            r?.evaluations.map((e) => e.derivation?.drv),
+          Effect.map(
+            Rows.records(
+              { project: "app" },
+              Rows.provenanceOf({ trust, fork, event: '{"_tag":"Schedule"}' }, "main"),
+            ),
+            (r) => r?.evaluations.map((e) => e.derivation?.drv),
           );
 
         // A pull request's ci.ts runs in the worker that records, so what it recorded never reaches a trusted run.
@@ -881,8 +892,8 @@ describe("a plan of a tree another plan evaluated", () => {
           seed: sql(
             (
               sql,
-            ) => sql`insert into evaluations (id, project, attr, footprint, count, digest, derivation, trust, run_id, created_at)
-          values (1, 'app', ${shellAttr}, 1, 1, 'd', ${JSON.stringify(recordedShell)}, 'pr', 'app-0', 1)`,
+            ) => sql`insert into evaluations (id, project, attr, footprint, count, digest, derivation, trust, run_id, created_at, provenance)
+          values (1, 'app', ${shellAttr}, 1, 1, 'd', ${JSON.stringify(recordedShell)}, 'pr', 'app-0', 1, 'pr')`,
           ),
           plan: {
             app: "app",
@@ -901,7 +912,7 @@ describe("a plan of a tree another plan evaluated", () => {
             created_at, trace_id, span_id, fork, tree)
           values ('app-0', 'app', 0, ${JSON.stringify(pullRequest)}, ${"1".repeat(40)}, 'feature', 't', 'h', 0, 'pr', 'passed', 0, 't', 's', 0, 'tree-1')`.pipe(
               Effect.andThen(
-                sql`insert into run_plans (run_id, plan) values ('app-0', ${JSON.stringify(second.plan)})`,
+                sql`insert into run_plans (run_id, plan, provenance) values ('app-0', ${JSON.stringify(second.plan)}, 'pr')`,
               ),
             ),
           ),

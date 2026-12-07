@@ -24,6 +24,8 @@ const run = (
     readonly event?: object;
     readonly derivations?: Record<string, { drv: string; out: string; system: string } | null>;
     readonly trusted?: ReadonlyArray<string>;
+    /** The pool its plan carries; null for one from before migration 0037. */
+    readonly provenance?: string | null;
   },
 ) =>
   Effect.gen(function* () {
@@ -44,7 +46,8 @@ const run = (
         trace_id, span_id, fork, tree)
       values (${id}, 'app', ${Number(id.split("-")[1])}, ${JSON.stringify(options.event ?? { _tag: "Push", branch: "main" })}, ${sha}, 'main', 't', 'h', 0, ${options.trust ?? "trusted"}, 'passed',
         ${options.at}, 't', 's', ${options.fork === true ? 1 : 0}, ${tree})`;
-    yield* sql`insert into run_plans (run_id, plan) values (${id}, ${JSON.stringify(plan)})`;
+    yield* sql`insert into run_plans (run_id, plan, provenance) values (${id}, ${JSON.stringify(plan)},
+      ${options.provenance !== undefined ? options.provenance : Rows.provenanceOf({ trust: options.trust ?? "trusted", fork: options.fork === true ? 1 : 0, event: JSON.stringify(options.event ?? { _tag: "Push", branch: "main" }) }, "main")})`;
 
     return (yield* Rows.loadRun(id))!;
   });
@@ -195,6 +198,56 @@ describe("an earlier plan of the same tree", () => {
       }).pipe(Effect.provide(sqlite)),
   );
 
+  it.effect(
+    "from before plans carried their pool is the default branch's as the configuration names it now",
+    () =>
+      Effect.gen(function* () {
+        yield* run("app-1", "pushed", "tree-1", { at: 1, provenance: null });
+        const other = yield* run("app-4", "other", "tree-2", { at: 4 });
+
+        const next = (defaultBranch: string) =>
+          Rows.earlierPlan({ ...other, sha: "next", tree: "tree-1" }, defaultBranch);
+
+        expect(yield* next("main")).toMatchObject({ revision: "pushed", whole: true });
+        // The default branch is another now: main's push ran its ci.ts in the trusted worker.
+        expect(yield* next("trunk")).toBeNull();
+      }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("is looked for among the tree's 20 newest plans, whoever made them", () =>
+    Effect.gen(function* () {
+      yield* run("app-1", "pushed", "tree-1", { at: 1 });
+
+      for (let i = 0; i < 20; i++)
+        yield* run(`app-${10 + i}`, `fork-${i}`, "tree-1", {
+          trust: "pr",
+          fork: true,
+          at: 10 + i,
+          event: pullRequest(true),
+        });
+      const other = yield* run("app-4", "other", "tree-2", { at: 4 });
+
+      expect(yield* Rows.earlierPlan({ ...other, sha: "next", tree: "tree-1" }, "main")).toBeNull();
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect(
+    "for a run other than a same-repo pull request's is none that has nothing it takes",
+    () =>
+      Effect.gen(function* () {
+        yield* run("app-1", "pushed", "tree-1", { at: 1 });
+        yield* run("app-2", "empty", "tree-1", { at: 2, derivations: {} });
+        const other = yield* run("app-4", "other", "tree-2", { at: 4 });
+
+        const next = (trust: "pr" | "trusted", fork: 0 | 1) =>
+          Rows.earlierPlan({ ...other, sha: "next", tree: "tree-1", trust, fork }, "main");
+
+        expect(yield* next("trusted", 0)).toMatchObject({ revision: "pushed" });
+        expect(yield* next("pr", 1)).toMatchObject({ revision: "pushed" });
+        expect(yield* next("pr", 0)).toMatchObject({ revision: "empty" });
+      }).pipe(Effect.provide(sqlite)),
+  );
+
   it.effect("is never one that took a record the audit found wrong", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -226,8 +279,8 @@ describe("the attributes of a same-repo pull request's plan a trusted run takes"
 
       const [row] = yield* sql<{
         id: number;
-      }>`insert into evaluations (project, attr, footprint, count, digest, trust, run_id, created_at)
-        values ('app', 'a', 1, 1, 'd', ${trust}, 'app-1', 1) returning id`;
+      }>`insert into evaluations (project, attr, footprint, count, digest, trust, run_id, created_at, provenance)
+        values ('app', 'a', 1, 1, 'd', ${trust}, 'app-1', 1, ${trust === "trusted" ? "default-branch" : "pr"}) returning id`;
 
       return row!.id;
     });

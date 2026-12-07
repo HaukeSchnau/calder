@@ -5,7 +5,7 @@ import * as Reactivity from "effect/reactivity/Reactivity";
 import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
-import { migrations } from "#/controller/Db.ts";
+import { fillFileProvenance, migrations } from "#/controller/Db.ts";
 import * as Rows from "#/controller/Rows.ts";
 import { client } from "./sqlite.ts";
 
@@ -52,6 +52,82 @@ describe("migrations", () => {
         { project: "p", pr: 121, settled: 30 },
         { project: "p", pr: 122, settled: 30 },
       ]);
+    }).pipe(
+      Effect.provide(
+        Layer.effect(SqlClient.SqlClient)(client).pipe(Layer.provide(Reactivity.layer)),
+      ),
+    ),
+  );
+
+  it.live("0037 gives results, file results and records the pool of the run that made them", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* migrate("0036_wanted_setups");
+      yield* sql`insert into projects (name, repo, default_branch, created_at) values ('p', 'o/p', 'main', 1)`;
+
+      const runs = [
+        ["p-1", "trusted", 0, { _tag: "Push", branch: "main" }],
+        ["p-2", "trusted", 0, { _tag: "Push", branch: "feature" }],
+        ["p-3", "pr", 0, { _tag: "PullRequest", number: 1 }],
+        ["p-4", "pr", 1, { _tag: "PullRequest", number: 2 }],
+        ["p-5", "trusted", 0, { _tag: "Schedule", cron: "0 * * * *" }],
+      ] as const;
+
+      for (const [id, trust, fork, event] of runs) {
+        yield* sql`insert into runs (id, project, number, event, sha, commit_title, author, commit_time, trust, status, created_at, trace_id, span_id, fork)
+          values (${id}, 'p', ${Number(id.slice(2))}, ${JSON.stringify(event)}, ${id}, 't', 'h', 1, ${trust}, 'passed', 1, 't', 's', ${fork})`;
+        yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status)
+          values (${`k-${id}`}, ${id}, 's', ${trust}, 'null', '{}', 1, 'passed')`;
+        yield* sql`insert into file_results (key, project, step, file, run_id, trust, status, duration_ms, created_at)
+          values (${`f-${id}`}, 'p', 's', 'a.test.ts', ${id}, ${trust}, 'passed', 1, 1)`;
+        yield* sql`insert into run_plans (run_id, plan) values (${id}, '{}')`;
+      }
+
+      // Of a run pruned since, which nothing takes.
+      yield* sql`insert into file_results (key, project, step, file, run_id, trust, status, duration_ms, created_at)
+        values ('f-gone', 'p', 's', 'a.test.ts', 'p-9', 'trusted', 'passed', 1, 1)`;
+
+      yield* sql`insert into evaluations (project, attr, footprint, count, digest, trust, run_id, created_at)
+        values ('p', 'a', 1, 1, 'd', 'trusted', 'p-1', 1), ('p', 'b', 1, 1, 'd', 'pr', 'p-3', 1)`;
+      yield* migrate("0037_provenance");
+
+      const of = (table: string) =>
+        sql
+          .unsafe<{ provenance: string }>(`select provenance from ${table} order by rowid`)
+          .pipe(Effect.map((rows) => rows.map((r) => r.provenance)));
+
+      const pools = ["default-branch", "trusted", "pr", "fork", "default-branch"];
+      expect(yield* of("results")).toEqual(pools);
+      // File results get theirs once the controller started.
+      expect(yield* of("file_results")).toEqual([...pools, null].map(() => null));
+      yield* fillFileProvenance;
+      expect(yield* of("file_results")).toEqual([...pools, null]);
+      expect(yield* sql`select upto from file_provenance_backfill`).toEqual([]);
+      // Whose run ran for the default branch depends on the configuration (Rows `earlierPlan`).
+      expect(yield* of("run_plans")).toEqual(pools.map(() => null));
+      expect(yield* of("evaluations")).toEqual(["default-branch", "pr"]);
+    }).pipe(
+      Effect.provide(
+        Layer.effect(SqlClient.SqlClient)(client).pipe(Layer.provide(Reactivity.layer)),
+      ),
+    ),
+  );
+
+  it.live("0037's file results get their provenance in chunks, every one of them", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* migrate("0036_wanted_setups");
+      yield* sql`insert into runs (id, project, number, event, sha, commit_title, author, commit_time, trust, status, created_at, trace_id, span_id)
+        values ('p-1', 'p', 1, '{"_tag":"PullRequest","number":1}', 'a', 't', 'h', 1, 'pr', 'passed', 1, 't', 's')`;
+      yield* sql`with recursive n(i) as (select 1 union all select i + 1 from n where i < 12001)
+        insert into file_results (key, project, step, file, run_id, trust, status, duration_ms, created_at)
+        select 'f-' || i, 'p', 's', 'a.test.ts', 'p-1', 'pr', 'passed', 1, 1 from n`;
+      yield* migrate("0037_provenance");
+      yield* fillFileProvenance;
+
+      expect(
+        yield* sql`select provenance, count(*) as n from file_results group by provenance`,
+      ).toEqual([{ provenance: "pr", n: 12001 }]);
     }).pipe(
       Effect.provide(
         Layer.effect(SqlClient.SqlClient)(client).pipe(Layer.provide(Reactivity.layer)),

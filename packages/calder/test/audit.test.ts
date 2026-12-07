@@ -33,8 +33,8 @@ const seed = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`insert into footprints (id, project, revision, entries, created_at)
     values (1, 'app', 'a', '[["flake.nix","read"]]', 1)`;
-  yield* sql`insert into evaluations (id, project, attr, footprint, count, digest, derivation, trust, run_id, created_at)
-    values (7, 'app', ${attr}, 1, 1, 'd', ${JSON.stringify(derivation("srv-1"))}, 'trusted', 'app-1', 1)`;
+  yield* sql`insert into evaluations (id, project, attr, footprint, count, digest, derivation, trust, run_id, created_at, provenance)
+    values (7, 'app', ${attr}, 1, 1, 'd', ${JSON.stringify(derivation("srv-1"))}, 'trusted', 'app-1', 1, 'default-branch')`;
   yield* sql`insert into run_records (run_id, attr, evaluation) values ('app-1', ${attr}, 7)`;
 });
 

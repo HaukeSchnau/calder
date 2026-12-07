@@ -420,7 +420,71 @@ export const migrations = {
     // A setup a task that starts from it asked for (Runs.ts `ready`), which then runs (`asked`).
     yield* sql`alter table steps add column wanted integer not null default 0`;
   }),
+  "0037_provenance": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    for (const table of ["results", "file_results", "evaluations", "run_plans"])
+      yield* sql.unsafe(`alter table ${table} add column provenance text`);
+
+    yield* sql.unsafe(
+      `update results set provenance = (select ${earlierPool} from runs where runs.id = results.run_id)`,
+    );
+
+    // srv-2's half a million file results get theirs once the controller started (`fillFileProvenance`):
+    // rewriting them here held its start up for 6 to 10 s. Meanwhile no run takes one without.
+    yield* sql`create table file_provenance_backfill (upto integer not null)`;
+    yield* sql`insert into file_provenance_backfill (upto) select coalesce(max(rowid), 0) from file_results`;
+
+    // Records were only ever kept of the default branch's trusted runs and of same-repo pull requests.
+    yield* sql`update evaluations set provenance = case when trust = 'trusted' then 'default-branch' else 'pr' end`;
+  }),
 };
+
+/**
+ * Who could have written a result from before migration 0037: the pool of the run that made it (Rows
+ * `provenanceOf`), which Trust.ts decides who may take it by. A trusted run's is the default branch's when it
+ * ran for a push to that branch, a manual run on it, or a schedule (Rows `ofDefaultBranch`). Which branch is
+ * the default the configuration says, which a migration can't read: the projects table's is close enough for
+ * results, which every run takes of either trusted pool, and a plan from before keeps none (Rows
+ * `earlierPlan`).
+ */
+const earlierPool = `case
+  when runs.trust = 'pr' then case when runs.fork = 1 then 'fork' else 'pr' end
+  when json_extract(runs.event, '$._tag') = 'Schedule'
+    or (json_extract(runs.event, '$._tag') in ('Push', 'Manual')
+      and json_extract(runs.event, '$.branch') = (select default_branch from projects where projects.name = runs.project))
+    then 'default-branch'
+  else 'trusted' end`;
+
+/**
+ * Gives the file results from before migration 0037 their provenance, newest first and 5000 at a time, so
+ * other statements get their turn on the controller's SQLite thread. Each chunk commits how far it got,
+ * which a restart goes on from.
+ */
+export const fillFileProvenance = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  while (true) {
+    const [left] = yield* sql<{ upto: number }>`select upto from file_provenance_backfill`;
+
+    if (left === undefined) return;
+    const from = Math.max(0, left.upto - 5000);
+
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        yield* sql.unsafe(
+          `update file_results set provenance = (select ${earlierPool} from runs where runs.id = file_results.run_id)
+          where rowid > ? and rowid <= ? and provenance is null`,
+          [from, left.upto],
+        );
+
+        if (from === 0) yield* sql`delete from file_provenance_backfill`;
+        else yield* sql`update file_provenance_backfill set upto = ${from}`;
+      }),
+    );
+    yield* Rows.pause;
+  }
+});
 
 /**
  * Prunes runs that finished more than `days` ago, one at a time so other queries get their turn: their
@@ -565,7 +629,16 @@ export const layer = Layer.unwrap(
       ),
     );
 
-    return retention.pipe(
+    const backfill = Layer.effectDiscard(
+      fillFileProvenance.pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("giving file results their provenance failed", cause),
+        ),
+        Effect.forkScoped,
+      ),
+    );
+
+    return Layer.mergeAll(retention, backfill).pipe(
       Layer.provideMerge(migrate),
       Layer.provideMerge(synchronous),
       Layer.provideMerge(client),

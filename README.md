@@ -389,7 +389,9 @@ runs and forks' runs take only trusted records, since a pull request's ci.ts run
 also when they take its plan: a record holds for other trees, whose ci.ts may differ from the default
 branch's, and the pull request may never merge. Same-repo pull requests take those of same-repo pull
 requests too; forks record nothing. A run's records count for its own trust, wherever it evaluated: an
-agent evaluates a pull request's builds in its pull-request unit, whose user its tasks share.
+agent evaluates a pull request's builds in its pull-request unit, whose user its tasks share. Every result,
+plan and record keeps its provenance, the pool of the run that made it, and these rules decide by it in one
+place (`packages/calder/src/controller/Trust.ts`).
 Every night, and on `calder audit <project>`, the controller checks the records a plan of each default
 branch's head would take: it evaluates their attributes afresh, through the mirror and without the
 recorder, as plans did before records, and drops the records that disagree. It logs each as `footprint

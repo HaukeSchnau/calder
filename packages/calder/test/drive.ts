@@ -42,6 +42,7 @@ import {
   type JobResult,
   type PlannedStep,
   type PlanSpec,
+  type Pool,
 } from "#/Protocol.ts";
 import { config } from "./config.ts";
 import { insertRun, insertStep, layer as sqlite } from "./sqlite.ts";
@@ -103,6 +104,11 @@ export interface Drive {
   readonly resume?: Effect.Effect<void, unknown, SqlClient.SqlClient>;
   /** The project's configuration besides its name and repository. */
   readonly project?: Partial<Project>;
+  /**
+   * The default branch a trusted run's fresh plan job finds once it asked the forge for the branch's required
+   * checks, before it waits for a plan slot, as when the controller learned the project's anew meanwhile.
+   */
+  readonly defaultBranchLater?: string;
   /** What `nix-store --query --requisites` answers; any other query of the store finds nothing. */
   readonly requisites?: ReadonlyArray<string>;
   /**
@@ -169,9 +175,14 @@ export interface Drive {
   }>;
   /**
    * `app-2`'s plan job's worker, which this controller adopted, with the earlier plan it was handed (none by
-   * default); reattaching ends with what `plans` answers.
+   * default) and the pool it ran in (the run's by default); reattaching ends with what `plans` answers.
    */
-  readonly adoptedPlan?: boolean | { readonly earlier: Extract<Job, { _tag: "Plan" }>["earlier"] };
+  readonly adoptedPlan?:
+    | boolean
+    | {
+        readonly earlier?: Extract<Job, { _tag: "Plan" }>["earlier"];
+        readonly pool?: Pool;
+      };
   /** An evaluator agent (`calder agent --evaluator`) is connected. */
   readonly evaluator?: boolean;
   /** The agents that take tasks, read anew whenever the controller looks; none by default. */
@@ -229,6 +240,7 @@ export const drive = ({
   read = Effect.void,
   resume = Effect.void,
   project: configured = {},
+  defaultBranchLater,
   meanwhile = Effect.void,
   untrustedBranches,
   publishes = false,
@@ -274,8 +286,8 @@ export const drive = ({
     yield* insertRun("app-1", { at: 1 });
 
     for (const name of passed) {
-      yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status)
-        values (${taskKey(name, {}, null)}, 'app-1', ${name}, 'trusted', 'null', '{}', 1, 'passed')`;
+      yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status, provenance)
+        values (${taskKey(name, {}, null)}, 'app-1', ${name}, 'trusted', 'null', '{}', 1, 'passed', 'default-branch')`;
     }
 
     for (const s of rerunOf ?? []) {
@@ -298,7 +310,8 @@ export const drive = ({
         ${unplanned ? null : JSON.stringify(Rows.shellsOf(plan))})`;
 
     if (!unplanned)
-      yield* sql`insert into run_plans (run_id, plan) values ('app-2', ${JSON.stringify(plan)})`;
+      yield* sql`insert into run_plans (run_id, plan, provenance)
+        values ('app-2', ${JSON.stringify(plan)}, ${Rows.provenanceOf({ trust, fork, event: JSON.stringify(event) }, "main")})`;
 
     for (const [position, s] of unplanned ? [] : plan.steps.entries()) {
       yield* sql`insert into steps (run_id, name, kind, status, spec, position, span_id)
@@ -313,8 +326,8 @@ export const drive = ({
     /** The plan job the controller ran, with the earlier plan it handed the worker. */
     let planJob: Extract<Job, { _tag: "Plan" }> | undefined;
 
-    const adoptedPool =
-      trust === "trusted" ? ("trusted" as const) : fork === 1 ? ("fork" as const) : ("pr" as const);
+    // The pool its jobs ran in before the restart, as now.
+    const adoptedPool = Rows.provenanceOf({ trust, fork, event: JSON.stringify(event) }, "main");
 
     const on = (agent: string | undefined) =>
       agent === undefined
@@ -403,7 +416,7 @@ export const drive = ({
             {
               id: "adopted-plan",
               startedAt: Date.now(),
-              pool: adoptedPool,
+              pool: (adoptedPlan !== true && adoptedPlan.pool) || adoptedPool,
               finished: false,
               placement: null,
               keepsResult: false,
@@ -411,7 +424,9 @@ export const drive = ({
                 _tag: "Plan",
                 run: { id: "app-2", project: "app", trust },
                 requiredChecks: [],
-                ...(adoptedPlan === true ? {} : { earlier: adoptedPlan.earlier }),
+                ...(adoptedPlan === true || adoptedPlan.earlier === undefined
+                  ? {}
+                  : { earlier: adoptedPlan.earlier }),
               } as unknown as Extract<Job, { _tag: "Plan" }>,
             },
           ]
@@ -472,7 +487,7 @@ export const drive = ({
     /** Whether the mirror fetched, which shows it the default branch's history. */
     let fetched = false;
 
-    const project: Project = {
+    const project: { -readonly [K in keyof Project]: Project[K] } = {
       name: "app",
       repo: "schnau/app",
       defaultBranch: "main",
@@ -674,7 +689,12 @@ export const drive = ({
 
           return delay === undefined ? record : Effect.sleep(delay).pipe(Effect.andThen(record));
         },
-        requiredChecks: () => Effect.succeed([]),
+        requiredChecks: () =>
+          Effect.sync(() => {
+            if (defaultBranchLater !== undefined) project.defaultBranch = defaultBranchLater;
+
+            return [];
+          }),
         head: () => Effect.succeed(main.head),
         pullTitle: () => Effect.succeed("title"),
         comment: unused,
@@ -878,7 +898,7 @@ export const drive = ({
       trust: string;
     }>`select attr, trust from evaluations order by id`;
 
-    const trusted = yield* Rows.records({ project: "app", trust: "trusted", fork: 0 });
+    const trusted = yield* Rows.records({ project: "app" }, "default-branch");
 
     return {
       status,
