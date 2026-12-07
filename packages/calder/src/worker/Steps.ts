@@ -648,6 +648,29 @@ export const inShell = (
   });
 
 /**
+ * The bash that runs a setup's or task's command, its arguments; `legacy` sources `.ci/environment`.
+ *
+ * A step's stdout and stderr are sockets that every program of the step shares, and a program that ends
+ * its own stdio shuts them down for all of them. Alchemy's CLI does so as it exits since 2.0.0-beta.88,
+ * and whatever wrote after it in the step then died of a broken pipe without a word. The command writes
+ * into pipes instead, which `cat` copies to the sockets, and a pipe ignores a shutdown. The `cat`s ignore
+ * the SIGTERM the spawner sends the step's process group once the command exits nonzero, so they still
+ * copy what is left in the pipes, and end once nothing holds them open.
+ */
+export const stepScript = (legacy: boolean) =>
+  [
+    "set -euo pipefail",
+    `if [ -n "\${CALDER_PATH:-}" ]; then export PATH="$CALDER_PATH:$PATH"; fi`,
+    ...(legacy ? ["if [ -f .ci/environment ]; then source .ci/environment; fi"] : []),
+    "hash cat",
+    // Ignored before they start, so a command that fails at once can't beat them to it.
+    "trap '' TERM",
+    "exec > >(exec cat) 2> >(exec cat >&2)",
+    "trap - TERM",
+    'exec "$@"',
+  ].join("; ");
+
+/**
  * Opens the job's slot for its key, checks out the revision keeping what the setup made, and runs
  * the setup when the slot doesn't start from a prepared copy, which then becomes the copy others
  * clone. Without a setup, the repository's `.ci/` stands in for it.
@@ -678,13 +701,7 @@ const prepare = (
     const tmp = freshTmp(slot.root);
     const profile = join(yield* shellRoots(slot.root), "shell");
 
-    const prelude = [
-      "set -euo pipefail",
-      `if [ -n "\${CALDER_PATH:-}" ]; then export PATH="$CALDER_PATH:$PATH"; fi`,
-      ...(setup === undefined
-        ? ["if [ -f .ci/environment ]; then source .ci/environment; fi"]
-        : []),
-    ].join("; ");
+    const script = stepScript(setup === undefined);
 
     const extraEnv: Record<string, string> = {
       ...setup?.env,
@@ -716,7 +733,7 @@ const prepare = (
           job,
           workspace,
           setup === undefined ? legacyShell : setup.shell,
-          ["bash", "-c", `${prelude}; exec "$@"`, "calder-setup", ...command],
+          ["bash", "-c", script, "calder-setup", ...command],
           profile,
         ),
         { cwd: workspace, env: env(job.run, name, extraEnv) },
@@ -744,7 +761,7 @@ const prepare = (
       _tag: "Ready",
       slot,
       workspace,
-      prelude,
+      script,
       extraEnv,
       profile,
       fresh: slot.fresh && command !== null,
@@ -982,7 +999,7 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
     const prepared = yield* prepare(job, step.name, setup, def.shell);
 
     if (prepared._tag === "Failed") return prepared.result;
-    const { workspace, prelude, extraEnv, profile } = prepared;
+    const { workspace, script, extraEnv, profile } = prepared;
 
     if (remote !== null) yield* fetchInputs(self, values);
 
@@ -1032,7 +1049,7 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
       job,
       workspace,
       def.shell,
-      ["bash", "-c", `${prelude}; exec "$@"`, "calder-task", ...argv],
+      ["bash", "-c", script, "calder-task", ...argv],
       profile,
     );
 
