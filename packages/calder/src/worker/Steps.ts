@@ -551,29 +551,42 @@ const checkout = (job: StepJob, src: string, keep: ReadonlyArray<string>) =>
  * Removes what the slot's next checkout would, and its TMPDIR, once the job ends and its outputs are
  * stored. Until then they took a host's disk for nothing: on m1 each t3code slot kept about 750 MB of
  * built apps between jobs, and m1's cleanup, short of disk, removed whole slots with their installs.
- * Each part is tried on its own, and a failure is only logged: the job's result stands.
+ * `keep` is what the checkout keeps, or why it couldn't be read, which leaves the checkout as it is.
+ * Both parts run before either failure is logged, best effort: the job's result stands.
  */
 const tidy = (
   src: string,
-  keep: ReadonlyArray<string>,
+  keep: Exit.Exit<ReadonlyArray<string>, unknown>,
   tmp: string,
   log: Job["Service"]["log"],
-) => {
-  const attempt = <A, E, R>(part: Effect.Effect<A, E, R>) =>
-    part.pipe(
-      Effect.asVoid,
-      Effect.catchCause((cause) =>
-        log("calder", `could not tidy the slot: ${Cause.pretty(cause)}`),
-      ),
+) =>
+  Effect.gen(function* () {
+    const cleaned = Exit.isSuccess(keep)
+      ? yield* Effect.exit(
+          Exec.run([
+            "git",
+            "-C",
+            src,
+            "clean",
+            "-q",
+            "-ffdx",
+            ...keep.value.flatMap((p) => ["-e", p]),
+          ]),
+        )
+      : keep;
+
+    const removed = yield* Effect.exit(
+      Effect.try(() => rmSync(tmp, { recursive: true, force: true })),
     );
 
-  return Effect.andThen(
-    attempt(
-      Exec.run(["git", "-C", src, "clean", "-q", "-ffdx", ...keep.flatMap((p) => ["-e", p])]),
-    ),
-    attempt(Effect.try(() => rmSync(tmp, { recursive: true, force: true }))),
-  );
-};
+    const parts: ReadonlyArray<Exit.Exit<unknown, unknown>> = [cleaned, removed];
+
+    for (const exit of parts)
+      if (Exit.isFailure(exit))
+        yield* log("calder", `could not tidy the slot: ${Cause.pretty(exit.cause)}`).pipe(
+          Effect.ignoreCause,
+        );
+  });
 
 /** A snapshot only saves the next slot an install; failing to take one never fails the task. */
 const remember = (slot: Workspace.Slot, deps: string) =>
@@ -704,8 +717,12 @@ const prepare = (
     const workspace = slot.src;
     yield* checkout(job, workspace, setup === undefined ? preserved(workspace) : setup.keep);
     const tmp = freshTmp(slot.root);
+
     // The checked-out revision's list, which the slot's next checkout keeps too.
-    const keep = setup === undefined ? preserved(workspace) : setup.keep;
+    const keep = yield* Effect.exit(
+      setup === undefined ? Effect.try(() => preserved(workspace)) : Effect.succeed(setup.keep),
+    );
+
     yield* Effect.addFinalizer(() => tidy(workspace, keep, tmp, log));
     const profile = join(yield* shellRoots(slot.root), "shell");
 

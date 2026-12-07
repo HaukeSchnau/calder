@@ -24,8 +24,11 @@ const processes = BunChildProcessSpawner.layer.pipe(
   Layer.provide([BunFileSystem.layer, BunPath.layer]),
 );
 
-/** A mirror with one commit of a repository whose `.ci/setup` installs `deps`, which `.ci/preserve` keeps. */
-const repository = () => {
+/**
+ * A mirror with one commit of a repository whose `.ci/setup` installs `deps`, which `.ci/preserve` keeps,
+ * or, `unreadable`, where `.ci/preserve` is a directory.
+ */
+const repository = (unreadable = false) => {
   const work = mkdtempSync(join(tmpdir(), "calder-tidy-work-"));
 
   const git = (...args: string[]) =>
@@ -42,7 +45,11 @@ const repository = () => {
       mode: 0o755,
     },
   );
-  writeFileSync(join(work, ".ci/preserve"), "deps\n");
+
+  if (unreadable) {
+    mkdirSync(join(work, ".ci/preserve"));
+    writeFileSync(join(work, ".ci/preserve/deps"), "");
+  } else writeFileSync(join(work, ".ci/preserve"), "deps\n");
   writeFileSync(join(work, "tracked"), "");
   git("add", ".");
   git("commit", "-q", "-m", "x");
@@ -52,14 +59,25 @@ const repository = () => {
   return { mirror, revision: git("rev-parse", "HEAD") };
 };
 
-/** Runs `script` as a task of a repository's job in `slot`, as the worker does, and returns its result and log. */
-const job = (repo: { mirror: string; revision: string }, slot: string, script: string) =>
+/**
+ * Runs `script` as a task of a repository's job in `slot`, as the worker does, and returns its result and
+ * log. With `failingLog`, sending the tidy's log line fails, as when the controller's connection is gone.
+ */
+const job = (
+  repo: { mirror: string; revision: string },
+  slot: string,
+  script: string,
+  failingLog = false,
+) =>
   Effect.gen(function* () {
     const logs: Array<string> = [];
 
     const self = {
       emit: () => Effect.void,
-      log: (_stream: string, line: string) => Effect.sync(() => void logs.push(line)),
+      log: (_stream: string, line: string) =>
+        failingLog && line.startsWith("could not tidy")
+          ? Effect.die(new Error("the log is gone"))
+          : Effect.sync(() => void logs.push(line)),
       redact: (text: string) => text,
       remote: null,
     } as unknown as Job["Service"];
@@ -127,6 +145,33 @@ describe("a slot between jobs", () => {
       expect(existsSync(readFileSync(seen, "utf8").trim())).toBe(false);
       expect(ran.logs.some((line) => line.startsWith("could not tidy the slot"))).toBe(true);
     }),
+  );
+
+  it.live("still removes TMPDIR and keeps the job's result when the log fails as well", () =>
+    Effect.gen(function* () {
+      const slot = join(mkdtempSync(join(tmpdir(), "calder-tidy-slot-")), "slot-0");
+      const seen = join(mkdtempSync(join(tmpdir(), "calder-tidy-seen-")), "tmpdir");
+      const script = `rm -rf .git && echo "$TMPDIR" > ${seen}`;
+      const ran = yield* job(repository(), slot, script, true);
+
+      expect(ran.result._tag).toBe("Passed");
+      expect(existsSync(readFileSync(seen, "utf8").trim())).toBe(false);
+    }),
+  );
+
+  it.live(
+    "leaves the checkout as it is when .ci/preserve can't be read, and still removes TMPDIR",
+    () =>
+      Effect.gen(function* () {
+        const slot = join(mkdtempSync(join(tmpdir(), "calder-tidy-slot-")), "slot-0");
+        const seen = join(mkdtempSync(join(tmpdir(), "calder-tidy-seen-")), "tmpdir");
+        const ran = yield* job(repository(true), slot, `mkdir dist && echo "$TMPDIR" > ${seen}`);
+
+        expect(ran.result._tag).toBe("Passed");
+        expect(existsSync(readFileSync(seen, "utf8").trim())).toBe(false);
+        expect(existsSync(join(slot, "src/dist"))).toBe(true);
+        expect(ran.logs.some((line) => line.startsWith("could not tidy the slot"))).toBe(true);
+      }),
   );
 
   it.live("keeps the job's result when its TMPDIR can't be removed, and says so", () =>

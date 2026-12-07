@@ -109,6 +109,13 @@ export const stream = <E = never, R = never>(
         }),
       );
 
+      // After a non-zero exit the platform only signals the process group and returns: a service the
+      // command started would still be stopping when the caller removes its files. A finalizer, so an
+      // interrupted caller waits for it too.
+      yield* Effect.addFinalizer(() =>
+        Effect.ignore(handle.kill({ forceKillAfter: "10 seconds" })),
+      );
+
       const lines = (
         s: Stream.Stream<Uint8Array, PlatformError.PlatformError>,
         name: "stdout" | "stderr",
@@ -126,10 +133,6 @@ export const stream = <E = never, R = never>(
         ),
         Effect.andThen(watch(handle.pid), Effect.never),
       );
-
-      // After a non-zero exit the platform only signals the process group and returns: a service the
-      // command started would still be stopping when the caller removes its files.
-      if (exitCode !== 0) yield* Effect.ignore(handle.kill({ forceKillAfter: "10 seconds" }));
 
       return exitCode as number;
     }),
