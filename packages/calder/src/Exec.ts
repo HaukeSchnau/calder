@@ -127,6 +127,10 @@ export const stream = <E = never, R = never>(
         Effect.andThen(watch(handle.pid), Effect.never),
       );
 
+      // After a non-zero exit the platform only signals the process group and returns: a service the
+      // command started would still be stopping when the caller removes its files.
+      if (exitCode !== 0) yield* Effect.ignore(handle.kill({ forceKillAfter: "10 seconds" }));
+
       return exitCode as number;
     }),
   );

@@ -195,6 +195,16 @@ const result = await Effect.runPromise(
     yield* Fiber.join(first);
     yield* Fiber.join(second);
 
+    // A cancelled job's worker gets SIGTERM and time to stop before the host's stop kills what is left.
+    const cancelled = yield* Effect.forkChild(
+      Effect.scoped(
+        Agent.runInUnit(inSandbox, { _tag: "Start", job: "0d0d", token: "t", pool: "pr" }),
+      ),
+    );
+
+    while (!existsSync(join(out, "0d0d.json"))) yield* Effect.sleep("20 millis");
+    yield* Fiber.interrupt(cancelled);
+
     return {
       code,
       evaluation: {
@@ -211,6 +221,7 @@ const result = await Effect.runPromise(
       sandbox: {
         code: sandboxCode,
         kept: existsSync(join(units, "5a1d")),
+        stoppedAfterWorker: readFileSync(join(out, "0d0d.stop"), "utf8") === "true",
         found: JSON.parse(readFileSync(join(out, "5a1d.json"), "utf8")),
         whileFirstRan: whileFirstRan.map((call) => call.replace(realpathSync(units), "<units>")),
         calls: readFileSync(join(out, "calls"), "utf8")
