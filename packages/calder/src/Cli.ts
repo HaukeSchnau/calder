@@ -1,10 +1,15 @@
 import { Domain } from "@calder-ci/api";
 import { Event } from "@calder-ci/core";
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Console from "effect/Console";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as RpcClientError from "effect/rpc/RpcClientError";
 
 /** Manual inputs as a JSON object, such as `{"release":"testflight"}`. */
 const manualInputs = Schema.decodeUnknownOption(Schema.fromJsonString(Event.Manual.fields.inputs));
@@ -198,6 +203,103 @@ export const stepLine = (step: Domain.StepRun) =>
       : ` (${step.status === "passed" ? "failed" : "passed"} with the same key in ${step.contradicts.id}: the key misses an input, or the step is flaky)`
   }`;
 
+/** How many times the connection to the controller opened (Remote.ts counts them). */
+export class Connections extends Context.Service<Connections, { readonly opened: () => number }>()(
+  "calder/Cli/Connections",
+) {}
+
+/**
+ * Runs `attempt` again whenever the connection to the controller drops, as each reload of the proxy in
+ * front of it does, until it ends by itself; gives up once the controller stayed away for five minutes,
+ * counted from the drop after the connection last opened.
+ */
+export const reconnecting = <A, E, R>(
+  attempt: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R | Connections> =>
+  Effect.gen(function* () {
+    const connections = yield* Connections;
+    /** When the controller went away, while it is. */
+    let away: number | null = null;
+    let opened = connections.opened();
+
+    while (true) {
+      const exit = yield* Effect.exit(attempt);
+
+      if (Exit.isSuccess(exit)) return exit.value;
+      const error = Cause.findErrorOption(exit.cause);
+      const now = yield* Clock.currentTimeMillis;
+
+      if (Option.isNone(error) || !(error.value instanceof RpcClientError.RpcClientError))
+        return yield* Effect.failCause(exit.cause);
+
+      if (away === null || connections.opened() !== opened) {
+        away = now;
+        opened = connections.opened();
+        yield* Console.error(`calder: lost the controller (${error.value.message}), reconnecting`);
+      } else if (now - away > 5 * 60_000) return yield* Effect.failCause(exit.cause);
+
+      yield* Effect.sleep("2 seconds");
+    }
+  });
+
+/**
+ * Prints a run's or a step's lines, and with `follow` those that come until it ends. When the connection
+ * drops while it follows, the controller sends its last lines again, and those printed already are left
+ * out. Lines have no identity of their own, so one that says the same as one before it in the same
+ * millisecond and comes back after that one left the replayed page is left out too.
+ */
+export const logs = <E>(
+  client: {
+    readonly logs: (input: {
+      readonly runId: string;
+      readonly step?: string;
+      readonly follow?: boolean;
+      readonly limit?: number;
+    }) => Stream.Stream<Domain.LogEntry, E>;
+  },
+  input: {
+    readonly runId: string;
+    readonly step?: string;
+    readonly follow?: boolean;
+    readonly limit?: number;
+  },
+  print: (line: Domain.LogEntry) => Effect.Effect<void>,
+) => {
+  if (input.follow !== true) return client.logs(input).pipe(Stream.runForEach(print));
+  /** How often each line was printed, by what it says and when. */
+  const printed = new Map<string, number>();
+
+  return reconnecting(
+    Effect.suspend(() => {
+      const again = new Map(printed);
+
+      return client.logs(input).pipe(
+        Stream.runForEach((line) => {
+          const key = JSON.stringify([
+            line.step,
+            line.shard,
+            line.stream,
+            line.timestamp,
+            line.text,
+          ]);
+
+          const left = again.get(key) ?? 0;
+
+          if (left > 0) {
+            again.set(key, left - 1);
+
+            return Effect.void;
+          }
+
+          printed.set(key, (printed.get(key) ?? 0) + 1);
+
+          return print(line);
+        }),
+      );
+    }),
+  );
+};
+
 /** Prints a run's status and steps as they change until it ends; returns the run as it ended. */
 export const follow = <E>(
   client: {
@@ -219,7 +321,8 @@ export const follow = <E>(
     );
     yield* report(run);
 
-    // The run may end before the change feed starts, so its current state joins the feed.
+    // The run may end before the change feed starts, so its current state joins the feed, also after a
+    // dropped connection.
     const current = Stream.fromEffect(client.run({ id: run.id })).pipe(
       Stream.map((detail): Domain.Change => ({
         _tag: "RunChanged",
@@ -228,22 +331,24 @@ export const follow = <E>(
       })),
     );
 
-    yield* client.changes().pipe(
-      Stream.merge(current),
-      Stream.filter((c) =>
-        c._tag === "StepChanged"
-          ? c.step.runId === run.id
-          : c._tag === "RunChanged" && c.run.id === run.id,
+    yield* reconnecting(
+      Stream.suspend(() => client.changes()).pipe(
+        Stream.merge(current),
+        Stream.filter((c) =>
+          c._tag === "StepChanged"
+            ? c.step.runId === run.id
+            : c._tag === "RunChanged" && c.run.id === run.id,
+        ),
+        Stream.tap((c) =>
+          c._tag === "StepChanged"
+            ? Console.log(stepLine(c.step))
+            : c._tag === "RunChanged" && c.run.status !== last.status
+              ? report(c.run)
+              : Effect.void,
+        ),
+        Stream.takeUntil((c) => c._tag === "RunChanged" && Domain.ended.has(c.run.status)),
+        Stream.runDrain,
       ),
-      Stream.tap((c) =>
-        c._tag === "StepChanged"
-          ? Console.log(stepLine(c.step))
-          : c._tag === "RunChanged" && c.run.status !== last.status
-            ? report(c.run)
-            : Effect.void,
-      ),
-      Stream.takeUntil((c) => c._tag === "RunChanged" && Domain.ended.has(c.run.status)),
-      Stream.runDrain,
     );
 
     return last;

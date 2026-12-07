@@ -1263,8 +1263,9 @@ export const layerCore = Layer.effect(RunsCore)(
         yield* recorded;
 
         if (counts !== null) {
+          const stored = yield* db(Tests.kept(run.project, tests));
           yield* db(
-            Rows.inChunks(tests, (chunk) =>
+            Rows.inChunks(stored, (chunk) =>
               sql.withTransaction(
                 Effect.forEach(
                   chunk,
@@ -1962,6 +1963,14 @@ export const layerCore = Layer.effect(RunsCore)(
           run: run.created_at,
           background: backgroundOf(run),
           critical: options.critical ?? Rows.spec(row).critical === true,
+          // A task's: a build or evaluation that follows a deploy is shared with work that doesn't.
+          follows:
+            row.kind === "task" &&
+            Rows.spec(row).afterDeploy === true &&
+            Rows.ofDefaultBranch(
+              JSON.parse(run.event) as Domain.Event,
+              projects.get(run.project)?.defaultBranch,
+            ),
           label: `${run.id} ${row.name}`,
           // An action waits on after its run was superseded, since nothing interrupts it.
           ...(options.action ? {} : { owner: run.id }),
@@ -4537,8 +4546,9 @@ export const layerCore = Layer.effect(RunsCore)(
      *
      * Nothing waits for an audit, so it holds nothing a run waits for. A plan job that evaluates nothing
      * picks the records (Resolve.ts `heldRecords`), without a plan slot. An agent that evaluates then evaluates
-     * them as background work, which any run's evaluation stops (Agents `background`), for at most
-     * `evaluationCap`; where that gives no result, this host evaluates them, also without a slot. On 5 Dec
+     * them as background work, which any job that waits for that agent stops (Agents `background`), for at
+     * most `evaluationCap`; where that gives no result, this host evaluates them, also without a slot. Its
+     * jobs here are background jobs too, in a unit with little CPU, disk and memory (Jobs `background`). On 5 Dec
      * fleet's audit evaluated all of fleet's attributes on srv-2 in fleet's only plan slot for 90 minutes,
      * and 9 fleet runs waited for it.
      */
@@ -4554,6 +4564,12 @@ export const layerCore = Layer.effect(RunsCore)(
             yield* mirror.fetch(project);
             const dir = yield* mirror.pipelineDir(project, sha);
             const short = `${project}@${sha.slice(0, 12)}`;
+
+            // What its jobs say goes to this log, which tells where a slow audit spent its time.
+            const told = (job: string) => (event: JobEvent) =>
+              event._tag === "Log"
+                ? Effect.logInfo(`the audit of ${short} (${job}): ${plain(event.text)}`)
+                : Effect.void;
 
             const info: RunInfo = {
               id: `${project}-audit`,
@@ -4580,7 +4596,7 @@ export const layerCore = Layer.effect(RunsCore)(
 
             const picked = yield* jobs.run(
               { _tag: "Plan", run: info, requiredChecks: [], earlier: null, records, audit: true },
-              { pool: "default-branch", onEvent: () => Effect.void },
+              { pool: "default-branch", background: true, onEvent: told("picking records") },
             );
 
             if (picked.result._tag !== "Planned") {
@@ -4650,7 +4666,7 @@ export const layerCore = Layer.effect(RunsCore)(
                   background: true,
                   memory: (yield* estimates.evaluations(project)) ?? Number.MAX_SAFE_INTEGER,
                   timeout: Duration.toMillis(evaluationTimeout),
-                  onEvent: () => Effect.void,
+                  onEvent: told("evaluating on an agent"),
                   onAgent: (name) => Effect.sync(() => (placed = name)),
                 })
                 .pipe(
@@ -4696,7 +4712,8 @@ export const layerCore = Layer.effect(RunsCore)(
 
               const here = yield* jobs.run(check(left), {
                 pool: "default-branch",
-                onEvent: () => Effect.void,
+                background: true,
+                onEvent: told("evaluating here"),
               });
 
               const result = checked(here.result);

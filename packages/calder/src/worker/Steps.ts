@@ -118,10 +118,12 @@ const env = (
 
 // ---------------------------------------------------------------------------------------------- build
 
+/** How many of a failed dependency's last log lines a build repeats at its end, as many as Nix's default `log-lines`. */
+const tailLines = 25;
+
 export const build = (job: StepJob, step: Step.Any, attr: string) =>
   Effect.gen(function* () {
     const { emit, log } = yield* Job;
-    const parse = NixLog.parser();
     // The controller sends a build only once it has its derivation (Runs.ts `evaluation`).
     const drv = job.derivation;
 
@@ -130,12 +132,14 @@ export const build = (job: StepJob, step: Step.Any, attr: string) =>
     yield* log("calder", `nix build ${attr}`);
     const ref = `${drv}^*`;
     let lost = false;
-    /** What Nix said in the last attempt, which says whether it failed for an infrastructure reason. */
-    let said: Array<string> = [];
 
     const attempt = Effect.gen(function* () {
       const out: Array<string> = [];
-      said = [];
+      const parse = NixLog.parser();
+      /** What Nix said, which says whether it failed for an infrastructure reason. */
+      const said: Array<string> = [];
+      /** The last lines of each derivation's build log. */
+      const tails = new Map<string, Array<string>>();
 
       const exitCode = yield* Exec.stream(
         [
@@ -166,6 +170,14 @@ export const build = (job: StepJob, step: Step.Any, attr: string) =>
               else {
                 // A build's own output, such as a test's "Broken pipe", says nothing about Nix's builders.
                 if (msg.buildLog !== true) said.push(msg.text);
+                else if (msg.drv !== undefined) {
+                  const tail = tails.get(msg.drv) ?? [];
+                  tail.push(msg.text);
+
+                  if (tail.length > tailLines) tail.shift();
+                  tails.set(msg.drv, tail);
+                }
+
                 yield* log(msg.error ? "stderr" : "stdout", msg.text);
               }
             }
@@ -175,9 +187,29 @@ export const build = (job: StepJob, step: Step.Any, attr: string) =>
       if (exitCode !== 0) {
         const cause = BuildFailure.infrastructure(said);
 
-        return yield* cause === null
-          ? Calder.BuildFailed.make({ attr, drv })
-          : Calder.Infrastructure.make({ attr, drv, cause });
+        if (cause !== null) return yield* Calder.Infrastructure.make({ attr, drv, cause });
+        const failed = BuildFailure.failedDerivation(said);
+
+        // Nix says why a dependency failed long before the end of the log, where every derivation that
+        // needs it says only that a dependency failed, so the step's excerpt would show just that.
+        if (failed === null || failed === drv) return yield* Calder.BuildFailed.make({ attr, drv });
+        // What Nix said of it, such as a fixed-output derivation's expected and actual hashes.
+        const why = said.filter((line) => line.includes(`'${failed}'`));
+
+        // Nix gives the last lines itself for a local build.
+        const tail = why.some((line) => /last \d+ log lines:/i.test(line))
+          ? []
+          : (tails.get(failed) ?? []);
+
+        yield* log("calder", `${failed} failed to build:`);
+
+        for (const line of why) yield* log("calder", line);
+
+        if (tail.length > 0) yield* log("calder", `the last ${tail.length} lines of its log:`);
+
+        for (const line of tail) yield* log("calder", `> ${line}`);
+
+        return yield* Calder.BuildFailed.make({ attr, drv, failed });
       }
 
       return out.find((l) => l.startsWith("/nix/store/")) as Calder.StorePath;
@@ -1377,6 +1409,7 @@ const secretFiles = (job: StepJob, step: string, names: ReadonlyArray<string>) =
     if (missing.length > 0) {
       const list = missing.map((name) => `"${name}"`).join(", ");
 
+      // Delivery.ts `missingSecret` reads this message: a deploy that died of it starts no rerun.
       return yield* Effect.die(
         new Error(
           `${step} needs the secret ${list}, but project ${job.run.project} has none by that name ` +

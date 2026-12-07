@@ -25,6 +25,8 @@ export type NixMessage =
       readonly error: boolean;
       /** A line of a derivation's own build log, which the builder printed rather than Nix. */
       readonly buildLog?: boolean;
+      /** The derivation whose build printed it, for a line of a build log. */
+      readonly drv?: string;
     };
 
 /** A line of Nix's `--log-format internal-json`, with the fields the parser reads. */
@@ -98,13 +100,22 @@ export const parser = () => {
           : [];
       }
 
-      case "result":
-        if (msg.type === resBuildLogLine)
-          return [
-            { _tag: "Log", text: String(msg.fields?.[0] ?? ""), error: false, buildLog: true },
-          ];
+      case "result": {
+        if (msg.type !== resBuildLogLine) return [];
+        const activity = open.get(msg.id);
+        const drv = activity?.type === "build" ? activity.drv : null;
 
-        return [];
+        return [
+          {
+            _tag: "Log",
+            text: String(msg.fields?.[0] ?? ""),
+            error: false,
+            buildLog: true,
+            ...(drv === null || drv === "" ? {} : { drv }),
+          },
+        ];
+      }
+
       case "msg": {
         const text = String(msg.msg ?? "").replace(/\x1b\[[0-9;]*m/g, "");
 

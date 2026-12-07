@@ -149,6 +149,18 @@ describe("prune", () => {
       }).pipe(Effect.provide(layer)),
   );
 
+  it.live("keeps the row of the newest run of each schedule, which the scheduler looks for", () =>
+    Effect.gen(function* () {
+      const event = '{"_tag":"Schedule","cron":"0 4 1 * *"}';
+      yield* insertRun("p-1", { at: 1 * day, event });
+      yield* insertRun("p-2", { at: 2 * day, event });
+      yield* insertRun("p-3", { at: 80 * day });
+      expect(yield* pruned).toEqual({ deleted: 1, trimmed: 1 });
+      expect(yield* left("p-1")).toBeNull();
+      expect(yield* left("p-2")).toEqual({ plan: false, steps: 0, tests: 0, results: [] });
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.live("keeps each project's newest planned run whole", () =>
     Effect.gen(function* () {
       yield* insertRun("q-1", { at: 1 * day });

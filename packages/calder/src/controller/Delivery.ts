@@ -1,8 +1,10 @@
 import { Domain } from "@calder-ci/api";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
+import * as HttpClientError from "effect/http/HttpClientError";
 import * as SqlClient from "effect/sql/SqlClient";
 import { span } from "#/Cli.ts";
 import { Config } from "./Config.ts";
@@ -53,6 +55,10 @@ export const deployedRun = (project: Project) =>
     return rows[0];
   });
 
+/** How a worker dies for a secret its project lacks (worker/Steps.ts `secretFiles`), as an SQL `like` pattern. */
+const missingSecret =
+  "% needs the secret %, but project % has none by that name (the NixOS module's vps.services.calder.projects.%.secrets)%";
+
 /** How long after the head's `attempt`th failed run Calder reruns it: 10 minutes, doubling up to 6 hours. */
 export const backoff = (attempt: number) =>
   Math.min(10 * 60_000 * 2 ** (attempt - 1), 6 * 3_600_000);
@@ -63,7 +69,9 @@ export const backoff = (attempt: number) =>
  * reruns that run once its backoff passed, unless the project opts out; a failed check isn't retried, and
  * a step that exited with its `noRetryCode` starts no rerun, though one another step starts repeats it. Nor
  * does a host deploy whose switch or probes failed (`DeployFailed`), since a rerun would switch the host to
- * the same system and back again, or that the controller refused (`DeployRefused`).
+ * the same system and back again, or that the controller refused (`DeployRefused`). Nor does a step whose
+ * worker died for a secret its project lacks, which only the controller's config can give it: hummel reran
+ * its TestFlight upload 108 times in 9 days for want of one.
  */
 export const converge = (project: Project, now: number) =>
   Effect.gen(function* () {
@@ -75,7 +83,7 @@ export const converge = (project: Project, now: number) =>
 
     /**
      * Whether the run has a step on a deploy's critical path, with `failing` one that failed or died other
-     * than with its task's `noRetryCode` or a host deploy's `DeployFailed` or `DeployRefused`.
+     * than with its task's `noRetryCode`, a host deploy's `DeployFailed` or `DeployRefused`, or for want of a secret.
      */
     const critical = (run: string, failing = false) =>
       Effect.map(
@@ -84,7 +92,8 @@ export const converge = (project: Project, now: number) =>
           failing
             ? sql`and status in ('failed', 'died')
               and coalesce(json_extract(error_json, '$.value.exitCode') = json_extract(spec, '$.task.noRetryCode'), 0) = 0
-              and coalesce(error_tag, '') not in ('DeployFailed', 'DeployRefused')`
+              and coalesce(error_tag, '') not in ('DeployFailed', 'DeployRefused')
+              and not (status = 'died' and coalesce(error_message, '') like ${missingSecret})`
             : sql``
         } limit 1`,
         (rows) => rows.length > 0,
@@ -232,7 +241,21 @@ export const tick = (now: number, looked: Set<string> = new Set()) =>
               on conflict do nothing`;
           }).pipe(
             Effect.catchCause((cause) =>
-              Effect.logWarning(`telling the pull request of ${run.id} failed`, cause),
+              Effect.gen(function* () {
+                // Gitea moved the repository for good, as the comment's POST says (Gitea.ts `movedTo`):
+                // asking again each minute changes nothing. Another failure, such as Gitea being down, or
+                // a proxy's temporary redirect, asks again.
+                const error = Cause.squash(cause);
+
+                if (
+                  HttpClientError.isHttpClientError(error) &&
+                  error.reason._tag === "StatusCodeError" &&
+                  error.reason.request.method === "POST" &&
+                  (error.reason.response.status === 301 || error.reason.response.status === 308)
+                )
+                  looked.add(run.id);
+                yield* Effect.logWarning(`telling the pull request of ${run.id} failed`, cause);
+              }),
             ),
           );
         }

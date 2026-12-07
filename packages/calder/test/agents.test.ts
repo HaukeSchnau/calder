@@ -6,6 +6,7 @@ import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Agents from "#/controller/Agents.ts";
+import { agentToken } from "#/Keys.ts";
 import type { AgentOrder, Pool } from "#/Protocol.ts";
 
 const auth = { token: "secret", name: "mac-a" };
@@ -1056,6 +1057,37 @@ describe("Agents", () => {
       expect(refused._tag).toBe("Unauthorized");
     }),
   );
+
+  it.effect(
+    "an agent's own token admits its name and no other, so no other agent takes its deploys",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make(null, 1, [], null, { tower: "tower" }, "key");
+
+        const tower = {
+          platform: "x86_64-linux",
+          slots: 0,
+          running: [],
+          build: "b1",
+          compatibility: 1,
+          deploys: "tower",
+        };
+
+        for (const token of [agentToken("key", "m1"), "secret"]) {
+          const refused = yield* agents
+            .connect({ token, name: "tower" }, tower)
+            .pipe(Stream.runDrain, Effect.flip);
+
+          expect(refused._tag).toBe("Unauthorized");
+        }
+
+        yield* agents
+          .connect({ token: agentToken("key", "tower"), name: "tower" }, tower)
+          .pipe(Stream.runDrain, Effect.forkChild);
+        yield* ticks;
+        expect(agents.usage().map((a) => [a.name, a.connected])).toEqual([["tower", true]]);
+      }),
+  );
 });
 
 describe("host deploys", () => {
@@ -1101,6 +1133,10 @@ describe("host deploys", () => {
           running: 1,
           free: 0,
         });
+
+        // Only tower ends it.
+        yield* agents.exited({ ...auth, name: "dev" }, "d", 0);
+        expect(agents.agentOf("d")).toBe("tower");
 
         yield* agents.exited({ ...auth, name: "tower" }, "d", 0);
         expect(yield* Fiber.join(deploy)).toBe(0);
@@ -1953,6 +1989,45 @@ describe("a hold on an agent's memory", () => {
           expect(started(evaluator.orders)).toEqual(["audit", "fleet-1"]);
           yield* exited(agents, "fleet-1", 0);
           expect(yield* Fiber.join(run.fiber)).toBe(0);
+        }),
+    );
+
+    it.effect(
+      "stops for a task that waits for its agent, and only where the task would run without it",
+      () =>
+        Effect.gen(function* () {
+          const agents = Agents.make("secret", 1);
+
+          // Since 6 Dec every agent with room evaluates, and the audit takes tower's only slot.
+          const tower = yield* connect(agents, {
+            name: "tower",
+            platform: "x86_64-linux",
+            evaluates: true,
+            pools: ["trusted", "default-branch"],
+          });
+
+          const audit = yield* auditing(agents);
+          expect(started(tower.orders)).toEqual(["audit"]);
+
+          // m1's task can't run on tower anyway: the audit goes on.
+          yield* Effect.forkChild(agents.run({ id: "mac", token: "mac" }, "aarch64-darwin"));
+          yield* ticks;
+          expect(tower.orders.map((o) => o._tag)).toEqual(["Start"]);
+
+          const task = yield* Effect.forkChild(
+            agents.run({ id: "test", token: "test" }, "x86_64-linux"),
+          );
+
+          yield* ticks;
+          expect(tower.orders.at(-1)).toEqual({ _tag: "Stop", job: "audit" });
+
+          yield* agents
+            .exited({ ...auth, name: "tower" }, "audit", 143)
+            .pipe(Effect.andThen(ticks));
+          expect(yield* Fiber.join(audit)).toBe(143);
+          expect(started(tower.orders)).toEqual(["audit", "test"]);
+          yield* agents.exited({ ...auth, name: "tower" }, "test", 0).pipe(Effect.andThen(ticks));
+          expect(yield* Fiber.join(task)).toBe(0);
         }),
     );
 

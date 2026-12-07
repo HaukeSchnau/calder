@@ -422,6 +422,50 @@ describe("a local job", () => {
   );
 });
 
+describe("a local background job of the default branch", () => {
+  it.effect("starts in its pool's background unit", () =>
+    Effect.gen(function* () {
+      const units: Array<string> = [];
+
+      // systemd that refuses every start, after the unit it was asked for is known.
+      const refusing = ChildProcessSpawner.make((command) => {
+        const args = ChildProcess.isStandardCommand(command) ? command.args : [];
+
+        if (args[0] === "start") units.push(args[1]!);
+
+        return Effect.succeed(
+          ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(1),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(args[0] === "start" ? 1 : 0)),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            stdin: Sink.drain,
+            stdout: Stream.empty,
+            stderr: Stream.make(new TextEncoder().encode("Access denied\n")),
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+            unref: Effect.succeed(Effect.void),
+          }),
+        );
+      });
+
+      const { jobs } = yield* controller(refusing, "systemd");
+      yield* jobs.run(testServer, {
+        pool: "default-branch",
+        background: true,
+        onEvent: () => Effect.void,
+      });
+      yield* jobs.run(testServer, { pool: "default-branch", onEvent: () => Effect.void });
+
+      expect(units.map((u) => u.replace(/@.*/, "@"))).toEqual([
+        "calder-job-default-branch-background@",
+        "calder-job-default-branch@",
+      ]);
+    }).pipe(Effect.scoped),
+  );
+});
+
 describe("a job that waits for an agent that holds it whole", () => {
   const GiB = 1024 ** 3;
 

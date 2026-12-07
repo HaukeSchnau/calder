@@ -62,7 +62,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   (`the builder 100.83.228.36 could not be reached: failed to start SSH connection`) rather than
   `BuildFailed`. It runs again after 30 s and again after 2 minutes, without its slot while it waits, and
   its log says so; only a third such failure fails the step. A derivation that failed to build is never an
-  infrastructure failure, even when an unreachable builder shows up beside it. A run's derivations, those
+  infrastructure failure, even when an unreachable builder shows up beside it. A build that failed because a dependency
+  failed to build names that dependency's derivation, and its log ends with the dependency's last 25 lines,
+  which Nix printed long before the end, where each derivation that needed it says only that a dependency failed. A run's derivations, those
   of its builds and of the dev shells its plan evaluated, have garbage collector roots in
   `derivations/<run>` under the controller's state directory from when its plan or its builds' evaluation
   has them until it ends, so a build that waits hours for a slot still finds its derivation; Nix's nightly
@@ -382,11 +384,14 @@ record wrong:` with the runs whose plans took it, those that reused such a plan 
 on that line), and the project's page shows it for two weeks. No run reuses a plan that took a record the
 audit found wrong. Nothing waits for an audit, so it holds nothing a run waits for: a plan job that
 evaluates nothing picks the records, without a plan slot, and an agent that evaluates checks them while no
-run's evaluation waits for one, and stops for the first that does or for a build's hold on its host. An
+run's evaluation waits for one, and stops for any job that would wait for that agent, once stopping it
+gives the job room, or for a build's hold on its host. An
 agent, or a later worker here, whose Nix settings differ from those of the plan job that picked the
 records checks none. What the agent gave no answer for, or
 everything where it gives no result within 45 minutes, the controller evaluates itself, also without a
-slot.
+slot. Its jobs here run in `calder-job-default-branch-background@`, with little CPU and disk weight and 3G
+of memory (4G at most), and what its jobs print goes to the controller's log. `calder audit` asks again
+when its connection drops, and the audit runs on without it.
 
 Calder decides whose code a run holds by its branch alone. The controller's `untrustedBranches` names the
 branches a bot such as `renovate` pushes, as Gitea's branch protection names them (`renovate/**`): a name
@@ -677,7 +682,10 @@ calder status <run>                    # a run's steps, how long each waited for
                                      # ones wait for, why failed ones failed, and links to outputs
 calder logs <run> [step] [-f] [--all]  # a step's output, or every step's with its name in front; of a failed
                                      # run only the failed steps', unless --all; -f follows until the step
-                                     # ends, or the run without a step
+                                     # ends, or the run without a step. It and the commands that follow a run
+                                     # (trigger, check) reconnect when the connection drops, as on each reload
+                                     # of the proxy in front of the controller, and give up once it stayed
+                                     # unreachable for 5 minutes
 calder rerun <run> [--force]           # runs the run's failed steps again in the same run, also while it still
                                      # runs, with the steps they blocked; passed steps keep their result. A run
                                      # with no failed step runs again as a new run, whose steps that passed in

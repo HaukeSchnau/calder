@@ -47,6 +47,12 @@ export const PlannedStep = Schema.Struct({
    * steps take the latency lane, ahead of checks nobody waits on. Older plans lack it.
    */
   critical: Schema.optional(Schema.Boolean),
+  /**
+   * Waits for a deploy of its run without being on a critical path, such as the upload of a release its
+   * promotion deployed. In a default-branch run, such a task counts an hour more of waiting for a slot
+   * (Slots `follows`). Older plans lack it.
+   */
+  afterDeploy: Schema.optional(Schema.Boolean),
   /** What it runs, for people: the attribute, the command or the action. */
   detail: Schema.String,
   /**

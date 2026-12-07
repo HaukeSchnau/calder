@@ -1,6 +1,11 @@
-# Unit tests for the modules' Python helpers, plain Python on any system, and a VM that switches
-# through calder-switch (switch.nix) as an agent does.
-{ lib, pkgs }:
+# Unit tests for the modules' Python helpers, plain Python on any system, a VM that switches
+# through calder-switch (switch.nix) as an agent does, and one whose controller (controller.nix)
+# runs two jobs of a pool.
+{
+  lib,
+  pkgs,
+  controller,
+}:
 # x86_64-linux only, on a builder with KVM (.calder/ci.ts).
 lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
   # The agent's user switches to a specialisation and back, a switch that leaves a unit failed exits 4
@@ -73,6 +78,82 @@ lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
       assert machine.succeed("readlink -f /run/current-system").strip() == first
     '';
   };
+
+  # A job's unit reads its own token and no other job's of its pool, whose user may read them all,
+  # neither in the jobs' directory nor through the other job's processes.
+  calder-job-tokens = pkgs.testers.runNixOSTest {
+    name = "calder-job-tokens";
+    nodes.machine = {
+      imports = [ controller ];
+      services.calder.controller = {
+        enable = true;
+        # As on srv-2: the units start the worker under the workspaces' lock.
+        retention.enable = true;
+        # A worker that says what it reads, also through the other job's view of the file system, in
+        # Calder's place, so the test runs again only when the modules change.
+        package =
+          pkgs.writeShellScriptBin "calder" ''
+            [[ $2 == other ]] && exec sleep infinity
+            {
+              echo "own $(cat "$CALDER_TOKEN_FILE")"
+              echo "listed" /run/calder/jobs/*
+              cat /run/calder/jobs/other.token
+              for root in /proc/[0-9]*/root; do
+                cat "$root/run/calder/jobs/other.token" 2>/dev/null && echo "through $root"
+              done
+            } >"$HOME/probe" 2>&1
+          ''
+          // {
+            sdk = "/sdk";
+            ui = "/ui";
+          };
+        port = 18110;
+        url = "http://localhost:18110";
+        publicUrl = "http://localhost/app";
+        web = {
+          port = 18111;
+          oauthClientId = "calder";
+          oauthClientSecretFile = "/dev/null";
+          users = [ ];
+        };
+        gitea = {
+          url = "http://localhost:3000";
+          tokenFile = "/dev/null";
+          webhookSecretFile = "/dev/null";
+        };
+        promotionTokenFile = "/dev/null";
+        owners = [ ];
+        cache.url = "http://localhost:5000";
+        slots = {
+          plans = 1;
+          builds = 1;
+          tasks = 1;
+          actions = 1;
+        };
+      };
+      # Only the units are under test, not the controller.
+      systemd.services.calder.wantedBy = lib.mkForce [ ];
+    };
+
+    testScript = ''
+      machine.wait_for_unit("multi-user.target")
+      # What the controller writes before it starts a job's unit (Jobs.ts).
+      machine.succeed("install -d -m 0750 -o calder -g calder-workers /run/calder /run/calder/jobs")
+      for job in ["own", "other"]:
+          machine.succeed(f"echo token-{job} > /run/calder/jobs/{job}.token")
+          machine.succeed(f"chown calder:calder-pr /run/calder/jobs/{job}.token")
+          machine.succeed(f"chmod 0640 /run/calder/jobs/{job}.token")
+
+      machine.succeed("systemctl start calder-job-pr@other.service")
+      # The probe's last read fails, and so does its unit.
+      machine.execute("systemctl start --wait calder-job-pr@own.service")
+      probe = machine.succeed("cat /var/lib/calder/home/pr/probe")
+      print(probe)
+      assert "own token-own" in probe, "the job didn't read its own token"
+      assert "listed /run/calder/jobs/own.token\n" in probe, "the job sees other jobs' tokens"
+      assert "token-other" not in probe, "the job read another job's token"
+    '';
+  };
 }
 // {
   calder-linux-vm =
@@ -107,4 +188,36 @@ lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
         python3 -B -m unittest test_workspace_retention
         touch "$out"
       '';
+}
+// lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+  # A deploy-only agent's idle check counts only its own deploys: srv-2's job units are the controller's,
+  # and counting them kept srv-2's agent on an old Calder for 2.5 hours on 6 Dec.
+  calder-agent-idle =
+    let
+      idle =
+        (pkgs.nixos {
+          imports = [ (import ./agent.nix { self = null; }) ];
+          services.calder.agent = {
+            enable = true;
+            name = "srv-2";
+            url = "https://ci.example";
+            agentsUrl = "https://ci.example/agents.json";
+            tokenFile = "/run/token";
+            slots = 0;
+            deploys.enable = true;
+          };
+          system.stateVersion = "26.11";
+        }).config.services.calder.agent.idle;
+    in
+    pkgs.runCommand "calder-agent-idle-tests" { } ''
+      if grep -q list-units ${idle}; then
+        echo "a deploy-only agent's idle check counts the host's job units" >&2
+        exit 1
+      fi
+      grep -q "pgrep -u calder-agent -f 'main.ts worker'" ${idle} || {
+        echo "a deploy-only agent's idle check doesn't count its deploys" >&2
+        exit 1
+      }
+      touch "$out"
+    '';
 }

@@ -10,6 +10,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { readFileSync } from "node:fs";
 import * as Exec from "#/Exec.ts";
+import { agentToken, sha256 } from "#/Keys.ts";
 import {
   type AgentOrder,
   compatibility,
@@ -375,9 +376,11 @@ export class Agents extends Context.Service<
 >()("calder/controller/Agents") {}
 
 /**
- * Agents authenticate with `secret`; with none, no agent may connect. `version` is the controller's
- * compatibility, and `sleepers` are the agents whose hosts it wakes for waiting jobs. Sandboxed pools'
- * jobs carry `egress`, the allowlist their agent's egress proxy enforces; without one it lets nothing out.
+ * Agents authenticate with their own token, `agentToken` of their name under `key`, or under any name
+ * with `secret`, the token all of them shared before; with neither, no agent may connect. `version` is
+ * the controller's compatibility, and `sleepers` are the agents whose hosts it wakes for waiting jobs.
+ * Sandboxed pools' jobs carry `egress`, the allowlist their agent's egress proxy enforces; without one
+ * it lets nothing out.
  */
 export const make = (
   secret: string | null,
@@ -386,6 +389,7 @@ export const make = (
   egress: EgressPolicy | null = null,
   /** The agent that deploys each host (Config `agents.deploys`): only it gets the host's deploys. */
   deployers: Readonly<Record<string, string>> = {},
+  key: string | null = null,
 ): Agents["Service"] & {
   /**
    * The controller started: evaluations wait for agents that evaluate for `evaluatorAbsence`, as after the
@@ -431,8 +435,10 @@ export const make = (
     }
   >();
 
+  // Compared by their hashes, so how long it takes tells nothing of the token.
   const check = (auth: { readonly token: string; readonly name: string }) =>
-    secret !== null && auth.token === secret
+    (key !== null && sha256(auth.token) === sha256(agentToken(key, auth.name))) ||
+    (secret !== null && sha256(auth.token) === sha256(secret))
       ? Effect.void
       : Effect.fail(Unauthorized.make({ reason: "wrong agent token" }));
 
@@ -577,7 +583,11 @@ export const make = (
         evaluatorsBeside(h.agent).includes(evaluator),
     );
 
-  const on = (agent: string) => [...placed.values()].filter((p) => p.agent === agent);
+  /** An agent whose background evaluations `on` leaves out, to see whether a job would fit without them. */
+  let without: string | null = null;
+
+  const on = (agent: string) =>
+    [...placed.values()].filter((p) => p.agent === agent && !(p.background && without === agent));
 
   /** The jobs that take the agent's slots: all but deploys. */
   const slotted = (agent: string) => on(agent).filter((p) => !p.deploy);
@@ -959,9 +969,23 @@ export const make = (
       yield* Deferred.succeed(waiter.placed, p);
     }
 
-    // An evaluation that still waits stops the background ones, whose agents then take it.
-    if (waiters.some((w) => w.evaluation && !w.background))
-      preempt(evaluators().map((c) => c.name));
+    // A job that still waits stops the background evaluations of an agent that would take it without them.
+    for (const w of waiters.filter((w) => !w.background)) {
+      const freed = [...connections.values()].filter((c) => {
+        if (!on(c.name).some((p) => p.background && !p.stopping)) return false;
+        without = c.name;
+
+        try {
+          return candidates(w, null).includes(c);
+        } finally {
+          without = null;
+        }
+      });
+
+      const agent = pick(freed, w);
+
+      if (agent !== undefined) preempt([agent.name]);
+    }
 
     // The jobs placed just now change what the waiting holds wait for.
     yield* grantHolds;
@@ -1301,7 +1325,8 @@ export const make = (
               const evaluating = !evaluator && agent.evaluates === true;
               const portableOnly = agent.portableOnly === true;
               const pools = agent.pools ?? ["trusted"];
-              // Agents share one token, so the controller's config, not the agent, says who deploys a host.
+              // The controller's config, not the agent, says who deploys a host: an agent's token proves
+              // only its name.
               const announced = agent.deploys ?? null;
 
               const deploys =
@@ -1453,7 +1478,15 @@ export const make = (
           );
         }),
       ),
-    exited: (auth, job, code) => check(auth).pipe(Effect.andThen(finish(job, code))),
+    // Only from the agent that has the job: another one's token proves another name.
+    exited: (auth, job, code) =>
+      check(auth).pipe(
+        Effect.andThen(
+          Effect.suspend(() =>
+            placed.get(job)?.agent === auth.name ? finish(job, code) : Effect.void,
+          ),
+        ),
+      ),
     offer: (auth, slots) =>
       check(auth).pipe(
         Effect.andThen(
@@ -1523,12 +1556,17 @@ export const layer = Layer.effect(Agents)(
       wake: Exec.run(command).pipe(Effect.provideService(Exec.SpawnerTag, spawner)),
     }));
 
+    // An empty file would be a key anyone has, or a token anyone sends.
+    const secret = (file: string | null | undefined) =>
+      file === null || file === undefined ? null : readFileSync(file, "utf8").trim() || null;
+
     const agents = make(
-      readFileSync(config.agents.tokenFile, "utf8").trim(),
+      secret(config.agents.tokenFile),
       compatibility,
       sleepers,
       config.egress,
       Object.fromEntries(Object.entries(config.agents.deploys).map(([host, d]) => [host, d.agent])),
+      secret(config.agents.keyFile),
     );
 
     yield* agents.started;

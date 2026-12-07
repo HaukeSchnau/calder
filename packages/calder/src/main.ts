@@ -8,11 +8,11 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import * as Stream from "effect/Stream";
 import * as Argument from "effect/cli/Argument";
 import * as CliError from "effect/cli/CliError";
 import * as Command from "effect/cli/Command";
 import * as Flag from "effect/cli/Flag";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import * as Agent from "./Agent.ts";
@@ -348,7 +348,10 @@ const audit = Command.make(
   ({ project, url }) =>
     Effect.gen(function* () {
       const client = yield* Remote.client;
-      const mismatches = yield* client.audit({ project });
+      // The controller audits on when the connection drops, and asking again under the same request
+      // follows that audit, or gets its result once it ended.
+      const request = randomUUID();
+      const mismatches = yield* Cli.reconnecting(client.audit({ project, request }));
 
       if (mismatches.length === 0)
         yield* Console.log(
@@ -724,30 +727,34 @@ const logs = Command.make(
       const client = yield* Remote.client;
 
       const print = (one: string | undefined, prefixed: boolean) =>
-        client
-          .logs({
+        Cli.logs(
+          client,
+          {
             runId: run,
             follow,
             ...(one === undefined ? {} : { step: one }),
             ...Option.match(limit, { onNone: () => ({}), onSome: (n) => ({ limit: n }) }),
-          })
-          .pipe(
-            Stream.runForEach((line) => {
-              const where = [
-                prefixed ? line.step : null,
-                line.shard === null ? null : `#${line.shard}`,
-              ]
-                .filter((x) => x !== null)
-                .join(" ");
+          },
+          (line) => {
+            const where = [
+              prefixed ? line.step : null,
+              line.shard === null ? null : `#${line.shard}`,
+            ]
+              .filter((x) => x !== null)
+              .join(" ");
 
-              return Console.log(
-                `${where === "" ? "" : `${where} | `}${line.stream === "calder" ? "[calder] " : ""}${line.text}`,
-              );
-            }),
-          );
+            return Console.log(
+              `${where === "" ? "" : `${where} | `}${line.stream === "calder" ? "[calder] " : ""}${line.text}`,
+            );
+          },
+        );
 
       if (Option.isSome(step)) return yield* print(step.value, false);
-      const detail = yield* client.run({ id: run });
+
+      const detail = yield* follow
+        ? Cli.reconnecting(client.run({ id: run }))
+        : client.run({ id: run });
+
       const failed = detail.run.status === "failed" && !all ? Cli.failedSteps(detail.steps) : [];
 
       if (failed.length === 0) return yield* print(undefined, true);

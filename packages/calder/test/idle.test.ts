@@ -12,8 +12,8 @@ import type * as NodeFs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { vi } from "vite-plus/test";
-import { Agents } from "#/controller/Agents.ts";
-import { busy } from "#/controller/Idle.ts";
+import { Agents, type AgentUsage } from "#/controller/Agents.ts";
+import { away, busy } from "#/controller/Idle.ts";
 import { Jobs, layer as jobs } from "#/controller/Jobs.ts";
 import type { Job } from "#/Protocol.ts";
 import { config } from "./config.ts";
@@ -129,13 +129,13 @@ describe("what a restart of the controller cuts off", () => {
     () =>
       Effect.gen(function* () {
         const service = yield* controller();
-        expect(busy(service.active())).toEqual([]);
+        expect(busy(service.active(), () => false)).toEqual([]);
         yield* service
           .run(step("lint"), { pool: "trusted", adoptable: true, onEvent: () => Effect.void })
           .pipe(Effect.forkScoped);
         yield* Effect.yieldNow;
         expect(service.active()).toHaveLength(1);
-        expect(busy(service.active())).toEqual([]);
+        expect(busy(service.active(), () => false)).toEqual([]);
       }).pipe(Effect.provide(sqlite), Effect.scoped),
   );
 
@@ -170,12 +170,42 @@ describe("what a restart of the controller cuts off", () => {
         app: "infra",
         targets: null,
       };
-      expect(busy(service.active())).toEqual([
+      expect(busy(service.active(), () => false)).toEqual([
         "infra-912 plan starts over",
         "infra-912 promote starts over",
         "infra-912 tests-darwin on an agent starts over",
         "infra-912 deploy-srv-1 holds the deploy lease infra",
       ]);
     }).pipe(Effect.provide(sqlite), Effect.scoped),
+  );
+
+  it.effect(
+    "leaves out a deploy whose agent is away past its grace, as a sleeping laptop's is, lease and all",
+    () =>
+      Effect.gen(function* () {
+        const placed = yield* Deferred.make<void>();
+        const service = yield* controller(placed);
+        yield* service
+          .run(step("deploy-mbp"), {
+            pool: "trusted",
+            platform: "aarch64-darwin",
+            onEvent: () => Effect.void,
+          })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(placed);
+        service.active()[0]!.lease = { project: "host:mbp", app: "infra", targets: null };
+
+        const agent = (state: Pick<AgentUsage, "connected" | "graced">) =>
+          away({
+            usage: () => [{ name: "m1", ...state } as AgentUsage],
+            agentOf: () => "m1",
+          });
+
+        const held = ["infra-912 deploy-mbp holds the deploy lease host:mbp"];
+        expect(busy(service.active(), agent({ connected: true, graced: false }))).toEqual(held);
+        // Agents drop out for seconds many times an hour; the job runs on meanwhile.
+        expect(busy(service.active(), agent({ connected: false, graced: true }))).toEqual(held);
+        expect(busy(service.active(), agent({ connected: false, graced: false }))).toEqual([]);
+      }).pipe(Effect.provide(sqlite), Effect.scoped),
   );
 });
