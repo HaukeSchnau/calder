@@ -361,6 +361,11 @@ export const migrations = {
     yield* sql`create table evaluation_peaks (project text not null, run_id text not null, peak integer not null,
       finished_at integer not null, primary key (project, run_id))`;
   }),
+  "0032_failed_tests": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // The tests that failed, whose passes the tests table keeps (Tests.ts `kept`).
+    yield* sql`create index tests_failed on tests (project, suite, name) where status in ('failed', 'timeout')`;
+  }),
 };
 
 /**
