@@ -360,21 +360,27 @@ export const layer = Layer.effect(Runs)(
         const number = yield* db(Counters.next(`run:${input.project}`));
         const id = `${input.project}-${number}`;
         const now = Date.now();
-        yield* db(sql`insert into runs (id, project, number, event, sha, branch, pr, title, commit_title, author, change_id, commit_time,
-          trust, status, created_at, trace_id, span_id, fork, tree, rerun_of)
-        values (${id}, ${input.project}, ${number}, ${JSON.stringify(event)}, ${input.sha}, ${branch}, ${pr}, ${title}, ${commit.title},
-          ${commit.author}, ${commit.changeId}, ${commit.timestamp}, ${trust}, 'queued', ${now}, ${Telemetry.traceId()}, ${Telemetry.spanId()},
-          ${fork ? 1 : 0}, ${commit.tree === "" ? null : commit.tree}, ${input.rerunOf ?? null})`);
+        // From the run's row to its driver as one: a run without a driver would wait for good, also when the
+        // caller goes away meanwhile.
+        yield* Effect.uninterruptible(
+          Effect.gen(function* () {
+            yield* db(sql`insert into runs (id, project, number, event, sha, branch, pr, title, commit_title, author, change_id, commit_time,
+              trust, status, created_at, trace_id, span_id, fork, tree, rerun_of)
+            values (${id}, ${input.project}, ${number}, ${JSON.stringify(event)}, ${input.sha}, ${branch}, ${pr}, ${title}, ${commit.title},
+              ${commit.author}, ${commit.changeId}, ${commit.timestamp}, ${trust}, 'queued', ${now}, ${Telemetry.traceId()}, ${Telemetry.spanId()},
+              ${fork ? 1 : 0}, ${commit.tree === "" ? null : commit.tree}, ${input.rerunOf ?? null})`);
 
-        const older = yield* db(
-          Rows.replaced({ project: input.project, event, branch, pr, sha: input.sha }),
+            const older = yield* db(
+              Rows.replaced({ project: input.project, event, branch, pr, sha: input.sha }),
+            );
+
+            yield* Effect.forEach(older, (id) => core.supersede(id, `superseded by #${number}`), {
+              discard: true,
+            });
+
+            yield* start(id);
+          }),
         );
-
-        yield* Effect.forEach(older, (id) => core.supersede(id, `superseded by #${number}`), {
-          discard: true,
-        });
-
-        yield* start(id);
         const row = yield* db(Rows.loadRun(id));
         const run = Rows.run(row!);
         yield* live.publish({ _tag: "RunChanged", run });

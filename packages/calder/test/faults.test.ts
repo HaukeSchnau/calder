@@ -237,7 +237,7 @@ describe("an agent's worker, which outlives the controller", () => {
   );
 });
 
-describe("statements that let other fibers run, as on a SQLite thread", () => {
+describe("statements on the SQLite thread, between which other fibers run", () => {
   // `landing`, the result lookup and `flying` are three steps: two runs can both look, find nothing
   // in flight or passed, and both run the key (the spike's background.test.ts failure).
   it.live("run each key once at a time across runs", () =>
@@ -248,7 +248,6 @@ describe("statements that let other fibers run, as on a SQLite thread", () => {
           { id: "app-3", event: pullRequest, steps: [task("lint")] },
           { id: "app-4", event: { ...pullRequest, number: 8 }, steps: [task("lint")] },
         ],
-        statements: "yielding",
         tasks: 3,
         // A cold read of the results, which every run's lookup of the key makes.
         faults: { slow: (sql) => (/from results join runs/.test(sql) ? 20 : 0) },
@@ -270,7 +269,6 @@ describe("statements that let other fibers run, as on a SQLite thread", () => {
 
     return simulate({
       runs: [{ id: "app-2", event: push, steps: [task("lint")] }],
-      statements: "yielding",
       faults: {
         slow: (sql) => {
           if (/^\s*update steps set\s+status = \?,\s+finished_at/.test(sql)) settled = true;

@@ -1,4 +1,4 @@
-import { SqliteClient, SqliteMigrator } from "@effect/sql-sqlite-bun";
+import { SqliteMigrator } from "@effect/sql-sqlite-bun";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { Config } from "./Config.ts";
 import * as Outputs from "./Outputs.ts";
 import * as Rows from "./Rows.ts";
+import * as Sqlite from "./Sqlite.ts";
 
 export const migrations = {
   "0001_init": Effect.gen(function* () {
@@ -466,11 +467,11 @@ export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* Config;
     const filename = join(config.stateDir, "calder.db");
-    const client = SqliteClient.layer({ filename });
+    const client = Sqlite.layer({ filename });
 
     // The client runs in WAL mode, where a power loss can drop the last commits but never corrupts the
-    // database. The default (full) syncs every commit, and each sync blocks the event loop. So would the
-    // checkpoints a commit runs, which Checkpoints.ts runs on its own thread instead.
+    // database. The default (full) syncs every commit, and every statement waits for each sync. So would
+    // they for the checkpoints a commit runs, which Checkpoints.ts runs on its own connection instead.
     const synchronous = Layer.effectDiscard(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;

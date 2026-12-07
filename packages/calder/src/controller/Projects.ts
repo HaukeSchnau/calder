@@ -115,13 +115,21 @@ export const layer = Layer.effect(Projects)(
 
         if (!carries) return undefined;
 
-        // Another event of the repository may have enrolled it meanwhile, or another repository has the name.
+        // Another event of the repository may have enrolled it meanwhile, or another repository has the name:
+        // only the insert that took it enrolls it.
         if (projects.has(project.name)) return find(repo);
-        yield* sql`insert into projects (name, repo, default_branch, created_at)
-        values (${project.name}, ${repo}, ${project.defaultBranch}, ${Date.now()}) on conflict do nothing`.pipe(
-          Effect.orDie,
+
+        // The row and the map change together, also when the caller goes away meanwhile.
+        const enrolled = yield* Effect.uninterruptible(
+          sql`insert into projects (name, repo, default_branch, created_at)
+        values (${project.name}, ${repo}, ${project.defaultBranch}, ${Date.now()}) on conflict do nothing
+        returning name`.pipe(
+            Effect.orDie,
+            Effect.tap((rows) => Effect.sync(() => rows.length > 0 && add(project))),
+          ),
         );
-        add(project);
+
+        if (enrolled.length === 0) return find(repo);
         yield* Effect.logInfo(`enrolled ${repo} as ${project.name}`);
 
         return project;
@@ -131,11 +139,18 @@ export const layer = Layer.effect(Projects)(
     const forget = (project: Project) =>
       Effect.gen(function* () {
         if (yield* hasPipeline(project.repo, project.defaultBranch)) return;
-        const ran = yield* sql`select 1 from runs where project = ${project.name} limit 1`;
 
-        if (ran.length > 0) return;
-        yield* sql`delete from projects where name = ${project.name}`;
-        projects.delete(project.name);
+        // Only while no run exists, decided in one statement, and the map follows the row.
+        const gone = yield* Effect.uninterruptible(
+          sql`delete from projects where name = ${project.name}
+          and not exists (select 1 from runs where project = ${project.name}) returning name`.pipe(
+            Effect.tap((rows) =>
+              Effect.sync(() => rows.length > 0 && projects.delete(project.name)),
+            ),
+          ),
+        );
+
+        if (gone.length === 0) return;
         yield* Effect.logInfo(
           `forgot ${project.repo}: it never ran and ${project.defaultBranch} has no .calder/ci.ts`,
         );
