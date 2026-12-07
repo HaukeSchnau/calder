@@ -1,8 +1,9 @@
 // A stand-in for systemctl and for a host's sandbox command in agent-units.ts: `start --wait <unit>`
 // and `run <pool> <job> <dir> <calder...>` act as the job's worker would, through the job's directory
 // (under $FAKE_UNITS for a unit), and write what it found to $FAKE_OUT/<job>.json. Job 5709 runs until it
-// is stopped, job 0b0b until $FAKE_OUT/go exists, and job 0c0c finds nothing. A call listed in
-// $FAKE_OUT/fail fails once.
+// is stopped, job 0b0b until $FAKE_OUT/go exists, and job 0c0c finds nothing. Job 0d0d runs until SIGTERM
+// and takes a moment to stop, and its stop writes whether it had. A call listed in $FAKE_OUT/fail fails
+// once.
 import * as Effect from "effect/Effect";
 import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
@@ -14,6 +15,9 @@ const out = process.env.FAKE_OUT!;
 const call = [verb, ...rest].join(" ");
 
 appendFileSync(join(out, "calls"), `${call}\n`);
+
+if (call === "stop pr 0d0d")
+  writeFileSync(join(out, "0d0d.stop"), String(existsSync(join(out, "0d0d.terminated"))));
 
 const failing = existsSync(join(out, "fail"))
   ? readFileSync(join(out, "fail"), "utf8").split("\n")
@@ -39,6 +43,17 @@ const [pool, job, dir] =
     : [unit![1]!, unit![2]!, join(process.env.FAKE_UNITS!, unit![2]!)];
 
 if (job === "0c0c") process.exit(0);
+
+if (job === "0d0d") {
+  process.on("SIGTERM", () =>
+    setTimeout(() => {
+      writeFileSync(join(out, "0d0d.terminated"), "");
+      process.exit(0);
+    }, 200),
+  );
+  writeFileSync(join(out, "0d0d.json"), "{}");
+  await new Promise(() => {});
+}
 
 const mode = (path: string) => (statSync(path).mode & 0o777).toString(8);
 
