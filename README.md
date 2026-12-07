@@ -62,7 +62,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   (`the builder 100.83.228.36 could not be reached: failed to start SSH connection`) rather than
   `BuildFailed`. It runs again after 30 s and again after 2 minutes, without its slot while it waits, and
   its log says so; only a third such failure fails the step. A derivation that failed to build is never an
-  infrastructure failure, even when an unreachable builder shows up beside it. A run's derivations, those
+  infrastructure failure, even when an unreachable builder shows up beside it. A build that failed because a dependency
+  failed to build names that dependency's derivation, and its log ends with the dependency's last 25 lines,
+  which Nix printed long before the end, where each derivation that needed it says only that a dependency failed. A run's derivations, those
   of its builds and of the dev shells its plan evaluated, have garbage collector roots in
   `derivations/<run>` under the controller's state directory from when its plan or its builds' evaluation
   has them until it ends, so a build that waits hours for a slot still finds its derivation; Nix's nightly
