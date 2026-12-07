@@ -2,6 +2,7 @@ import * as BunChildProcessSpawner from "@effect/platform-bun/BunChildProcessSpa
 import * as BunFileSystem from "@effect/platform-bun/BunFileSystem";
 import * as BunPath from "@effect/platform-bun/BunPath";
 import { describe, expect, it } from "@effect/vitest";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -65,40 +66,65 @@ describe("a streamed command that fails", { timeout: 30_000 }, () => {
 });
 
 describe("a streamed command's process group", { timeout: 30_000 }, () => {
-  /** The kills Exec.stream asks for itself, of a command that exits with `code`; the spawner's own release isn't one. */
-  const kills = (code: number) =>
-    Effect.gen(function* () {
-      const asked: Array<unknown> = [];
+  /**
+   * A command through a spawner whose process exits with `code` after `exits`, and whose group, once
+   * signalled, takes 100 ms to stop. Returns the waits Exec.stream asked for, how many of them saw the
+   * group stopped, and whether it told the spawner's own release to leave the group alone.
+   */
+  const spawned = (code: number, exits: Duration.Input) => {
+    const seen = { waits: 0, stopped: 0, unref: false };
 
-      const spawner = ChildProcessSpawner.make(() =>
-        Effect.succeed(
-          ChildProcessSpawner.makeHandle({
-            pid: ChildProcessSpawner.ProcessId(1),
-            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(code)),
-            isRunning: Effect.succeed(false),
-            kill: (options) => Effect.sync(() => void asked.push(options)),
-            stdin: Sink.drain,
-            stdout: Stream.empty,
-            stderr: Stream.empty,
-            all: Stream.empty,
-            getInputFd: () => Sink.drain,
-            getOutputFd: () => Stream.empty,
-            unref: Effect.succeed(Effect.void),
+    const spawner = ChildProcessSpawner.make(() =>
+      Effect.succeed(
+        ChildProcessSpawner.makeHandle({
+          pid: ChildProcessSpawner.ProcessId(1),
+          exitCode: Effect.as(Effect.sleep(exits), ChildProcessSpawner.ExitCode(code)),
+          isRunning: Effect.succeed(false),
+          kill: () =>
+            Effect.sync(() => void seen.waits++).pipe(
+              Effect.andThen(Effect.sleep("100 millis")),
+              Effect.andThen(Effect.sync(() => void seen.stopped++)),
+            ),
+          stdin: Sink.drain,
+          stdout: Stream.empty,
+          stderr: Stream.empty,
+          all: Stream.empty,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+          unref: Effect.sync(() => {
+            seen.unref = true;
+
+            return Effect.void;
           }),
-        ),
-      );
+        }),
+      ),
+    );
 
-      yield* Exec.stream(["true"], {}, () => Effect.void).pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      );
+    const run = Exec.stream(["true"], {}, () => Effect.void).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
 
-      return asked.length;
-    });
+    return { seen, run };
+  };
 
-  it.effect("gets one bounded wait: the spawner's after a success, this one after a failure", () =>
+  it.live("gets one bounded wait, however the command ends", () =>
     Effect.gen(function* () {
-      expect(yield* kills(0)).toBe(0);
-      expect(yield* kills(3)).toBe(1);
+      for (const code of [0, 3]) {
+        const { seen, run } = spawned(code, "0 millis");
+        yield* run;
+        expect(seen).toEqual({ waits: 1, stopped: 1, unref: true });
+      }
+    }),
+  );
+
+  it.live("has stopped when a caller that gives up before the exit is seen returns", () =>
+    Effect.gen(function* () {
+      const { seen, run } = spawned(3, "250 millis");
+      const running = yield* Effect.forkChild(run);
+      yield* Effect.sleep("50 millis");
+      yield* Fiber.interrupt(running);
+
+      expect(seen.stopped).toBe(1);
     }),
   );
 });

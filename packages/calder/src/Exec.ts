@@ -110,21 +110,13 @@ export const stream = <E = never, R = never>(
       );
 
       // The platform's release waits for the process group of a running command or one that succeeded,
-      // but after a non-zero exit only signals it: a service the failed command started would still be
-      // stopping when the caller removes its files. This waits in that case alone, so each group gets one
-      // bounded wait, and in a finalizer, so an interrupted caller waits too. The exit is recorded as it
-      // happens, also while the output stays open or the caller gives up.
-      let failed = false;
-
+      // but after a non-zero exit only signals it, and a service the failed command started would still be
+      // stopping when the caller removes its files. So this waits for the group however the command ends,
+      // once, in a finalizer, which an interrupted caller waits for too. `unref` tells the release to leave
+      // the group to it rather than wait a second time.
+      yield* Effect.asVoid(handle.unref);
       yield* Effect.addFinalizer(() =>
-        failed ? Effect.ignore(handle.kill({ forceKillAfter: "10 seconds" })) : Effect.void,
-      );
-
-      yield* Effect.forkScoped(
-        handle.exitCode.pipe(
-          Effect.tap((code) => Effect.sync(() => void (failed = code !== 0))),
-          Effect.ignore,
-        ),
+        Effect.ignore(handle.kill({ forceKillAfter: "10 seconds" })),
       );
 
       const lines = (
@@ -144,8 +136,6 @@ export const stream = <E = never, R = never>(
         ),
         Effect.andThen(watch(handle.pid), Effect.never),
       );
-
-      failed = exitCode !== 0;
 
       return exitCode as number;
     }),
