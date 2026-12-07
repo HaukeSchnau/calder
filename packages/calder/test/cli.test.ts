@@ -2,7 +2,13 @@ import { describe, expect, it } from "@effect/vitest";
 import type { Domain } from "@calder-ci/api";
 import { Event } from "@calder-ci/core";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
+import * as RpcClientError from "effect/rpc/RpcClientError";
+import * as Socket from "effect/socket/Socket";
+import * as TestClock from "effect/testing/TestClock";
 import * as TestConsole from "effect/testing/TestConsole";
 import { spawnSync } from "node:child_process";
 import * as Cli from "#/Cli.ts";
@@ -28,6 +34,13 @@ const queued: Domain.Run = {
   error: null,
   traceId: null,
   counts: {},
+};
+
+/** The connection's opens, which the tests' controllers count as they answer. */
+const connection = () => {
+  const state = { opened: 0 };
+
+  return { state, layer: Layer.succeed(Cli.Connections)({ opened: () => state.opened }) };
 };
 
 describe("calder plan --event", () => {
@@ -86,7 +99,7 @@ describe("following a run", () => {
       const ended = yield* Cli.follow(client, queued);
       expect(ended.status).toBe("errored");
       expect(yield* TestConsole.logLines).toContain("errored: no rule runs pushes to feature");
-    }).pipe(Effect.provide(TestConsole.layer)),
+    }).pipe(Effect.provide([TestConsole.layer, connection().layer])),
   );
 });
 
@@ -220,4 +233,132 @@ describe("calder agent", () => {
       expect(`${ran.stdout}${ran.stderr}`).toContain("--evaluation-store needs --units");
     },
   );
+});
+
+/** What the CLI gets when Caddy reloads in front of the controller. */
+const dropped = RpcClientError.RpcClientError.make({
+  reason: Socket.SocketCloseError.make({ code: 1001 }),
+});
+
+const entry = (index: number): Domain.LogEntry => ({
+  step: "test",
+  shard: null,
+  stream: "stdout",
+  level: "info",
+  timestamp: 1000 + index,
+  text: `line ${index}`,
+  index,
+});
+
+describe("a follow whose connection drops", () => {
+  it.effect("prints a step's lines on after it reconnects, each once", () => {
+    const { state, layer } = connection();
+
+    return Effect.gen(function* () {
+      let calls = 0;
+      const printed: Array<string> = [];
+
+      const client = {
+        // The controller sends its last lines again, then the ones that came meanwhile.
+        logs: () => {
+          state.opened++;
+
+          return ++calls === 1
+            ? Stream.concat(Stream.fromIterable([1, 2, 3].map(entry)), Stream.fail(dropped))
+            : Stream.fromIterable([1, 2, 3, 4, 5].map(entry));
+        },
+      };
+
+      const fiber = yield* Cli.logs(client, { runId: "app-1", step: "test", follow: true }, (l) =>
+        Effect.sync(() => void printed.push(l.text)),
+      ).pipe(Effect.forkChild);
+
+      yield* TestClock.adjust("2 seconds");
+      yield* Fiber.join(fiber);
+
+      expect(printed).toEqual(["line 1", "line 2", "line 3", "line 4", "line 5"]);
+      expect(yield* TestConsole.errorLines).toEqual([
+        "calder: lost the controller (SocketCloseError: 1001), reconnecting",
+      ]);
+    }).pipe(Effect.provide([TestConsole.layer, layer]));
+  });
+
+  it.effect("follows a run until it ends", () => {
+    const { layer } = connection();
+
+    return Effect.gen(function* () {
+      let calls = 0;
+      const passed = { ...queued, status: "passed" as const };
+
+      const client = {
+        changes: () => (++calls === 1 ? Stream.fail(dropped) : Stream.never),
+        // Queued as the first attempt sees it, passed by the time the second does.
+        run: () =>
+          Effect.sync(() => ({
+            seq: 1,
+            run: calls === 1 ? queued : passed,
+            steps: [],
+            failingTests: [],
+            retried: [],
+            siblings: [],
+          })),
+      };
+
+      const fiber = yield* Cli.follow(client, queued).pipe(Effect.forkChild);
+      yield* TestClock.adjust("2 seconds");
+      expect((yield* Fiber.join(fiber)).status).toBe("passed");
+      expect(calls).toBe(2);
+    }).pipe(Effect.provide([TestConsole.layer, layer]));
+  });
+
+  it.effect("counts the five minutes again from a drop after the connection opened", () => {
+    const { state, layer } = connection();
+
+    return Effect.gen(function* () {
+      let calls = 0;
+
+      // Away for 4 minutes 56 seconds, back for half a quiet second, away again, and back.
+      const client = {
+        logs: () => {
+          calls++;
+
+          if (calls === 149 || calls === 155) state.opened++;
+
+          return calls === 149
+            ? Stream.fromEffect(Effect.sleep("500 millis")).pipe(
+                Stream.flatMap(() => Stream.fail(dropped)),
+              )
+            : calls < 155
+              ? Stream.fail(dropped)
+              : Stream.make(entry(1));
+        },
+      };
+
+      const fiber = yield* Cli.logs(
+        client,
+        { runId: "app-1", follow: true },
+        () => Effect.void,
+      ).pipe(Effect.forkChild);
+
+      yield* TestClock.adjust("6 minutes");
+      expect(Exit.isSuccess(yield* Fiber.await(fiber))).toBe(true);
+    }).pipe(Effect.provide([TestConsole.layer, layer]));
+  });
+
+  it.effect("gives up once the controller stayed away for five minutes", () => {
+    const { layer } = connection();
+
+    return Effect.gen(function* () {
+      const client = { logs: () => Stream.fail(dropped) };
+
+      const fiber = yield* Cli.logs(
+        client,
+        { runId: "app-1", follow: true },
+        () => Effect.void,
+      ).pipe(Effect.forkChild);
+
+      yield* TestClock.adjust("6 minutes");
+      expect(Exit.isFailure(yield* Fiber.await(fiber))).toBe(true);
+    }).pipe(Effect.provide([TestConsole.layer, layer]));
+  });
 });
