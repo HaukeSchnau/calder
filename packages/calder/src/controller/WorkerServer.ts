@@ -18,7 +18,7 @@ import { Comments } from "./Comments.ts";
 import { Config } from "./Config.ts";
 import * as Fleet from "./Fleet.ts";
 import { Gitea } from "./Gitea.ts";
-import { type ActiveJob, Jobs, workersGroup } from "./Jobs.ts";
+import { type ActiveJob, Jobs, notStarted, workersGroup } from "./Jobs.ts";
 import { Leases } from "./Leases.ts";
 import { Live } from "./Live.ts";
 import * as Outputs from "./Outputs.ts";
@@ -184,39 +184,67 @@ export const handlers = WorkerRpcs.toLayer(
       Effect.map(db(Rows.loadRun(runId)), (row) => row?.app ?? project);
 
     return {
-      job: ({ job, token }) => Effect.map(jobs.authorize(job, token), (active) => active.spec),
+      job: ({ job, token }) =>
+        Effect.gen(function* () {
+          const active = yield* jobs.authorize(job, token);
+
+          // A worker fetches its job once, as it starts. The journal keeps no secrets or records, so one that
+          // asks only after a restart can't have them: it runs again.
+          if (active.adopted === true) {
+            yield* Deferred.succeed(active.result, notStarted);
+
+            return yield* refuse("the controller restarted before this worker fetched its job");
+          }
+
+          return active.spec;
+        }),
       events: ({ job, token, events, batch }) =>
         Effect.gen(function* () {
           const active = yield* jobs.authorize(job, token);
           // A worker whose connection dropped before the answer sends the batch again, and the first try may
           // have arrived: on srv-2, while the controller stalled, heartbeats reached the log up to four times.
           // The drop also interrupts this handler, so a batch it took is logged whole or the retry would lose the rest.
-          yield* Effect.uninterruptible(
-            Effect.gen(function* () {
-              if (batch !== undefined) {
-                if (batch <= (active.batch ?? 0)) return;
-                active.batch = batch;
-              }
+          // One batch at a time, so the retry is answered only once the first try's events are in.
+          yield* active.delivering.withPermits(1)(
+            Effect.uninterruptible(
+              Effect.gen(function* () {
+                if (batch !== undefined && batch <= (active.batch ?? 0)) return;
 
-              const before = active.said;
+                const before = active.said;
 
-              for (const event of events)
-                if (event._tag === "Log")
-                  active.said = Math.max(active.said ?? event.timestamp, event.timestamp);
+                for (const event of events)
+                  if (event._tag === "Log")
+                    active.said = Math.max(active.said ?? event.timestamp, event.timestamp);
 
-              const minute = (at: number | undefined) =>
-                at === undefined ? -1 : Math.floor(at / 60_000);
+                const minute = (at: number | undefined) =>
+                  at === undefined ? -1 : Math.floor(at / 60_000);
 
-              yield* Effect.forEach(events, active.onEvent, { discard: true });
+                // What the step's outcome reads of them, such as which of an `each` task's files failed, the
+                // controller that adopts the worker replays.
+                const kept = events.filter((e) => e._tag === "Tests" || e._tag === "Attempt");
 
-              // A persisted worker's journal row keeps its latest line to the minute, for the controller
-              // that adopts it however this one stops: srv-2's controller has run until systemd's SIGKILL.
-              if (active.persisted && minute(active.said) !== minute(before))
-                yield* sql`update jobs set said = ${active.said!} where id = ${job}`.pipe(
-                  Effect.provideService(SqlClient.SqlClient, sql),
-                  Effect.ignore,
-                );
-            }),
+                if (active.persisted && kept.length > 0)
+                  yield* db(
+                    // None once its job's row went, as a cleanup that didn't wait for this batch drops it.
+                    sql`insert into job_events (job_id, batch, events)
+                      select ${job}, ${batch ?? null}, ${JSON.stringify(kept)}
+                      where exists (select 1 from jobs where id = ${job})`,
+                  );
+
+                yield* Effect.forEach(events, active.onEvent, { discard: true });
+
+                // A persisted worker's journal row keeps its latest line to the minute, for the controller
+                // that adopts it however this one stops: srv-2's controller has run until systemd's SIGKILL.
+                if (active.persisted && minute(active.said) !== minute(before))
+                  yield* sql`update jobs set said = ${active.said!} where id = ${job}`.pipe(
+                    Effect.provideService(SqlClient.SqlClient, sql),
+                    Effect.ignore,
+                  );
+
+                // Taken once it is in, which a retry of it waits for.
+                if (batch !== undefined) active.batch = batch;
+              }),
+            ),
           );
         }),
       finish: ({ job, token, result, memoryPeakBytes }) =>
@@ -230,6 +258,10 @@ export const handlers = WorkerRpcs.toLayer(
             memoryPeakBytes > 0
           )
             active.memoryPeak = memoryPeakBytes;
+
+          // The worker exits once it has the answer: a restart after that finds its result in the journal.
+          if (active.keepsResult === true)
+            yield* db(sql`update jobs set result = ${JSON.stringify(result)} where id = ${job}`);
           yield* Deferred.succeed(active.result, result);
         }),
       gitHead: ({ job, token, branch }) =>

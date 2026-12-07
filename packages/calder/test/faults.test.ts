@@ -1,7 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
+import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
+import { RunsCore } from "#/controller/Runs.ts";
 import * as Workflow from "#/controller/Workflow.ts";
 import { m1, type Outcome, type Scenario, simulate, storePath, task } from "./faults.ts";
 
@@ -20,9 +23,9 @@ const pullRequest = {
 let outputs = 0;
 
 /**
- * A push that checks and deploys, a pull request whose lint has the push's key, and a newer push whose
- * migration takes the project's lease beside the first push's deploy. srv-2 has a slot for every job, so
- * the two leased steps start together and one waits for the other.
+ * A push that checks, builds its app on m1 and deploys, a pull request whose lint has the push's key, and
+ * a newer push whose migration takes the project's lease beside the first push's deploy. srv-2 has a slot
+ * for every job, so the two leased steps start together and one waits for the other.
  */
 const sweep: Scenario = {
   runs: [
@@ -32,6 +35,7 @@ const sweep: Scenario = {
       steps: [
         task("lint"),
         task("test", { needs: ["lint"], outputs: ["report"] }),
+        task("ios", { needs: ["lint"], platform: "aarch64-darwin" }),
         task("deploy", { lease: true, neverReuse: true }),
       ],
     },
@@ -43,14 +47,18 @@ const sweep: Scenario = {
     },
   ],
   tasks: 6,
+  agents: [m1],
   // Every worker's output is a path of its own, as a build of new inputs would be.
   outputs: (step) => (step === "test" ? { report: storePath(`report-${++outputs}`) } : undefined),
   duration: (step) => (step === "deploy" || step === "migrate" ? 80 : 20),
 };
 
-/** The statements at which a run's state moves on: a step, a result, a run or a lease changes, or commits. */
+/**
+ * The statements at which a run's state moves on: a step, a result, a run, a lease or a journaled job
+ * changes, or commits.
+ */
 const boundary =
-  /^\s*(update steps set\s+status|insert into results|update runs|insert or replace into lease_holders|delete from lease_holders|insert into lease_steps|commit)/i;
+  /^\s*(update steps set\s+status|insert into results|update runs|insert or replace into lease_holders|delete from lease_holders|insert into lease_steps|insert into jobs|update jobs set (placed|result)|delete from jobs|commit)/i;
 
 /** The sweep without faults, then with the controller killed after each step boundary that run passed. */
 const sweeps = Effect.gen(function* () {
@@ -82,6 +90,10 @@ const sweeps = Effect.gen(function* () {
 
   // A replay whose runs interleave otherwise may not reach its point, and runs to its end unharmed.
   expect(killed.filter((o) => o.controllers === 2).length).toBeGreaterThan(points.length / 2);
+  // One dies between journaling a worker's result and answering the worker.
+  expect(killed.some((o) => o.killed.some((at) => /^\d+: update jobs set result/i.test(at)))).toBe(
+    true,
+  );
 
   return { clean, killed: [clean, ...killed] };
 }).pipe(Effect.cached, Effect.runSync);
@@ -125,6 +137,20 @@ describe("the controller killed at a step boundary", () => {
         const { clean, killed } = yield* sweeps;
         expect(clean.started.filter((s) => s.endsWith(" lint"))).toHaveLength(1);
         expect(violated(killed, ["twice"])).toEqual([]);
+      }),
+    120_000,
+  );
+
+  // A deploy's result is journaled before the controller answers it, and kept until its step's outcome
+  // commits: one that dies in between takes it from the journal instead of deploying again.
+  it.live(
+    "runs no deploy again whose worker's result arrived",
+    () =>
+      Effect.gen(function* () {
+        const { killed } = yield* sweeps;
+        expect(violated(killed, ["redone"])).toEqual([]);
+        // Each job's row goes once its step's outcome or its run's end commits.
+        expect(killed.map((o) => o.journal)).toEqual(killed.map(() => 0));
       }),
     120_000,
   );
@@ -220,20 +246,66 @@ describe("an agent's worker, which outlives the controller", () => {
     }),
   );
 
-  // Agents' jobs aren't journaled: when m1 connects again, the next controller doesn't know its worker,
-  // stops it and runs the step anew.
-  it.live.fails("runs on for the next controller, which takes its result", () =>
+  it.live("runs on for the next controller, which takes its result", () =>
     Effect.gen(function* () {
       expect((yield* ios).violations).toEqual([]);
     }),
   );
 
-  // The next controller lets go of a holder whose worker it didn't adopt, and hands the lease to a deploy
-  // on this host while m1's worker still deploys under it.
-  it.live.fails("keeps its deploy lease from a deploy on another host", () =>
+  it.live("keeps its deploy lease from a deploy on another host", () =>
     Effect.gen(function* () {
       expect((yield* ship).violations.filter((v) => v.invariant === "lease")).toEqual([]);
     }),
+  );
+
+  /**
+   * m1's worker deploys for a push that a newer one supersedes once the deploy runs, which lets the deploy
+   * finish, and the controller is killed after `statement`: the run is cancelled, but its driver hadn't
+   * finished it.
+   */
+  const superseded = (statement: RegExp) =>
+    simulate({
+      runs: [
+        {
+          id: "app-2",
+          event: push,
+          steps: [task("ship", { platform: "aarch64-darwin", lease: true, neverReuse: true })],
+        },
+      ],
+      agents: [m1],
+      duration: () => 150,
+      meanwhile: Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+
+        yield* sql<{
+          status: string;
+        }>`select status from steps where run_id = 'app-2' and name = 'ship'`.pipe(
+          Effect.repeat({
+            until: (rows) => rows[0]?.status === "running",
+            schedule: Schedule.spaced("5 millis"),
+          }),
+        );
+        yield* RunsCore.use((core) => core.supersede("app-2", "superseded by #3"));
+      }).pipe(Effect.ignore),
+      faults: { kill: once(statement) },
+    });
+
+  it.live(
+    "runs on for the next controller after its run was superseded, which keeps its result",
+    () =>
+      Effect.gen(function* () {
+        for (const statement of [
+          /^\s*update runs set status = 'cancelled'/,
+          /^\s*update jobs set result/,
+        ]) {
+          const outcome = yield* superseded(statement);
+          expect(outcome.controllers).toBe(2);
+          expect(outcome.violations).toEqual([]);
+          expect(outcome.runs.get("app-2")).toBe("cancelled");
+          expect(outcome.steps.get("app-2 ship")).toBe("passed");
+          expect(outcome.journal).toBe(0);
+        }
+      }),
   );
 });
 

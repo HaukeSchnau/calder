@@ -3,6 +3,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -61,6 +62,7 @@ const deployStep = (run: number, name: string, lease: true | string) =>
     const active: ActiveJob = {
       id: `${name}@${run}`,
       tokenHash: "",
+      delivering: Semaphore.makeUnsafe(1),
       spec: {
         _tag: "Step",
         run: {

@@ -4,10 +4,11 @@ import { Agents } from "./Agents.ts";
 import { type ActiveJob, Jobs } from "./Jobs.ts";
 
 /**
- * What a restart of the controller would cut off right now, a line per job. A local step's worker outlives
- * the controller and the next one adopts it, so it counts only while it holds a deploy lease: srv-2's deploy
- * checks right after its switch that Calder answers. Plans, actions and agents' jobs start over, though a
- * job that still waits for an agent only waits again. A job on an agent that is `away` doesn't count.
+ * What a restart of the controller would cut off right now, a line per job. The next controller adopts the
+ * workers of steps and plans, on this host and on agents, so they count only while they hold a deploy
+ * lease: srv-2's deploy checks right after its switch that Calder answers. Jobs nobody adopts start over,
+ * such as a plan that only reads ci.ts or the nightly audit, though a job that still waits for an agent
+ * only waits again. A job on an agent that is `away` doesn't count.
  */
 export const busy = (
   jobs: ReadonlyArray<ActiveJob>,
@@ -33,12 +34,13 @@ export const busy = (
 /**
  * Whether a job's agent has been away for longer than agents drop out under load: neither connected nor
  * `graced`. A sleeping laptop must not hold Calder up: mbp, which wakes for two minutes every quarter hour,
- * kept a deploy and its lease placed through whole nights, and `/idle` busy with them. A restart cuts such a
- * deploy off, in its switch too: once the agent is back, the next controller stops the worker, and the host
- * stays as the switch left it, unprobed. Another deploy of the host is expected, since the newer run that
- * superseded the cut-off one waits for the host already, and a run that wasn't superseded starts the step
- * over. One that gets as far as the switch reads the host's pending record (worker/Deploy.ts) and goes back
- * or on.
+ * kept a deploy and its lease placed through whole nights, and `/idle` busy with them. The next controller
+ * adopts such a deploy, which goes on with its lease once the agent is back, unless the agent stays away for
+ * 30 minutes from the restart (Agents `deployGrace`). Then the deploy is lost, in its switch too: once the
+ * agent is back, the controller stops the worker, and the host stays as the switch left it, unprobed.
+ * Another deploy of the host is expected, since the newer run that superseded the lost one waits for the
+ * host already, and a run that wasn't superseded starts the step over. One that gets as far as the switch
+ * reads the host's pending record (worker/Deploy.ts) and goes back or on.
  */
 export const away = (agents: Pick<Agents["Service"], "usage" | "agentOf">) => {
   const usage = agents.usage();

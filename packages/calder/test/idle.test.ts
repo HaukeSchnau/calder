@@ -81,23 +81,33 @@ const step = (name: string) =>
 
 const plan = { _tag: "Plan", run, requiredChecks: [] } as Job;
 
-/** m1 takes darwin jobs, and `placed` completes once it took one; no agent of another platform is there. */
-const agents = (placed: Deferred.Deferred<void>) => ({
+/**
+ * m1 takes darwin jobs, and `placed` completes once it took `darwin` of them; no agent of another platform
+ * is there.
+ */
+const agents = (placed: Deferred.Deferred<void>, darwin: number) => ({
   run: (
     _: unknown,
     platform: string,
-    options: { readonly onPlaced: (agent: string) => Effect.Effect<void> },
+    options: {
+      readonly onPlaced: (agent: string) => Effect.Effect<void>;
+      readonly placing?: (placement: unknown) => Effect.Effect<void>;
+    },
   ) =>
     platform === "aarch64-darwin"
-      ? options
-          .onPlaced("m1")
-          .pipe(Effect.andThen(Deferred.succeed(placed, undefined)), Effect.andThen(Effect.never))
+      ? (options.placing?.({ agent: "m1" }) ?? Effect.void).pipe(
+          Effect.andThen(options.onPlaced("m1")),
+          Effect.andThen(
+            Effect.sync(() => --darwin === 0 && Deferred.doneUnsafe(placed, Effect.void)),
+          ),
+          Effect.andThen(Effect.never),
+        )
       : Effect.never,
   usage: () => [],
   stop: () => Effect.void,
 });
 
-const controller = (placed: Deferred.Deferred<void> = Deferred.makeUnsafe()) =>
+const controller = (placed: Deferred.Deferred<void> = Deferred.makeUnsafe(), darwin = 1) =>
   Effect.gen(function* () {
     const runtimeDir = mkdtempSync(join(tmpdir(), "calder-idle-"));
     yield* Effect.addFinalizer(() =>
@@ -113,7 +123,7 @@ const controller = (placed: Deferred.Deferred<void> = Deferred.makeUnsafe()) =>
                 runtimeDir,
                 jobs: { mode: "systemd", slots: { plans: 1, builds: 1, tasks: 1, actions: 1 } },
               }),
-              Layer.succeed(Agents)(agents(placed) as unknown as Agents["Service"]),
+              Layer.succeed(Agents)(agents(placed, darwin) as unknown as Agents["Service"]),
               Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(systemd),
               Layer.succeed(SqlClient.SqlClient)(yield* SqlClient.SqlClient),
             ),
@@ -139,18 +149,22 @@ describe("what a restart of the controller cuts off", () => {
       }).pipe(Effect.provide(sqlite), Effect.scoped),
   );
 
-  it.effect("names plans, actions, agents' running jobs and deploys that hold their lease", () =>
+  it.effect("names the jobs no controller adopts, and deploys that hold their lease", () =>
     Effect.gen(function* () {
       const placed = yield* Deferred.make<void>();
-      const service = yield* controller(placed);
+      const service = yield* controller(placed, 2);
 
       const start = (spec: Job, options: Partial<Parameters<typeof service.run>[1]>) =>
         service
           .run(spec, { pool: "trusted", onEvent: () => Effect.void, ...options })
           .pipe(Effect.forkScoped);
 
+      // Such as a plan that only reads ci.ts, and the nightly audit's on m1.
       yield* start(plan, {});
       yield* start(step("promote"), { uninterruptible: true, adoptable: false });
+      yield* start(step("audit"), { platform: "aarch64-darwin" });
+      // The next controller adopts a plan's and an agent's worker, and a job that waits for an agent waits again.
+      yield* start(plan, { adoptable: true });
       yield* start(step("tests-darwin"), { adoptable: true, platform: "aarch64-darwin" });
       yield* start(step("bundle"), { adoptable: true, agent: true });
       yield* start(step("deploy-srv-1"), { adoptable: true });
@@ -173,7 +187,7 @@ describe("what a restart of the controller cuts off", () => {
       expect(busy(service.active(), () => false)).toEqual([
         "infra-912 plan starts over",
         "infra-912 promote starts over",
-        "infra-912 tests-darwin on an agent starts over",
+        "infra-912 audit on an agent starts over",
         "infra-912 deploy-srv-1 holds the deploy lease infra",
       ]);
     }).pipe(Effect.provide(sqlite), Effect.scoped),

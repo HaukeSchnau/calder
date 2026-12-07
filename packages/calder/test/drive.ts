@@ -1,5 +1,6 @@
 // Drives one push run through the real workflow, with stub services around it.
 import type { Domain } from "@calder-ci/api";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -16,7 +17,7 @@ import { Cache } from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
 import type { Config } from "#/controller/Config.ts";
 import { Gitea } from "#/controller/Gitea.ts";
-import { Jobs } from "#/controller/Jobs.ts";
+import { type Adopted, Jobs } from "#/controller/Jobs.ts";
 import * as Live from "#/controller/Live.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
@@ -25,6 +26,7 @@ import {
   CacheLooks,
   InfrastructureRetries,
   layerCore,
+  RefuseAfterStart,
   RouseAfterStart,
   type RunsCore,
   SpillEvery,
@@ -146,8 +148,30 @@ export interface Drive {
    * steps whose `evaluate` lists the steps given, which reattaching ends with `result`.
    */
   readonly adoptedEvaluations?: ReadonlyArray<string>;
+  /** The agent whose workers `adoptedEvaluations` are, instead of this host's. */
+  readonly adoptedOn?: string;
   /** A build's worker this controller adopted from the one before its restart, for the step given. */
   readonly adoptedBuild?: string;
+  /**
+   * Other steps' workers this controller adopted from the one before its restart, on this host or on
+   * `agent`, which reattaching ends with `result`.
+   */
+  readonly adoptedSteps?: ReadonlyArray<{
+    readonly step: string;
+    readonly agent?: string;
+    /** A build on `agent`, in one of its build slots. */
+    readonly build?: boolean;
+    /** A shard of a task with `each`, with the files it checks. */
+    readonly shard?: { readonly index: number; readonly count: number };
+    readonly files?: ReadonlyArray<string>;
+    /** Its result is journaled (Jobs `keepsResult`), as an action's, a host deploy's or a leased task's is. */
+    readonly keeps?: boolean;
+  }>;
+  /**
+   * `app-2`'s plan job's worker, which this controller adopted, with the earlier plan it was handed (none by
+   * default); reattaching ends with what `plans` answers.
+   */
+  readonly adoptedPlan?: boolean | { readonly earlier: Extract<Job, { _tag: "Plan" }>["earlier"] };
   /** An evaluator agent (`calder agent --evaluator`) is connected. */
   readonly evaluator?: boolean;
   /** The agents that take tasks, read anew whenever the controller looks; none by default. */
@@ -161,6 +185,8 @@ export interface Drive {
   readonly takes?: (step: string) => Effect.Effect<boolean>;
   /** RouseAfterStart: none, unless a test asks for the controller's hold. */
   readonly rouseAfterStart?: Duration.Input;
+  /** RefuseAfterStart: none, unless a test asks for the controller's wait for agents. */
+  readonly refuseAfterStart?: Duration.Input;
   /**
    * What `nix-store --check-validity --print-invalid` finds valid, such as an evaluator agent's derivations, and
    * what `nix-store --realise` can make valid; without it, the store answers nothing.
@@ -221,8 +247,12 @@ export const drive = ({
   hold,
   takes = () => Effect.succeed(true),
   rouseAfterStart = "0 millis",
+  refuseAfterStart = "0 millis",
   adoptedEvaluations = [],
+  adoptedOn,
   adoptedBuild,
+  adoptedSteps = [],
+  adoptedPlan = false,
   valid,
 }: Drive) =>
   Effect.gen(function* () {
@@ -286,7 +316,29 @@ export const drive = ({
     const adoptedPool =
       trust === "trusted" ? ("trusted" as const) : fork === 1 ? ("fork" as const) : ("pr" as const);
 
-    const adopted = [
+    const on = (agent: string | undefined) =>
+      agent === undefined
+        ? null
+        : {
+            agent,
+            at: 1,
+            deploy: false,
+            build: false,
+            background: false,
+            evaluation: false,
+            reserves: 0,
+          };
+
+    const settles = new Map<string, Deferred.Deferred<void>>();
+
+    const settledOf = (id: string) => {
+      const settled = settles.get(id) ?? Deferred.makeUnsafe<void>();
+      settles.set(id, settled);
+
+      return settled;
+    };
+
+    const adopted: Array<Adopted> = [
       ...(adoptedEvaluations.length === 0
         ? []
         : [
@@ -294,10 +346,15 @@ export const drive = ({
               id: "adopted",
               startedAt: 1,
               pool: adoptedPool,
+              finished: false,
+              placement: adoptedOn === undefined ? null : { ...on(adoptedOn)!, evaluation: true },
+              keepsResult: false,
               spec: {
                 _tag: "Step",
                 run: { id: "app-2", project: "app", trust },
                 step: adoptedEvaluations[0]!,
+                shard: null,
+                files: null,
                 evaluate: {
                   builds: adoptedEvaluations.map((name) => ({ name, attr: name })),
                   planned: [],
@@ -312,14 +369,53 @@ export const drive = ({
               id: "adopted-build",
               startedAt: 1,
               pool: adoptedPool,
+              finished: false,
+              placement: null,
+              keepsResult: false,
               spec: {
                 _tag: "Step",
                 run: { id: "app-2", project: "app", trust },
                 step: adoptedBuild,
+                shard: null,
+                files: null,
                 workspace: null,
               } as unknown as Extract<Job, { _tag: "Step" }>,
             },
           ]),
+      ...adoptedSteps.map(({ step, agent, build, shard, files, keeps }) => ({
+        id: `adopted-${step}-${shard?.index ?? 0}`,
+        startedAt: 1,
+        pool: adoptedPool,
+        finished: false,
+        placement: agent === undefined ? null : { ...on(agent)!, build: build === true },
+        keepsResult: keeps === true,
+        spec: {
+          _tag: "Step",
+          run: { id: "app-2", project: "app", trust },
+          step,
+          shard: shard ?? null,
+          workspace: null,
+          files: files ?? null,
+        } as unknown as Extract<Job, { _tag: "Step" }>,
+      })),
+      ...(adoptedPlan !== false
+        ? [
+            {
+              id: "adopted-plan",
+              startedAt: Date.now(),
+              pool: adoptedPool,
+              finished: false,
+              placement: null,
+              keepsResult: false,
+              spec: {
+                _tag: "Plan",
+                run: { id: "app-2", project: "app", trust },
+                requiredChecks: [],
+                ...(adoptedPlan === true ? {} : { earlier: adoptedPlan.earlier }),
+              } as unknown as Extract<Job, { _tag: "Plan" }>,
+            },
+          ]
+        : []),
     ];
 
     /** The pool each step's job ran in, and the plan's as `plan`. */
@@ -408,6 +504,7 @@ export const drive = ({
       Layer.succeed(CacheLooks)(["0 millis", "5 millis"]),
       Layer.succeed(SpillEvery)("10 millis"),
       Layer.succeed(RouseAfterStart)(rouseAfterStart),
+      Layer.succeed(RefuseAfterStart)(refuseAfterStart),
       Live.layer,
       Layer.succeed(Agents)({
         ...makeAgents(null),
@@ -686,22 +783,44 @@ export const drive = ({
               id: `job-${jobs.length}`,
             };
           }),
-        adopted: () => adopted,
-        reattach: (id) =>
+        adopted: () => [...adopted],
+        reattach: (id, onEvent) =>
           Effect.gen(function* () {
             const job = adopted.find((a) => a.id === id)!;
             adopted.splice(adopted.indexOf(job), 1);
+            const spec = job.spec;
+            const usage = { cpuSeconds: null, memoryPeakBytes: null };
+
+            if (spec._tag === "Plan") {
+              jobs.push("plan (adopted)");
+
+              return { result: (yield* plans(spec)) ?? { _tag: "Planned", plan }, usage, id };
+            }
+
             jobs.push(
-              `${job.spec.step}${job.spec.evaluate === undefined ? "" : " evaluates"} (adopted)`,
+              `${spec.step}${spec.evaluate === undefined ? "" : " evaluates"} (adopted${job.placement === null ? "" : ` on ${job.placement.agent}`})`,
             );
+            yield* work(spec.step, onEvent);
 
             return {
-              result: result(job.spec.step, job.spec) ?? { _tag: "Died", message: "no result" },
-              usage: { cpuSeconds: null, memoryPeakBytes: null },
+              result: result(spec.step, spec) ?? { _tag: "Died", message: "no result" },
+              usage,
               id,
             };
+          }).pipe(
+            Effect.ensuring(Effect.suspend(() => Deferred.succeed(settledOf(id), undefined))),
+          ),
+        // Once its step reattached it and it ended, as Jobs `reattach` forgets it.
+        settled: (id) => Deferred.await(settledOf(id)),
+        abandon: (id) =>
+          Effect.gen(function* () {
+            const job = adopted.find((a) => a.id === id);
+
+            if (job === undefined) return;
+            adopted.splice(adopted.indexOf(job), 1);
+            jobs.push(`${job.spec._tag === "Plan" ? "plan" : job.spec.step} (abandoned)`);
+            yield* Deferred.succeed(settledOf(id), undefined);
           }),
-        settled: () => Effect.never,
         authorize: unused,
         get: () => undefined,
         active: () => [],

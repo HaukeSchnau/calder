@@ -50,9 +50,9 @@ interface Connection {
   readonly orders: Queue.Queue<AgentOrder, Cause.Done>;
 }
 
-interface Placed {
+/** Where a job's worker runs and what of its agent it takes, which a restarted controller takes over (`adopt`). */
+export interface Placement {
   readonly agent: string;
-  readonly exited: Deferred.Deferred<number>;
   /** When the agent got the job. */
   readonly at: number;
   /** A host deploy, which takes none of the agent's slots. */
@@ -65,6 +65,10 @@ interface Placed {
   readonly evaluation: boolean;
   /** Bytes of the agent's `memory` the job holds a place for. */
   readonly reserves: number;
+}
+
+interface Placed extends Placement {
+  readonly exited: Deferred.Deferred<number>;
   /**
    * The controller wants the worker gone: it stopped the job, or never knew it (the worker ran across
    * a restart). Its workspace may belong to another job already, so its agent gets no new jobs until
@@ -322,8 +326,20 @@ export class Agents extends Context.Service<
         readonly prefer?: ReadonlyArray<string>;
         /** A build of this derivation: only an agent of `platform` that builds takes it, in a build slot. */
         readonly build?: string;
+        /**
+         * Records where the job goes before its agent hears of it (Jobs' journal), so a controller that dies
+         * once the worker runs knows it and takes it over (`adopt`).
+         */
+        readonly placing?: (placement: Placement) => Effect.Effect<void>;
       },
     ) => Effect.Effect<number>;
+    /**
+     * Takes over a worker an earlier controller placed: the agent's report of it is known when the agent
+     * connects, and its job holds what it held there. Returns what waits for the worker to exit, as `run`
+     * does; it counts as lost if its agent stays away as long as a connected one may (`reconnectGrace`, or
+     * `deployGrace` for a deploy), from now.
+     */
+    readonly adopt: (job: string, placement: Placement) => Effect.Effect<Effect.Effect<number>>;
     /**
      * Holds `bytes` of an agent's `memory` until the scope closes, for work outside its jobs that runs on
      * its host, such as a build Nix sends there: the agent takes only jobs that fit beside it. Waits until
@@ -1029,17 +1045,8 @@ export const make = (
         stopping: false,
       };
 
+      // The agent hears of it from the job's own fiber, once it is journaled (`start`).
       placed.set(waiter.job.id, p);
-      Queue.offerUnsafe(agent.orders, {
-        _tag: "Start",
-        job: waiter.job.id,
-        token: waiter.job.token,
-        pool: waiter.pool,
-        ...(sandboxed(waiter.pool) ? { egress: egress ?? { allow: [], allowPrivate: [] } } : {}),
-        ...(waiter.host === null ? {} : { deploy: true }),
-        ...(waiter.evaluation ? { evaluation: true } : {}),
-        ...(waiter.build === null ? {} : { build: waiter.build }),
-      });
       yield* Deferred.succeed(waiter.placed, p);
     }
 
@@ -1074,6 +1081,27 @@ export const make = (
     }
   });
 
+  /**
+   * Tells the agent to start the worker the waiter's job was placed with, unless the job ended or was
+   * stopped since: its agent left meanwhile, or the job was cancelled, whose stop the agent answered.
+   */
+  const start = (waiter: Waiter, p: Placed) =>
+    Effect.sync(() => {
+      const agent = connections.get(p.agent);
+
+      if (placed.get(waiter.job.id) !== p || p.stopping || agent === undefined) return;
+      Queue.offerUnsafe(agent.orders, {
+        _tag: "Start",
+        job: waiter.job.id,
+        token: waiter.job.token,
+        pool: waiter.pool,
+        ...(sandboxed(waiter.pool) ? { egress: egress ?? { allow: [], allowPrivate: [] } } : {}),
+        ...(waiter.host === null ? {} : { deploy: true }),
+        ...(waiter.evaluation ? { evaluation: true } : {}),
+        ...(waiter.build === null ? {} : { build: waiter.build }),
+      });
+    });
+
   const finish = (job: string, code: number) =>
     Effect.gen(function* () {
       const p = placed.get(job);
@@ -1083,6 +1111,37 @@ export const make = (
       yield* Deferred.succeed(p.exited, code);
       yield* assign;
     });
+
+  /**
+   * The jobs placed on an agent that is away count as lost once it stayed away for `reconnectGrace`, its
+   * deploys once for `deployGrace`, unless it connected since `generation`.
+   */
+  const away = (agent: string, generation: number) =>
+    Effect.gen(function* () {
+      const lose = (deploys: boolean) =>
+        Effect.gen(function* () {
+          const back = () => (generations.get(agent) ?? 0) !== generation;
+
+          if (back()) return;
+
+          // The agent may connect while a `finish` yields.
+          for (const [job, p] of Array.from(placed))
+            if (!back() && p.agent === agent && p.deploy === deploys) yield* finish(job, -1);
+
+          // A job that waited for it may now run on a smaller agent, and a build that has no agent left
+          // builds on the controller.
+          if (!deploys && graced.delete(agent)) {
+            yield* unbuildable;
+            yield* assign;
+          }
+        });
+
+      yield* Effect.sleep(reconnectGrace).pipe(Effect.andThen(lose(false)), Effect.forkDetach);
+      yield* Effect.sleep(deployGrace).pipe(Effect.andThen(lose(true)), Effect.forkDetach);
+    });
+
+  /** Agents with workers adopted at the start that hadn't connected then, whose grace runs (`away`). */
+  const absent = new Set<string>();
 
   /**
    * What a job of `platform` waits for: an agent, and how the wakes of the platform's sleepers went; an
@@ -1324,24 +1383,54 @@ export const make = (
           ),
         );
 
-        if (p === undefined) {
-          // Placed in the same instant: it runs after all.
-          if (!waiters.includes(waiter)) {
-            const placedNow = yield* Deferred.await(waiter.placed);
-
-            if (options?.onPlaced !== undefined) yield* options.onPlaced(placedNow.agent);
-
-            return yield* Deferred.await(placedNow.exited);
-          }
-
+        // It gave up without an agent, unless one took it in the same instant: then it runs after all.
+        if (p === undefined && waiters.includes(waiter)) {
           waiters.splice(waiters.indexOf(waiter), 1);
 
           return -2;
         }
 
-        if (options?.onPlaced !== undefined) yield* options.onPlaced(p.agent);
+        const taken = p ?? (yield* Deferred.await(waiter.placed));
 
-        return yield* Deferred.await(p.exited);
+        // Journaled before the agent hears of it, and both or neither. A stop that comes meanwhile keeps it
+        // from starting: the agent answers that it doesn't run it. One the journal didn't take never
+        // starts, and gives its slot back as lost.
+        const journaled = yield* Effect.uninterruptible(
+          (
+            options?.placing?.({
+              agent: taken.agent,
+              at: taken.at,
+              deploy: taken.deploy,
+              build: taken.build,
+              background: taken.background,
+              evaluation: taken.evaluation,
+              reserves: taken.reserves,
+            }) ?? Effect.void
+          ).pipe(
+            Effect.andThen(start(waiter, taken)),
+            Effect.as(true),
+            Effect.catchCause(() => Effect.as(finish(waiter.job.id, -1), false)),
+          ),
+        );
+
+        if (!journaled) return -1;
+
+        if (options?.onPlaced !== undefined) yield* options.onPlaced(taken.agent);
+
+        return yield* Deferred.await(taken.exited);
+      }),
+    adopt: (job, placement) =>
+      Effect.gen(function* () {
+        const p: Placed = { ...placement, exited: Deferred.makeUnsafe<number>(), stopping: false };
+        placed.set(job, p);
+
+        // As if it left as the controller started.
+        if (!connections.has(placement.agent) && !absent.has(placement.agent)) {
+          absent.add(placement.agent);
+          yield* away(placement.agent, generations.get(placement.agent) ?? 0);
+        }
+
+        return Deferred.await(p.exited);
       }),
     hold: (agent, bytes, options) =>
       Effect.gen(function* () {
@@ -1546,30 +1635,7 @@ export const make = (
 
                   if (evaluates(connection) && connection.compatibility === version)
                     yield* evaluatorGone(now, connection);
-
-                  const lose = (deploys: boolean) =>
-                    Effect.gen(function* () {
-                      if (generations.get(auth.name) !== generation) return;
-
-                      for (const [job, p] of Array.from(placed))
-                        if (p.agent === auth.name && p.deploy === deploys) yield* finish(job, -1);
-
-                      // A job that waited for it may now run on a smaller agent, and a build that has no
-                      // agent left builds on the controller.
-                      if (!deploys && graced.delete(auth.name)) {
-                        yield* unbuildable;
-                        yield* assign;
-                      }
-                    });
-
-                  yield* Effect.sleep(reconnectGrace).pipe(
-                    Effect.andThen(lose(false)),
-                    Effect.forkDetach,
-                  );
-                  yield* Effect.sleep(deployGrace).pipe(
-                    Effect.andThen(lose(true)),
-                    Effect.forkDetach,
-                  );
+                  yield* away(auth.name, generation);
                 }),
               );
             }),

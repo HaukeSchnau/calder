@@ -2701,3 +2701,131 @@ describe("agents that evaluate beside their jobs", () => {
       }),
   );
 });
+
+describe("a job's placement, which the journal keeps for the next controller", () => {
+  const placement = {
+    agent: "mac-a",
+    at: 0,
+    deploy: false,
+    build: false,
+    background: false,
+    evaluation: false,
+    reserves: 0,
+  };
+
+  it.effect("is journaled before its agent hears of the job", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      const mac = yield* connect(agents);
+      const journaled = yield* Deferred.make<void>();
+      const placements: Array<Agents.Placement> = [];
+
+      yield* Effect.forkChild(
+        agents.run({ id: "a", token: "ta" }, "aarch64-darwin", {
+          placing: (p) =>
+            Effect.sync(() => void placements.push(p)).pipe(
+              Effect.andThen(Deferred.await(journaled)),
+            ),
+        }),
+      );
+      yield* ticks;
+      expect(placements).toEqual([placement]);
+      expect(mac.orders).toEqual([]);
+
+      yield* Deferred.succeed(journaled, undefined);
+      yield* ticks;
+      expect(mac.orders.map((o) => o._tag)).toEqual(["Start"]);
+    }),
+  );
+
+  it.effect("never starts a job the journal didn't take, which gives its slot to the next", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      const mac = yield* connect(agents);
+
+      const code = yield* agents.run({ id: "a", token: "ta" }, "aarch64-darwin", {
+        placing: () => Effect.die("disk full"),
+      });
+
+      expect(code).toBe(-1);
+
+      yield* waitFor(agents, "b", "aarch64-darwin");
+      expect(mac.orders.map((o) => o._tag === "Start" && o.job)).toEqual(["b"]);
+    }),
+  );
+
+  it.effect("never starts a job stopped while it was journaled, whose agent says it ran none", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      const mac = yield* connect(agents);
+      const journaled = yield* Deferred.make<void>();
+
+      const job = yield* Effect.forkChild(
+        agents.run({ id: "a", token: "ta" }, "aarch64-darwin", {
+          placing: () => Deferred.await(journaled),
+        }),
+      );
+
+      yield* ticks;
+      yield* agents.stop("a");
+      yield* Deferred.succeed(journaled, undefined);
+      yield* ticks;
+      expect(mac.orders).toEqual([{ _tag: "Stop", job: "a" }]);
+
+      // The agent answers a stop of a worker it doesn't run (Agent.ts `obey`).
+      yield* agents.exited(auth, "a", -1);
+      expect(yield* Fiber.join(job)).toBe(-1);
+    }),
+  );
+
+  it.effect(
+    "lets the next controller take over the worker, which its agent reports and isn't stopped",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const exited = yield* Effect.forkChild(yield* agents.adopt("a", placement));
+
+        // Its slot is taken: another job waits.
+        const other = yield* waitFor(agents, "b", "aarch64-darwin");
+        const mac = yield* connect(agents, { running: ["a"] });
+        expect(mac.orders).toEqual([]);
+        expect(agents.agentOf("a")).toBe("mac-a");
+
+        yield* agents.exited(auth, "a", 0);
+        expect(yield* Fiber.join(exited)).toBe(0);
+        yield* ticks;
+        expect(mac.orders.map((o) => o._tag)).toEqual(["Start"]);
+        expect(other.fiber.pollUnsafe()).toBeUndefined();
+      }),
+  );
+
+  it.effect("counts a worker lost whose agent comes back without it", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      const exited = yield* Effect.forkChild(yield* agents.adopt("a", placement));
+      yield* connect(agents, { running: [] });
+      expect(yield* Fiber.join(exited)).toBe(-1);
+    }),
+  );
+
+  it.effect(
+    "counts a worker lost whose agent stays away as long as a connected one may, a deploy's for longer",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const task = yield* Effect.forkChild(yield* agents.adopt("a", placement));
+
+        const deploy = yield* Effect.forkChild(
+          yield* agents.adopt("d", { ...placement, deploy: true }),
+        );
+
+        yield* later("4 minutes");
+        expect(task.pollUnsafe()).toBeUndefined();
+        yield* later("1 minute");
+        expect(yield* Fiber.join(task)).toBe(-1);
+        expect(deploy.pollUnsafe()).toBeUndefined();
+        yield* later("25 minutes");
+        expect(yield* Fiber.join(deploy)).toBe(-1);
+      }),
+  );
+});

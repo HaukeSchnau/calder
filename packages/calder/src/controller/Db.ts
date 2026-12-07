@@ -397,6 +397,24 @@ export const migrations = {
       failing_since integer)`;
     yield* sql`create index statuses_context on statuses (repo, sha, context, id)`;
   }),
+  "0035_agent_jobs": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Agents' jobs too, so a restarted controller takes over their workers (Jobs.ts `persisted`): `placed`
+    // says which agent took one and what of it the job holds (Agents `Placement`), null while it waits.
+    // `result` is what the worker of a job that `keeps` it reported, kept until its step's outcome commits
+    // (Rows `forgetJobs`).
+    yield* sql`alter table jobs add column remote integer not null default 0`;
+    yield* sql`alter table jobs add column placed text`;
+    yield* sql`alter table jobs add column keeps integer not null default 0`;
+    yield* sql`alter table jobs add column result text`;
+    // The events of its worker that its step's outcome reads, in the batches the worker sent them, which the
+    // controller that adopts it replays (WorkerServer `events`). They go with their job.
+    yield* sql`create table job_events (job_id text not null, batch integer, events text not null)`;
+    yield* sql`create index job_events_job on job_events (job_id)`;
+    yield* sql`create trigger jobs_events after delete on jobs begin
+      delete from job_events where job_id = old.id;
+    end`;
+  }),
 };
 
 /**

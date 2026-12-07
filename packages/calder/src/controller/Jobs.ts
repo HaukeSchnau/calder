@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -30,7 +31,7 @@ import * as MemoryNeed from "#/MemoryNeed.ts";
 import type { Job, JobEvent, JobResult, Pool } from "#/Protocol.ts";
 import { compatibility, sandboxed, Unauthorized } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
-import { Agents } from "./Agents.ts";
+import { Agents, type Placement } from "./Agents.ts";
 import { Config } from "./Config.ts";
 
 export type { Pool } from "#/Protocol.ts";
@@ -63,7 +64,10 @@ export interface ActiveJob {
   readonly template: string;
   /** Runs on an agent, which fetches over HTTP what local workers read from disk. */
   readonly remote: boolean;
-  /** A local step's worker in the journal, which the next controller adopts if this one stops. */
+  /**
+   * In the journal, so the next controller adopts its worker if this one stops: a step's or a plan's, on
+   * this host or, once an agent took it, on an agent.
+   */
   readonly persisted: boolean;
   /** Its worker runs: a local job's from the start, a remote job's once an agent took it. */
   running: boolean;
@@ -82,6 +86,12 @@ export interface ActiveJob {
   starting?: boolean;
   /** What the worker said its unit held at most, when it finished (`finish`'s `memoryPeakBytes`). */
   memoryPeak?: number;
+  /** Adopted after a restart, with its spec as the journal keeps it (`journaled`). */
+  readonly adopted?: boolean;
+  /** Its worker's result is journaled before the controller answers it (`run`'s `keepsResult`). */
+  readonly keepsResult?: boolean;
+  /** Lets one batch of the worker's events in at a time (WorkerServer `events`). */
+  readonly delivering: Semaphore.Semaphore;
 }
 
 export interface Usage {
@@ -92,10 +102,57 @@ export interface Usage {
 /** A worker that kept running while the controller restarted. */
 export interface Adopted {
   readonly id: string;
-  readonly spec: Extract<Job, { readonly _tag: "Step" }>;
+  /** Its job without what the worker fetched as it started, such as secrets and records (`journaled`). */
+  readonly spec: Extract<Job, { readonly _tag: "Step" | "Plan" }>;
   readonly pool: Pool;
   readonly startedAt: number;
+  /** Where it runs on an agent, or null on this host. */
+  readonly placement: Placement | null;
+  /** Its worker reported its result before the restart (WorkerServer `finish`), which reattaching returns. */
+  readonly finished: boolean;
+  /** Its worker's result is journaled before the controller answers it (`run`'s `keepsResult`). */
+  readonly keepsResult: boolean;
 }
+
+/**
+ * A job as the journal keeps it: without its secrets, and a plan's without the records it fetched as it
+ * started, which only its worker reads.
+ */
+const journaled = (spec: Job) =>
+  JSON.stringify(
+    spec._tag === "Step"
+      ? { ...spec, secrets: {} }
+      : spec._tag === "Plan"
+        ? {
+            _tag: spec._tag,
+            run: spec.run,
+            requiredChecks: spec.requiredChecks,
+            earlier: spec.earlier ?? null,
+          }
+        : spec,
+  );
+
+/**
+ * The outcome of an adopted job whose worker asked for it only after the restart (WorkerServer `job`): the
+ * journal keeps no secrets or records, so the worker never started it, and a new job runs it.
+ */
+export const notStarted: JobResult = {
+  _tag: "Lost",
+  message: "the controller restarted before the worker fetched its job",
+};
+
+/** Why an agent's worker ended without a result, by the code its agent reported (Agents `run`). */
+const lostWith = (code: number, evaluation: boolean): JobResult => ({
+  _tag: "Lost",
+  message:
+    code === -1
+      ? "the agent lost the worker"
+      : code === -2
+        ? evaluation
+          ? "no agent could evaluate it"
+          : "no agent had a free slot"
+        : `the worker exited with ${code} on the agent without a result`,
+});
 
 /** How long the agents that evaluate may run nothing while an evaluation waits, before the controller evaluates it. */
 export const evaluatorWait = "2 minutes";
@@ -126,7 +183,10 @@ export class Jobs extends Context.Service<
         readonly onEvent: (event: JobEvent) => Effect.Effect<void>;
         /** Runs as the worker starts: here at once, on an agent once one takes the job. */
         readonly onStart?: Effect.Effect<void>;
-        /** Actions finish what they started: cancelling waits for them instead of stopping them. */
+        /**
+         * Actions finish what they started: cancelling waits for them instead of stopping them. A stopping
+         * controller leaves a journaled one to the next (`finishing`).
+         */
         readonly uninterruptible?: boolean;
         /** Another platform than the controller's runs on an agent of that platform. */
         readonly platform?: string | null;
@@ -169,8 +229,18 @@ export class Jobs extends Context.Service<
         readonly prefer?: ReadonlyArray<string>;
         /** Hears the agent that took it. */
         readonly onAgent?: (agent: string) => Effect.Effect<void>;
-        /** A local step that may outlive a restart of the controller, which adopts it instead of stopping it. */
+        /**
+         * A step or a plan whose worker may outlive a restart of the controller, which adopts it instead of
+         * stopping it: on this host where workers run in systemd units, and on any agent.
+         */
         readonly adoptable?: boolean;
+        /**
+         * Its worker's result is journaled before the controller answers it (WorkerServer `finish`) and kept
+         * until the step's outcome commits (Rows `forgetJobs`), so a controller that dies in between doesn't
+         * run it again: an action, a deploy or a task that holds a lease, which would repeat what it did.
+         * Other jobs only run again, which their keys make cheap.
+         */
+        readonly keepsResult?: boolean;
         /**
          * The step's timeout in ms (PlannedStep `timeout`): a worker that runs `timeoutGrace` past it is
          * stopped and the job timed out, by the controller's clock, from when its worker started.
@@ -186,9 +256,13 @@ export class Jobs extends Context.Service<
       onEvent: (event: JobEvent) => Effect.Effect<void>,
       /** The step's timeout in ms, as `run` takes it, counted from when the adopted worker started. */
       timeout?: number,
+      /** An action's, which finishes what it started, as `run`'s `uninterruptible`. */
+      uninterruptible?: boolean,
     ) => Effect.Effect<{ readonly result: JobResult; readonly usage: Usage; readonly id: string }>;
     /** Completes once an adopted worker finished, was stopped, or was given up for lack of a step. */
     readonly settled: (id: string) => Effect.Effect<void>;
+    /** Stops an adopted worker whose job no step takes over, and lets go of it. */
+    readonly abandon: (id: string) => Effect.Effect<void>;
     readonly authorize: (id: string, token: string) => Effect.Effect<ActiveJob, Unauthorized>;
     readonly get: (id: string) => ActiveJob | undefined;
     readonly active: () => ReadonlyArray<ActiveJob>;
@@ -293,9 +367,13 @@ export const layer = Layer.effect(Jobs)(
     // Workers outlive a stopping controller; the next one adopts or stops them. Effect interrupts every fiber
     // on the signal, and only this tells that apart from cancelling a job.
     let stopping = false;
+    const stopped = Deferred.makeUnsafe<void>();
 
     for (const signal of ["SIGTERM", "SIGINT"] as const)
-      process.once(signal, () => (stopping = true));
+      process.once(signal, () => {
+        stopping = true;
+        Deferred.doneUnsafe(stopped, Exit.void);
+      });
     const jobsDir = join(config.runtimeDir, "jobs");
     mkdirSync(jobsDir, { recursive: true, mode: 0o751 });
     // systemd creates the runtime directory with the controller's own group; workers need to reach the
@@ -419,6 +497,30 @@ export const layer = Layer.effect(Jobs)(
         return { result: value, usage: yield* finalUsage };
       });
 
+    /**
+     * Runs `body` to its end and waits for it, as a cancel does, unless the controller stops: that stops
+     * waiting and leaves the job's worker to the next one. Nothing interrupts the body, so it never stops
+     * the worker.
+     */
+    const finishing = <A>(body: Effect.Effect<A>) =>
+      Effect.flatMap(Effect.forkDetach(Effect.uninterruptible(body)), (fiber) =>
+        Effect.uninterruptible(
+          Effect.raceFirst(
+            Fiber.join(fiber),
+            Deferred.await(stopped).pipe(Effect.andThen(Effect.interrupt)),
+          ),
+        ),
+      );
+
+    /**
+     * Whether the agent of a job's worker is connected, which then stops the worker; one that is away hears
+     * the order once it is back.
+     */
+    const stopOnAgent = (id: string) =>
+      Effect.sync(() =>
+        agents.usage().some((a) => a.name === agents.agentOf(id) && a.connected),
+      ).pipe(Effect.tap(() => agents.stop(id)));
+
     /** Whether `systemctl stop` stopped the unit. */
     const stopUnit = (template: string, id: string) =>
       exec(["systemctl", "stop", unitOf(template, id)]).pipe(
@@ -484,7 +586,8 @@ export const layer = Layer.effect(Jobs)(
       );
     };
 
-    // Workers the last controller left running: adopt those whose units still run, stop the rest.
+    // Workers the last controller left running: adopt those whose units still run or that an agent took,
+    // and stop the rest.
     const adoptable = new Map<string, Adopted>();
 
     const sinks = new Map<
@@ -502,61 +605,112 @@ export const layer = Layer.effect(Jobs)(
         jobs.delete(id);
         adoptable.delete(id);
         sinks.delete(id);
-        yield* db(sql`delete from jobs where id = ${id}`);
+        // One that reported its result keeps its row until its step's outcome commits (Rows `forgetJobs`).
+        yield* db(sql`delete from jobs where id = ${id} and result is null`);
         const settled = settledOf.get(id);
 
         if (settled !== undefined) yield* Deferred.succeed(settled, undefined);
       });
 
-    if (config.jobs.mode === "systemd") {
-      const rows = yield* db(
-        sql<{
-          id: string;
-          token_hash: string;
-          pool: Pool;
-          template: string | null;
-          spec: string;
-          created_at: number;
-          said: number | null;
-        }>`select * from jobs`,
-      );
+    const rows = yield* db(
+      sql<{
+        id: string;
+        token_hash: string;
+        pool: Pool;
+        template: string | null;
+        spec: string;
+        created_at: number;
+        said: number | null;
+        remote: number;
+        placed: string | null;
+        result: string | null;
+        keeps: number;
+      }>`select * from jobs`,
+    );
 
-      for (const row of rows) {
-        const spec = JSON.parse(row.spec) as Job;
-        const template = row.template ?? templateOf(row.pool, false);
-        const state = yield* unitState(template, row.id);
+    for (const row of rows) {
+      const spec = JSON.parse(row.spec) as Job;
+      const template = row.template ?? templateOf(row.pool, false);
+      const placement = row.placed === null ? null : (JSON.parse(row.placed) as Placement);
+      const finished = row.result === null ? null : (JSON.parse(row.result) as JobResult);
 
-        if (!state.active || spec._tag !== "Step") {
-          yield* db(sql`delete from jobs where id = ${row.id}`);
-          continue;
-        }
+      // An agent's job no agent took has no worker; a local one's unit may have ended since. One whose worker
+      // reported its result goes on to its step however its worker ended.
+      const running =
+        spec._tag !== "Generate" &&
+        (finished !== null ||
+          (row.remote === 1
+            ? placement !== null
+            : config.jobs.mode === "systemd" && (yield* unitState(template, row.id)).active));
 
-        const sink = {
-          buffer: [] as Array<JobEvent>,
-          target: undefined as ((event: JobEvent) => Effect.Effect<void>) | undefined,
-        };
-
-        sinks.set(row.id, sink);
-        settledOf.set(row.id, Deferred.makeUnsafe<void>());
-        adoptable.set(row.id, { id: row.id, spec, pool: row.pool, startedAt: row.created_at });
-        jobs.set(row.id, {
-          id: row.id,
-          tokenHash: row.token_hash,
-          spec,
-          pool: row.pool,
-          template,
-          remote: false,
-          persisted: true,
-          running: true,
-          onEvent: (event) => sink.target?.(event) ?? Effect.sync(() => sink.buffer.push(event)),
-          result: Deferred.makeUnsafe<JobResult>(),
-          samples: [],
-          scope: yield* Scope.make(),
-          lease: undefined,
-          ...(row.said === null ? {} : { said: row.said }),
-        });
+      if (!running) {
+        yield* db(sql`delete from jobs where id = ${row.id}`);
+        continue;
       }
 
+      // What its worker sent that its step's outcome reads, to replay as its step reattaches, and the last
+      // batch taken, which the worker doesn't send again.
+      const sent = yield* db(
+        sql<{
+          batch: number | null;
+          events: string;
+        }>`select batch, events from job_events where job_id = ${row.id} order by rowid`,
+      );
+
+      const sink = {
+        buffer: sent.flatMap((e) => JSON.parse(e.events) as Array<JobEvent>),
+        target: undefined as ((event: JobEvent) => Effect.Effect<void>) | undefined,
+      };
+
+      const batch = Math.max(0, ...sent.map((e) => e.batch ?? 0));
+      const result = Deferred.makeUnsafe<JobResult>();
+
+      if (finished !== null) Deferred.doneUnsafe(result, Effect.succeed(finished));
+      sinks.set(row.id, sink);
+      settledOf.set(row.id, Deferred.makeUnsafe<void>());
+      adoptable.set(row.id, {
+        id: row.id,
+        spec,
+        pool: row.pool,
+        startedAt: row.created_at,
+        placement,
+        finished: finished !== null,
+        keepsResult: row.keeps === 1,
+      });
+      jobs.set(row.id, {
+        id: row.id,
+        tokenHash: row.token_hash,
+        spec,
+        pool: row.pool,
+        template,
+        remote: placement !== null,
+        persisted: true,
+        running: true,
+        onEvent: (event) => sink.target?.(event) ?? Effect.sync(() => sink.buffer.push(event)),
+        result,
+        samples: [],
+        scope: yield* Scope.make(),
+        lease: undefined,
+        delivering: Semaphore.makeUnsafe(1),
+        adopted: true,
+        keepsResult: row.keeps === 1,
+        ...(batch === 0 ? {} : { batch }),
+        ...(row.said === null ? {} : { said: row.said }),
+      });
+
+      // Its agent reports whether it still runs once it connects, and when it exits.
+      if (placement !== null)
+        yield* (yield* agents.adopt(row.id, placement)).pipe(
+          Effect.flatMap((code) =>
+            Effect.sleep("1 second").pipe(
+              Effect.andThen(Deferred.succeed(result, lostWith(code, placement.evaluation))),
+            ),
+          ),
+          Effect.forkScoped,
+        );
+    }
+
+    if (config.jobs.mode === "systemd") {
       const listed = yield* exec([
         "systemctl",
         "list-units",
@@ -582,22 +736,26 @@ export const layer = Layer.effect(Jobs)(
         .filter((u) => u.startsWith("calder-job-") && !kept.has(u));
 
       if (orphans.length > 0) yield* exec(["systemctl", "stop", ...orphans]).pipe(Effect.ignore);
-
-      if (adoptable.size > 0) yield* Effect.logInfo(`adopted ${adoptable.size} running workers`);
-      // A step reattaches within seconds of the restart; a worker no step claims is of no use.
-      yield* Effect.forEach(
-        [...adoptable.keys()],
-        (id) =>
-          Effect.gen(function* () {
-            if (!adoptable.has(id)) return;
-            const job = jobs.get(id);
-
-            if (job !== undefined) yield* stopUnit(job.template, id);
-            yield* forget(id);
-          }),
-        { discard: true },
-      ).pipe(Effect.delay("10 minutes"), Effect.forkScoped);
     }
+
+    const abandon = (id: string) =>
+      Effect.gen(function* () {
+        // Claimed before it stops the worker, so no step reattaches to it meanwhile.
+        if (!adoptable.delete(id)) return;
+        const job = jobs.get(id);
+
+        if (job?.remote === true) yield* agents.stop(id);
+        else if (job !== undefined) yield* stopUnit(job.template, id);
+        yield* db(sql`delete from jobs where id = ${id}`);
+        yield* forget(id);
+      });
+
+    if (adoptable.size > 0) yield* Effect.logInfo(`adopted ${adoptable.size} running workers`);
+    // A job reattaches within seconds of the restart; a worker none claims is of no use.
+    yield* Effect.forEach([...adoptable.keys()], abandon, { discard: true }).pipe(
+      Effect.delay("10 minutes"),
+      Effect.forkScoped,
+    );
 
     const run: Jobs["Service"]["run"] = (spec, options) =>
       Effect.gen(function* () {
@@ -613,11 +771,11 @@ export const layer = Layer.effect(Jobs)(
           options.build !== undefined ||
           platform !== config.system;
 
+        // An agent's worker outlives the controller wherever workers run here.
         const persisted =
           options.adoptable === true &&
-          !remote &&
-          config.jobs.mode === "systemd" &&
-          spec._tag === "Step";
+          spec._tag !== "Generate" &&
+          (remote || config.jobs.mode === "systemd");
 
         const job: ActiveJob = {
           id,
@@ -634,6 +792,8 @@ export const layer = Layer.effect(Jobs)(
           samples: [],
           scope: yield* Scope.make(),
           lease: undefined,
+          delivering: Semaphore.makeUnsafe(1),
+          keepsResult: persisted && options.keepsResult === true,
         };
 
         const tokenFile = join(jobsDir, `${id}.token`);
@@ -646,10 +806,11 @@ export const layer = Layer.effect(Jobs)(
           if (gid !== undefined && config.jobs.mode === "systemd")
             chownSync(tokenFile, process.getuid!(), gid);
 
-          // The worker fetched its secrets when it started; the journal never holds them.
+          // An agent's job is journaled as it waits, and placed once an agent took it (`placing`).
           if (persisted) {
-            yield* db(sql`insert into jobs (id, token_hash, pool, template, spec, created_at)
-            values (${id}, ${job.tokenHash}, ${options.pool}, ${job.template}, ${JSON.stringify({ ...spec, secrets: {} })}, ${Date.now()})`);
+            yield* db(sql`insert into jobs (id, token_hash, pool, template, spec, created_at, remote, keeps)
+            values (${id}, ${job.tokenHash}, ${options.pool}, ${job.template}, ${journaled(spec)}, ${Date.now()}, ${remote ? 1 : 0},
+              ${job.keepsResult === true ? 1 : 0})`);
           }
         });
 
@@ -663,16 +824,15 @@ export const layer = Layer.effect(Jobs)(
 
           if (existsSync(tokenFile)) rmSync(tokenFile);
 
-          if (persisted) yield* db(sql`delete from jobs where id = ${id}`);
+          // One that reported its result keeps its row until its step's outcome commits (Rows `forgetJobs`).
+          if (persisted) yield* db(sql`delete from jobs where id = ${id} and result is null`);
         });
 
-        // A stopping controller leaves every worker to the next one, which adopts what may outlive it and stops
-        // the rest: `systemctl stop` needs polkit, which the host switch that stops the controller stops too.
-        // An agent that is away hears the order once it is back; a process-mode worker stops with the job's scope.
+        // A stopping controller leaves its local workers, and the agents' it journaled, to the next one, which
+        // adopts what may outlive it and stops the rest: `systemctl stop` needs polkit, which the host switch
+        // that stops the controller stops too. A process-mode worker stops with the job's scope.
         const stop = remote
-          ? Effect.sync(() =>
-              agents.usage().some((a) => a.name === agents.agentOf(id) && a.connected),
-            ).pipe(Effect.tap(() => agents.stop(id)))
+          ? Effect.suspend(() => (stopping && persisted ? Effect.succeed(true) : stopOnAgent(id)))
           : config.jobs.mode === "systemd"
             ? Effect.suspend(() => (stopping ? Effect.succeed(true) : stopUnit(job.template, id)))
             : Effect.succeed(true);
@@ -823,6 +983,16 @@ export const layer = Layer.effect(Jobs)(
               prefer: options.prefer ?? [],
               // The controller evaluates what no agent takes soon, as it did before agents evaluated.
               ...(options.evaluation === true ? { within: evaluatorWait } : {}),
+              // With the system its agent gave it (`assigned`), and when its timeout starts counting.
+              ...(persisted
+                ? {
+                    placing: (placement: Placement) =>
+                      db(
+                        sql`update jobs set placed = ${JSON.stringify(placement)}, spec = ${journaled(job.spec)},
+                        created_at = ${Date.now()} where id = ${id}`,
+                      ),
+                  }
+                : {}),
               onPlaced: (agent) =>
                 Effect.sync(() => (job.running = true)).pipe(
                   Effect.andThen(Effect.provideService(timed, Scope.Scope, scope)),
@@ -849,17 +1019,7 @@ export const layer = Layer.effect(Jobs)(
               Effect.flatMap((code) =>
                 Effect.sleep("1 second").pipe(
                   Effect.andThen(
-                    Deferred.succeed(result, {
-                      _tag: "Lost",
-                      message:
-                        code === -1
-                          ? "the agent lost the worker"
-                          : code === -2
-                            ? options.evaluation === true
-                              ? "no agent could evaluate it"
-                              : "no agent had a free slot"
-                            : `the worker exited with ${code} on the agent without a result`,
-                    }),
+                    Deferred.succeed(result, lostWith(code, options.evaluation === true)),
                   ),
                 ),
               ),
@@ -888,57 +1048,84 @@ export const layer = Layer.effect(Jobs)(
 
         const value = yield* Effect.acquireUseRelease(
           start,
-          () => (options.uninterruptible === true ? Effect.uninterruptible(body) : body),
+          () =>
+            options.uninterruptible !== true
+              ? body
+              : persisted
+                ? finishing(body)
+                : Effect.uninterruptible(body),
           () => cleanup,
         );
 
         return { result: value, usage, id };
       });
 
-    const reattach: Jobs["Service"]["reattach"] = (id, onEvent, timeout) =>
-      Effect.gen(function* () {
-        const job = jobs.get(id);
-        const sink = sinks.get(id);
-        const startedAt = adoptable.get(id)?.startedAt;
+    const reattach: Jobs["Service"]["reattach"] = (id, onEvent, timeout, uninterruptible) =>
+      // Taken over and given its stop and cleanup in one step, so an interrupt at any point after, as
+      // while its events replay, stops it and lets it go.
+      Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const job = jobs.get(id);
+          const sink = sinks.get(id);
+          const startedAt = adoptable.get(id)?.startedAt;
 
-        if (job === undefined || sink === undefined || !adoptable.delete(id)) {
-          return {
-            result: { _tag: "Died", message: "the adopted worker is gone" } satisfies JobResult,
-            usage: { cpuSeconds: null, memoryPeakBytes: null },
-            id,
-          };
-        }
+          if (job === undefined || sink === undefined || !adoptable.delete(id)) {
+            return {
+              result: { _tag: "Died", message: "the adopted worker is gone" } satisfies JobResult,
+              usage: { cpuSeconds: null, memoryPeakBytes: null },
+              id,
+            };
+          }
 
-        for (const event of sink.buffer.splice(0)) yield* onEvent(event);
-        sink.target = onEvent;
+          const stop = Effect.suspend(() =>
+            stopping
+              ? Effect.succeed(true)
+              : job.remote
+                ? stopOnAgent(id)
+                : stopUnit(job.template, id),
+          );
 
-        const stop = Effect.suspend(() =>
-          stopping ? Effect.succeed(true) : stopUnit(job.template, id),
-        );
+          // An agent's worker reports what it held as it finishes (WorkerServer `finish`).
+          const awaited = Deferred.await(job.result).pipe(
+            Effect.map((result) => ({
+              result,
+              usage: { cpuSeconds: null, memoryPeakBytes: job.memoryPeak ?? null },
+            })),
+          );
 
-        const timed =
-          timeout === undefined || startedAt === undefined
-            ? Effect.void
-            : expire(
-                job.result,
-                timeout,
-                startedAt + timeout + Duration.toMillis(timeoutGrace) - Date.now(),
-                stop,
-                onEvent,
-              );
+          const timed =
+            timeout === undefined || startedAt === undefined
+              ? Effect.void
+              : expire(
+                  job.result,
+                  timeout,
+                  startedAt + timeout + Duration.toMillis(timeoutGrace) - Date.now(),
+                  stop,
+                  onEvent,
+                );
 
-        const followed = yield* Effect.scoped(Effect.andThen(timed, follow(job))).pipe(
-          Effect.onInterrupt(() => stop),
-          Effect.ensuring(Effect.suspend(() => (stopping ? Effect.void : forget(id)))),
-        );
+          const followed = Effect.gen(function* () {
+            // Events that come while the buffer is replayed join it, and nothing runs between its last look
+            // and the step taking them directly.
+            while (sink.buffer.length > 0) yield* onEvent(sink.buffer.shift()!);
+            sink.target = onEvent;
 
-        return { ...followed, id };
-      });
+            return yield* Effect.scoped(Effect.andThen(timed, job.remote ? awaited : follow(job)));
+          }).pipe(Effect.onInterrupt(() => stop));
+
+          const done = yield* restore(
+            uninterruptible === true ? finishing(followed) : followed,
+          ).pipe(Effect.ensuring(Effect.suspend(() => (stopping ? Effect.void : forget(id)))));
+
+          return { ...done, id };
+        }),
+      );
 
     return {
       run,
       adopted: () => [...adoptable.values()],
       reattach,
+      abandon,
       settled: (id) => {
         const settled = settledOf.get(id);
 

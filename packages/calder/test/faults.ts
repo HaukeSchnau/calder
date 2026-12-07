@@ -27,7 +27,12 @@ import { mkdirSync, mkdtempSync, readlinkSync, rmSync, symlinkSync } from "node:
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { type AgentUsage, Agents, make as makeAgents } from "#/controller/Agents.ts";
+import {
+  type AgentUsage,
+  Agents,
+  make as makeAgents,
+  type Placement,
+} from "#/controller/Agents.ts";
 import { Cache } from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
 import { migrations } from "#/controller/Db.ts";
@@ -38,6 +43,7 @@ import { Live } from "#/controller/Live.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
 import * as Rows from "#/controller/Rows.ts";
+import type { RunsCore } from "#/controller/Runs.ts";
 import {
   InfrastructureRetries,
   layerCore,
@@ -62,7 +68,7 @@ import { clientOf, type Rows as Found } from "./sqlite.ts";
 
 /** Something that must never happen, however the controller dies. */
 export interface Violation {
-  readonly invariant: "twice" | "lost" | "lease" | "unpinned" | "unended";
+  readonly invariant: "twice" | "lost" | "lease" | "unpinned" | "unended" | "redone";
   readonly detail: string;
 }
 
@@ -105,9 +111,9 @@ interface Proc {
   /** The key of the result it makes, for a step that may take another run's result (Rows `reusable`). */
   readonly key: string | null;
   readonly where: "local" | "agent";
-  /** A local step's worker, which the next controller adopts (Jobs `adoptable`). */
-  readonly adoptable: boolean;
   readonly pool: Pool;
+  /** Its result is journaled before the controller answers it (Jobs `keepsResult`). */
+  readonly keepsResult: boolean;
   readonly leased: boolean;
   readonly incarnation: number;
   readonly startedAt: number;
@@ -134,7 +140,7 @@ interface Incarnation {
   readonly sql: Deferred.Deferred<SqlClient.SqlClient>;
   /** The workers it started or adopted, whose calls it takes (WorkerServer `authorize`). */
   readonly known: Set<string>;
-  /** Adopted workers a step reattached. */
+  /** Adopted workers a step reattached, or that it abandoned. */
   readonly reattached: Set<string>;
 }
 
@@ -169,7 +175,7 @@ export interface Scenario {
   /** srv-2's task slots, 1 by default. */
   readonly tasks?: number;
   /** Runs beside the first controller once it started, such as a cancel through its Runs. */
-  readonly meanwhile?: Effect.Effect<void, never, Workflow.Runs>;
+  readonly meanwhile?: Effect.Effect<void, never, Workflow.Runs | RunsCore | SqlClient.SqlClient>;
   /** Called once the runs are in the database, as the first controller starts. */
   readonly onStart?: () => void;
   /**
@@ -202,6 +208,8 @@ export interface Outcome {
   readonly contended: ReadonlyArray<string>;
   /** Each request for a lease (World `asked`). */
   readonly asked: World["asked"];
+  /** Jobs left in the journal at the end. */
+  readonly journal: number;
 }
 
 export const sha = "5".repeat(40);
@@ -516,10 +524,52 @@ export const simulate = (scenario: Scenario) =>
         return true;
       });
 
+    /**
+     * What ran to its end and was told its result arrived, of the jobs that keep their results (Jobs
+     * `keepsResult`), by `<run> <step> <shard>`.
+     */
+    const reported = new Set<string>();
+    const which = (spec: Proc["spec"]) => `${label({ spec } as Proc)} ${spec.shard?.index ?? 0}`;
+
+    /**
+     * The worker reports its result to the controller that is up, which takes it only from a worker it
+     * started or adopted, and journals it first (WorkerServer `finish`); until one is up and answers, the
+     * worker runs on and retries.
+     */
+    const report = (proc: Proc, result: JobResult): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        const controller = yield* reachable;
+
+        if (!controller.known.has(proc.id))
+          return lose(proc, controller, "the controller it reported its result to doesn't know it");
+
+        if (proc.keepsResult) {
+          const sql = yield* Deferred.await(controller.sql);
+
+          const answered = yield* Effect.raceFirst(
+            sql`update jobs set result = ${JSON.stringify(result)} where id = ${proc.id}`.pipe(
+              Effect.as(true),
+            ),
+            Deferred.await(controller.died).pipe(Effect.as(false)),
+          ).pipe(Effect.catchCause(() => Effect.succeed(false)));
+
+          if (!answered) return yield* report(proc, result);
+        }
+
+        // A job that keeps its result never runs again once it arrived; others may.
+        if (proc.keepsResult) reported.add(which(proc.spec));
+        end(proc, result);
+      });
+
     const spawn = (
       incarnation: Incarnation,
       spec: Extract<Job, { _tag: "Step" }>,
-      options: { readonly where: Proc["where"]; readonly adoptable: boolean; readonly pool: Pool },
+      options: {
+        readonly id: string;
+        readonly where: Proc["where"];
+        readonly pool: Pool;
+        readonly keepsResult: boolean;
+      },
     ) => {
       const row = all("select spec from steps where run_id = ? and name = ?", [
         spec.run.id,
@@ -534,7 +584,6 @@ export const simulate = (scenario: Scenario) =>
           : null;
 
       const proc: Proc = {
-        id: `job-${procs.size + 1}`,
         spec,
         key,
         ...options,
@@ -557,6 +606,9 @@ export const simulate = (scenario: Scenario) =>
         if (same)
           violate("twice", `${label(proc)} started while ${whose(other, incarnation.n)} still ran`);
       }
+
+      if (reported.has(which(spec)))
+        violate("redone", `${label(proc)} started again after its worker's result arrived`);
 
       started.push(label(proc));
       procs.set(proc.id, proc);
@@ -581,29 +633,56 @@ export const simulate = (scenario: Scenario) =>
               scenario.until!(spec.step, { contended, asked, granted }),
             ).pipe(Effect.repeat({ until: (done) => done, schedule: Schedule.spaced("5 millis") }));
 
-          // The worker reports its result to the controller that is up, which takes it only from a worker it
-          // started or adopted (WorkerServer `finish`); until one is up, the worker runs on and retries.
-          const controller = yield* reachable;
-
-          if (!controller.known.has(proc.id))
-            return lose(
-              proc,
-              controller,
-              "the controller it reported its result to doesn't know it",
-            );
-          end(proc, { _tag: "Passed", value: null, outputs: { ...outputs }, key: null });
+          yield* report(proc, { _tag: "Passed", value: null, outputs: { ...outputs }, key: null });
         }),
       );
 
       return proc;
     };
 
+    /**
+     * The jobs journal as Jobs.ts keeps it, written through the controller's client: a job that may outlive
+     * the controller is journaled as it starts, an agent's placed before its agent hears of it, and
+     * dropped once it ends while the controller lives.
+     */
+    const journal = (
+      incarnation: Incarnation,
+      statement: (sql: SqlClient.SqlClient) => Effect.Effect<unknown, unknown>,
+    ) =>
+      Deferred.await(incarnation.sql).pipe(
+        Effect.flatMap((sql) => statement(sql)),
+        Effect.orDie,
+        Effect.asVoid,
+      );
+
+    let jobIds = 0;
+
     const jobsOf = (incarnation: Incarnation): Jobs["Service"] => {
-      // The jobs unit sweep stops local workers it doesn't adopt at once (Jobs.ts). Agents connect again
-      // a little later and report workers this controller doesn't know, which it stops, and it gives them
-      // work only once those stopped (Agents `connect`).
+      // What the controller before journaled (Jobs.ts adoption): a local worker in the journal, an agent's
+      // that an agent took, and any whose worker reported its result are adopted. The unit sweep stops the
+      // other local workers at once. Agents connect again a little later and report the workers this
+      // controller doesn't know, which it stops, and it gives them work only once those stopped (Agents
+      // `connect`).
+      const journaled = new Map(
+        all("select id, remote, placed, result, keeps from jobs").map((r) => [
+          r.id as string,
+          {
+            remote: r.remote === 1,
+            placement: r.placed === null ? null : (JSON.parse(r.placed as string) as Placement),
+            finished: r.result !== null,
+            keepsResult: r.keeps === 1,
+          },
+        ]),
+      );
+
+      const adoptable = (proc: Proc) => {
+        const row = journaled.get(proc.id);
+
+        return row !== undefined && (row.finished || !row.remote || row.placement !== null);
+      };
+
       for (const proc of live())
-        if (proc.where === "local" && !proc.adoptable)
+        if (proc.where === "local" && !adoptable(proc))
           lose(proc, incarnation, "the controller stopped its unit");
 
       const reconnect = scenario.reconnect ?? 50;
@@ -623,7 +702,11 @@ export const simulate = (scenario: Scenario) =>
                 if (incarnation.dead) return;
 
                 for (const proc of live())
-                  if (proc.where === "agent" && proc.incarnation < incarnation.n)
+                  if (
+                    proc.where === "agent" &&
+                    proc.incarnation < incarnation.n &&
+                    !incarnation.known.has(proc.id)
+                  )
                     lose(proc, incarnation, "its agent reconnected and was told to stop it");
 
                 Deferred.doneUnsafe(incarnation.agentsBack, Effect.void);
@@ -634,25 +717,58 @@ export const simulate = (scenario: Scenario) =>
 
       // Adopted workers keep an entry, and Leases a holder, until they end (Jobs.ts adoption).
       const adopted = new Map(
-        live()
-          .filter((p) => p.where === "local" && p.adoptable && p.incarnation < incarnation.n)
+        [...procs.values()]
+          .filter(
+            (p) =>
+              p.incarnation < incarnation.n &&
+              adoptable(p) &&
+              (!p.ended || journaled.get(p.id)!.finished),
+          )
           .map((p) => {
             incarnation.known.add(p.id);
             const scope = Scope.makeUnsafe();
             world(Deferred.await(p.result).pipe(Effect.andThen(Scope.close(scope, Exit.void))));
 
-            return [p.id, { proc: p, entry: { id: p.id, lease: undefined, scope } }] as const;
+            return [
+              p.id,
+              {
+                proc: p,
+                placement: journaled.get(p.id)!.placement,
+                finished: journaled.get(p.id)!.finished,
+                keepsResult: journaled.get(p.id)!.keepsResult,
+                entry: { id: p.id, lease: undefined, scope },
+              },
+            ] as const;
           }),
       );
 
+      // The rest have no worker any more.
+      for (const id of journaled.keys())
+        if (!adopted.has(id)) all("delete from jobs where id = ?", [id]);
+
       const usage = { cpuSeconds: null, memoryPeakBytes: null };
 
-      const outlive = <A>(proc: Proc, effect: Effect.Effect<A>) =>
+      /**
+       * A controller that ends its job while it lives drops it from the journal, unless its worker reported
+       * its result, which its step's outcome drops (Jobs `cleanup`, Rows `forgetJobs`).
+       */
+      const ended = (id: string) =>
+        Effect.suspend(() =>
+          incarnation.dead
+            ? Effect.void
+            : journal(
+                incarnation,
+                (sql) => sql`delete from jobs where id = ${id} and result is null`,
+              ),
+        );
+
+      const outlive = <A>(proc: Proc, effect: Effect.Effect<A>, persisted: boolean) =>
         effect.pipe(
           Effect.onInterrupt(() =>
             // A controller that died leaves its workers running; one that lives stops them, as a cancel does.
             Effect.sync(() => incarnation.dead || stop(proc, "stopped")),
           ),
+          Effect.ensuring(persisted ? ended(proc.id) : Effect.void),
         );
 
       return {
@@ -671,14 +787,45 @@ export const simulate = (scenario: Scenario) =>
                 ? ("agent" as const)
                 : ("local" as const);
 
-            // A local job's start is recorded before its worker starts; an agent's once the agent took it.
-            if (where === "agent") yield* Deferred.await(incarnation.agentsBack);
-            else yield* options.onStart ?? Effect.void;
+            const id = `job-${++jobIds}`;
+            const persisted = options.adoptable === true;
+
+            if (persisted)
+              yield* journal(
+                incarnation,
+                (
+                  sql,
+                ) => sql`insert into jobs (id, token_hash, pool, spec, created_at, remote, keeps)
+                values (${id}, 'hash', ${options.pool}, ${JSON.stringify({ _tag: "Step", run: { id: job.run.id }, step: job.step, shard: job.shard })},
+                  ${Date.now()}, ${where === "agent" ? 1 : 0}, ${options.keepsResult === true ? 1 : 0})`,
+              );
+
+            // A local job's start is recorded before its worker starts; an agent's once the agent took it,
+            // and was journaled with it.
+            if (where === "agent") {
+              yield* Deferred.await(incarnation.agentsBack);
+
+              if (persisted)
+                yield* journal(incarnation, (sql) => {
+                  const placement: Placement = {
+                    agent: "m1",
+                    at: Date.now(),
+                    deploy: false,
+                    build: false,
+                    background: false,
+                    evaluation: false,
+                    reserves: 0,
+                  };
+
+                  return sql`update jobs set placed = ${JSON.stringify(placement)} where id = ${id}`;
+                });
+            } else yield* options.onStart ?? Effect.void;
 
             const proc = spawn(incarnation, job, {
+              id,
               where,
-              adoptable: where === "local" && options.adoptable === true,
               pool: options.pool,
+              keepsResult: persisted && options.keepsResult === true,
             });
 
             const result = yield* outlive(
@@ -689,6 +836,7 @@ export const simulate = (scenario: Scenario) =>
                   ? Effect.uninterruptible(Deferred.await(proc.result))
                   : Deferred.await(proc.result),
               ),
+              persisted,
             );
 
             return { result, usage, id: proc.id };
@@ -697,21 +845,44 @@ export const simulate = (scenario: Scenario) =>
         adopted: () =>
           [...adopted.values()]
             .filter(({ proc }) => !incarnation.reattached.has(proc.id))
-            .map(({ proc }): Adopted => ({
+            .map(({ proc, placement, finished, keepsResult }): Adopted => ({
               id: proc.id,
               spec: proc.spec,
               pool: proc.pool,
               startedAt: proc.startedAt,
+              placement,
+              finished,
+              keepsResult,
             })),
         reattach: (id) =>
           Effect.gen(function* () {
             const proc = procs.get(id)!;
             incarnation.reattached.add(id);
-            const result = yield* outlive(proc, Deferred.await(proc.result));
+
+            // One whose worker reported before the restart has its result in the journal (Jobs `reattach`).
+            const [row] = adopted.get(id)!.finished
+              ? all("select result from jobs where id = ?", [id])
+              : [];
+
+            const result =
+              row === undefined
+                ? yield* outlive(proc, Deferred.await(proc.result), true)
+                : (JSON.parse(row.result as string) as JobResult);
 
             return { result, usage, id };
           }),
         settled: (id) => Deferred.await(procs.get(id)!.result).pipe(Effect.asVoid),
+        // Stops the worker: one that keeps its result, such as a deploy, is cut off in what it did.
+        abandon: (id) =>
+          Effect.sync(() => {
+            const proc = adopted.get(id)?.proc;
+
+            if (proc === undefined || incarnation.reattached.has(id)) return;
+            incarnation.reattached.add(id);
+
+            if (proc.keepsResult) lose(proc, incarnation, "the controller abandoned it");
+            else stop(proc, "abandoned");
+          }),
         authorize: unused,
         // Only Leases asks, for the holders of adopted workers.
         get: (id) => adopted.get(id)?.entry as unknown as ActiveJob | undefined,
@@ -1064,5 +1235,6 @@ export const simulate = (scenario: Scenario) =>
       started,
       contended,
       asked,
+      journal: all("select id from jobs").length,
     } satisfies Outcome;
   }).pipe(Effect.scoped);

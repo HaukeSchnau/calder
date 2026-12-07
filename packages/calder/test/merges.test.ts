@@ -286,6 +286,7 @@ const setup = (
             adopted: () => [],
             reattach: unused,
             settled: unused,
+            abandon: unused,
             authorize: unused,
             get: () => undefined,
             active: () => [],

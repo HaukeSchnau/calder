@@ -74,6 +74,27 @@ const passed = (out: string): JobResult => ({ _tag: "Passed", value: out, output
 
 describe("a build on an agent", () => {
   it.live(
+    "a restart left running goes on there before its agent is back, and builds here if the cache lacks its output",
+    () =>
+      Effect.gen(function* () {
+        const mac = build("m1", "aarch64-darwin");
+        const { cache } = cacheOf(true);
+
+        const { status, jobs } = yield* drive({
+          steps: [mac],
+          publishes: true,
+          agents: () => [],
+          adoptedSteps: [{ step: "m1", agent: "m1", build: true }],
+          cache,
+          result: () => passed(mac.build!.out!),
+        });
+
+        expect(status).toBe("passed");
+        expect(jobs).toEqual(["m1 (adopted on m1)", "m1"]);
+      }),
+  );
+
+  it.live(
     "of another system waits for an agent of it that builds, which fetches the run from here, and passes once the binary cache serves its output",
     () =>
       Effect.gen(function* () {
