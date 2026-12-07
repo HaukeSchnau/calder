@@ -78,20 +78,15 @@ interface Gated {
  * nothing waits for last, then the one that waited longest, then the one that queued first (`seq`, which
  * the host's pools count together).
  */
-const ahead = (a: Waiter, b: Waiter) => {
-  const rank = (w: Waiter) =>
-    w.critical === true
-      ? 0
-      : w.background === true && (w.raised === undefined || !Deferred.isDoneUnsafe(w.raised))
-        ? 2
-        : 1;
+const rank = (w: Waiter) =>
+  w.critical === true
+    ? 0
+    : w.background === true && (w.raised === undefined || !Deferred.isDoneUnsafe(w.raised))
+      ? 2
+      : 1;
 
-  return rank(a) !== rank(b)
-    ? rank(a) < rank(b)
-    : a.since !== b.since
-      ? a.since < b.since
-      : a.seq < b.seq;
-};
+const ahead = (a: Waiter, b: Waiter) =>
+  rank(a) !== rank(b) ? rank(a) < rank(b) : a.since !== b.since ? a.since < b.since : a.seq < b.seq;
 
 /**
  * This host's memory, which every pool whose jobs run here shares (`make`'s `memory`): a claim starts
@@ -245,22 +240,23 @@ export const make = (options: {
   const eligible = (w: Claim) => free(w) && roomy(w);
 
   /**
+   * Whether `a` goes before `b` in a pool with `memory`: by priority, then a claim of a project within its
+   * share before one over it, then as among the host's pools (`ahead`).
+   */
+  const admittedBefore = (a: Waiter, b: Waiter) =>
+    rank(a) === rank(b) && fits(a.project) !== fits(b.project) ? fits(a.project) : ahead(a, b);
+
+  /**
    * The waiting claim this pool grants next, if one may have a slot now. With `memory`, the one that goes
-   * first among the host's pools (`ahead`), so this pool's own order hides none from them: of a project
-   * within its share, if any.
+   * first by priority and wait age (`admittedBefore`), so this pool's own order hides none from the host's
+   * other pools.
    */
   const next = (): Waiter | undefined => {
     const ready = waiters.filter(eligible);
 
     if (ready.length === 0) return undefined;
 
-    if (gate !== undefined) {
-      const fitting = ready.filter((w) => fits(w.project));
-
-      return (fitting.length > 0 ? fitting : ready).reduce((best, w) =>
-        ahead(w, best) ? w : best,
-      );
-    }
+    if (gate !== undefined) return ready.reduce((best, w) => (admittedBefore(w, best) ? w : best));
 
     const at = now();
     // Each project's front is its critical work first, then the claim that goes first by `before`.
@@ -390,14 +386,24 @@ export const make = (options: {
       return null;
     // The waiters the queue's order puts first: critical ones, then by `before`.
     const at = now();
-    const self = mine ?? { ...claim, claim, seq: seq, since: at, granted: undefined as never };
 
+    const self = mine ?? {
+      ...claim,
+      claim,
+      seq: gate === undefined ? seq : gate.queued,
+      since: at,
+      granted: undefined as never,
+    };
+
+    // With `memory`, in the order the pool grants them (`admittedBefore`).
     const ahead = waiters.filter(
       (w) =>
         w !== mine &&
-        ((w.critical === true) !== (self.critical === true)
-          ? w.critical === true
-          : before(w, self, at) < 0),
+        (gate !== undefined
+          ? admittedBefore(w, self)
+          : (w.critical === true) !== (self.critical === true)
+            ? w.critical === true
+            : before(w, self, at) < 0),
     ).length;
 
     // A check doesn't count the critical work in the lane, since the lane is beyond the capacity.
@@ -483,6 +489,8 @@ export const make = (options: {
     reserve: (project: string, label?: string, memory?: number | null) =>
       release(take({ project, label: label ?? `${project} (adopted)`, memory: memory ?? null })),
     usage: () => ({ running: holders.length, waiting: waiters.length, capacity: options.capacity }),
+    /** Bytes of this host's memory a claim reserves here, or null in a pool without `memory`. */
+    reservation: (claim: Claim) => (gate === undefined ? null : reservation(claim)),
 
     /**
      * Takes the waiting claims of run `owner` out of the queue at once, so no slot goes to them and none

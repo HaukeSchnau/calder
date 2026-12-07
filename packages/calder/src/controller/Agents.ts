@@ -206,6 +206,11 @@ export interface AgentUsage {
    * memory and runs nothing (`admitsOn`'s first job).
    */
   readonly first: boolean;
+  /**
+   * Whether it admits by its host's memory and hasn't said it lately (HostMemory `freshFor`): its room is
+   * unknown, 0, not a sample with no room, and it takes only its first job.
+   */
+  readonly stale: boolean;
 }
 
 /**
@@ -227,8 +232,10 @@ export const reservation = (
     agent.each ??
     (agent.memory === null ? 0 : Math.max(1, Math.floor(agent.memory / Math.max(1, agent.slots))));
 
+  // A job of no known size on an agent that admits by its host's memory and has no `each` or `memory` to
+  // size it by reserves all of it: it runs alone there, as its first job.
   return agent.live === true
-    ? (expected ?? fallback())
+    ? (expected ?? agent.each ?? (agent.memory === null ? Number.MAX_SAFE_INTEGER : fallback()))
     : agent.memory === null
       ? 0
       : Math.min(agent.memory, expected ?? fallback());
@@ -1652,6 +1659,7 @@ export const make = (
                 ? Math.max(0, roomOn(connections.get(name)!, drain))
                 : 0,
           first: taking && firstOn(connections.get(name)!, drain),
+          stale: taking && a.live && sampleOf(connections.get(name)!) === null,
         };
       });
     },

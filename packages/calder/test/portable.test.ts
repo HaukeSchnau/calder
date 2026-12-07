@@ -63,6 +63,7 @@ const agent = (
   each: null,
   room: null,
   first: false,
+  stale: false,
   live: false,
   host: null,
 });

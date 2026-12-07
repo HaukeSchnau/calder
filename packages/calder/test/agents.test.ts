@@ -181,6 +181,7 @@ describe("Agents", () => {
           free: 0,
           room: null,
           first: false,
+          stale: false,
           live: false,
         },
       ]);
@@ -1656,6 +1657,36 @@ describe("an agent that admits by its host's memory", () => {
         yield* ticks;
         expect(agents.usage()[0]).toMatchObject({ room: 1 * GiB, first: false });
       }),
+  );
+
+  it.effect("reserves all of its room for a job it has nothing to size by, which runs alone", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      // Sol's case: no estimate, no `each` and no `memory`, and the host stalls: its room is 0.
+      yield* connect(agents, {
+        name: "dev-hauke-tasks",
+        platform: "x86_64-linux",
+        slots: 4,
+        headroom: 8 * GiB,
+        room: { free: 20 * GiB, pressure: 80 },
+      });
+      yield* job(agents, "a");
+      yield* ticks;
+      const usage = agents.usage()[0]!;
+      expect(usage).toMatchObject({ room: 0, first: false, stale: false });
+      // So a spill, which checks the job's reservation against the room, doesn't place a second one.
+      expect(Agents.reservation(usage, null)).toBeGreaterThan(usage.room!);
+    }),
+  );
+
+  it.effect("says when its room is unknown, apart from a sample with no room", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      yield* connect(agents, devHauke(null));
+      yield* job(agents, "a", 1 * GiB);
+      yield* ticks;
+      expect(agents.usage()[0]).toMatchObject({ room: 0, stale: true });
+    }),
   );
 
   it.effect("admits by its host's memory without a memory or reach of its own", () =>

@@ -361,6 +361,12 @@ export const migrations = {
     yield* sql`create table evaluation_peaks (project text not null, run_id text not null, peak integer not null,
       finished_at integer not null, primary key (project, run_id))`;
   }),
+  "0032_job_reserved": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // The bytes of this host's memory a persisted worker's slot reserved (Jobs.ts `reserved`), which the
+    // controller that adopts it reserves again.
+    yield* sql`alter table jobs add column reserved integer`;
+  }),
 };
 
 /**

@@ -663,6 +663,63 @@ describe("pools that share this host's memory", () => {
     }),
   );
 
+  it.effect("offer a pool's critical claim even while its project is over its share", () =>
+    Effect.gen(function* () {
+      // No room beside fleet's running task, which holds fleet's share of the tasks, until there is room
+      // for one more 1 GiB job.
+      const host = { live: { free: 1 * GiB, pressure: 0 } };
+      const memory = Slots.hostGate({ live: () => host.live, each: GiB });
+      const plans = Slots.make({ capacity: 2, memory });
+      const tasks = Slots.make({ capacity: 3, perProject: 1, lane: 1, memory });
+      const plan = yield* harness(plans);
+      const task = yield* harness(tasks);
+      yield* task.job("fleet-test", {
+        project: "fleet",
+        expected: minutes(5),
+        run: 0,
+        memory: GiB,
+      });
+      yield* Effect.yieldNow;
+      // Sol's case: a critical task of fleet, a plan, then a task of another project within its share.
+      yield* task.job("fleet-deploy-check", {
+        project: "fleet",
+        expected: minutes(5),
+        run: 0,
+        critical: true,
+        memory: GiB,
+      });
+      yield* plan.job("plan", {
+        project: "studienbuch",
+        expected: minutes(1),
+        run: 0,
+        memory: GiB,
+      });
+      yield* task.job("app-test", { project: "app", expected: minutes(1), run: 0, memory: GiB });
+      yield* Effect.yieldNow;
+      expect([plan.order, task.order]).toEqual([[], ["fleet-test"]]);
+
+      host.live = { free: 2 * GiB, pressure: 0 };
+      memory.poke();
+      yield* Effect.yieldNow;
+      expect([plan.order, task.order]).toEqual([[], ["fleet-test", "fleet-deploy-check"]]);
+    }),
+  );
+
+  it.effect("say what waits ahead in the order the host admits them", () =>
+    Effect.gen(function* () {
+      const { tasks } = pools(2, { free: 20 * GiB, pressure: 70 });
+      const task = yield* harness(tasks);
+      yield* task.job("running", { project: "app", expected: minutes(1), run: 0 });
+      yield* Effect.yieldNow;
+      const long: Slots.Claim = { project: "fleet", expected: minutes(60), run: 0 };
+      yield* task.job("long", long);
+      yield* task.job("short", { project: "hopwatch", expected: minutes(1), run: 0 });
+      yield* Effect.yieldNow;
+      // The older long task starts next, so nothing waits ahead of it, whatever the short one's runtime.
+      expect(tasks.waitsFor(long)).not.toMatch(/ahead/);
+    }),
+  );
+
   it.effect("start only the first job while the host can't read its memory", () =>
     Effect.gen(function* () {
       const { tasks } = pools(2, null);

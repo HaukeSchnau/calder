@@ -95,6 +95,8 @@ export interface Adopted {
   readonly spec: Extract<Job, { readonly _tag: "Step" }>;
   readonly pool: Pool;
   readonly startedAt: number;
+  /** Bytes of this host's memory its slot reserved when it started (`run`'s `reserved`), or null. */
+  readonly reserved: number | null;
 }
 
 /** How long the agents that evaluate may run nothing while an evaluation waits, before the controller evaluates it. */
@@ -164,6 +166,8 @@ export class Jobs extends Context.Service<
         readonly onAgent?: (agent: string) => Effect.Effect<void>;
         /** A local step that may outlive a restart of the controller, which adopts it instead of stopping it. */
         readonly adoptable?: boolean;
+        /** Bytes of this host's memory its slot reserved (Slots `hostGate`), which an adoption reserves again. */
+        readonly reserved?: number | null;
         /**
          * The step's timeout in ms (PlannedStep `timeout`): a worker that runs `timeoutGrace` past it is
          * stopped and the job timed out, by the controller's clock, from when its worker started.
@@ -512,6 +516,7 @@ export const layer = Layer.effect(Jobs)(
           spec: string;
           created_at: number;
           said: number | null;
+          reserved: number | null;
         }>`select * from jobs`,
       );
 
@@ -532,7 +537,13 @@ export const layer = Layer.effect(Jobs)(
 
         sinks.set(row.id, sink);
         settledOf.set(row.id, Deferred.makeUnsafe<void>());
-        adoptable.set(row.id, { id: row.id, spec, pool: row.pool, startedAt: row.created_at });
+        adoptable.set(row.id, {
+          id: row.id,
+          spec,
+          pool: row.pool,
+          startedAt: row.created_at,
+          reserved: row.reserved,
+        });
         jobs.set(row.id, {
           id: row.id,
           tokenHash: row.token_hash,
@@ -641,8 +652,9 @@ export const layer = Layer.effect(Jobs)(
 
           // The worker fetched its secrets when it started; the journal never holds them.
           if (persisted) {
-            yield* db(sql`insert into jobs (id, token_hash, pool, template, spec, created_at)
-            values (${id}, ${job.tokenHash}, ${options.pool}, ${job.template}, ${JSON.stringify({ ...spec, secrets: {} })}, ${Date.now()})`);
+            yield* db(sql`insert into jobs (id, token_hash, pool, template, spec, created_at, reserved)
+            values (${id}, ${job.tokenHash}, ${options.pool}, ${job.template}, ${JSON.stringify({ ...spec, secrets: {} })}, ${Date.now()},
+              ${options.reserved ?? null})`);
           }
         });
 

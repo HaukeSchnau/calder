@@ -151,6 +151,8 @@ export interface Drive {
   readonly adoptedEvaluations?: ReadonlyArray<string>;
   /** A build's worker this controller adopted from the one before its restart, for the step given. */
   readonly adoptedBuild?: string;
+  /** The bytes of this host's memory the adopted workers' slots reserved when they started. */
+  readonly adoptedReserved?: number;
   /** An evaluator agent (`calder agent --evaluator`) is connected. */
   readonly evaluator?: boolean;
   /** The agents that take tasks, read anew whenever the controller looks; none by default. */
@@ -226,6 +228,7 @@ export const drive = ({
   rouseAfterStart = "0 millis",
   adoptedEvaluations = [],
   adoptedBuild,
+  adoptedReserved,
   valid,
 }: Drive) =>
   Effect.gen(function* () {
@@ -296,6 +299,7 @@ export const drive = ({
               id: "adopted",
               startedAt: 1,
               pool: adoptedPool,
+              reserved: adoptedReserved ?? null,
               spec: {
                 _tag: "Step",
                 run: { id: "app-2", project: "app", trust },
@@ -314,6 +318,7 @@ export const drive = ({
               id: "adopted-build",
               startedAt: 1,
               pool: adoptedPool,
+              reserved: adoptedReserved ?? null,
               spec: {
                 _tag: "Step",
                 run: { id: "app-2", project: "app", trust },
@@ -430,6 +435,7 @@ export const drive = ({
                   each: null,
                   room: null,
                   first: false,
+                  stale: false,
                   live: false,
                   host: null,
                 },

@@ -136,27 +136,27 @@ describe("this host's jobs, which share its memory", () => {
     }),
   );
 
-  it.live("a worker adopted after a restart reserves what it reserved when it started", () =>
-    Effect.gen(function* () {
-      // The adopted build declares 1 GiB and never ends here; the task's 1 GiB fits beside it.
-      const { status } = yield* drive({
-        steps: [
-          { ...app, build: { ...app.build!, reserve: { agent: "tasks", memory: GiB } } },
-          task("t"),
-        ],
-        adoptedBuild: "app",
-        seed: measured({ t: GiB }),
-        jobMemory: 16 * GiB,
-        hostMemory: { live: () => ({ free: 3 * GiB, pressure: 0 }) },
-        hold: () => Effect.void,
-        result: (name) =>
-          name === "app"
-            ? { _tag: "Passed", value: app.build!.out, outputs: {}, key: null }
-            : undefined,
-      });
+  it.live(
+    "a worker adopted after a restart reserves exactly what it reserved when it started",
+    () =>
+      Effect.gen(function* () {
+        // The adopted build reserved 1 GiB at its launch and never ends here; the build declares nothing
+        // now, which would reserve the 16 GiB fallback, and the task's 1 GiB fits only beside the 1 GiB.
+        const { status } = yield* drive({
+          steps: [app, task("t")],
+          adoptedBuild: "app",
+          adoptedReserved: GiB,
+          seed: measured({ t: GiB }),
+          jobMemory: 16 * GiB,
+          hostMemory: { live: () => ({ free: 3 * GiB, pressure: 0 }) },
+          result: (name) =>
+            name === "app"
+              ? { _tag: "Passed", value: app.build!.out, outputs: {}, key: null }
+              : undefined,
+        });
 
-      expect(status).toBe("passed");
-    }),
+        expect(status).toBe("passed");
+      }),
   );
 
   it.live(
@@ -186,6 +186,7 @@ describe("this host's jobs, which share its memory", () => {
           free: 3,
           room: 2 * GiB,
           first: true,
+          stale: false,
         };
 
         const { status, placements } = yield* drive({

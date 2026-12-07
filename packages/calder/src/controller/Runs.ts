@@ -455,15 +455,8 @@ export const layerCore = Layer.effect(RunsCore)(
             ? slots.tasks
             : buildSlots(build.system);
 
-      // As much of this host's memory as the job reserved when it started (Slots `hostGate`).
-      const memory =
-        spec.evaluate !== undefined
-          ? yield* estimates.evaluations(spec.run.project)
-          : build !== null
-            ? reserving(build)
-            : yield* expectedMemory(spec.run, spec.step);
-
-      const release = held.reserve(spec.run.project, undefined, memory);
+      // Exactly as much of this host's memory as the job reserved when it started (Slots `hostGate`).
+      const release = held.reserve(spec.run.project, undefined, adopted.reserved);
       // A build's reserve too, so its agent takes no job into the memory the build still holds.
       const reserve = spec.evaluate === undefined ? build?.reserve : undefined;
       const holding = yield* Scope.make();
@@ -1469,7 +1462,7 @@ export const layerCore = Layer.effect(RunsCore)(
 
     /** Whether a job expected to hold `memory` bytes fits into what the agent's running jobs leave. */
     const roomFor = (a: AgentUsage, memory: number | null) =>
-      a.room === null || reservation(a, memory) <= a.room || a.first;
+      a.first || (!a.stale && (a.room === null || reservation(a, memory) <= a.room));
 
     /** Agents that ran a setup of `deps` for the project's pool, newest last: they keep its prepared workspace. */
     const preparedOn = new Map<string, Array<string>>();
@@ -1944,6 +1937,7 @@ export const layerCore = Layer.effect(RunsCore)(
             const done = yield* jobs.run(job(ws), {
               pool,
               onEvent,
+              reserved: options.slots.reservation(claim),
               // A job that waits for an agent, or that none takes, stays queued.
               onStart: Effect.suspend(() => {
                 startedAt = Date.now();
@@ -4669,7 +4663,7 @@ export const layerCore = Layer.effect(RunsCore)(
             agent.portableOnly,
             agent.pools,
             (memory, spill) =>
-              (room === null || reservation(agent, memory) <= room || first) &&
+              (first || (!agent.stale && (room === null || reservation(agent, memory) <= room))) &&
               (holdsWhole(agent, memory) || !heldWhole(memory, spill.pool, spill.to)),
           );
 
