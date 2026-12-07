@@ -22,6 +22,7 @@ import { Mirror } from "#/controller/Mirror.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
 import * as Rows from "#/controller/Rows.ts";
 import {
+  HostLive,
   InfrastructureRetries,
   layerCore,
   RouseAfterStart,
@@ -30,6 +31,7 @@ import {
 } from "#/controller/Runs.ts";
 import { Telemetry } from "#/controller/Telemetry.ts";
 import * as Workflow from "#/controller/Workflow.ts";
+import type * as HostMemory from "#/HostMemory.ts";
 import { taskKey } from "#/Keys.ts";
 import {
   compatibility,
@@ -135,6 +137,11 @@ export interface Drive {
   readonly planSlots?: number;
   /** Bytes one of the controller's jobs may hold (Config `jobs.memory`), unlimited by default. */
   readonly jobMemory?: number;
+  /**
+   * This host's memory, which its jobs share (Config `jobs.headroom`, Runs `HostLive`): what it says
+   * now, which a test may change as its jobs run. Without it, only slots count.
+   */
+  readonly hostMemory?: { readonly live: () => HostMemory.Live | null };
   /** Collects the `nix` commands Calder runs, which then succeed; without it they aren't found. */
   readonly nix?: Array<ReadonlyArray<string>>;
   /**
@@ -209,6 +216,7 @@ export const drive = ({
   stateDir,
   planSlots,
   jobMemory,
+  hostMemory,
   nix,
   statusDelay = () => undefined,
   evaluator = false,
@@ -381,18 +389,20 @@ export const drive = ({
         ...(placementKey === undefined ? {} : { placementKey }),
         ...(untrustedBranches === undefined ? {} : { untrustedBranches }),
         ...(stateDir === undefined ? {} : { stateDir }),
-        ...(planSlots === undefined && jobMemory === undefined
+        ...(planSlots === undefined && jobMemory === undefined && hostMemory === undefined
           ? {}
           : {
               jobs: {
                 mode: "process",
                 slots: { plans: planSlots ?? 1, builds: 1, tasks: 1, actions: 1 },
                 ...(jobMemory === undefined ? {} : { memory: jobMemory }),
+                ...(hostMemory === undefined ? {} : { headroom: 1 }),
               },
             }),
       }),
       Layer.succeed(InfrastructureRetries)(["5 millis", "5 millis"]),
       Layer.succeed(SpillEvery)("10 millis"),
+      ...(hostMemory === undefined ? [] : [Layer.succeed(HostLive)(() => hostMemory.live())]),
       Layer.succeed(RouseAfterStart)(rouseAfterStart),
       Live.layer,
       Layer.succeed(Agents)({
@@ -419,6 +429,7 @@ export const drive = ({
                   memory: null,
                   each: null,
                   room: null,
+                  live: false,
                   host: null,
                 },
               ]

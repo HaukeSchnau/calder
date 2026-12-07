@@ -594,6 +594,36 @@ describe("pools that share this host's memory", () => {
     }),
   );
 
+  it.effect(
+    "give the one job the host has room for to the claim that goes first in any of them",
+    () =>
+      Effect.gen(function* () {
+        // One job at a time: the host stalls on memory.
+        const { memory, plans, tasks } = pools(2, { free: 20 * GiB, pressure: 70 });
+        const plan = yield* harness(plans);
+        const task = yield* harness(tasks);
+        yield* plan.job("plan-1", { project: "app", expected: minutes(1), run: 0 });
+        yield* Effect.yieldNow;
+        // A critical task waits, then another plan queues after it, in the pool made first.
+        yield* task.job("deploy-check", {
+          project: "fleet",
+          expected: minutes(5),
+          run: 0,
+          critical: true,
+        });
+        yield* Effect.yieldNow;
+        yield* plan.job("plan-2", { project: "studienbuch", expected: minutes(1), run: 0 });
+        yield* Effect.yieldNow;
+        expect([plan.order, task.order]).toEqual([["plan-1"], []]);
+
+        // plan-1 ends: the critical task goes first, not the plans pool's next claim.
+        yield* Deferred.succeed(plan.hold, undefined);
+        yield* Effect.yieldNow;
+        expect([plan.order, task.order]).toEqual([["plan-1"], ["deploy-check"]]);
+        expect(memory.admitted).toBe(1);
+      }),
+  );
+
   it.effect("start only the first job while the host can't read its memory", () =>
     Effect.gen(function* () {
       const { tasks } = pools(2, null);

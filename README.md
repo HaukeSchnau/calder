@@ -734,9 +734,14 @@ places jobs (`holdsWhole`) instead of `--memory`, which stays what a controller 
 fills. Its jobs run in their pool's `calder-job-<pool>-uncapped@` unit, which has no memory limits of its
 own (worker-sandbox.nix), and the kernel kills jobs first when the host runs out anyway. An older Calder
 ignores the environment, and agent-follow may run one while the controller advertises it: it starts the
-capped units by `--memory`. The controller's `jobs.headroom` does the same for every job it runs itself,
-plans, evaluations, builds, tasks and actions alike, with one first job among all of them and deploys
-let through.
+capped units by `--memory`. Its reach only places jobs: a job reserves all of its expected peak, however
+large. The controller's `jobs.headroom` does the same for every job it runs itself: plans, evaluations,
+builds, tasks and actions, and the jobs that take no slot, a push's branch rules, the audit's and a merge's
+generated files. They share one first job, and a deploy always starts. When the host has room for one
+more, it goes to the job that goes first among all of them: critical work first, background work such as
+the audit last, then the one that waited longest. A job reserves what its own kind last held: a step's
+last ten jobs, a project's last ten evaluations, a build's declared `reserve`, or else `jobs.memory` over
+the task slots. An agent's `--headroom` needs `--reach` or `--memory`, and `--reach` needs `--headroom`.
 
 An agent with `--evaluation-store <store>` takes the controller's build evaluations too, the job the first
 build a plan left unevaluated starts, and an evaluator agent (`--evaluator <store>`) only those: no task or

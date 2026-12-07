@@ -123,6 +123,14 @@ export class RunsCore extends Context.Service<
     readonly plan: (runId: string) => Effect.Effect<PlanSpec | null>;
     /** Audits a project's footprint records against a fresh evaluation of its default branch's head. */
     readonly audit: (project: string) => Effect.Effect<ReadonlyArray<Mismatch>>;
+    /**
+     * Runs `effect`, a job on this host that takes no slot, once this host's memory has room for it
+     * (Slots `hostGate`), as its slots' jobs do.
+     */
+    readonly local: <A, E, R>(
+      claim: Slots.Claim,
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>;
     readonly step: (runId: string, name: string) => Effect.Effect<Domain.StepStatus>;
     /** A build whose output already exists settles at once, without waiting for the builds it uses. */
     readonly built: (runId: string, name: string) => Effect.Effect<boolean>;
@@ -215,6 +223,12 @@ const publishFailure = (error: Exec.ExecError): string => {
   );
 };
 
+/** This host's memory now, keeping `headroom` bytes free (HostMemory `now`); tests give their own. */
+export const HostLive = Context.Reference<(headroom: number) => HostMemory.Live | null>(
+  "calder/controller/HostLive",
+  { defaultValue: () => (headroom) => HostMemory.now(headroom) },
+);
+
 /** How often agents' free slots are offered to the tasks waiting for this host's (Slots `spill`). */
 export const SpillEvery = Context.Reference<Duration.Input>("calder/controller/SpillEvery", {
   defaultValue: () => "5 seconds",
@@ -257,11 +271,13 @@ export const layerCore = Layer.effect(RunsCore)(
 
     // The jobs of every pool that runs here share this host's memory (Config `jobs.headroom`). Remote
     // builds' pools don't: their memory is the builders'.
+    const hostLive = yield* HostLive;
+
     const hostMemory =
       config.jobs.headroom === undefined
         ? undefined
         : Slots.hostGate({
-            live: () => HostMemory.now(config.jobs.headroom!),
+            live: () => hostLive(config.jobs.headroom!),
             each: Math.floor((config.jobs.memory ?? 0) / Math.max(1, config.jobs.slots.tasks)),
           });
 
@@ -299,6 +315,9 @@ export const layerCore = Layer.effect(RunsCore)(
       // Host deploys wait for their host's agent, which takes them without a slot, and each host's lease
       // lets one through at a time; this only orders them.
       deploys: Slots.make({ capacity: 64 }),
+      // Jobs here that take no slot, such as a push's branch rules and the audit's: only this host's memory
+      // holds them back.
+      unslotted: Slots.make({ capacity: Number.MAX_SAFE_INTEGER, memory: hostMemory }),
     };
 
     /** Every pool, the remote builds' of each system included. */
@@ -311,6 +330,7 @@ export const layerCore = Layer.effect(RunsCore)(
       slots.actions,
       slots.agents,
       slots.deploys,
+      slots.unslotted,
     ];
 
     const cancels = new Map<string, Deferred.Deferred<string>>();
@@ -722,15 +742,24 @@ export const layerCore = Layer.effect(RunsCore)(
           const pushes =
             known[0] === undefined
               ? yield* Effect.raceFirst(
-                  jobs
-                    .run(
+                  slots.unslotted
+                    .with(
                       {
-                        _tag: "Plan",
-                        run: runInfo(run, pipelineDir.dir),
-                        requiredChecks: [],
-                        rules: true,
+                        project: run.project,
+                        expected: 0,
+                        run: run.created_at,
+                        label: `${run.id}'s branch rules`,
+                        owner: run.id,
                       },
-                      { pool: poolOf(run), onEvent: log },
+                      jobs.run(
+                        {
+                          _tag: "Plan",
+                          run: runInfo(run, pipelineDir.dir),
+                          requiredChecks: [],
+                          rules: true,
+                        },
+                        { pool: poolOf(run), onEvent: log },
+                      ),
                     )
                     .pipe(
                       Effect.timeoutOption(planTimeout),
@@ -2140,21 +2169,25 @@ export const layerCore = Layer.effect(RunsCore)(
      * asks for it, no build slot sits idle for the minutes it takes, and no plan waits for it.
      */
     const evaluateHere = (run: Rows.RunRow, row: Rows.StepRow, job: Job, critical: boolean) =>
-      execute(
-        run,
-        row,
-        () => job,
-        {
-          slots: slots.evaluations,
-          what: "an evaluation slot",
-          expected: 0,
-          action: false,
-          shard: null,
-          workspace: false,
-          critical,
-          evaluates: true,
-        },
-        { tests: [], attempts: 0 },
+      Effect.flatMap(estimates.evaluations(run.project), (memory) =>
+        execute(
+          run,
+          row,
+          () => job,
+          {
+            slots: slots.evaluations,
+            what: "an evaluation slot",
+            expected: 0,
+            action: false,
+            shard: null,
+            workspace: false,
+            critical,
+            evaluates: true,
+            // What the project's last evaluations held, which this host's memory needs room for.
+            memory,
+          },
+          { tests: [], attempts: 0 },
+        ),
       );
 
     /**
@@ -3057,6 +3090,9 @@ export const layerCore = Layer.effect(RunsCore)(
                   action: false,
                   shard: null,
                   workspace: false,
+                  // What the build declares it holds where it runs (`Nix.build`'s `reserve`), else what
+                  // the step's last jobs held, which this host's memory needs room for.
+                  memory: build.reserve?.memory ?? (yield* expectedMemory(run, name)),
                   ...(drv === null
                     ? {}
                     : { flies: drv, stops: stopsBuild(run.project, drv, buildSlots(system)) }),
@@ -3219,6 +3255,7 @@ export const layerCore = Layer.effect(RunsCore)(
               expected,
               action: true,
               deploy: spec.action.deploy,
+              memory: yield* expectedMemory(run, name),
               shard: null,
               workspace: false,
               ...(preview ? { pool: "trusted" as const } : {}),
@@ -4372,9 +4409,29 @@ export const layerCore = Layer.effect(RunsCore)(
               return [];
             }
 
-            const picked = yield* jobs.run(
-              { _tag: "Plan", run: info, requiredChecks: [], earlier: null, records, audit: true },
-              { pool: "default-branch", onEvent: () => Effect.void },
+            // Nothing waits for it, so it goes after every other job that waits for this host's memory.
+            const auditClaim = (memory: number | null): Slots.Claim => ({
+              project,
+              expected: 0,
+              run: 0,
+              background: true,
+              label: `${project}'s audit`,
+              memory,
+            });
+
+            const picked = yield* slots.unslotted.with(
+              auditClaim(null),
+              jobs.run(
+                {
+                  _tag: "Plan",
+                  run: info,
+                  requiredChecks: [],
+                  earlier: null,
+                  records,
+                  audit: true,
+                },
+                { pool: "default-branch", onEvent: () => Effect.void },
+              ),
             );
 
             if (picked.result._tag !== "Planned") {
@@ -4488,10 +4545,10 @@ export const layerCore = Layer.effect(RunsCore)(
                   : `the audit of ${short} evaluates here the ${left.evaluations.length} records ${agent} couldn't check`,
               );
 
-              const here = yield* jobs.run(check(left), {
-                pool: "default-branch",
-                onEvent: () => Effect.void,
-              });
+              const here = yield* slots.unslotted.with(
+                auditClaim(yield* estimates.evaluations(project)),
+                jobs.run(check(left), { pool: "default-branch", onEvent: () => Effect.void }),
+              );
 
               const result = checked(here.result);
 
@@ -4622,6 +4679,9 @@ export const layerCore = Layer.effect(RunsCore)(
       hostMemory?.poke();
     }).pipe(Effect.andThen(Effect.sleep(spillEvery)), Effect.forever, Effect.forkScoped);
 
-    return { plan, step, built, finish, cancel, supersede, audit, retry, unblocked };
+    const local: RunsCore["Service"]["local"] = (claim, effect) =>
+      slots.unslotted.with(claim, effect);
+
+    return { plan, step, built, finish, cancel, supersede, audit, retry, unblocked, local };
   }),
 ).pipe(Layer.provideMerge(Estimates.layer));

@@ -67,12 +67,36 @@ interface Holder {
   readonly reserves: number;
 }
 
+/** A pool's side of a host gate: the waiting claim it would grant next, and granting it. */
+interface Gated {
+  readonly next: () => Waiter | undefined;
+  readonly admit: (waiter: Waiter) => void;
+}
+
+/**
+ * Whether waiting claim `a` goes before `b` among a host's pools: critical work first and background work
+ * nothing waits for last, then the one that waited longest.
+ */
+const ahead = (a: Waiter, b: Waiter) => {
+  const rank = (w: Waiter) =>
+    w.critical === true
+      ? 0
+      : w.background === true && (w.raised === undefined || !Deferred.isDoneUnsafe(w.raised))
+        ? 2
+        : 1;
+
+  return rank(a) !== rank(b) ? rank(a) < rank(b) : a.since < b.since;
+};
+
 /**
  * This host's memory, which every pool whose jobs run here shares (`make`'s `memory`): a claim starts
  * beside the jobs it admitted only while what the host has free has room for its expected peak and every
  * running job's whole reservation, and the host doesn't stall on memory (HostMemory `admits`). The first
  * job of all its pools starts whatever the host holds, so CI always moves, and so does a deploy
- * (`Claim.deploy`). Without the host's memory, only those start. `poke` looks again once memory came free.
+ * (`Claim.deploy`). Without the host's memory, only those start. Its pools grant together (`poke`): each
+ * offers the claim it would grant next, and the one that goes first among them (`ahead`) starts, so the
+ * order pools happen to be made in doesn't decide which job gets the room. `poke` also looks again once
+ * memory came free.
  */
 export const hostGate = (options: {
   /** The host's memory now, or null where it can't be read. */
@@ -80,17 +104,28 @@ export const hostGate = (options: {
   /** Bytes a claim reserves that has no expected peak. */
   readonly each: number;
 }) => {
-  const grants = new Set<() => void>();
+  const pools = new Set<Gated>();
 
   return {
     ...options,
     /** The running claims of its pools, and the bytes they reserved together. */
     admitted: 0,
     reserved: 0,
-    /** Each pool's grant, which `poke` and every release run, since the room they share changed. */
-    grants,
+    pools,
     poke: () => {
-      for (const grant of grants) grant();
+      while (true) {
+        let best: { readonly pool: Gated; readonly waiter: Waiter } | undefined;
+
+        for (const pool of pools) {
+          const waiter = pool.next();
+
+          if (waiter !== undefined && (best === undefined || ahead(waiter, best.waiter)))
+            best = { pool, waiter };
+        }
+
+        if (best === undefined) return;
+        best.pool.admit(best.waiter);
+      }
     },
   };
 };
@@ -202,40 +237,50 @@ export const make = (options: {
   /** Whether a claim may have a slot now: a free one, and room on the host for it (`memory`). */
   const eligible = (w: Claim) => free(w) && roomy(w);
 
-  const grant = () => {
-    while (true) {
-      const ready = waiters.filter(eligible);
+  /** The waiting claim this pool grants next, if one may have a slot now. */
+  const next = (): Waiter | undefined => {
+    const ready = waiters.filter(eligible);
 
-      if (ready.length === 0) return;
-      const at = now();
-      // Each project's front is its critical work first, then the claim that goes first by `before`.
-      const fronts = new Map<string, Waiter>();
+    if (ready.length === 0) return undefined;
+    const at = now();
+    // Each project's front is its critical work first, then the claim that goes first by `before`.
+    const fronts = new Map<string, Waiter>();
 
-      for (const waiter of ready) {
-        const front = fronts.get(waiter.project);
+    for (const waiter of ready) {
+      const front = fronts.get(waiter.project);
 
-        const first =
-          front === undefined ||
-          ((waiter.critical === true) !== (front.critical === true)
-            ? waiter.critical === true
-            : before(waiter, front, at) < 0);
+      const first =
+        front === undefined ||
+        ((waiter.critical === true) !== (front.critical === true)
+          ? waiter.critical === true
+          : before(waiter, front, at) < 0);
 
-        if (first) fronts.set(waiter.project, waiter);
-      }
-
-      // A project over its share goes only when no other project's front fits; critical work goes first among those that do.
-      const fitting = [...fronts.values()].filter((w) => fits(w.project));
-      const pool = fitting.length > 0 ? fitting : [...fronts.values()];
-      const critical = pool.filter((w) => w.critical === true);
-      const candidates = critical.length > 0 ? critical : pool;
-      const next = candidates.reduce((best, w) => (before(w, best, at) < 0 ? w : best));
-      waiters.splice(waiters.indexOf(next), 1);
-      holding.set(next.granted, take(next));
-      Deferred.doneUnsafe(next.granted, Effect.void);
+      if (first) fronts.set(waiter.project, waiter);
     }
+
+    // A project over its share goes only when no other project's front fits; critical work goes first among those that do.
+    const fitting = [...fronts.values()].filter((w) => fits(w.project));
+    const pool = fitting.length > 0 ? fitting : [...fronts.values()];
+    const critical = pool.filter((w) => w.critical === true);
+    const candidates = critical.length > 0 ? critical : pool;
+
+    return candidates.reduce((best, w) => (before(w, best, at) < 0 ? w : best));
   };
 
-  gate?.grants.add(grant);
+  const admit = (waiter: Waiter) => {
+    waiters.splice(waiters.indexOf(waiter), 1);
+    holding.set(waiter.granted, take(waiter));
+    Deferred.doneUnsafe(waiter.granted, Effect.void);
+  };
+
+  /** Grants what may have a slot now: this pool's claims, or with `memory`, those of all the host's pools. */
+  const grant = () => {
+    if (gate !== undefined) return gate.poke();
+
+    for (let waiter = next(); waiter !== undefined; waiter = next()) admit(waiter);
+  };
+
+  gate?.pools.add({ next, admit });
 
   const release = (holder: Holder) =>
     Effect.sync(() => {
@@ -248,16 +293,16 @@ export const make = (options: {
       if (gate !== undefined) {
         gate.admitted--;
         gate.reserved -= holder.reserves;
-        // The room every pool of the host shares came free, not only this pool's slot.
-        gate.poke();
       }
 
+      // With `memory`, every pool of the host may have room now, not only this one.
       grant();
     });
 
   const acquire = (claim: Claim): Effect.Effect<Holder> =>
     Effect.suspend(() => {
-      if (eligible(claim) && fits(claim.project) && !waiters.some(eligible))
+      // With `memory`, a claim of another pool may go first (`hostGate`), so every claim queues.
+      if (gate === undefined && eligible(claim) && fits(claim.project) && !waiters.some(eligible))
         return Effect.succeed(take(claim));
 
       const waiter: Waiter = {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import { RunsCore } from "#/controller/Runs.ts";
@@ -67,6 +68,46 @@ const checked = (mismatches: ReadonlyArray<Mismatch>): JobResult => ({
 });
 
 describe("the audit", () => {
+  it.live("waits for this host's memory before its plan, though it takes no slot", () =>
+    Effect.gen(function* () {
+      const building = yield* Deferred.make<void>();
+      const built = yield* Deferred.make<void>();
+      let planned = false;
+      let plannedBeside: boolean | undefined;
+
+      const { status } = yield* drive({
+        steps: [build],
+        seed,
+        // The host stalls on memory, so only its first job runs: the run's build.
+        hostMemory: { live: () => ({ free: 0, pressure: 80 }) },
+        work: (name) =>
+          name === "app"
+            ? Deferred.succeed(building, undefined).pipe(Effect.andThen(Deferred.await(built)))
+            : Effect.void,
+        plans: (job) =>
+          job.audit === true
+            ? Effect.sync(() => {
+                planned = true;
+
+                return { _tag: "Planned", plan: { ...audited, held: undefined } } as const;
+              })
+            : Effect.undefined,
+        meanwhile: Effect.gen(function* () {
+          yield* Deferred.await(building);
+          const auditing = yield* Effect.forkChild((yield* RunsCore).audit("app"));
+          yield* Effect.sleep("300 millis");
+          plannedBeside = planned;
+          yield* Deferred.succeed(built, undefined);
+          yield* Fiber.join(auditing);
+        }),
+      });
+
+      expect(status).toBe("passed");
+      expect(plannedBeside).toBe(false);
+      expect(planned).toBe(true);
+    }),
+  );
+
   it.live("holds no plan slot, so a run plans while it evaluates on the evaluator agent", () =>
     Effect.gen(function* () {
       const evaluating = yield* Deferred.make<void>();

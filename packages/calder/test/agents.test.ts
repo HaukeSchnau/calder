@@ -180,6 +180,7 @@ describe("Agents", () => {
           host: null,
           free: 0,
           room: null,
+          live: false,
         },
       ]);
 
@@ -1605,6 +1606,49 @@ describe("an agent that admits by its host's memory", () => {
       expect(started(tower)).toEqual(["a", "b", "c"]);
       // Its reach, not the floor an older controller fills, places jobs.
       expect(agents.usage()[0]).toMatchObject({ memory: 5.5625 * GiB });
+    }),
+  );
+
+  it.effect("reserves a job's whole expected peak, whatever its reach", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+
+      // Sol's case: the tower, 8 GiB free beyond its headroom, a 2 GiB job, then an 8 GiB one, which its
+      // 5.6 GiB reach once cut down to fit.
+      const tower = yield* connect(agents, {
+        name: "tower",
+        platform: "x86_64-linux",
+        slots: 3,
+        memory: 4 * GiB,
+        each: 2.5 * GiB,
+        headroom: 4 * GiB,
+        reach: 5.5625 * GiB,
+        room: { free: 8 * GiB, pressure: 0 },
+      });
+
+      yield* job(agents, "a", 2 * GiB);
+      yield* job(agents, "b", 8 * GiB);
+      yield* ticks;
+      expect(started(tower)).toEqual(["a"]);
+    }),
+  );
+
+  it.effect("admits by its host's memory without a memory or reach of its own", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+
+      const agent = yield* connect(agents, {
+        name: "dev-hauke-tasks",
+        platform: "x86_64-linux",
+        slots: 4,
+        headroom: 8 * GiB,
+        room: { free: 20 * GiB, pressure: 80 },
+      });
+
+      yield* job(agents, "a", 1 * GiB);
+      yield* job(agents, "b", 1 * GiB);
+      yield* ticks;
+      expect(started(agent)).toEqual(["a"]);
     }),
   );
 

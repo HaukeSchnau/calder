@@ -238,27 +238,36 @@ export const layer = Layer.effect(Merges)(
       (project: string, base: string): Build =>
       (sha, attr, link) =>
         Effect.gen(function* () {
-          const { result } = yield* jobs.run(
+          // It takes no slot, but this host's memory has to have room for it.
+          const { result } = yield* runs.local(
             {
-              _tag: "Generate",
-              attr,
-              run: {
-                id: `${project}-merge`,
-                project,
-                number: 0,
-                revision: sha,
-                branch: base,
-                trust: "pr",
-                event: { _tag: "Check", ref: `calder/merge/${base}`, base },
-                flake: mirror.flake(project, sha),
-                mirror: mirror.path(project),
-                mirrors: mirror.byUrl(),
-                pipelineDir: "",
-                system: config.system,
-              },
+              project,
+              expected: 0,
+              run: 0,
+              label: `${project}'s merge of ${base}`,
             },
-            // A build that hangs, such as on a download, ends rather than holding its base's merges.
-            { pool: "pr", onEvent: () => Effect.void, timeout: 20 * 60_000 },
+            jobs.run(
+              {
+                _tag: "Generate",
+                attr,
+                run: {
+                  id: `${project}-merge`,
+                  project,
+                  number: 0,
+                  revision: sha,
+                  branch: base,
+                  trust: "pr",
+                  event: { _tag: "Check", ref: `calder/merge/${base}`, base },
+                  flake: mirror.flake(project, sha),
+                  mirror: mirror.path(project),
+                  mirrors: mirror.byUrl(),
+                  pipelineDir: "",
+                  system: config.system,
+                },
+              },
+              // A build that hangs, such as on a download, ends rather than holding its base's merges.
+              { pool: "pr", onEvent: () => Effect.void, timeout: 20 * 60_000 },
+            ),
           );
 
           if (result._tag !== "Generated")

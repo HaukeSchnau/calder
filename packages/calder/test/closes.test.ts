@@ -96,6 +96,7 @@ const world = (pulls: ReadonlyArray<Pull>, headDelay: Duration.Input = 0) =>
             cancel: (runId) => Effect.sync(() => void cancelled.push(runId)),
             rerun: unused,
             audit: unused,
+            local: (_claim, effect) => effect,
           }),
           Layer.succeed(Gitea)({
             head: () => Effect.succeed("main-sha").pipe(Effect.delay(headDelay)),
