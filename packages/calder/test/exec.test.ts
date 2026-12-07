@@ -23,10 +23,10 @@ const processes = BunChildProcessSpawner.layer.pipe(
  * A failing command that leaves a service behind, which takes half a second to stop on SIGTERM. It holds
  * none of the command's output, which would keep the stream open until it ended. The service writes
  * `ready` once it takes SIGTERM, a line to the pipe `stopping`, when `dir` has one, as it gets it, and
- * `stopped` once it has stopped.
+ * `stopped` once it has stopped. It stops once, however many SIGTERMs come.
  */
 const failingWithService = (dir: string) => {
-  const service = `trap '[ -p ${dir}/stopping ] && echo > ${dir}/stopping; sleep 0.5; touch ${dir}/stopped; exit' TERM; touch ${dir}/ready; while :; do sleep 0.05; done`;
+  const service = `trap 'trap "" TERM; [ -p ${dir}/stopping ] && echo > ${dir}/stopping; sleep 0.5; touch ${dir}/stopped; exit' TERM; touch ${dir}/ready; while :; do sleep 0.05; done`;
 
   return Exec.stream(
     [
