@@ -69,6 +69,15 @@ export const InfrastructureRetries = Context.Reference<ReadonlyArray<Duration.In
   },
 );
 
+/**
+ * When an agent's build output is looked for in the binary cache once its build passed, from then: its worker
+ * published it before it passed, so these only ride out a cache that answered slowly.
+ */
+export const CacheLooks = Context.Reference<ReadonlyArray<Duration.Input>>(
+  "calder/controller/CacheLooks",
+  { defaultValue: () => ["0 seconds", "5 seconds", "15 seconds", "40 seconds"] },
+);
+
 /** How often a superseded run's running build asks again whether it should stop. */
 const neededEvery = "30 seconds";
 
@@ -245,6 +254,7 @@ export const layerCore = Layer.effect(RunsCore)(
     const comments = yield* Comments;
     const estimates = yield* Estimates.Estimates;
     const infrastructureRetries = yield* InfrastructureRetries;
+    const cacheLooks = yield* CacheLooks;
     const spillEvery = yield* SpillEvery;
 
     const rouseFrom =
@@ -276,6 +286,9 @@ export const layerCore = Layer.effect(RunsCore)(
       actions: Slots.make({ capacity: config.jobs.slots.actions, lane }),
       // Agents limit themselves; this only orders their jobs.
       agents: Slots.make({ capacity: 64 }),
+      // Builds wait for agents' build slots in Agents itself, apart from other agent jobs: a fleet run's 80
+      // builds would fill `agents` and keep tasks off idle agents.
+      agentBuilds: Slots.make({ capacity: Number.POSITIVE_INFINITY }),
       // Host deploys wait for their host's agent, which takes them without a slot, and each host's lease
       // lets one through at a time; this only orders them.
       deploys: Slots.make({ capacity: 64 }),
@@ -290,6 +303,7 @@ export const layerCore = Layer.effect(RunsCore)(
       slots.tasks,
       slots.actions,
       slots.agents,
+      slots.agentBuilds,
       slots.deploys,
     ];
 
@@ -1268,8 +1282,9 @@ export const layerCore = Layer.effect(RunsCore)(
         yield* recorded;
 
         if (counts !== null) {
+          const stored = yield* db(Tests.kept(run.project, tests));
           yield* db(
-            Rows.inChunks(tests, (chunk) =>
+            Rows.inChunks(stored, (chunk) =>
               sql.withTransaction(
                 Effect.forEach(
                   chunk,
@@ -1798,6 +1813,8 @@ export const layerCore = Layer.effect(RunsCore)(
         readonly evaluation?: boolean;
         /** A deploy of this host, for the agent that deploys it (Jobs `host`). */
         readonly host?: string;
+        /** A build of this derivation on an agent of `platform` that builds (Jobs `build`). */
+        readonly build?: string;
         /** Memory of an agent's the job holds while it runs, once it fits there (Agents `hold`). */
         readonly reserve?: { readonly agent: string; readonly memory: number };
       },
@@ -1946,6 +1963,7 @@ export const layerCore = Layer.effect(RunsCore)(
               systems: options.systems ?? [],
               evaluation: options.evaluation === true,
               ...(options.host === undefined ? {} : { host: options.host }),
+              ...(options.build === undefined ? {} : { build: options.build }),
               memory: options.memory ?? null,
               prefer: options.prefer ?? [],
               onAgent: (name) => Effect.sync(() => (agent = name)),
@@ -1967,6 +1985,14 @@ export const layerCore = Layer.effect(RunsCore)(
           run: run.created_at,
           background: backgroundOf(run),
           critical: options.critical ?? Rows.spec(row).critical === true,
+          // A task's: a build or evaluation that follows a deploy is shared with work that doesn't.
+          follows:
+            row.kind === "task" &&
+            Rows.spec(row).afterDeploy === true &&
+            Rows.ofDefaultBranch(
+              JSON.parse(run.event) as Domain.Event,
+              projects.get(run.project)?.defaultBranch,
+            ),
           label: `${run.id} ${row.name}`,
           // An action waits on after its run was superseded, since nothing interrupts it.
           ...(options.action ? {} : { owner: run.id }),
@@ -3120,7 +3146,7 @@ export const layerCore = Layer.effect(RunsCore)(
           // A rerun of a run that ended has no roots left; one the plan made holds already.
           if (drv !== null) yield* rootDerivations(run, [drv]);
 
-          const once = () =>
+          const here = (): Effect.Effect<Executed> =>
             Effect.gen(function* () {
               return yield* execute(
                 run,
@@ -3148,16 +3174,105 @@ export const layerCore = Layer.effect(RunsCore)(
                   workspace: false,
                   ...(drv === null
                     ? {}
-                    : { flies: drv, stops: stopsBuild(run.project, drv, buildSlots(system)) }),
+                    : {
+                        flies: drv,
+                        stops: stopsBuild(
+                          run.project,
+                          drv,
+                          () => buildSlots(system).usage().waiting,
+                        ),
+                      }),
                   ...(build.reserve === undefined ? {} : { reserve: build.reserve }),
                 },
                 collect,
               );
             });
 
+          // The agent's worker fetches what local workers read from disk, like any agent's.
+          const remote = {
+            ...info,
+            flake: "",
+            mirror: `${config.url.replace(/\/$/, "")}/git/${run.project}.git`,
+            mirrors: {},
+            pipelineDir: "",
+            system: system ?? config.system,
+          };
+
+          const on = (derivation: string, offload: boolean) =>
+            execute(
+              run,
+              row,
+              () => stepJob({ run: remote, derivation }),
+              {
+                slots: slots.agentBuilds,
+                what: "an agent's build slot",
+                expected,
+                action: false,
+                shard: null,
+                workspace: false,
+                platform: system ?? config.system,
+                build: derivation,
+                offload,
+                flies: derivation,
+                // Only a build its agent can take: one of the same pool.
+                stops: stopsBuild(run.project, derivation, () =>
+                  agents.waitingBuilds(system ?? config.system, poolOf(run)),
+                ),
+              },
+              collect,
+            );
+
+          const log = (text: string) =>
+            logTo(
+              run,
+              name,
+              row.span_id,
+              null,
+            )({ _tag: "Log", stream: "calder", text, timestamp: Date.now() });
+
+          /**
+           * Builds where `builder` says: on an agent, whose worker publishes the outputs to the binary cache before
+           * it passes, or here. What goes wrong on the agent other than the build itself, such as an agent that
+           * went away or a cache that lacks the output after all, builds here instead.
+           */
+          const once = () =>
+            Effect.gen(function* () {
+              const where = drv === null ? null : builder(run, system, build.reserve);
+
+              if (drv === null || where === null) return yield* here();
+              const r = yield* on(drv, where === "offload");
+
+              if (stopped(r)) return r;
+
+              // No agent took it: none had a build slot left once it came to it, or the last that builds its
+              // system left while it waited.
+              if (r.startedAt === null && r.result._tag === "Lost") {
+                if (where === "wait")
+                  yield* log(
+                    `no agent that builds ${system} is around any more, so it builds here`,
+                  );
+
+                return yield* here();
+              }
+
+              const out = r.result._tag === "Passed" ? r.result.value : null;
+
+              const failure =
+                r.result._tag === "Died" || r.result._tag === "Lost"
+                  ? r.result.message.split("\n")[0]
+                  : typeof out === "string" && !(yield* cached(out))
+                    ? `the binary cache doesn't have ${out}, which the agent built`
+                    : null;
+
+              if (failure === null) return { ...r, agent: true as const };
+              yield* log(`on the agent: ${failure}, so it builds here`);
+
+              return yield* here();
+            });
+
           // A build the controller restarted in the middle of goes on from the attempt it was at.
           let attempt = Math.max(1, row.attempts);
-          let r = yield* once();
+          let r: Executed & { readonly agent?: true } = yield* once();
 
           // An infrastructure failure, such as a builder that couldn't be reached, gets more attempts, each
           // after a wait without a slot. The step fails only once the last attempt failed the same way.
@@ -3197,7 +3312,8 @@ export const layerCore = Layer.effect(RunsCore)(
 
           if (stopped(r)) return yield* settle(run, row, { status: "cancelled" });
 
-          if (r.result._tag === "Passed" && typeof r.result.value === "string")
+          // An agent's build is in the binary cache already (`once`).
+          if (r.result._tag === "Passed" && typeof r.result.value === "string" && !r.agent)
             yield* share(run, name, r.result.value);
 
           return yield* settle(
@@ -4098,15 +4214,15 @@ export const layerCore = Layer.effect(RunsCore)(
     /**
      * Whether a superseded run's running build of `drv` should stop. Not while a run that goes on builds the
      * same derivation, which waits for it (`builds`): stopping would make that run build it from the start.
-     * Otherwise it stops when another claim waits for its slots, or when no run of the project may still
-     * want it, that is none still plans or has builds left to evaluate. A run that replaces it is created and
-     * supersedes it before it plans, so while nobody waits for the slot, the build runs on until that run
+     * Otherwise it stops when another build waits for its slots (`waiting`), or when no run of the project may
+     * still want it, that is none still plans or has builds left to evaluate. A run that replaces it is created
+     * and supersedes it before it plans, so while nobody waits for the slot, the build runs on until that run
      * knows what it builds.
      */
-    const stopsBuild = (project: string, drv: string, pool: Slots.Slots) =>
+    const stopsBuild = (project: string, drv: string, waiting: () => number) =>
       Effect.map(
         db(Rows.liveBuilds(project)),
-        (live) => !live.drvs.includes(drv) && (pool.usage().waiting > 0 || !live.unknown),
+        (live) => !live.drvs.includes(drv) && (waiting() > 0 || !live.unknown),
       );
 
     /**
@@ -4150,6 +4266,55 @@ export const layerCore = Layer.effect(RunsCore)(
           Effect.logWarning(`could not keep ${run.id}'s derivations from the garbage collector`, e),
         ),
       );
+
+    /**
+     * Where a build goes, of its derivation's `system`: to an agent of the system that builds (Agents `build`),
+     * which publishes what it builds to the binary cache, or null for this host's slots. This host builds its own
+     * system itself, so such a build goes to an agent only while one has a free build slot (`offload`). Another
+     * system's builds Nix sends from here to builders that are the agents' hosts, holding this host's slots and
+     * copying their closures through its store, so they wait for an agent while one that builds is around. A build
+     * with a `reserve` stays here, since Nix picks the builder its reserve names, and so does every build while
+     * this controller can't publish the derivations the agents fetch.
+     */
+    const builder = (
+      run: Rows.RunRow,
+      system: string | null,
+      reserve: unknown,
+    ): "wait" | "offload" | null => {
+      if (reserve !== undefined || config.cache.publish === null) return null;
+      const of = system ?? config.system;
+      const pool = poolOf(run);
+
+      const builders = agents
+        .usage()
+        .filter(
+          (a) =>
+            (a.connected || a.graced) &&
+            a.current &&
+            !a.evaluator &&
+            a.builds > 0 &&
+            a.platform === of &&
+            a.pools.includes(pool),
+        );
+
+      if (builders.length === 0) return null;
+
+      if (of !== config.system) return "wait";
+
+      return builders.some((a) => a.freeBuilds > 0) ? "offload" : null;
+    };
+
+    /** Whether the binary cache serves an agent's build output, at one of the `CacheLooks`. */
+    const cached = (out: string) =>
+      Effect.gen(function* () {
+        for (const wait of cacheLooks) {
+          yield* Effect.sleep(wait);
+
+          if (yield* cache.has(out)) return true;
+        }
+
+        return false;
+      });
 
     /** Whether a build output exists here or in the binary cache, which means its derivation built before. */
     const available = (out: string) =>
@@ -4557,8 +4722,9 @@ export const layerCore = Layer.effect(RunsCore)(
      *
      * Nothing waits for an audit, so it holds nothing a run waits for. A plan job that evaluates nothing
      * picks the records (Resolve.ts `heldRecords`), without a plan slot. An agent that evaluates then evaluates
-     * them as background work, which any run's evaluation stops (Agents `background`), for at most
-     * `evaluationCap`; where that gives no result, this host evaluates them, also without a slot. On 5 Dec
+     * them as background work, which any job that waits for that agent stops (Agents `background`), for at
+     * most `evaluationCap`; where that gives no result, this host evaluates them, also without a slot. Its
+     * jobs here are background jobs too, in a unit with little CPU, disk and memory (Jobs `background`). On 5 Dec
      * fleet's audit evaluated all of fleet's attributes on srv-2 in fleet's only plan slot for 90 minutes,
      * and 9 fleet runs waited for it.
      */
@@ -4574,6 +4740,12 @@ export const layerCore = Layer.effect(RunsCore)(
             yield* mirror.fetch(project);
             const dir = yield* mirror.pipelineDir(project, sha);
             const short = `${project}@${sha.slice(0, 12)}`;
+
+            // What its jobs say goes to this log, which tells where a slow audit spent its time.
+            const told = (job: string) => (event: JobEvent) =>
+              event._tag === "Log"
+                ? Effect.logInfo(`the audit of ${short} (${job}): ${plain(event.text)}`)
+                : Effect.void;
 
             const info: RunInfo = {
               id: `${project}-audit`,
@@ -4600,7 +4772,7 @@ export const layerCore = Layer.effect(RunsCore)(
 
             const picked = yield* jobs.run(
               { _tag: "Plan", run: info, requiredChecks: [], earlier: null, records, audit: true },
-              { pool: "default-branch", onEvent: () => Effect.void },
+              { pool: "default-branch", background: true, onEvent: told("picking records") },
             );
 
             if (picked.result._tag !== "Planned") {
@@ -4670,7 +4842,7 @@ export const layerCore = Layer.effect(RunsCore)(
                   background: true,
                   memory: (yield* estimates.evaluations(project)) ?? Number.MAX_SAFE_INTEGER,
                   timeout: Duration.toMillis(evaluationTimeout),
-                  onEvent: () => Effect.void,
+                  onEvent: told("evaluating on an agent"),
                   onAgent: (name) => Effect.sync(() => (placed = name)),
                 })
                 .pipe(
@@ -4716,7 +4888,8 @@ export const layerCore = Layer.effect(RunsCore)(
 
               const here = yield* jobs.run(check(left), {
                 pool: "default-branch",
-                onEvent: () => Effect.void,
+                background: true,
+                onEvent: told("evaluating here"),
               });
 
               const result = checked(here.result);

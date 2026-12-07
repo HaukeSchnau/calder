@@ -2,6 +2,7 @@ import type { Domain } from "@calder-ci/api";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -183,6 +184,32 @@ export const layer = Layer.effect(Merges)(
         if (yield* contains(row.project, pull.sha, base))
           return yield* settle(row, "merged", null).pipe(Effect.as(null));
 
+        // A head without a pipeline gets no run, so it would wait for one without a word. The mirror must
+        // have the head, since it says the same of a commit it doesn't have.
+        if (
+          run === undefined &&
+          Option.isSome(yield* Effect.option(mirror.commit(row.project, pull.sha))) &&
+          !(yield* mirror.hasPipeline(row.project, pull.sha))
+        ) {
+          const held = `its head ${pull.sha.slice(0, 12)} has no .calder/ci.ts, so no run checks it; Calder merges this once a push brings one`;
+
+          if (row.message === held && row.status === "waiting") return null;
+          yield* settle(row, "waiting", held);
+
+          if (row.message !== held)
+            yield* gitea
+              .comment(repo, row.pr, `Calder didn't merge this yet: ${held}.`, null)
+              .pipe(Effect.catchCause((cause) => Effect.logWarning("commenting failed", cause)));
+
+          return null;
+        }
+
+        // What it said of an earlier head or run is past while one runs.
+        if (pending && row.message !== null)
+          yield* db(
+            sql`update merges set message = null where project = ${row.project} and pr = ${row.pr}`,
+          );
+
         if (!(yield* contains(row.project, base, pull.sha))) {
           // Its own run goes first; once that passes, an update or a train brings it up to date.
           if (pending) return row.status === "updating" ? holds : null;
@@ -195,14 +222,7 @@ export const layer = Layer.effect(Merges)(
           } satisfies Stale;
         }
 
-        if (pending) {
-          if (row.message !== null)
-            yield* db(
-              sql`update merges set message = null where project = ${row.project} and pr = ${row.pr}`,
-            );
-
-          return row.status === "updating" ? holds : null;
-        }
+        if (pending) return row.status === "updating" ? holds : null;
 
         const merged = yield* gitea.mergePull(repo, row.pr, pull.sha).pipe(
           Effect.as(null),
@@ -476,8 +496,11 @@ export const layer = Layer.effect(Merges)(
 
         const run = yield* runs.create({ project, event, sha: built.sha }).pipe(Effect.orDie);
         const members = stale.filter((s) => !built.conflicts.includes(s.head.pr));
+        // Those the train before had at the same head heard of it then, as when that one's base moved.
+        const told = new Set(last?.heads.map((h) => `${h.pr} ${h.sha}`) ?? []);
 
         for (const s of members) {
+          if (told.has(`${s.head.pr} ${s.head.sha}`)) continue;
           const others = members.filter((o) => o !== s).map((o) => `#${o.head.pr}`);
           yield* gitea.comment(
             repo,

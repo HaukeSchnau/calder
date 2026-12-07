@@ -950,7 +950,9 @@ function ResourceCards({ runId, step }: { readonly runId: string; readonly step:
                 {step.cpuSeconds !== null
                   ? ` It used ${step.cpuSeconds.toFixed(1)} CPU seconds`
                   : ""}
-                {step.memoryPeakBytes !== null ? `, peak ${bytes(step.memoryPeakBytes)}.` : ""}
+                {step.memoryPeakBytes !== null
+                  ? `, and needed ${bytes(step.memoryPeakBytes)} of memory.`
+                  : ""}
               </p>
             </section>
           );
@@ -984,7 +986,7 @@ function ResourceCards({ runId, step }: { readonly runId: string; readonly step:
             <Metric
               title="Memory"
               value={`${bytes(mem[hoverM ?? mem.length - 1] ?? 0)}${at(hoverM)}`}
-              sub={`peak ${bytes(step.memoryPeakBytes ?? Math.max(...mem))}`}
+              sub={`sampled peak ${bytes(Math.max(...mem))}${step.memoryPeakBytes === null ? "" : `, needed ${bytes(step.memoryPeakBytes)}`}`}
             >
               <LineChart
                 values={mem}

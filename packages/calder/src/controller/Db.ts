@@ -362,6 +362,11 @@ export const migrations = {
     yield* sql`create table evaluation_peaks (project text not null, run_id text not null, peak integer not null,
       finished_at integer not null, primary key (project, run_id))`;
   }),
+  "0032_failed_tests": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // The tests that failed, whose passes the tests table keeps (Tests.ts `kept`).
+    yield* sql`create index tests_failed on tests (project, suite, name) where status in ('failed', 'timeout')`;
+  }),
 };
 
 /**
@@ -370,7 +375,7 @@ export const migrations = {
  * it's the newest of its key with its outcome (per trust, and for pull requests per fork) or a run
  * inside the window reused its run; a file result only while it's the newest passing one.
  * Such a run keeps its row, without its plan, so the result stays reusable and links to it resolve;
- * so does the newest run of each branch push and pull request, which the catch-up looks for. Each
+ * so does the newest run of each branch push, pull request and schedule, which the catch-ups look for. Each
  * project's newest planned run stays whole.
  */
 export const prune = (days: number, now = Date.now()) =>
@@ -414,7 +419,7 @@ export const prune = (days: number, now = Date.now()) =>
           limit 1`).length > 0;
 
           const latest =
-            (run.tag === "Push" || run.tag === "PullRequest") &&
+            (run.tag === "Push" || run.tag === "PullRequest" || run.tag === "Schedule") &&
             (yield* sql`select 1 from runs
           where project = ${run.project} and event = ${run.event} and created_at > ${run.created_at} limit 1`)
               .length === 0;

@@ -47,6 +47,12 @@ export const PlannedStep = Schema.Struct({
    * steps take the latency lane, ahead of checks nobody waits on. Older plans lack it.
    */
   critical: Schema.optional(Schema.Boolean),
+  /**
+   * Waits for a deploy of its run without being on a critical path, such as the upload of a release its
+   * promotion deployed. In a default-branch run, such a task counts an hour more of waiting for a slot
+   * (Slots `follows`). Older plans lack it.
+   */
+  afterDeploy: Schema.optional(Schema.Boolean),
   /** What it runs, for people: the attribute, the command or the action. */
   detail: Schema.String,
   /**
@@ -520,6 +526,11 @@ export class WorkerRpcs extends RpcGroup.make(
     },
     error: Unauthorized,
   }),
+  /**
+   * For a build on an agent whose store lacks the job's derivation: the controller copies the derivation
+   * with its closure into the binary cache, from which the agent's Nix then substitutes it.
+   */
+  Rpc.make("cacheDerivation", { payload: auth, error: Unauthorized }),
   Rpc.make("pullRequestComment", {
     payload: { ...auth, markdown: Schema.String },
     error: Unauthorized,
@@ -598,6 +609,11 @@ export const AgentOrder = Schema.Union([
      * controller's store (`calder agent --evaluation-store`), since the store's key stays with the agent.
      */
     evaluation: Schema.optional(Schema.Boolean),
+    /**
+     * A build of this derivation, which takes one of the agent's build slots (`builds`). Its worker asks the
+     * agent to publish the derivation's outputs (`calder agent --publish`), the only paths the agent publishes.
+     */
+    build: Schema.optional(Schema.String),
   }),
   Schema.TaggedStruct("Stop", { job: Schema.String }),
 ]);
@@ -665,6 +681,12 @@ export class AgentRpcs extends RpcGroup.make(
       host: Schema.NullOr(Schema.String).pipe(
         Schema.withDecodingDefaultKey(Effect.succeed<string | null>(null)),
       ),
+      /**
+       * How many builds of its platform it runs at once (`calder agent --builds`), beside its `slots`: Nix's
+       * daemon builds them, outside its jobs' units and memory, and the agent publishes their outputs to the
+       * binary cache. Older agents send none and build nothing.
+       */
+      builds: Schema.Int.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
     },
     success: AgentOrder,
     error: Unauthorized,

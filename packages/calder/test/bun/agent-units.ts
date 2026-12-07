@@ -122,6 +122,56 @@ const result = await Effect.runPromise(
       ),
     );
 
+    // A build's worker asks the agent to publish the outputs of the derivation its job builds.
+    const buildCode = yield* Effect.scoped(
+      Agent.runInUnit(
+        {
+          ...options,
+          publish: (drv) => Promise.resolve({ ok: true, message: `published ${drv}'s outputs` }),
+        },
+        {
+          _tag: "Start",
+          job: "b0b0",
+          token: "t",
+          pool: "pr",
+          egress: { allow: [], allowPrivate: [] },
+          build: "/nix/store/00000000000000000000000000000000-app.drv",
+        },
+      ),
+    );
+
+    // A publish that still runs when its job ends ends with it.
+    let publishEnded = false;
+
+    yield* Effect.scoped(
+      Agent.runInUnit(
+        {
+          ...options,
+          // Its command takes a while to exit once the job ended.
+          publish: (_drv, signal) =>
+            new Promise((resolve) => {
+              writeFileSync(join(out, "publishing"), "");
+              signal.addEventListener("abort", () =>
+                setTimeout(() => {
+                  publishEnded = true;
+                  resolve({ ok: false, message: "ended" });
+                }, 200),
+              );
+            }),
+        },
+        {
+          _tag: "Start",
+          job: "b1b1",
+          token: "t",
+          pool: "pr",
+          egress: { allow: [], allowPrivate: [] },
+          build: "/nix/store/00000000000000000000000000000000-app.drv",
+        },
+      ),
+    );
+    // The job ends only once its publish did.
+    const publishEndedWithJob = publishEnded;
+
     const pushedWith = readFileSync(join(out, "nix"), "utf8").trim();
     // The slow push ended with the job.
     const slow = Number(readFileSync(join(out, "nix-slow.pid"), "utf8"));
@@ -148,7 +198,7 @@ const result = await Effect.runPromise(
     const unitCalls = readFileSync(join(out, "calls"), "utf8")
       .trim()
       .split("\n")
-      .filter((call) => !call.includes("@e0e0."));
+      .filter((call) => !/@(e0e0|b0b0|b1b1)\./.test(call));
 
     rmSync(join(out, "calls"));
 
@@ -212,6 +262,11 @@ const result = await Effect.runPromise(
         found: JSON.parse(readFileSync(join(out, "e0e0.json"), "utf8")),
         pushedWith,
         slowAlive,
+      },
+      build: {
+        code: buildCode,
+        found: JSON.parse(readFileSync(join(out, "b0b0.json"), "utf8")),
+        publishEnded: publishEndedWithJob,
       },
       kept,
       keptStopped: existsSync(join(units, "5709")),

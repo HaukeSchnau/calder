@@ -145,8 +145,10 @@ export class Jobs extends Context.Service<
          */
         readonly evaluation?: boolean;
         /**
-         * An evaluation nobody waits for, such as the nightly audit's (Runs.ts `audit`): an agent runs it
-         * only while no other evaluation waits, and stops it for one (Agents `background`).
+         * Work nobody waits for, such as the nightly audit's (Runs.ts `audit`). An evaluation on an agent
+         * runs only while no other evaluation waits, and stops for a job that would wait for its agent
+         * (Agents `background`). Here a job of the default branch's pool runs in
+         * `calder-job-default-branch-background@`, whose CPU, disk and memory the host keeps small.
          */
         readonly background?: boolean;
         /**
@@ -154,6 +156,11 @@ export class Jobs extends Context.Service<
          * that agent, however long the host is away.
          */
         readonly host?: string;
+        /**
+         * A build of this derivation on an agent of `platform` that builds (Agents `build`), in one of its
+         * build slots; with `offload`, only if one is free right now.
+         */
+        readonly build?: string;
         /** Hears what a job that waits for an agent waits for, whenever that changes. */
         readonly onWaiting?: (reason: string) => Effect.Effect<void>;
         /** Bytes the job is expected to hold at most on an agent, which reserves it there (Agents `memory`). */
@@ -305,8 +312,8 @@ export const layer = Layer.effect(Jobs)(
     const exec = (argv: ReadonlyArray<string>) =>
       Exec.exec(argv).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 
-    const templateOf = (pool: Pool, large: boolean) =>
-      `calder-job-${pool}${large && sandboxed(pool) ? "-large" : ""}`;
+    const templateOf = (pool: Pool, large: boolean, background = false) =>
+      `calder-job-${pool}${large && sandboxed(pool) ? "-large" : background && pool === "default-branch" ? "-background" : ""}`;
 
     const groupOf = (pool: Pool) => groupId(`calder-${pool}`);
 
@@ -340,13 +347,17 @@ export const layer = Layer.effect(Jobs)(
         const cpuStart = 0;
         let cpuLast: { usec: number; at: number } | null = null;
         let cgroup: string | undefined;
+        // What the unit was read to hold (MemoryNeed `add`).
+        let samples: MemoryNeed.Samples | null = null;
 
         const sample = Effect.gen(function* () {
           cgroup ??= yield* cgroupOf(job.template, job.id);
 
           if (cgroup === undefined) return;
           const usec = parseCpuUsec(readText(join(cgroup, "cpu.stat")) ?? "");
-          const memory = readNumber(join(cgroup, "memory.current")) ?? 0;
+          const read = MemoryNeed.reading(cgroup);
+          const memory = read?.current ?? readNumber(join(cgroup, "memory.current")) ?? 0;
+          samples = MemoryNeed.add(samples, read);
           const now = Date.now();
 
           const percent =
@@ -369,8 +380,8 @@ export const layer = Layer.effect(Jobs)(
         const finalUsage = Effect.sync((): Usage => {
           if (cgroup !== undefined)
             memoryPeak =
-              MemoryNeed.of(cgroup.slice(cgroups.length), Date.now() - start, cgroups)?.bytes ??
-              memoryPeak;
+              MemoryNeed.of(cgroup.slice(cgroups.length), Date.now() - start, cgroups, samples)
+                ?.bytes ?? memoryPeak;
           const cpuSeconds = cpuLast === null ? null : (cpuLast.usec - cpuStart) / 1e6;
 
           return {
@@ -558,6 +569,7 @@ export const layer = Layer.effect(Jobs)(
         "calder-job-fork-large@*.service",
         "calder-job-trusted@*.service",
         "calder-job-default-branch@*.service",
+        "calder-job-default-branch-background@*.service",
       ]);
 
       const kept = new Set(
@@ -598,6 +610,7 @@ export const layer = Layer.effect(Jobs)(
           options.agent === true ||
           options.evaluation === true ||
           options.host !== undefined ||
+          options.build !== undefined ||
           platform !== config.system;
 
         const persisted =
@@ -611,7 +624,7 @@ export const layer = Layer.effect(Jobs)(
           tokenHash: sha256(token),
           spec,
           pool: options.pool,
-          template: templateOf(options.pool, options.large === true),
+          template: templateOf(options.pool, options.large === true, options.background === true),
           remote,
           persisted,
           running: !remote,
@@ -785,7 +798,9 @@ export const layer = Layer.effect(Jobs)(
               )
               .join("");
 
-            yield* log(`waiting for ${evaluation ? "an evaluator" : `a ${platform}`} agent${why}`);
+            yield* log(
+              `waiting for ${evaluation ? "an evaluator agent" : options.build !== undefined ? `a ${platform} agent that builds` : `a ${platform} agent`}${why}`,
+            );
           }
 
           const exited = yield* agents
@@ -803,6 +818,7 @@ export const layer = Layer.effect(Jobs)(
               evaluation: options.evaluation === true,
               background: options.background === true,
               ...(options.host === undefined ? {} : { host: options.host }),
+              ...(options.build === undefined ? {} : { build: options.build }),
               memory: options.memory ?? null,
               prefer: options.prefer ?? [],
               // The controller evaluates what no agent takes soon, as it did before agents evaluated.
@@ -816,11 +832,13 @@ export const layer = Layer.effect(Jobs)(
                       ? log(`deploying through ${agent}`)
                       : options.evaluation === true
                         ? log(`evaluating on ${agent}`)
-                        : job.spec.run.system !== platform
-                          ? log(
-                              `running on ${agent}, a ${job.spec.run.system} agent, in its dev shell`,
-                            )
-                          : Effect.void,
+                        : options.build !== undefined
+                          ? log(`building on ${agent}`)
+                          : job.spec.run.system !== platform
+                            ? log(
+                                `running on ${agent}, a ${job.spec.run.system} agent, in its dev shell`,
+                              )
+                            : Effect.void,
                   ),
                   Effect.andThen(onStart),
                 ),

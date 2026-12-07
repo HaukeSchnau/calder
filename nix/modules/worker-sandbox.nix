@@ -58,6 +58,12 @@ in
   # Pull requests reach the network only through the egress allowlist.
   PrivateNetwork = sandboxed;
   PrivateTmp = true;
+  # A job sees only its own processes. Every job of a pool runs as the pool's user, which may read
+  # another job's files, its token included, through /proc/<pid>/root. The units start the worker
+  # under tini, the namespace's PID 1, which reaps the processes a step orphaned and passes a stop's
+  # SIGTERM on; a worker as PID 1 would leave them as zombies, which keep its wait for a step's process
+  # group going until it gives up.
+  PrivatePIDs = true;
   ProtectHome = true;
   ProtectSystem = "strict";
   ReadWritePaths = writable;

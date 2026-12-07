@@ -8,11 +8,11 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import * as Stream from "effect/Stream";
 import * as Argument from "effect/cli/Argument";
 import * as CliError from "effect/cli/CliError";
 import * as Command from "effect/cli/Command";
 import * as Flag from "effect/cli/Flag";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import * as Agent from "./Agent.ts";
@@ -80,6 +80,9 @@ const worker = Command.make(
                 ...(process.env.CALDER_EVALUATOR_STORE === undefined
                   ? {}
                   : { store: process.env.CALDER_EVALUATOR_STORE }),
+                ...(process.env.CALDER_PUBLISH === undefined
+                  ? {}
+                  : { publish: process.env.CALDER_PUBLISH }),
               },
               token: process.env.CALDER_TOKEN,
             }
@@ -180,57 +183,78 @@ const agent = Command.make(
       ),
       Flag.optional,
     ),
+    builds: Flag.Int("builds").pipe(
+      Flag.withDescription(
+        "How many of the controller's builds of this platform to run at once, beside --slots: the host's Nix daemon builds them, outside the jobs' units and --memory. Needs --publish (default $CALDER_BUILDS, else 0)",
+      ),
+      Flag.withFallbackConfig(Config.Int("CALDER_BUILDS")),
+      Flag.withDefault(0),
+    ),
+    publish: Flag.String("publish").pipe(
+      Flag.withDescription(
+        "The host's command that puts a build's outputs, its arguments, into the binary cache and returns once the cache serves them, such as nix-cache-publish (default $CALDER_PUBLISH_COMMAND)",
+      ),
+      Flag.withFallbackConfig(Config.String("CALDER_PUBLISH_COMMAND")),
+      Flag.optional,
+    ),
   },
   (flags) => {
     const pools = Option.getOrNull(flags.pools)?.split(",") ?? null;
 
     return Option.isSome(flags.deploys) !== Option.isSome(flags.switch)
       ? Effect.die(new Error("--deploys and --switch go together"))
-      : Option.isSome(flags.evaluator) && Option.isSome(flags.evaluationStore)
+      : flags.builds < 0 || (flags.builds > 0 && Option.isNone(flags.publish))
         ? Effect.die(
             new Error(
-              "an evaluator agent takes evaluations only, and --evaluation-store has an agent take them too: choose one",
+              "--builds needs --publish: the controller and other hosts read what an agent built from the binary cache",
             ),
           )
-        : Option.isSome(flags.units) && Option.isSome(flags.evaluator)
+        : Option.isSome(flags.evaluator) && Option.isSome(flags.evaluationStore)
           ? Effect.die(
               new Error(
-                "an evaluator agent runs its workers itself: --units and --evaluator don't go together",
+                "an evaluator agent takes evaluations only, and --evaluation-store has an agent take them too: choose one",
               ),
             )
-          : Option.isSome(flags.evaluationStore) &&
-              (Option.isNone(flags.units) || Option.isSome(flags.sandbox))
+          : Option.isSome(flags.units) && Option.isSome(flags.evaluator)
             ? Effect.die(
                 new Error(
-                  "--evaluation-store needs --units without --sandbox: an evaluation's unit is what bounds its memory, and a pull request's runs sandboxed there",
+                  "an evaluator agent runs its workers itself: --units and --evaluator don't go together",
                 ),
               )
-            : Option.isSome(flags.sandbox) && Option.isNone(flags.units)
+            : Option.isSome(flags.evaluationStore) &&
+                (Option.isNone(flags.units) || Option.isSome(flags.sandbox))
               ? Effect.die(
-                  new Error("--sandbox needs --units, where its jobs get their directories"),
+                  new Error(
+                    "--evaluation-store needs --units without --sandbox: an evaluation's unit is what bounds its memory, and a pull request's runs sandboxed there",
+                  ),
                 )
-              : pools !== null && !pools.every(Schema.is(Pool))
+              : Option.isSome(flags.sandbox) && Option.isNone(flags.units)
                 ? Effect.die(
-                    new Error(`--pools names a pool other than ${Pool.literals.join(", ")}`),
+                    new Error("--sandbox needs --units, where its jobs get their directories"),
                   )
-                : Agent.run({
-                    ...flags,
-                    platform: system,
-                    calder: [process.argv[0]!, process.argv[1]!],
-                    slotsFile: Option.getOrNull(flags.slotsFile),
-                    memory: Option.getOrNull(flags.memory),
-                    each: Option.getOrNull(flags.each),
-                    admission: Option.getOrNull(flags.admission),
-                    evaluator: Option.getOrNull(flags.evaluator),
-                    evaluationStore: Option.getOrNull(flags.evaluationStore),
-                    units: Option.getOrNull(flags.units),
-                    sandbox: Option.getOrNull(flags.sandbox),
-                    pools,
-                    deploys:
-                      Option.isSome(flags.deploys) && Option.isSome(flags.switch)
-                        ? { host: flags.deploys.value, switch: flags.switch.value }
-                        : null,
-                  });
+                : pools !== null && !pools.every(Schema.is(Pool))
+                  ? Effect.die(
+                      new Error(`--pools names a pool other than ${Pool.literals.join(", ")}`),
+                    )
+                  : Agent.run({
+                      ...flags,
+                      platform: system,
+                      calder: [process.argv[0]!, process.argv[1]!],
+                      slotsFile: Option.getOrNull(flags.slotsFile),
+                      memory: Option.getOrNull(flags.memory),
+                      each: Option.getOrNull(flags.each),
+                      admission: Option.getOrNull(flags.admission),
+                      evaluator: Option.getOrNull(flags.evaluator),
+                      evaluationStore: Option.getOrNull(flags.evaluationStore),
+                      units: Option.getOrNull(flags.units),
+                      sandbox: Option.getOrNull(flags.sandbox),
+                      publish: Option.getOrNull(flags.publish),
+                      pools,
+                      deploys:
+                        Option.isSome(flags.deploys) && Option.isSome(flags.switch)
+                          ? { host: flags.deploys.value, switch: flags.switch.value }
+                          : null,
+                    });
   },
 ).pipe(Command.withDescription("Run the controller's jobs for this host's platform"));
 
@@ -348,7 +372,10 @@ const audit = Command.make(
   ({ project, url }) =>
     Effect.gen(function* () {
       const client = yield* Remote.client;
-      const mismatches = yield* client.audit({ project });
+      // The controller audits on when the connection drops, and asking again under the same request
+      // follows that audit, or gets its result once it ended.
+      const request = randomUUID();
+      const mismatches = yield* Cli.reconnecting(client.audit({ project, request }));
 
       if (mismatches.length === 0)
         yield* Console.log(
@@ -724,30 +751,34 @@ const logs = Command.make(
       const client = yield* Remote.client;
 
       const print = (one: string | undefined, prefixed: boolean) =>
-        client
-          .logs({
+        Cli.logs(
+          client,
+          {
             runId: run,
             follow,
             ...(one === undefined ? {} : { step: one }),
             ...Option.match(limit, { onNone: () => ({}), onSome: (n) => ({ limit: n }) }),
-          })
-          .pipe(
-            Stream.runForEach((line) => {
-              const where = [
-                prefixed ? line.step : null,
-                line.shard === null ? null : `#${line.shard}`,
-              ]
-                .filter((x) => x !== null)
-                .join(" ");
+          },
+          (line) => {
+            const where = [
+              prefixed ? line.step : null,
+              line.shard === null ? null : `#${line.shard}`,
+            ]
+              .filter((x) => x !== null)
+              .join(" ");
 
-              return Console.log(
-                `${where === "" ? "" : `${where} | `}${line.stream === "calder" ? "[calder] " : ""}${line.text}`,
-              );
-            }),
-          );
+            return Console.log(
+              `${where === "" ? "" : `${where} | `}${line.stream === "calder" ? "[calder] " : ""}${line.text}`,
+            );
+          },
+        );
 
       if (Option.isSome(step)) return yield* print(step.value, false);
-      const detail = yield* client.run({ id: run });
+
+      const detail = yield* follow
+        ? Cli.reconnecting(client.run({ id: run }))
+        : client.run({ id: run });
+
       const failed = detail.run.status === "failed" && !all ? Cli.failedSteps(detail.steps) : [];
 
       if (failed.length === 0) return yield* print(undefined, true);

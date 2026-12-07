@@ -42,6 +42,19 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   Builds for another system than the controller's, which Nix sends to remote builders, take build
   slots of their own per system, as many per builder host of it (`/etc/nix/machines`) as the
   controller has, so a remote builder that admits nothing stalls only its system's builds.
+  An agent with `--builds n` builds too: up to `n` builds of its platform at once, beside its `--slots`,
+  since its host's Nix daemon builds them outside the jobs' units and `--memory`. A build of another
+  system than the controller's waits for such an agent while one that takes its run's pool is connected,
+  rather than for a slot here, from which Nix would send it to the same hosts through this host's store.
+  One of the controller's system goes to such an agent while one has a free build slot, and waits here
+  otherwise. The agent's Nix substitutes the derivation from the binary cache, into which the controller
+  copies it with its closure when the agent's store lacks it, and after the build the agent's `--publish
+  <command>`, such as fleet's `nix-cache-publish`, puts the outputs there. The step passes once the cache
+  serves the output, which later steps read it from, here or on other hosts. What goes wrong on the agent
+  other than the build itself, such as an agent that went away, a derivation it couldn't get, a system
+  feature none of its host's builders has, a publish that failed or a cache that lacks the output after
+  all, builds it here instead. A build with `reserve` stays here, since Nix picks its builder, and so does
+  every build while the controller has no `cache.publish`.
   `reserve: { agent, memory }` is for a build that holds much memory on the host Nix builds it on, which
   an agent with `--memory` shares with its jobs, such as fleet's rebuild drill, whose VMs lock 5 GiB of
   dev-hauke's memory. Once it has its slot, the build waits until `memory` bytes fit beside the agent's
@@ -62,7 +75,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   (`the builder 100.83.228.36 could not be reached: failed to start SSH connection`) rather than
   `BuildFailed`. It runs again after 30 s and again after 2 minutes, without its slot while it waits, and
   its log says so; only a third such failure fails the step. A derivation that failed to build is never an
-  infrastructure failure, even when an unreachable builder shows up beside it. A run's derivations, those
+  infrastructure failure, even when an unreachable builder shows up beside it. A build that failed because a dependency
+  failed to build names that dependency's derivation, and its log ends with the dependency's last 25 lines,
+  which Nix printed long before the end, where each derivation that needed it says only that a dependency failed. A run's derivations, those
   of its builds and of the dev shells its plan evaluated, have garbage collector roots in
   `derivations/<run>` under the controller's state directory from when its plan or its builds' evaluation
   has them until it ends, so a build that waits hours for a slot still finds its derivation; Nix's nightly
@@ -382,11 +397,14 @@ record wrong:` with the runs whose plans took it, those that reused such a plan 
 on that line), and the project's page shows it for two weeks. No run reuses a plan that took a record the
 audit found wrong. Nothing waits for an audit, so it holds nothing a run waits for: a plan job that
 evaluates nothing picks the records, without a plan slot, and an agent that evaluates checks them while no
-run's evaluation waits for one, and stops for the first that does or for a build's hold on its host. An
+run's evaluation waits for one, and stops for any job that would wait for that agent, once stopping it
+gives the job room, or for a build's hold on its host. An
 agent, or a later worker here, whose Nix settings differ from those of the plan job that picked the
 records checks none. What the agent gave no answer for, or
 everything where it gives no result within 45 minutes, the controller evaluates itself, also without a
-slot.
+slot. Its jobs here run in `calder-job-default-branch-background@`, with little CPU and disk weight and 3G
+of memory (4G at most), and what its jobs print goes to the controller's log. `calder audit` asks again
+when its connection drops, and the audit runs on without it.
 
 Calder decides whose code a run holds by its branch alone. The controller's `untrustedBranches` names the
 branches a bot such as `renovate` pushes, as Gitea's branch protection names them (`renovate/**`): a name
@@ -677,7 +695,10 @@ calder status <run>                    # a run's steps, how long each waited for
                                      # ones wait for, why failed ones failed, and links to outputs
 calder logs <run> [step] [-f] [--all]  # a step's output, or every step's with its name in front; of a failed
                                      # run only the failed steps', unless --all; -f follows until the step
-                                     # ends, or the run without a step
+                                     # ends, or the run without a step. It and the commands that follow a run
+                                     # (trigger, check) reconnect when the connection drops, as on each reload
+                                     # of the proxy in front of the controller, and give up once it stayed
+                                     # unreachable for 5 minutes
 calder rerun <run> [--force]           # runs the run's failed steps again in the same run, also while it still
                                      # runs, with the steps they blocked; passed steps keep their result. A run
                                      # with no failed step runs again as a new run, whose steps that passed in
@@ -698,6 +719,7 @@ calder agent --url <controller> --token-file <f> --name <n> --workspaces <dir> [
   [--evaluator <store>]              # with --evaluator, evaluates builds for the controller instead
   [--units <dir> [--sandbox <cmd>] [--pools pr,trusted]]  # also pull requests' jobs, sandboxed
   [--deploys <host> --switch <cmd>]  # also this host's deploys (Deploy.host); --slots 0 only deploys
+  [--builds <n> --publish <cmd>]     # also n builds of this platform at once, published to the cache
                                      # runs the controller's jobs for this host's platform
 ```
 

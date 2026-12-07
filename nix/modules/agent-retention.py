@@ -55,7 +55,7 @@ def age(path, now):
 
 
 def unlocked():
-    """Processes of the pool's user besides this one and the jobs waiting for the lock (flock)."""
+    """Processes of the pool's user besides this one and the jobs waiting for the lock (flock, under its unit's tini)."""
     found = []
     for pid in os.listdir("/proc"):
         if not pid.isdigit() or int(pid) == os.getpid():
@@ -66,7 +66,7 @@ def unlocked():
             name = Path(f"/proc/{pid}/comm").read_text().strip()
         except OSError:
             continue
-        if name != "flock":
+        if name not in ("flock", "tini"):
             found.append(int(pid))
     return found
 

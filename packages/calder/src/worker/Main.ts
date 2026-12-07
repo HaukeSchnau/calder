@@ -1,6 +1,7 @@
 import { Flake, Calder } from "@calder-ci/core";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
@@ -17,18 +18,23 @@ import { FetchEnv, heldRecords, lock as lockFile, resolve, withOwnNix } from "./
 import * as Steps from "./Steps.ts";
 import * as Tunnel from "#/Tunnel.ts";
 
-/**
- * What the job's unit (`calder-job-<pool>@<id>`), which an agent's worker runs in, needs: the most it held, or
- * more for a job starved at a memory limit (MemoryNeed): what the controller sizes the step's later jobs by
- * on agents (Agents `memory`). Null for a worker outside such a unit, whose cgroup holds more than the
- * job, and where there is no cgroup v2 to read, as on macOS.
- */
-const memoryNeed = () => {
+/** The job's unit (`calder-job-<pool>@<id>`) an agent's worker runs in, or null outside one or without cgroup v2. */
+const ownUnit = () => {
   const own = /^0::(\/.+)$/m.exec(read("/proc/self/cgroup") ?? "")?.[1]?.trim();
 
-  return own === undefined || !/\/calder-job-[^/]+@[^/]+\.service$/.test(own)
-    ? null
-    : MemoryNeed.of(own, process.uptime() * 1000);
+  return own === undefined || !/\/calder-job-[^/]+@[^/]+\.service$/.test(own) ? null : own;
+};
+
+/**
+ * What the job's unit needs (MemoryNeed): the most it held that the kernel can't reclaim, read once a second
+ * while it ran, or more for a job starved at a memory limit: what the controller sizes the step's later jobs
+ * by on agents (Agents `memory`). Null for a worker outside such a unit, whose cgroup holds more than the
+ * job, and where there is no cgroup v2 to read, as on macOS.
+ */
+const memoryNeed = (samples: MemoryNeed.Samples | null) => {
+  const own = ownUnit();
+
+  return own === null ? null : MemoryNeed.of(own, process.uptime() * 1000, undefined, samples);
 };
 
 const read = (file: string) => {
@@ -247,8 +253,16 @@ export const step = (spec: Extract<JobSpec, { readonly _tag: "Step" }>) =>
     const step = yield* Load.step(project, spec.step);
     const def = step.def;
 
-    if ((yield* Client.Job).remote !== null && def._tag !== "Task" && def._tag !== "Setup") {
-      return { _tag: "Died", message: "agents only run tasks and setups" } satisfies JobResult;
+    if (
+      (yield* Client.Job).remote !== null &&
+      def._tag !== "Task" &&
+      def._tag !== "Setup" &&
+      def._tag !== "Build"
+    ) {
+      return {
+        _tag: "Died",
+        message: "agents only run tasks, setups and builds",
+      } satisfies JobResult;
     }
 
     switch (def._tag) {
@@ -376,6 +390,15 @@ const job = (id: string, token: string, remote: Client.Remote | null, bridged: b
       redact,
     };
 
+    // On an agent; the controller reads its own jobs' units itself (Jobs `follow`).
+    const unit = remote === null ? null : ownUnit();
+    let samples: MemoryNeed.Samples | null = null;
+
+    if (unit !== null)
+      yield* Effect.sync(() => {
+        samples = MemoryNeed.add(samples, MemoryNeed.reading(join("/sys/fs/cgroup", unit)));
+      }).pipe(Effect.repeat(Schedule.spaced("1 second")), Effect.forkScoped);
+
     const result: JobResult = yield* (
       spec._tag === "Plan"
         ? withOwnNix(plan(spec))
@@ -389,7 +412,7 @@ const job = (id: string, token: string, remote: Client.Remote | null, bridged: b
       ),
     );
 
-    const need = memoryNeed();
+    const need = memoryNeed(samples);
 
     if (need !== null && need.starved !== null)
       yield* job.log(
