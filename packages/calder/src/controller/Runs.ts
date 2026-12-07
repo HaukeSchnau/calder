@@ -360,7 +360,10 @@ export const layerCore = Layer.effect(RunsCore)(
       return pool;
     };
 
-    const { flying, landing, has: inFlight } = InFlight.make();
+    /** Result keys a task's job runs for right now, in any run. */
+    const flights = InFlight.make();
+    /** What adopted workers hold until their steps take them over (`claimFor`), by `<run>\0<step>`. */
+    const adoptedClaims = new Map<string, InFlight.Claim>();
     /** Derivations a build job builds right now, in any run: a build of the same one waits for it without a slot. */
     const builds = InFlight.make();
     const workspaces = new Map<string, Set<number>>();
@@ -397,6 +400,21 @@ export const layerCore = Layer.effect(RunsCore)(
             : buildSlots(build.system);
 
       const release = held.reserve(spec.run.project);
+      // Its task's key, so no other run starts the key while it runs. A shard's or file's own keys aren't
+      // known here; those run again beside it as before.
+      const at = `${spec.run.id}\0${spec.step}`;
+      const task = row === undefined ? null : Rows.spec(row).task;
+
+      if (
+        spec.evaluate === undefined &&
+        spec.shard === null &&
+        task !== null &&
+        task.each === null &&
+        row?.key !== null &&
+        row?.key !== undefined
+      )
+        adoptedClaims.set(at, yield* flights.hold([row.key]));
+
       // A build's reserve too, so its agent takes no job into the memory the build still holds.
       const reserve = spec.evaluate === undefined ? build?.reserve : undefined;
       const holding = yield* Scope.make();
@@ -409,14 +427,21 @@ export const layerCore = Layer.effect(RunsCore)(
           })
           .pipe(Scope.provide(holding));
 
-      yield* jobs
-        .settled(adopted.id)
-        .pipe(
-          Effect.ensuring(release),
-          Effect.ensuring(Scope.close(holding, Exit.void)),
-          Effect.ensuring(Effect.sync(() => index !== null && workspaces.get(key)?.delete(index))),
-          Effect.forkScoped,
-        );
+      yield* jobs.settled(adopted.id).pipe(
+        Effect.ensuring(release),
+        Effect.ensuring(Scope.close(holding, Exit.void)),
+        // Let go if no step took it over.
+        Effect.ensuring(
+          Effect.suspend(() => {
+            const claim = adoptedClaims.get(at);
+            adoptedClaims.delete(at);
+
+            return claim?.release() ?? Effect.void;
+          }),
+        ),
+        Effect.ensuring(Effect.sync(() => index !== null && workspaces.get(key)?.delete(index))),
+        Effect.forkScoped,
+      );
     }
 
     /** An agent's worker gets the path relative to its agent's workspace directory. */
@@ -1149,7 +1174,18 @@ export const layerCore = Layer.effect(RunsCore)(
         ),
       );
 
-    const settle = (run: Rows.RunRow, stale: Rows.StepRow, s: Settled) =>
+    /**
+     * Ends a step with `s`. Its outputs are rooted before any row names them, so a controller that dies in
+     * between leaves no row whose outputs the nightly collection may delete. `recorded` runs once the
+     * step's result is written, before Gitea hears of it: it lets go of the step's keys, which other runs
+     * wait for and then look up (InFlight `claim`).
+     */
+    const settle = (
+      run: Rows.RunRow,
+      stale: Rows.StepRow,
+      s: Settled,
+      recorded: Effect.Effect<void> = Effect.void,
+    ) =>
       Effect.gen(function* () {
         // The step's row changed while it ran (started_at, attempts); read it again.
         const row = (yield* db(Rows.loadStep(run.id, stale.name))) ?? stale;
@@ -1180,7 +1216,17 @@ export const layerCore = Layer.effect(RunsCore)(
             : yield* db(sql<{ run_id: string }>`select run_id from results
         where key = ${outcome.key} and status != ${outcome.status} and run_id != ${run.id} order by created_at desc limit 1`);
 
-        yield* db(sql`update steps set
+        // Outputs are rooted before rows name them, under `rooting`, which the output sweep waits for.
+        yield* Outputs.rooting.withPermits(1)(
+          Effect.gen(function* () {
+            yield* keep(s.outputs);
+
+            // The step's row and its result commit together: a passed step whose result went missing would leave
+            // other runs nothing to reuse.
+            yield* db(
+              sql.withTransaction(
+                Effect.gen(function* () {
+                  yield* sql`update steps set
         status = ${s.status},
         finished_at = ${now},
         value = ${s.value === undefined ? null : JSON.stringify(s.value)},
@@ -1202,7 +1248,19 @@ export const layerCore = Layer.effect(RunsCore)(
         files_ran = ${s.files?.ran ?? null},
         files_flaky = ${s.files?.flaky ?? null},
         contradicts = ${contradicts?.run_id ?? null}
-        where run_id = ${run.id} and name = ${row.name}`);
+        where run_id = ${run.id} and name = ${row.name}`;
+
+                  if (outcome !== null)
+                    yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status)
+          values (${outcome.key}, ${run.id}, ${row.name}, ${run.trust}, ${JSON.stringify(s.value ?? null)}, ${JSON.stringify(s.outputs ?? {})}, ${now},
+            ${outcome.status})`;
+                }),
+              ),
+            );
+          }),
+        );
+
+        yield* recorded;
 
         if (counts !== null) {
           const stored = yield* db(Tests.kept(run.project, tests));
@@ -1221,14 +1279,6 @@ export const layerCore = Layer.effect(RunsCore)(
             ),
           );
         }
-
-        if (outcome !== null) {
-          yield* db(sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status)
-          values (${outcome.key}, ${run.id}, ${row.name}, ${run.trust}, ${JSON.stringify(s.value ?? null)}, ${JSON.stringify(s.outputs ?? {})}, ${now},
-            ${outcome.status})`);
-        }
-
-        yield* keep(s.outputs);
 
         if (row.kind === "build" && typeof s.value === "string") {
           yield* Outputs.rootBuilt(config.stateDir, run.id, s.value).pipe(
@@ -2748,6 +2798,64 @@ export const layerCore = Layer.effect(RunsCore)(
         } satisfies Settled;
       });
 
+    /**
+     * Takes `keys` for a step's jobs, waiting while other jobs hold them unless the step runs whatever
+     * results exist (`wait` false), and returns undefined once the run is cancelled or superseded meanwhile.
+     * A step whose worker the controller adopted takes over what that worker held. Released when the step
+     * ends, at the latest.
+     */
+    /** Completes once the run is cancelled or superseded. */
+    const stopping = (run: Rows.RunRow) =>
+      Effect.raceFirst(
+        Deferred.await(cancelSignal(run.id)),
+        Deferred.await(supersedeSignal(run.id)),
+      ).pipe(Effect.asVoid);
+
+    /**
+     * Waits until no other job holds any of `keys`, raising those it waits for unless the run is background
+     * work; false once the run is cancelled or superseded meanwhile.
+     */
+    const landed = (run: Rows.RunRow, keys: ReadonlyArray<string>) =>
+      Effect.raceFirst(
+        flights.landing(keys, { raise: !backgroundOf(run) }).pipe(Effect.as(true)),
+        stopping(run).pipe(Effect.as(false)),
+      );
+
+    /**
+     * Takes `keys` for a step's jobs, waiting while other jobs hold them unless the step runs whatever
+     * results exist (`wait` false), and returns undefined once the run is cancelled or superseded meanwhile.
+     * A step whose worker the controller adopted takes over what that worker held. A claim is taken and
+     * given its release in one step, which no interrupt splits; only the wait before is interruptible.
+     * Released when the step ends, at the latest.
+     */
+    const claimFor = (run: Rows.RunRow, name: string, keys: ReadonlyArray<string>, wait: boolean) =>
+      Effect.gen(function* () {
+        const at = `${run.id}\0${name}`;
+
+        while (true) {
+          // Looks and takes in one synchronous step: a key another job took since the wait sends it back to
+          // waiting instead of leaving it a part of the keys.
+          const claim = yield* Effect.acquireRelease(
+            Effect.sync(() => {
+              const adopted = adoptedClaims.get(at);
+
+              if (adopted !== undefined) {
+                adoptedClaims.delete(at);
+
+                return adopted;
+              }
+
+              return wait && keys.some((k) => flights.has(k)) ? undefined : flights.takeNow(keys);
+            }),
+            (c) => c?.release() ?? Effect.void,
+          );
+
+          if (claim !== undefined) return claim;
+
+          if (!(yield* landed(run, keys))) return undefined;
+        }
+      });
+
     const step = (runId: string, name: string) => {
       // The latch of this attempt. A step's row ends before its Gitea status and telemetry do, so a retry
       // (`retry`) waits for this attempt to return before it puts the step back and opens a new latch.
@@ -3405,39 +3513,38 @@ export const layerCore = Layer.effect(RunsCore)(
         });
 
         if (reusable) {
-          yield* landing(count === 1 ? [key] : shardKeys, { raise: !backgroundOf(run) });
-          const hit = yield* lookup(key);
+          const producing = shardKeys.some((k) => flights.has(k));
+          let hit = yield* lookup(key);
+
+          // Another run's job makes it right now, or made it while this one looked: wait for it before
+          // refusing a platform or preparing setups for nothing. Not for a worker this step adopted, whose
+          // key its own claim holds.
+          if (
+            hit === undefined &&
+            !adoptedClaims.has(`${runId}\0${name}`) &&
+            (producing || shardKeys.some((k) => flights.has(k)))
+          ) {
+            if (!(yield* landed(run, shardKeys)))
+              return yield* settle(run, row, { status: "cancelled" });
+            hit = yield* lookup(key);
+          }
 
           if (hit !== undefined) return yield* settle(run, row, reused(hit));
         }
 
-        // A preview's secrets stay on this host, so one of another platform has nowhere to run.
-        if (preview && task.platform !== null && task.platform !== config.system) {
-          return yield* settle(run, row, {
-            status: "died",
-            error: {
-              tag: "Died",
-              message: `a preview task gets secrets, which stay on ${config.system}, so it can't run on ${task.platform}`,
-              json: null,
-            },
-          });
-        }
-
-        if (refuses(run, task.platform))
-          return yield* settle(run, row, agentsRefuse(run, task.platform));
         const sharded = count > 1;
 
         // Shards that passed with the same key before don't run again.
-        const shardHits =
+        const shardHits: Array<Effect.Success<ReturnType<typeof lookup>>> =
           reusable && sharded
             ? yield* Effect.forEach(shardKeys, lookup)
             : shardKeys.map(() => undefined);
 
-        for (const [i, hit] of shardHits.entries()) {
-          if (hit === undefined) continue;
-          yield* db(sql`insert or replace into shards (run_id, step, shard, key, status, reused_from)
-          values (${runId}, ${name}, ${i + 1}, ${shardKeys[i]!}, 'reused', ${hit.run_id})`);
-        }
+        const reusedShard = (i: number) =>
+          db(sql`insert or replace into shards (run_id, step, shard, key, status, reused_from)
+          values (${runId}, ${name}, ${i + 1}, ${shardKeys[i]!}, 'reused', ${shardHits[i]!.run_id})`);
+
+        for (const [i, hit] of shardHits.entries()) if (hit !== undefined) yield* reusedShard(i);
 
         const perShard = sharded
           ? ((yield* estimates.shards(run.project)).get(name) ?? expected)
@@ -3445,69 +3552,147 @@ export const layerCore = Layer.effect(RunsCore)(
 
         const withdraw = Deferred.makeUnsafe<void>();
         let failed = false;
-        const pending = shardHits.flatMap((hit, i) => (hit === undefined ? [i + 1] : []));
+        let pending = shardHits.flatMap((hit, i) => (hit === undefined ? [i + 1] : []));
+
+        // Where it can run matters only for shards that run: one whose shards all passed before is reused.
+        if (pending.length > 0) {
+          // A preview's secrets stay on this host, so one of another platform has nowhere to run.
+          if (preview && task.platform !== null && task.platform !== config.system) {
+            return yield* settle(run, row, {
+              status: "died",
+              error: {
+                tag: "Died",
+                message: `a preview task gets secrets, which stay on ${config.system}, so it can't run on ${task.platform}`,
+                json: null,
+              },
+            });
+          }
+
+          if (refuses(run, task.platform))
+            return yield* settle(run, row, agentsRefuse(run, task.platform));
+        }
+
         const instead = pending.length === 0 ? null : yield* prepared;
 
         if (instead !== null) return yield* settle(run, row, instead);
+
+        // The keys are taken once the setups are ready, and their results looked up again: another run that
+        // looked meanwhile waits for this one instead of finding nothing and running them too, and none holds
+        // a key while it waits for a setup. Each is let go once its result is recorded.
+        const claimed =
+          pending.length === 0
+            ? undefined
+            : yield* claimFor(
+                run,
+                name,
+                pending.map((i) => shardKeys[i - 1]!),
+                reusable,
+              );
+
+        if (pending.length > 0 && claimed === undefined)
+          return yield* settle(run, row, { status: "cancelled" });
+
+        if (reusable && claimed !== undefined) {
+          if (!sharded) {
+            const hit = yield* lookup(key);
+
+            if (hit !== undefined) {
+              yield* claimed.release();
+
+              return yield* settle(run, row, reused(hit));
+            }
+          } else {
+            for (const index of pending) {
+              shardHits[index - 1] = yield* lookup(shardKeys[index - 1]!);
+
+              if (shardHits[index - 1] === undefined) continue;
+              yield* reusedShard(index - 1);
+              yield* claimed.release([shardKeys[index - 1]!]);
+            }
+
+            pending = pending.filter((index) => shardHits[index - 1] === undefined);
+          }
+        }
 
         const shards = yield* Effect.forEach(
           pending,
           (index) =>
             Effect.gen(function* () {
-              const raised = Deferred.makeUnsafe<void>();
-
-              const r = yield* flying(
-                [count === 1 ? key : shardKeys[index - 1]!],
-                placed(
-                  run,
-                  row,
-                  info,
-                  task.platform,
-                  sharded ? index : null,
-                  (p) =>
-                    execute(
-                      run,
-                      row,
-                      (ws) =>
-                        stepJob({
-                          run: preview ? { ...p.where, trust: "trusted" } : p.where,
-                          workspace: ws,
-                          secrets,
-                          shard: sharded ? { index, count } : null,
-                          deps: task.deps,
-                        }),
-                      {
-                        slots: p.remote ? slots.agents : slots.tasks,
-                        what: p.remote ? "an agent's slot" : "a task slot",
-                        expected: perShard,
-                        ...(preview ? { pool: "trusted" as const } : {}),
-                        action: false,
-                        shard: sharded ? index : null,
-                        workspace: true,
-                        platform: p.platform,
-                        remote: p.remote,
-                        offload: p.offload,
-                        systems: p.systems,
-                        spill: p.spill,
-                        memory: p.memory,
-                        prefer: preferred(run, task.deps),
-                        prepared: prepares(run, task.deps),
-                        withdraw,
-                        raised,
-                      },
-                      collect,
-                    ),
-                  { here: task.offload === false || preview, systems: task.systems ?? [] },
-                ),
-                raised,
+              const r = yield* placed(
+                run,
+                row,
+                info,
+                task.platform,
+                sharded ? index : null,
+                (p) =>
+                  execute(
+                    run,
+                    row,
+                    (ws) =>
+                      stepJob({
+                        run: preview ? { ...p.where, trust: "trusted" } : p.where,
+                        workspace: ws,
+                        secrets,
+                        shard: sharded ? { index, count } : null,
+                        deps: task.deps,
+                      }),
+                    {
+                      slots: p.remote ? slots.agents : slots.tasks,
+                      what: p.remote ? "an agent's slot" : "a task slot",
+                      expected: perShard,
+                      ...(preview ? { pool: "trusted" as const } : {}),
+                      action: false,
+                      shard: sharded ? index : null,
+                      workspace: true,
+                      platform: p.platform,
+                      remote: p.remote,
+                      offload: p.offload,
+                      systems: p.systems,
+                      spill: p.spill,
+                      memory: p.memory,
+                      prefer: preferred(run, task.deps),
+                      prepared: prepares(run, task.deps),
+                      withdraw,
+                      raised: claimed!.raised,
+                    },
+                    collect,
+                  ),
+                { here: task.offload === false || preview, systems: task.systems ?? [] },
               );
 
-              if (!sharded || stopped(r)) return r;
+              if (!sharded) return r;
+
+              // A shard that stopped makes no result: another run may take its key at once.
+              if (stopped(r)) {
+                yield* claimed!.release([shardKeys[index - 1]!]);
+
+                return r;
+              }
+
               const passed = r.result._tag === "Passed";
               const now = Date.now();
-              yield* db(sql`insert or replace into shards (run_id, step, shard, key, status, started_at, finished_at, cpu_seconds, memory_peak)
+
+              // Its outputs are rooted before its rows name them, and its row and result commit together.
+              yield* Outputs.rooting.withPermits(1)(
+                Effect.gen(function* () {
+                  if (r.result._tag === "Passed") yield* keep(r.result.outputs);
+
+                  yield* db(
+                    sql.withTransaction(
+                      Effect.gen(function* () {
+                        yield* sql`insert or replace into shards (run_id, step, shard, key, status, started_at, finished_at, cpu_seconds, memory_peak)
             values (${runId}, ${name}, ${index}, ${shardKeys[index - 1]!}, ${passed ? "passed" : "failed"}, ${r.startedAt}, ${now},
-              ${r.usage.cpuSeconds}, ${r.usage.memoryPeakBytes})`);
+              ${r.usage.cpuSeconds}, ${r.usage.memoryPeakBytes})`;
+
+                        if (r.result._tag === "Passed")
+                          yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at)
+              values (${shardKeys[index - 1]!}, ${runId}, ${name}, ${run.trust}, ${JSON.stringify(r.result.value ?? null)},
+                ${JSON.stringify(r.result.outputs ?? {})}, ${now})`;
+                      }),
+                    ),
+                  );
+                }),
+              );
 
               if (r.startedAt !== null)
                 yield* estimates.shardSettled(run.project, {
@@ -3519,12 +3704,9 @@ export const layerCore = Layer.effect(RunsCore)(
                   memoryPeak: r.usage.memoryPeakBytes,
                 });
 
-              if (r.result._tag === "Passed") {
-                yield* db(sql`insert into results (key, run_id, step, trust, value, outputs, created_at)
-              values (${shardKeys[index - 1]!}, ${runId}, ${name}, ${run.trust}, ${JSON.stringify(r.result.value ?? null)},
-                ${JSON.stringify(r.result.outputs ?? {})}, ${now})`);
-                yield* keep(r.result.outputs);
-              } else if (!failed) {
+              yield* claimed!.release([shardKeys[index - 1]!]);
+
+              if (r.result._tag !== "Passed" && !failed) {
                 // Shards still waiting stay out of it; running ones finish, so a rerun repeats only what failed.
                 failed = true;
                 yield* Deferred.succeed(withdraw, undefined);
@@ -3546,7 +3728,12 @@ export const layerCore = Layer.effect(RunsCore)(
           shards.some((r) => "cancelled" in r) ||
           (!failed && shards.some((r) => "withdrawn" in r))
         ) {
-          return yield* settle(run, row, { status: "cancelled" });
+          return yield* settle(
+            run,
+            row,
+            { status: "cancelled" },
+            claimed?.release() ?? Effect.void,
+          );
         }
 
         const ran = shards.filter((r) => !("withdrawn" in r));
@@ -3559,13 +3746,18 @@ export const layerCore = Layer.effect(RunsCore)(
         const failure = ran.find((r) => r.result._tag !== "Passed");
 
         if (failure !== undefined)
-          return yield* settle(run, row, {
-            ...fromResult(failure.result, usage, {
-              attempts: collect.attempts,
-              tests: collect.tests,
-            }),
-            key,
-          });
+          return yield* settle(
+            run,
+            row,
+            {
+              ...fromResult(failure.result, usage, {
+                attempts: collect.attempts,
+                tests: collect.tests,
+              }),
+              key,
+            },
+            claimed?.release() ?? Effect.void,
+          );
         const first = shardHits[0];
 
         if (ran.length === 0 && first !== undefined) return yield* settle(run, row, reused(first));
@@ -3574,16 +3766,22 @@ export const layerCore = Layer.effect(RunsCore)(
         const { value, outputs } =
           first === undefined ? fromResult(ran[0]!.result, usage) : reused(first);
 
-        return yield* settle(run, row, {
-          status: "passed",
-          value,
-          ...(outputs === undefined ? {} : { outputs }),
-          key,
-          usage,
-          attempts: collect.attempts,
-          tests: collect.tests,
-        });
+        return yield* settle(
+          run,
+          row,
+          {
+            status: "passed",
+            value,
+            ...(outputs === undefined ? {} : { outputs }),
+            key,
+            usage,
+            attempts: collect.attempts,
+            tests: collect.tests,
+          },
+          claimed?.release() ?? Effect.void,
+        );
       }).pipe(
+        Effect.scoped,
         Effect.catchCause((cause) =>
           Effect.gen(function* () {
             yield* Effect.logError(`step ${name} of ${runId} crashed`, cause);
@@ -3678,40 +3876,66 @@ export const layerCore = Layer.effect(RunsCore)(
           });
 
         if (reusable) {
+          const producing = new Set([...keys.values()].filter((k) => flights.has(k)));
           yield* look([...keys.values()]);
 
-          // Files another run is checking right now: wait for them rather than check them twice.
-          const inAir = each
-            .filter((e) => !passed.has(keys.get(e.file)!) && inFlight(keys.get(e.file)!))
-            .map((e) => keys.get(e.file)!);
+          // Files another run checks right now: wait for them before refusing a platform or preparing
+          // setups for nothing.
+          const inAir = [...keys.values()].filter(
+            (k) => !passed.has(k) && (producing.has(k) || flights.has(k)),
+          );
 
           if (inAir.length > 0) {
-            yield* landing(inAir, { raise: !backgroundOf(run) });
+            if (!(yield* landed(run, inAir)))
+              return yield* settle(run, row, { status: "cancelled" });
             yield* look(inAir);
           }
         }
 
-        const misses = each
-          .filter((e) => e.always || !passed.has(keys.get(e.file)!))
-          .map((e) => e.file);
+        const missing = () =>
+          each.filter((e) => e.always || !passed.has(keys.get(e.file)!)).map((e) => e.file);
 
-        if (misses.length === 0) {
-          const from = passed.values().next().value ?? null;
-
-          return yield* settle(run, row, {
+        const allPassed = () =>
+          settle(run, row, {
             status: "reused",
             value: null,
             key,
-            reusedFrom: from,
+            reusedFrom: passed.values().next().value ?? null,
             files: { total: each.length, ran: 0, flaky: 0 },
           });
-        }
+
+        let misses = missing();
+
+        if (misses.length === 0) return yield* allPassed();
 
         if (refuses(run, task.platform))
           return yield* settle(run, row, agentsRefuse(run, task.platform));
         const instead = yield* context.prepared;
 
         if (instead !== null) return yield* settle(run, row, instead);
+
+        // Files another run checks right now are waited for rather than checked twice: their keys are taken
+        // once the setups are ready (InFlight `claim`), looked up again, and let go once their outcomes are
+        // recorded.
+        const claimed = yield* claimFor(
+          run,
+          row.name,
+          misses.map((f) => keys.get(f)!),
+          reusable,
+        );
+
+        if (claimed === undefined) return yield* settle(run, row, { status: "cancelled" });
+
+        if (reusable) {
+          const before = misses;
+          yield* look(before.map((f) => keys.get(f)!));
+          misses = missing();
+          yield* claimed.release(
+            before.filter((f) => !misses.includes(f)).map((f) => keys.get(f)!),
+          );
+
+          if (misses.length === 0) return yield* allPassed();
+        }
 
         const history = yield* db(sql<{
           file: string;
@@ -3731,51 +3955,46 @@ export const layerCore = Layer.effect(RunsCore)(
         const job = (files: ReadonlyArray<string>, index: number, total: number, ms: number) =>
           Effect.gen(function* () {
             const mine = { tests: [] as Array<TestRow>, attempts: 0 };
-            const raised = Deferred.makeUnsafe<void>();
 
-            const r = yield* flying(
-              files.map((f) => keys.get(f)!),
-              placed(
-                run,
-                row,
-                context.info,
-                task.platform,
-                index,
-                (p) =>
-                  execute(
-                    run,
-                    row,
-                    (ws) =>
-                      context.stepJob({
-                        run: p.where,
-                        workspace: ws,
-                        secrets,
-                        shard: { index, count: total },
-                        deps: task.deps,
-                        files,
-                      }),
-                    {
-                      slots: p.remote ? slots.agents : slots.tasks,
-                      what: p.remote ? "an agent's slot" : "a task slot",
-                      expected: ms,
-                      action: false,
-                      shard: index,
-                      workspace: true,
-                      platform: p.platform,
-                      remote: p.remote,
-                      offload: p.offload,
-                      systems: p.systems,
-                      spill: p.spill,
-                      memory: p.memory,
-                      prefer: preferred(run, task.deps),
-                      prepared: prepares(run, task.deps),
-                      raised,
-                    },
-                    mine,
-                  ),
-                { here: task.offload === false, systems: task.systems ?? [] },
-              ),
-              raised,
+            const r = yield* placed(
+              run,
+              row,
+              context.info,
+              task.platform,
+              index,
+              (p) =>
+                execute(
+                  run,
+                  row,
+                  (ws) =>
+                    context.stepJob({
+                      run: p.where,
+                      workspace: ws,
+                      secrets,
+                      shard: { index, count: total },
+                      deps: task.deps,
+                      files,
+                    }),
+                  {
+                    slots: p.remote ? slots.agents : slots.tasks,
+                    what: p.remote ? "an agent's slot" : "a task slot",
+                    expected: ms,
+                    action: false,
+                    shard: index,
+                    workspace: true,
+                    platform: p.platform,
+                    remote: p.remote,
+                    offload: p.offload,
+                    systems: p.systems,
+                    spill: p.spill,
+                    memory: p.memory,
+                    prefer: preferred(run, task.deps),
+                    prepared: prepares(run, task.deps),
+                    raised: claimed.raised,
+                  },
+                  mine,
+                ),
+              { here: task.offload === false, systems: task.systems ?? [] },
             );
 
             context.collect.tests.push(...mine.tests);
@@ -3839,6 +4058,7 @@ export const layerCore = Layer.effect(RunsCore)(
             ),
           ),
         );
+        yield* claimed.release();
 
         if (interrupted || (retry !== undefined && stopped(retry.r)))
           return yield* settle(run, row, { status: "cancelled" });
@@ -4032,37 +4252,48 @@ export const layerCore = Layer.effect(RunsCore)(
 
     const finish = (runId: string) =>
       Effect.gen(function* () {
-        const run = yield* db(Rows.loadRun(runId));
+        // Read, decided and written in one transaction, so a cancel that comes meanwhile isn't overwritten.
+        const decided = yield* db(
+          sql.withTransaction(
+            Effect.gen(function* () {
+              const run = yield* Rows.loadRun(runId);
 
-        if (run === undefined) return;
-        const steps = yield* db(Rows.loadSteps(runId));
+              if (run === undefined) return undefined;
+              const steps = yield* Rows.loadSteps(runId);
 
-        const failed = steps.some(
-          (s) => s.status === "failed" || s.status === "died" || s.status === "blocked",
+              const failed = steps.some(
+                (s) => s.status === "failed" || s.status === "died" || s.status === "blocked",
+              );
+
+              const cancelled =
+                run.status === "cancelled" || steps.some((s) => s.status === "cancelled");
+
+              const final: Domain.RunStatus =
+                run.status === "errored"
+                  ? "errored"
+                  : failed
+                    ? "failed"
+                    : cancelled
+                      ? "cancelled"
+                      : "passed";
+
+              const now = Date.now();
+              yield* sql`update runs set status = ${final}, finished_at = coalesce(finished_at, ${now}) where id = ${runId}`;
+
+              // A run cancelled across a restart or while planning can leave steps that never settled.
+              const left = yield* sql<{
+                name: string;
+                kind: string;
+              }>`update steps set status = 'cancelled', finished_at = ${now}
+              where run_id = ${runId} and status in ('pending', 'queued', 'running') returning name, kind`;
+
+              return { run, steps, final, now, left };
+            }),
+          ),
         );
 
-        const cancelled = run.status === "cancelled" || steps.some((s) => s.status === "cancelled");
-
-        const final: Domain.RunStatus =
-          run.status === "errored"
-            ? "errored"
-            : failed
-              ? "failed"
-              : cancelled
-                ? "cancelled"
-                : "passed";
-
-        const now = Date.now();
-        yield* db(
-          sql`update runs set status = ${final}, finished_at = coalesce(finished_at, ${now}) where id = ${runId}`,
-        );
-
-        // A run cancelled across a restart or while planning can leave steps that never settled.
-        const left = yield* db(sql<{
-          name: string;
-          kind: string;
-        }>`update steps set status = 'cancelled', finished_at = ${now}
-        where run_id = ${runId} and status in ('pending', 'queued', 'running') returning name, kind`);
+        if (decided === undefined) return;
+        const { run, steps, final, now, left } = decided;
 
         yield* Effect.forEach(
           left,
