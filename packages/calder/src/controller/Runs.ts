@@ -139,7 +139,8 @@ export class RunsCore extends Context.Service<
     readonly built: (runId: string, name: string) => Effect.Effect<boolean>;
     /**
      * Ends what the run's workers that ran on while the controller restarted still do, for a run whose driver
-     * runs none of its steps, such as one cancelled or superseded before the restart: waits for those whose
+     * runs none of its steps, such as one cancelled or superseded before the restart, or one that waits for
+     * Gitea to vouch for its commit (Workflow.ts `resume`): waits for those whose
      * result is journaled (an action, a host deploy, a task that holds a lease), as a cancel waits for an
      * action, and settles their steps with it (`finishAdopted`). The others stop at once, its plan job's too,
      * instead of holding their slots until Jobs' sweep. `stop` stops them all, as for a run Calder no longer
@@ -1374,6 +1375,10 @@ export const layerCore = Layer.effect(RunsCore)(
       recorded: Effect.Effect<void> = Effect.void,
     ) =>
       Effect.gen(function* () {
+        // A step that ends cancelled before it reattached the worker a restart left it, such as one whose run
+        // was superseded while it waited for its setups, still takes a deploy's or an action's result.
+        if (s.status === "cancelled") yield* finishAdopted(run, stale.name);
+
         // The step's row changed while it ran (started_at, attempts); read it again.
         const row = (yield* db(Rows.loadStep(run.id, stale.name))) ?? stale;
         const now = Date.now();
@@ -3189,6 +3194,58 @@ export const layerCore = Layer.effect(RunsCore)(
         }
       });
 
+    /** The values of other steps that a task interpolates, which its key covers. */
+    const interpolated = (task: TaskSpec, byName: ReadonlyMap<string, Rows.StepRow>) =>
+      Object.fromEntries(
+        task.interpolates.map((n) => [n, JSON.parse(byName.get(n)?.value ?? "null")]),
+      );
+
+    /**
+     * Records how a shard of a task ended, and the result of its key once it passed. Its outputs are rooted
+     * before its rows name them, and its row and result commit together.
+     */
+    const recordShard = (
+      run: Rows.RunRow,
+      name: string,
+      index: number,
+      key: string,
+      r: { readonly result: JobResult; readonly usage: Usage; readonly startedAt: number | null },
+    ) =>
+      Effect.gen(function* () {
+        const now = Date.now();
+
+        yield* Outputs.rooting.withPermits(1)(
+          Effect.gen(function* () {
+            if (r.result._tag === "Passed") yield* keep(r.result.outputs);
+
+            yield* db(
+              sql.withTransaction(
+                Effect.gen(function* () {
+                  yield* sql`insert or replace into shards (run_id, step, shard, key, status, started_at, finished_at, cpu_seconds, memory_peak)
+                  values (${run.id}, ${name}, ${index}, ${key}, ${r.result._tag === "Passed" ? "passed" : "failed"}, ${r.startedAt}, ${now},
+                    ${r.usage.cpuSeconds}, ${r.usage.memoryPeakBytes})`;
+
+                  if (r.result._tag === "Passed")
+                    yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, provenance)
+                    values (${key}, ${run.id}, ${name}, ${run.trust}, ${JSON.stringify(r.result.value ?? null)},
+                      ${JSON.stringify(r.result.outputs ?? {})}, ${now}, ${poolOf(run)})`;
+                }),
+              ),
+            );
+          }),
+        );
+
+        if (r.startedAt !== null)
+          yield* estimates.shardSettled(run.project, {
+            run: run.id,
+            step: name,
+            index,
+            startedAt: r.startedAt,
+            finishedAt: now,
+            memoryPeak: r.usage.memoryPeakBytes,
+          });
+      });
+
     const step = (runId: string, name: string) =>
       Effect.gen(function* () {
         const run = yield* db(Rows.loadRun(runId));
@@ -3198,15 +3255,8 @@ export const layerCore = Layer.effect(RunsCore)(
 
         if (Rows.terminal(row.status)) return row.status;
 
-        if (run.status === "cancelled") {
-          // Such as one superseded since the restart, whose deploy goes on.
-          yield* finishAdopted(run, name);
-          const now = (yield* db(Rows.loadStep(runId, name))) ?? row;
-
-          return Rows.terminal(now.status)
-            ? now.status
-            : yield* settle(run, now, { status: "cancelled" });
-        }
+        // Such as one superseded since the restart, whose deploy goes on (`settle`).
+        if (run.status === "cancelled") return yield* settle(run, row, { status: "cancelled" });
 
         const spec = Rows.spec(row);
 
@@ -3858,11 +3908,7 @@ export const layerCore = Layer.effect(RunsCore)(
         }
 
         const task = spec.task!;
-
-        const values = Object.fromEntries(
-          task.interpolates.map((n) => [n, JSON.parse(byName.get(n)?.value ?? "null")]),
-        );
-
+        const values = interpolated(task, byName);
         const prepared = ready(run, row, setups);
 
         if (task.each !== null)
@@ -4101,41 +4147,7 @@ export const layerCore = Layer.effect(RunsCore)(
                 return r;
               }
 
-              const passed = r.result._tag === "Passed";
-              const now = Date.now();
-
-              // Its outputs are rooted before its rows name them, and its row and result commit together.
-              yield* Outputs.rooting.withPermits(1)(
-                Effect.gen(function* () {
-                  if (r.result._tag === "Passed") yield* keep(r.result.outputs);
-
-                  yield* db(
-                    sql.withTransaction(
-                      Effect.gen(function* () {
-                        yield* sql`insert or replace into shards (run_id, step, shard, key, status, started_at, finished_at, cpu_seconds, memory_peak)
-            values (${runId}, ${name}, ${index}, ${shardKeys[index - 1]!}, ${passed ? "passed" : "failed"}, ${r.startedAt}, ${now},
-              ${r.usage.cpuSeconds}, ${r.usage.memoryPeakBytes})`;
-
-                        if (r.result._tag === "Passed")
-                          yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, provenance)
-              values (${shardKeys[index - 1]!}, ${runId}, ${name}, ${run.trust}, ${JSON.stringify(r.result.value ?? null)},
-                ${JSON.stringify(r.result.outputs ?? {})}, ${now}, ${poolOf(run)})`;
-                      }),
-                    ),
-                  );
-                }),
-              );
-
-              if (r.startedAt !== null)
-                yield* estimates.shardSettled(run.project, {
-                  run: runId,
-                  step: name,
-                  index,
-                  startedAt: r.startedAt,
-                  finishedAt: now,
-                  memoryPeak: r.usage.memoryPeakBytes,
-                });
-
+              yield* recordShard(run, name, index, shardKeys[index - 1]!, r);
               yield* claimed!.release([shardKeys[index - 1]!]);
 
               if (r.result._tag !== "Passed" && !failed) {
@@ -4761,21 +4773,27 @@ export const layerCore = Layer.effect(RunsCore)(
     // ---------------------------------------------------------------------------------- settleAdopted
 
     /**
-     * Ends what a cancelled run's step has of the workers a restart left running. Those whose result is
+     * Ends what a step that won't run, such as a cancelled run's, has of the workers a restart left running. Those whose result is
      * journaled (an action, a host deploy, a task that holds a lease) are waited for, as a cancel waits for an
      * action, and an unsharded one's result settles the step. A sharded step's result needs all its shards,
-     * so the run's end cancels it, as it does one whose worker never started its job or was lost. The other
-     * workers stop at once.
+     * so the run's end cancels it, as it does one whose worker never started its job or was lost; each
+     * shard's outcome and result are kept, as when its run was superseded while it ran. The other workers
+     * stop at once.
      */
-    const finishAdopted = (run: Rows.RunRow, name: string) =>
+    const finishAdopted = (run: Rows.RunRow, name: string): Effect.Effect<void> =>
       Effect.gen(function* () {
-        const mine = jobs
-          .adopted()
-          .flatMap((a) =>
-            a.spec._tag === "Step" && a.spec.run.id === run.id && a.spec.step === name
-              ? [{ id: a.id, keeps: a.keepsResult, shard: a.spec.shard?.index ?? null }]
-              : [],
-          );
+        const mine = jobs.adopted().flatMap((a) =>
+          a.spec._tag === "Step" && a.spec.run.id === run.id && a.spec.step === name
+            ? [
+                {
+                  id: a.id,
+                  keeps: a.keepsResult,
+                  shard: a.spec.shard ?? null,
+                  startedAt: a.startedAt,
+                },
+              ]
+            : [],
+        );
 
         if (mine.length === 0) return;
         const row = yield* db(Rows.loadStep(run.id, name));
@@ -4791,6 +4809,13 @@ export const layerCore = Layer.effect(RunsCore)(
 
         if (row === undefined || kept.length === 0) return;
         const spec = Rows.spec(row);
+        const task = spec.task;
+
+        // A task with `each` keeps what its files did instead (`eachTask`).
+        const byName =
+          task !== null && task.each === null && kept.some((w) => w.shard !== null)
+            ? new Map((yield* db(Rows.loadSteps(run.id))).map((s) => [s.name, s]))
+            : undefined;
 
         const collect = {
           tests: [] as Array<Extract<JobEvent, { _tag: "Tests" }>["results"][number]>,
@@ -4810,9 +4835,25 @@ export const layerCore = Layer.effect(RunsCore)(
               const done = yield* Effect.forEach(
                 kept,
                 (w) =>
-                  jobs
-                    .reattach(w.id, heard(run, row, w.shard, collect), spec.timeout, true)
-                    .pipe(Effect.map((d) => ({ ...d, shard: w.shard }))),
+                  Effect.gen(function* () {
+                    const d = yield* jobs.reattach(
+                      w.id,
+                      heard(run, row, w.shard?.index ?? null, collect),
+                      spec.timeout,
+                      true,
+                    );
+
+                    if (w.shard !== null && byName !== undefined && d.result._tag !== "Lost")
+                      yield* recordShard(
+                        run,
+                        name,
+                        w.shard.index,
+                        taskKey(task!.keyBase, interpolated(task!, byName), w.shard),
+                        { ...d, startedAt: w.startedAt },
+                      );
+
+                    return { ...d, shard: w.shard };
+                  }),
                 { concurrency: "unbounded" },
               );
 

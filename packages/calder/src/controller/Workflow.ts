@@ -2,6 +2,7 @@ import { Domain } from "@calder-ci/api";
 import { Event } from "@calder-ci/core";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FiberMap from "effect/FiberMap";
 import * as FiberSet from "effect/FiberSet";
@@ -79,6 +80,18 @@ export const branchOf = (event: Domain.Event, defaultBranch: string) =>
             ? (event.branch ?? defaultBranch)
             : defaultBranch;
 
+/**
+ * How long Calder waits for Gitea to say whether a run's commit is on the default branch (`within`), of the 5
+ * minutes Gitea's own retries take, and how long after a restart's check found no answer it asks again
+ * (`again`). `within` stays below the 10 minutes after which Jobs stops the adopted workers no step reattached.
+ */
+export const GiteaPatience = Context.Reference<{
+  readonly within: Duration.Input;
+  readonly again: Duration.Input;
+}>("calder/controller/GiteaPatience", {
+  defaultValue: () => ({ within: "2 minutes", again: "1 minute" }),
+});
+
 export const layer = Layer.effect(Runs)(
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -88,6 +101,7 @@ export const layer = Layer.effect(Runs)(
     const live = yield* Live;
     const projects = yield* Projects;
     const config = yield* Config;
+    const patience = yield* GiteaPatience;
 
     const db = <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
       effect.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
@@ -326,7 +340,8 @@ export const layer = Layer.effect(Runs)(
      * Why a run of the default branch at `sha` isn't one, null when it is or when `event` isn't of that branch.
      * A run of the default branch may get its secrets and runs in its pool, so its commit must be the branch's
      * head at Gitea or one it descends from, not only where a webhook says: one signed with a leaked secret
-     * could name any commit.
+     * could name any commit. Fails with why Calder can't tell, such as a Gitea that doesn't answer within
+     * `GiteaPatience`'s `within`.
      */
     const offDefaultBranch = (project: Project, event: Domain.Event, sha: string) =>
       Effect.gen(function* () {
@@ -341,21 +356,24 @@ export const layer = Layer.effect(Runs)(
         const on =
           head === sha ||
           (yield* contains) ||
-          (yield* mirror.fetch(project.name).pipe(
-            Effect.andThen(contains),
-            Effect.orElseSucceed(() => false),
-          ));
+          (yield* mirror.fetch(project.name).pipe(Effect.andThen(contains)));
 
         return on
           ? null
           : `${Event.describe(event)} of ${project.name} names ${sha.slice(0, 12)}, which isn't on ${project.defaultBranch} at Gitea (its head is ${head.slice(0, 12)})`;
       }).pipe(
+        // git's fetch has no timeout of its own.
+        Effect.timeout(patience.within),
         Effect.catchCause(() =>
-          Effect.succeed(
+          Effect.fail(
             `Calder couldn't ask Gitea whether ${sha.slice(0, 12)} is on ${project.defaultBranch}`,
           ),
         ),
       );
+
+    /** `offDefaultBranch`, where not knowing is reason enough, as for a new run. */
+    const notOnDefaultBranch = (project: Project, event: Domain.Event, sha: string) =>
+      offDefaultBranch(project, event, sha).pipe(Effect.catch((why) => Effect.succeed(why)));
 
     /**
      * Why Calder wouldn't trust a run it trusted when it started (`create`), such as a run of renovate's
@@ -373,35 +391,65 @@ export const layer = Layer.effect(Runs)(
         : null;
     };
 
-    // A restart interrupted these; their steps that were running start over, unless Calder no longer
-    // trusts the run's code, or its commit isn't on the default branch it claims, as a run from before Calder
-    // checked that might not be: those stop what still runs for them. Cancelled ones only finish. Each run
-    // on its own and beside the controller's start: Gitea, which the check asks, may take minutes, and
-    // neither the agents connecting nor the adopted workers Jobs gives up after 10 minutes wait for it.
+    /** Cancels a run Calder no longer trusts, and stops what still runs for it. */
+    const distrust = (runId: string, why: string) =>
+      core.cancel(runId, why).pipe(Effect.andThen(core.settleAdopted(runId, { stop: true })));
+
+    /**
+     * Drives a run a restart interrupted, unless Calder no longer trusts the run's code or its commit isn't on
+     * the default branch it claims, as a run from before Calder checked that might not be: those stop what
+     * still runs for them. One that Gitea can't vouch for within `GiteaPatience` starts nothing new until it
+     * does, such as for a branch that became the default since, while its workers run on and their steps take
+     * their results: stopped, a host's deploy would stop mid-switch, and left alone, Jobs would stop it 10
+     * minutes after the restart.
+     */
+    const resume = (r: Rows.RunRow) =>
+      Effect.gen(function* () {
+        const project = projects.get(r.project);
+        const event = JSON.parse(r.event) as Domain.Event;
+        const untrusted = distrusted(r);
+
+        const ask =
+          untrusted !== null ||
+          r.status === "cancelled" ||
+          r.trust !== "trusted" ||
+          project === undefined
+            ? Effect.succeed(untrusted)
+            : offDefaultBranch(project, event, r.sha);
+
+        const first = yield* Effect.result(ask);
+        let why = first._tag === "Success" ? first.success : null;
+
+        if (first._tag === "Failure") {
+          yield* Effect.logWarning(`${first.failure}, so ${r.id} waits for it`);
+
+          // Asked again until it answers, unless the run is cancelled meanwhile, which needs no answer.
+          const answered = Effect.gen(function* () {
+            while (true) {
+              yield* Effect.sleep(patience.again);
+
+              if ((yield* db(Rows.loadRun(r.id)))?.status === "cancelled") return null;
+              const again = yield* Effect.result(ask);
+
+              if (again._tag === "Success") return again.success;
+            }
+          });
+
+          [, why] = yield* Effect.all([core.settleAdopted(r.id), answered], { concurrency: 2 });
+        }
+
+        if (why !== null) yield* distrust(r.id, why);
+        yield* start(r.id);
+      }).pipe(Effect.catchCause((cause) => Effect.logError(`resuming ${r.id} failed`, cause)));
+
+    // Each run on its own and beside the controller's start: Gitea, which the check asks, may take minutes,
+    // and neither the agents connecting nor other runs' adopted workers wait for it.
     const unfinished = yield* db(sql<Rows.RunRow>`select * from runs
     where status in ('queued', 'planning', 'running') or (status = 'cancelled' and finished_at is null) order by created_at`);
 
-    yield* Effect.forEach(
-      unfinished,
-      (r) =>
-        Effect.gen(function* () {
-          const project = projects.get(r.project);
-
-          const why =
-            distrusted(r) ??
-            (r.status === "cancelled" || r.trust !== "trusted" || project === undefined
-              ? null
-              : yield* offDefaultBranch(project, JSON.parse(r.event) as Domain.Event, r.sha));
-
-          if (why !== null) {
-            yield* core.cancel(r.id, why);
-            yield* core.settleAdopted(r.id, { stop: true });
-          }
-
-          yield* start(r.id);
-        }),
-      { concurrency: "unbounded", discard: true },
-    ).pipe(Effect.forkScoped);
+    yield* Effect.forEach(unfinished, resume, { concurrency: "unbounded", discard: true }).pipe(
+      Effect.forkScoped,
+    );
 
     const create: Runs["Service"]["create"] = (input) =>
       Effect.gen(function* () {
@@ -424,7 +472,7 @@ export const layer = Layer.effect(Runs)(
         const event = input.event;
         const branch = branchOf(event, project.defaultBranch);
 
-        const off = yield* offDefaultBranch(project, event, input.sha);
+        const off = yield* notOnDefaultBranch(project, event, input.sha);
 
         if (off !== null) return yield* RunError.make({ message: off });
 
@@ -519,7 +567,7 @@ export const layer = Layer.effect(Runs)(
 
           // Also a retry in place, which `create` doesn't see.
           if (row.trust === "trusted" && project !== undefined) {
-            const off = yield* offDefaultBranch(
+            const off = yield* notOnDefaultBranch(
               project,
               JSON.parse(row.event) as Domain.Event,
               row.sha,

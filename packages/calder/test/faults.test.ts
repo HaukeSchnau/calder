@@ -6,7 +6,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import { RunsCore } from "#/controller/Runs.ts";
 import * as Workflow from "#/controller/Workflow.ts";
-import { m1, type Outcome, type Scenario, simulate, storePath, task } from "./faults.ts";
+import { m1, type Outcome, type Scenario, setup, simulate, storePath, task } from "./faults.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -306,6 +306,92 @@ describe("an agent's worker, which outlives the controller", () => {
           expect(outcome.journal).toBe(0);
         }
       }),
+  );
+});
+
+describe("a deploy's worker that ran on while the controller restarted", () => {
+  /**
+   * The deploy starts from its setup, and the controller dies as its worker reports its result. The next
+   * controller's step for it asks for the setup again, and a newer push supersedes the run meanwhile: that
+   * ask holds the database until the supersede waits for it, so the step finds its run cancelled before it
+   * reattached the worker.
+   */
+  it.live("finishes when its run is superseded before its step reattached it", () =>
+    Effect.gen(function* () {
+      const asked = yield* Deferred.make<void>();
+      let killed = false;
+      let wanted = 0;
+
+      const outcome = yield* simulate({
+        runs: [
+          {
+            id: "app-2",
+            event: push,
+            steps: [
+              setup("install"),
+              task("deploy", { needs: ["install"], lease: true, neverReuse: true }),
+            ],
+          },
+        ],
+        faults: {
+          kill: ({ sql }) => {
+            if (killed || !/^\s*update jobs set result/.test(sql)) return undefined;
+            killed = true;
+
+            return "before";
+          },
+          slow: (sql) => {
+            if (!/^\s*update steps set wanted = 1/.test(sql) || ++wanted < 2) return 0;
+            Deferred.doneUnsafe(asked, Effect.void);
+
+            return 30;
+          },
+        },
+        restarted: Deferred.await(asked).pipe(
+          Effect.andThen(RunsCore.use((core) => core.supersede("app-2", "superseded by #3"))),
+        ),
+      });
+
+      expect(outcome.controllers).toBe(2);
+      expect(outcome.violations).toEqual([]);
+      expect(outcome.runs.get("app-2")).toBe("cancelled");
+      expect(outcome.steps.get("app-2 deploy")).toBe("passed");
+      expect(outcome.journal).toBe(0);
+    }),
+  );
+
+  /**
+   * m1's worker deploys while the controller restarts, and Gitea fails or never answers the next one's first
+   * two asks whether the push's commit is on main.
+   */
+  it.live("runs on while the next controller can't ask Gitea whether its commit is on main", () =>
+    Effect.gen(function* () {
+      for (const answer of ["fails", "never"] as const) {
+        let asks = 0;
+
+        const outcome = yield* simulate({
+          runs: [
+            {
+              id: "app-2",
+              event: push,
+              steps: [task("ship", { platform: "aarch64-darwin", lease: true, neverReuse: true })],
+            },
+          ],
+          agents: [m1],
+          duration: () => 150,
+          reconnect: 30,
+          faults: {
+            kill: once(/^\s*update steps set status = 'running'/),
+            head: (controller) => (controller > 1 && ++asks <= 2 ? answer : undefined),
+          },
+        });
+
+        expect(outcome.controllers).toBe(2);
+        expect(outcome.violations).toEqual([]);
+        expect(outcome.runs.get("app-2")).toBe("passed");
+        expect(outcome.steps.get("app-2 ship")).toBe("passed");
+      }
+    }),
   );
 });
 
