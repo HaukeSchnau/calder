@@ -7,8 +7,8 @@ import { appAttr, type PlannedStep, type PlanSpec, type Records } from "#/Protoc
 import * as Values from "#/Values.ts";
 
 /**
- * bun:sqlite blocks the event loop while a statement runs, and a worker drops its connection after five
- * seconds without a ping. Large writes go in pieces with this pause between them, so pings get through.
+ * The controller's one SQLite connection runs a statement at a time (Sqlite.ts). Large writes go in pieces
+ * with this pause between them, so other fibers' statements, such as a worker's RPC's, get through.
  */
 export const pause = Effect.sleep("50 millis");
 

@@ -681,9 +681,14 @@ export const layerCore = Layer.effect(RunsCore)(
 
         if (run.plan !== null) return JSON.parse(run.plan) as PlanSpec;
         const now = Date.now();
-        yield* db(
-          sql`update runs set status = 'planning', started_at = ${now} where id = ${runId}`,
+
+        // A cancel that came since the read wins: the driver then finishes the run.
+        const planning = yield* db(
+          sql`update runs set status = 'planning', started_at = ${now}
+          where id = ${runId} and status in ('queued', 'planning') returning id`,
         );
+
+        if (planning.length === 0) return null;
         yield* publishRun(runId);
 
         const pipelineDir = yield* mirror.fetch(run.project).pipe(
@@ -4339,31 +4344,46 @@ export const layerCore = Layer.effect(RunsCore)(
         yield* comments.touch(runId);
       }).pipe(Effect.catchCause((cause) => Effect.logError("finish failed", cause)));
 
+    // The row and the signal that stops the run's work change together, also when the caller goes away.
     const cancel = (runId: string, reason: string) =>
       Effect.gen(function* () {
-        const rows = yield* db(sql<{
-          id: string;
-        }>`update runs set status = 'cancelled', error = ${reason}
-        where id = ${runId} and ${sql.in("status", activeStatuses)} returning id`);
+        const rows = yield* Effect.uninterruptible(
+          db(sql<{
+            id: string;
+          }>`update runs set status = 'cancelled', error = ${reason}
+        where id = ${runId} and ${sql.in("status", activeStatuses)} returning id`).pipe(
+            Effect.tap((rows) =>
+              rows.length === 0 ? Effect.void : Deferred.succeed(cancelSignal(runId), reason),
+            ),
+          ),
+        );
 
         if (rows.length === 0) return;
-        yield* Deferred.succeed(cancelSignal(runId), reason);
         yield* publishRun(runId);
       });
 
     const supersede = (runId: string, reason: string) =>
       Effect.gen(function* () {
-        const rows = yield* db(sql<{
-          id: string;
-        }>`update runs set status = 'cancelled', error = ${reason}
-        where id = ${runId} and ${sql.in("status", activeStatuses)} returning id`);
+        const rows = yield* Effect.uninterruptible(
+          db(sql<{
+            id: string;
+          }>`update runs set status = 'cancelled', error = ${reason}
+        where id = ${runId} and ${sql.in("status", activeStatuses)} returning id`).pipe(
+            Effect.tap((rows) =>
+              rows.length === 0
+                ? Effect.void
+                : Effect.suspend(() => {
+                    // Before the signal: the run's queued claims leave the queues at once, so no slot goes
+                    // to them and none counts as a claim waiting for a superseded build's slot (`stopsBuild`).
+                    for (const pool of pools()) pool.withdraw(runId);
+
+                    return Deferred.succeed(supersedeSignal(runId), reason);
+                  }),
+            ),
+          ),
+        );
 
         if (rows.length === 0) return;
-
-        // Before the signal: the run's queued claims leave the queues at once, so no slot goes to them and
-        // none counts as a claim waiting for a superseded build's slot (`stopsBuild`).
-        for (const pool of pools()) pool.withdraw(runId);
-        yield* Deferred.succeed(supersedeSignal(runId), reason);
         yield* publishRun(runId);
       });
 

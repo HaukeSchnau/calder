@@ -3,12 +3,13 @@
 // earlier runs of the same size, through the controller's own SQLite client, and prints how the event
 // loop fared meanwhile. The arguments are the directory to keep the database in, and how many derivations
 // each plan evaluated: 7,200 make a plan of 1.4 MB, as srv-2's largest were on 2 Dec.
-import { SqliteClient, SqliteMigrator } from "@effect/sql-sqlite-bun";
+import { SqliteMigrator } from "@effect/sql-sqlite-bun";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import { join } from "node:path";
 import { migrations } from "#/controller/Db.ts";
+import * as Sqlite from "#/controller/Sqlite.ts";
 import type { PlanSpec } from "#/Protocol.ts";
 import { sha, simulate, task } from "./faults.ts";
 
@@ -70,7 +71,7 @@ const client = Layer.effectDiscard(
     yield* sql`pragma synchronous = normal`;
     yield* sql`pragma wal_autocheckpoint = 0`;
   }),
-).pipe(Layer.provideMerge(SqliteClient.layer({ filename: file })), Layer.orDie);
+).pipe(Layer.provideMerge(Sqlite.layer({ filename: file })), Layer.orDie);
 
 await Effect.runPromise(
   seed.pipe(

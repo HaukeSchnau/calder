@@ -165,11 +165,6 @@ export interface Scenario {
   readonly agents?: ReadonlyArray<AgentUsage>;
   /** How long the runs have to end once nothing kills the controller any more; 10 s by default. */
   readonly patience?: number;
-  /**
-   * `sync` runs each statement at once, as bun:sqlite on the event loop does; `yielding` lets other fibers
-   * run before each, as a client whose statements run on another thread does. `sync` by default.
-   */
-  readonly statements?: "sync" | "yielding";
   /** srv-2's task slots, 1 by default. */
   readonly tasks?: number;
   /** Runs beside the first controller once it started, such as a cancel through its Runs. */
@@ -871,7 +866,8 @@ export const simulate = (scenario: Scenario) =>
         Layer.effect(SqlClient.SqlClient)(
           clientOf(db, {
             around: statement(incarnation),
-            yields: scenario.statements === "yielding",
+            // Other fibers run between the controller's statements, which run on its SQLite thread.
+            yields: true,
           }),
         ).pipe(Layer.provide(Reactivity.layer));
 
