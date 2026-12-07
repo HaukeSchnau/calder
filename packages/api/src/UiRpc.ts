@@ -113,7 +113,14 @@ export class UiRpcs extends RpcGroup.make(
    * as the nightly audit does.
    */
   Rpc.make("audit", {
-    payload: { project: Schema.String },
+    payload: {
+      project: Schema.String,
+      /**
+       * Names one `calder audit`, which asks again under it after a dropped connection: it then gets the
+       * audit it started, also one that ended meanwhile, instead of starting another.
+       */
+      request: Schema.optional(Schema.String),
+    },
     success: Schema.Array(AuditMismatch),
     error: NotFound,
   }),
