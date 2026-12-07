@@ -547,6 +547,17 @@ const checkout = (job: StepJob, src: string, keep: ReadonlyArray<string>) =>
     );
   });
 
+/**
+ * Removes what the slot's next checkout would, and its TMPDIR, once the job ends and its outputs are
+ * stored. Until then they took a host's disk for nothing: on m1 each t3code slot kept about 750 MB of
+ * built apps between jobs, and m1's cleanup, short of disk, removed whole slots with their installs.
+ */
+export const tidy = (src: string, keep: ReadonlyArray<string>, tmp: string) =>
+  Exec.run(["git", "-C", src, "clean", "-q", "-ffdx", ...keep.flatMap((p) => ["-e", p])]).pipe(
+    Effect.andThen(Effect.sync(() => rmSync(tmp, { recursive: true, force: true }))),
+    Effect.ignore,
+  );
+
 /** A snapshot only saves the next slot an install; failing to take one never fails the task. */
 const remember = (slot: Workspace.Slot, deps: string) =>
   Workspace.remember(slot, deps).pipe(
@@ -674,8 +685,10 @@ const prepare = (
     if (slot.restored)
       yield* log("calder", `cloned a prepared workspace in ${Date.now() - opened} ms`);
     const workspace = slot.src;
-    yield* checkout(job, workspace, setup === undefined ? preserved(workspace) : setup.keep);
+    const keep = setup === undefined ? preserved(workspace) : setup.keep;
+    yield* checkout(job, workspace, keep);
     const tmp = freshTmp(slot.root);
+    yield* Effect.addFinalizer(() => tidy(workspace, keep, tmp));
     const profile = join(yield* shellRoots(slot.root), "shell");
 
     const prelude = [
