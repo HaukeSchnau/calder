@@ -134,4 +134,40 @@ describe("migrations", () => {
       ),
     ),
   );
+
+  it.live(
+    "0037's fill goes on from where a restart left it, and keeps a file result's written since",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* migrate("0036_wanted_setups");
+        // Without the project's row, the fill reads a push to main as trusted.
+        yield* sql`insert into runs (id, project, number, event, sha, commit_title, author, commit_time, trust, status, created_at, trace_id, span_id)
+          values ('p-1', 'p', 1, '{"_tag":"Push","branch":"main"}', 'a', 't', 'h', 1, 'trusted', 'passed', 1, 't', 's')`;
+        yield* sql`with recursive n(i) as (select 1 union all select i + 1 from n where i < 10)
+          insert into file_results (key, project, step, file, run_id, trust, status, duration_ms, created_at)
+          select 'f-' || i, 'p', 's', 'a.test.ts', 'p-1', 'trusted', 'passed', 1, 1 from n`;
+        yield* migrate("0037_provenance");
+
+        // A fill that got down to rowid 5 before the controller restarted.
+        yield* sql`update file_results set provenance = 'trusted' where rowid > 5`;
+        yield* sql`update file_provenance_backfill set upto = 5`;
+        // Since then retention pruned rowid 5, and the controller wrote a file result there with its own.
+        yield* sql`delete from file_results where rowid = 5`;
+        yield* sql`insert into file_results (rowid, key, project, step, file, run_id, trust, status, duration_ms, created_at, provenance)
+          values (5, 'f-new', 'p', 's', 'a.test.ts', 'p-1', 'trusted', 'passed', 1, 2, 'default-branch')`;
+        yield* fillFileProvenance;
+
+        expect(
+          (yield* sql<{
+            provenance: string | null;
+          }>`select provenance from file_results order by rowid`).map((r) => r.provenance),
+        ).toEqual([...Array(4).fill("trusted"), "default-branch", ...Array(5).fill("trusted")]);
+        expect(yield* sql`select upto from file_provenance_backfill`).toEqual([]);
+      }).pipe(
+        Effect.provide(
+          Layer.effect(SqlClient.SqlClient)(client).pipe(Layer.provide(Reactivity.layer)),
+        ),
+      ),
+  );
 });

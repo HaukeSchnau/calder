@@ -68,7 +68,11 @@ import { clientOf, type Rows as Found } from "./sqlite.ts";
 
 /** Something that must never happen, however the controller dies. */
 export interface Violation {
-  readonly invariant: "twice" | "lost" | "lease" | "unpinned" | "unended" | "redone";
+  /**
+   * `swept`: a worker the last controller adopted that no step reattached nor abandoned by the time every
+   * run ended, so only Jobs' sweep stops it, 10 minutes after the restart. It doesn't model that deadline.
+   */
+  readonly invariant: "twice" | "lost" | "lease" | "unpinned" | "unended" | "redone" | "swept";
   readonly detail: string;
 }
 
@@ -87,6 +91,8 @@ export interface Faults {
   readonly slow?: (sql: string) => number;
   /** Milliseconds Gitea takes to take a commit status, or `never` for a Gitea that doesn't answer. */
   readonly gitea?: (context: string, state: string) => number | "never";
+  /** How Gitea answers the `n`th controller's ask for a branch's head, which it gives by default. */
+  readonly head?: (controller: number) => "fails" | "never" | undefined;
 }
 
 /** What the scenario saw of the world so far. */
@@ -140,6 +146,8 @@ interface Incarnation {
   readonly sql: Deferred.Deferred<SqlClient.SqlClient>;
   /** The workers it started or adopted, whose calls it takes (WorkerServer `authorize`). */
   readonly known: Set<string>;
+  /** The workers it adopted from the controllers before. */
+  readonly adopted: Set<string>;
   /** Adopted workers a step reattached, or that it abandoned. */
   readonly reattached: Set<string>;
 }
@@ -178,6 +186,8 @@ export interface Scenario {
   readonly tasks?: number;
   /** Runs beside the first controller once it started, such as a cancel through its Runs. */
   readonly meanwhile?: Effect.Effect<void, never, Workflow.Runs | RunsCore | SqlClient.SqlClient>;
+  /** Runs beside the second controller once it started, as `meanwhile` does beside the first. */
+  readonly restarted?: Effect.Effect<void, never, Workflow.Runs | RunsCore | SqlClient.SqlClient>;
   /** Called once the runs are in the database, as the first controller starts. */
   readonly onStart?: () => void;
   /**
@@ -255,6 +265,17 @@ export const task = (
     offload: false,
     ...(options.lease === true ? { lease: true } : {}),
   },
+});
+
+/** A setup of the dependencies `deps` that the tasks that need it start from. */
+export const setup = (name: string): PlannedStep => ({
+  ...fields,
+  name,
+  kind: "setup",
+  needs: [],
+  target: false,
+  detail: name,
+  setup: { deps: "deps", platform: null },
 });
 
 /** m1's agent, which takes every pool's aarch64-darwin jobs. */
@@ -736,6 +757,7 @@ export const simulate = (scenario: Scenario) =>
           )
           .map((p) => {
             incarnation.known.add(p.id);
+            incarnation.adopted.add(p.id);
             const scope = Scope.makeUnsafe();
             world(Deferred.await(p.result).pipe(Effect.andThen(Scope.close(scope, Exit.void))));
 
@@ -927,6 +949,7 @@ export const simulate = (scenario: Scenario) =>
         Layer.succeed(InfrastructureRetries)(["5 millis", "5 millis"]),
         Layer.succeed(SpillEvery)("10 millis"),
         Layer.succeed(RouseAfterStart)("0 millis"),
+        Layer.succeed(Workflow.GiteaPatience)({ within: "50 millis", again: "20 millis" }),
         // Logs nobody follows: Live keeps each step's lines with timers that would outlive the scenario.
         Layer.succeed(Live)({
           publish: () => Effect.void,
@@ -1030,7 +1053,18 @@ export const simulate = (scenario: Scenario) =>
               }),
             ),
           requiredChecks: () => Effect.succeed([]),
-          head: () => Effect.succeed(sha),
+          head: () =>
+            alive(
+              Effect.suspend(() => {
+                const answer = faults.head?.(incarnation.n);
+
+                return answer === "fails"
+                  ? Effect.die(new Error("Gitea is down"))
+                  : answer === "never"
+                    ? Effect.never
+                    : Effect.succeed(sha);
+              }),
+            ),
           pullTitle: () => Effect.succeed("title"),
           comment: unused,
           dispatch: unused,
@@ -1133,7 +1167,7 @@ export const simulate = (scenario: Scenario) =>
 
     const patience = scenario.patience ?? 10_000;
     let incarnations = 0;
-    let beside: Fiber.Fiber<void> | undefined;
+    const besides: Array<Fiber.Fiber<void>> = [];
 
     while (true) {
       incarnations++;
@@ -1148,6 +1182,7 @@ export const simulate = (scenario: Scenario) =>
         agentsBack: Deferred.makeUnsafe<void>(),
         sql: Deferred.makeUnsafe<SqlClient.SqlClient>(),
         known: new Set(),
+        adopted: new Set(),
         reattached: new Set(),
       };
 
@@ -1178,10 +1213,11 @@ export const simulate = (scenario: Scenario) =>
         upNext = Deferred.makeUnsafe<Incarnation>();
       }
 
-      if (incarnation.n === 1 && Exit.isSuccess(up) && scenario.meanwhile !== undefined)
-        beside = yield* scenario.meanwhile.pipe(
-          Effect.provideContext(up.value),
-          Effect.forkIn(incarnation.scope),
+      const beside = [scenario.meanwhile, scenario.restarted][incarnation.n - 1];
+
+      if (Exit.isSuccess(up) && beside !== undefined)
+        besides.push(
+          yield* beside.pipe(Effect.provideContext(up.value), Effect.forkIn(incarnation.scope)),
         );
 
       const outcome = yield* Effect.raceFirst(
@@ -1210,8 +1246,13 @@ export const simulate = (scenario: Scenario) =>
     }
 
     // What runs beside the runs ends too, unless its controller died.
-    if (beside !== undefined)
-      yield* Fiber.await(beside).pipe(Effect.timeout(patience), Effect.ignore);
+    yield* Effect.forEach(besides, (beside) =>
+      Fiber.await(beside).pipe(Effect.timeout(patience), Effect.ignore),
+    );
+
+    for (const id of current?.adopted ?? [])
+      if (!current!.reattached.has(id))
+        violate("swept", `${whose(procs.get(id)!, current!.n)}: no step reattached it`);
 
     // Workers that still run end before the database is read.
     yield* Effect.forEach(live(), (p) => Deferred.await(p.result), { discard: true }).pipe(

@@ -176,7 +176,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   request's preview included, dies before it runs, saying so. A run of the default branch is one of a commit
   on it: before Calder starts one, the commit (a full commit id) must be the branch's head at Gitea or one it
   descends from, so a webhook signed with a leaked secret can't start one for another branch's commit. A
-  restart cancels an unfinished one whose commit isn't, and a rerun of one is refused. A repository Calder
+  restart cancels an unfinished one whose commit isn't, and a rerun of one is refused. An unfinished one that
+  Gitea can't vouch for within 2 minutes of a restart starts nothing new until Gitea does, while the workers
+  it had running finish, and a "no" then cancels it. A repository Calder
   enrols by itself takes its default branch from Gitea, not from the webhook. A project with them names its `defaultBranch`,
   since Calder otherwise takes it to be `main` until Gitea told it. The worker replaces the job's secrets and its token
   with `***` in what leaves it, also where JSON, a URL, a form or base64 encodes them: logs, test messages,

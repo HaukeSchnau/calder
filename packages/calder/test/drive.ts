@@ -122,9 +122,13 @@ export interface Drive {
   >;
   /**
    * Gitea's head of the default branch, with the commits it descends from as the mirror knows them once it
-   * fetched (`ancestors`); `app-2`'s commit by default.
+   * fetched (`ancestors`); `app-2`'s commit by default. Gitea fails the first `unanswered` asks for it.
    */
-  readonly defaultBranch?: { readonly head: string; readonly ancestors?: ReadonlyArray<string> };
+  readonly defaultBranch?: {
+    readonly head: string;
+    readonly ancestors?: ReadonlyArray<string>;
+    readonly unanswered?: number;
+  };
   /** The controller's `agents.deploys`: who deploys each host, and which projects may. None by default. */
   readonly deploys?: Readonly<
     Record<string, { readonly agent: string; readonly projects: ReadonlyArray<string> }>
@@ -483,6 +487,7 @@ export const drive = ({
     const history: Array<string> = [];
 
     const main = { head: defaultBranch?.head ?? sha, ancestors: defaultBranch?.ancestors ?? [] };
+    let unanswered = defaultBranch?.unanswered ?? 0;
 
     /** Whether the mirror fetched, which shows it the default branch's history. */
     let fetched = false;
@@ -520,6 +525,7 @@ export const drive = ({
       Layer.succeed(SpillEvery)("10 millis"),
       Layer.succeed(RouseAfterStart)(rouseAfterStart),
       Layer.succeed(RefuseAfterStart)(refuseAfterStart),
+      Layer.succeed(Workflow.GiteaPatience)({ within: "1 second", again: "20 millis" }),
       Live.layer,
       Layer.succeed(Agents)({
         ...makeAgents(null),
@@ -695,7 +701,10 @@ export const drive = ({
 
             return [];
           }),
-        head: () => Effect.succeed(main.head),
+        head: () =>
+          Effect.suspend(() =>
+            unanswered-- > 0 ? Effect.die(new Error("Gitea is down")) : Effect.succeed(main.head),
+          ),
         pullTitle: () => Effect.succeed("title"),
         comment: unused,
         dispatch: unused,

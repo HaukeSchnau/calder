@@ -9,8 +9,9 @@ import type { AgentUsage } from "#/controller/Agents.ts";
 import { notStarted } from "#/controller/Jobs.ts";
 import * as Rows from "#/controller/Rows.ts";
 import { RunsCore } from "#/controller/Runs.ts";
+import { taskKey } from "#/Keys.ts";
 import { compatibility, type JobResult, type PlannedStep } from "#/Protocol.ts";
-import { drive, step } from "./drive.ts";
+import { drive, sha, step } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -35,6 +36,28 @@ const task = (name: string, platform: string | null = null): PlannedStep => ({
     platform,
   },
 });
+
+const install: PlannedStep = {
+  ...step,
+  name: "install",
+  kind: "setup",
+  needs: [],
+  target: false,
+  detail: "pnpm install",
+  setup: { deps: "deps", platform: null },
+};
+
+/** A deploy on m1 that holds the project's lease, after `needs`. */
+const leased = (needs: ReadonlyArray<string> = [], shards: number | null = null): PlannedStep => {
+  const deploy = task("deploy", "aarch64-darwin");
+
+  return {
+    ...deploy,
+    needs: [...needs],
+    neverReuse: true,
+    task: { ...deploy.task!, lease: true, shards },
+  };
+};
 
 const m1: AgentUsage = {
   name: "m1",
@@ -381,30 +404,70 @@ describe("a run whose workers ran on while the controller restarted", () => {
     }),
   );
 
+  // The deploy's step reattaches its worker only once its setup ended, after the supersede.
+  it.live(
+    "takes the result of a deploy whose run a newer push superseded while its setup ran",
+    () =>
+      Effect.gen(function* () {
+        const superseded = yield* Deferred.make<void>();
+
+        const { status, jobs, steps } = yield* drive({
+          steps: [install, leased(["install"])],
+          agents: () => [m1],
+          adoptedSteps: [{ step: "deploy", agent: "m1", keeps: true }],
+          work: (name) => (name === "install" ? Deferred.await(superseded) : Effect.void),
+          result: () => passed,
+          meanwhile: Effect.gen(function* () {
+            yield* Rows.loadStep("app-2", "install").pipe(
+              Effect.repeat({
+                until: (row) => row?.status === "running",
+                schedule: Schedule.spaced("5 millis"),
+              }),
+            );
+            yield* RunsCore.use((core) => core.supersede("app-2", "superseded by #3"));
+            yield* Deferred.succeed(superseded, undefined);
+            yield* finished;
+          }).pipe(Effect.orDie),
+        });
+
+        expect(status).toBe("cancelled");
+        expect(jobs).toEqual(["install", "deploy (adopted on m1)"]);
+        expect(steps.get("deploy")?.status).toBe("passed");
+      }),
+  );
+
+  // A run superseded while it ran keeps each shard's outcome and result too.
   it.live("leaves a cancelled run's sharded deploy to cancel, though a shard's worker passed", () =>
     Effect.gen(function* () {
-      const deploy = task("deploy", "aarch64-darwin");
-
-      const { jobs, steps } = yield* drive({
-        steps: [{ ...deploy, neverReuse: true, task: { ...deploy.task!, lease: true, shards: 2 } }],
+      const { jobs, steps, read } = yield* drive({
+        steps: [leased([], 2)],
         agents: () => [m1],
         adoptedSteps: [{ step: "deploy", agent: "m1", keeps: true, shard: { index: 1, count: 2 } }],
         resume: cancelled("deploy"),
         result: () => passed,
         meanwhile: finished,
+        read: Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          Effect.all({
+            shards: sql`select shard, key, status from shards where run_id = 'app-2'`,
+            results: sql`select key, step, provenance from results where run_id = 'app-2'`,
+          }),
+        ),
       });
 
+      const key = taskKey("deploy", {}, { index: 1, count: 2 });
       expect(jobs).toEqual(["deploy (adopted on m1)"]);
       expect(steps.get("deploy")?.status).toBe("cancelled");
+      expect(read).toEqual({
+        shards: [{ shard: 1, key, status: "passed" }],
+        results: [{ key, step: "deploy", provenance: "default-branch" }],
+      });
     }),
   );
 
   it.live("stops the deploy of a run Calder no longer trusts", () =>
     Effect.gen(function* () {
-      const deploy = task("deploy", "aarch64-darwin");
-
       const { status, jobs, steps } = yield* drive({
-        steps: [{ ...deploy, neverReuse: true, task: { ...deploy.task!, lease: true } }],
+        steps: [leased()],
         event: { _tag: "Push", branch: "renovate/effect" },
         untrustedBranches: ["renovate/**"],
         agents: () => [m1],
@@ -416,6 +479,68 @@ describe("a run whose workers ran on while the controller restarted", () => {
       expect(status).toBe("cancelled");
       expect(jobs).toEqual(["deploy (abandoned)"]);
       expect(steps.get("deploy")?.status).toBe("cancelled");
+    }),
+  );
+});
+
+describe("the restart's check that a run's commit is on the default branch", () => {
+  // The run waits until Gitea answers its third ask, and its qa runs only then.
+  it.live("takes the result of the run's deploy while Gitea can't say", () =>
+    Effect.gen(function* () {
+      const { status, jobs, steps } = yield* drive({
+        steps: [leased(), task("qa")],
+        defaultBranch: { head: sha, unanswered: 2 },
+        agents: () => [m1],
+        adoptedSteps: [{ step: "deploy", agent: "m1", keeps: true }],
+        result: () => passed,
+      });
+
+      expect(status).toBe("passed");
+      expect(jobs).toEqual(["deploy (adopted on m1)", "qa"]);
+      expect(steps.get("deploy")?.status).toBe("passed");
+    }),
+  );
+
+  // Such as one of a branch that became the default since it started.
+  it.live("starts nothing until Gitea answers, and cancels the run on a no", () =>
+    Effect.gen(function* () {
+      const head = "a".repeat(40);
+
+      const { status, jobs, read } = yield* drive({
+        steps: [task("qa")],
+        defaultBranch: { head, unanswered: 1 },
+        read: Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) => sql`select error from runs where id = 'app-2'`,
+        ),
+      });
+
+      expect(status).toBe("cancelled");
+      expect(jobs).toEqual([]);
+      expect(read).toEqual([
+        {
+          error: `push to main of app names ${sha.slice(0, 12)}, which isn't on main at Gitea (its head is ${head.slice(0, 12)})`,
+        },
+      ]);
+    }),
+  );
+
+  it.live("drives a run though another run's check failed", () =>
+    Effect.gen(function* () {
+      const { status, jobs } = yield* drive({
+        steps: [task("qa")],
+        // app-0's event doesn't parse.
+        seed: Effect.flatMap(
+          SqlClient.SqlClient,
+          (
+            sql,
+          ) => sql`insert into runs (id, project, number, event, sha, commit_title, author, commit_time, trust, status,
+            created_at, trace_id, span_id) values ('app-0', 'app', 0, '{', ${sha}, 'title', 'hauke', 1, 'trusted', 'running', 0, 't', 's')`,
+        ),
+      });
+
+      expect(status).toBe("passed");
+      expect(jobs).toEqual(["qa"]);
     }),
   );
 });
