@@ -61,6 +61,20 @@ export const infrastructure = (lines: ReadonlyArray<string>): string | null => {
       /Failed to find a machine for remote build/.test(line)
         ? "no remote builder could take the build"
         : null,
+    // A host whose Nix and builders lack a system feature a derivation needs, such as an agent's for a NixOS
+    // test that needs kvm, or a system one of its dependencies has.
+    (line) => {
+      const m = /missing system features[\s\S]*?Required features: \{([^}]*)\}/.exec(line);
+
+      return m === null ? null : `no builder here has the system features ${m[1]!.trim()}`;
+    },
+    (line) => {
+      const m = /platform mismatch[\s\S]*?Required system: '(?:\x1b\[[0-9;]*m)?([^'\x1b]+)/.exec(
+        line,
+      );
+
+      return m === null ? null : `no builder here builds for ${m[1]}`;
+    },
     (line) =>
       line.startsWith("error: Nix daemon disconnected unexpectedly")
         ? "Nix lost its connection to a Nix daemon, its own or a builder's, in the middle of the build"

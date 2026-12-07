@@ -9,6 +9,9 @@
 # each in its run's pool's unit like any job, and pushes their derivations to the controller's store
 # itself.
 #
+# With `builds`, it also takes the controller's builds of this host's platform, each in its run's pool's
+# unit, which this host's Nix daemon builds, and puts their outputs into the binary cache with `publish`.
+#
 # With `deploys`, it also switches this host for Calder's Deploy.host steps, as its own user through
 # calder-switch@ (switch.nix). With `slots = 0` it does nothing else: no job units, pool users or
 # firewall rules, for hosts that run no CI jobs.
@@ -271,6 +274,17 @@ in
         description = "File with the SSH key the agent pushes to `store` with, loaded as the systemd credential `store-key`.";
       };
     };
+    builds = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 0;
+      description = "How many of the controller's builds of this platform it runs at once, beside `slots` (`--builds`, which the agent gets as CALDER_BUILDS): this host's Nix daemon builds them, outside the jobs' slice and `memory`, so this is how many `nix build`s the host takes from Calder. Needs `publish`.";
+    };
+    publish = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/run/current-system/sw/bin/nix-cache-publish";
+      description = "The host's command that puts a build's outputs, its arguments, into the binary cache and returns once the cache serves them (`--publish`, which the agent gets as CALDER_PUBLISH_COMMAND). It runs as the agent's user: a job's unit asks the agent to publish the outputs of the derivation it builds.";
+    };
     deploys = {
       enable = lib.mkEnableOption "deploys of this host through the agent (Calder's Deploy.host)";
       host = lib.mkOption {
@@ -360,6 +374,10 @@ in
             message = "a Calder agent evaluates in its jobs' units: give services.calder.agent slots";
           }
           {
+            assertion = cfg.builds == 0 || (runsJobs && cfg.publish != null);
+            message = "a Calder agent builds in its jobs' units and publishes what it builds: give services.calder.agent slots and publish";
+          }
+          {
             # Only the iptables firewall loads the rules below, which keep jobs off the host and its LAN.
             assertion =
               !runsJobs
@@ -407,6 +425,11 @@ in
             CALDER_EVALUATION_STORE =
               lib.replaceStrings [ "%d" ] [ "/run/credentials/${cfg.service}.service" ]
                 cfg.evaluations.store;
+          }
+          # Not `--builds` either, for the same reason: an older Calder ignores these.
+          // lib.optionalAttrs (cfg.builds > 0) {
+            CALDER_BUILDS = toString cfg.builds;
+            CALDER_PUBLISH_COMMAND = cfg.publish;
           };
           serviceConfig = {
             User = cfg.user;

@@ -99,6 +99,11 @@ export interface Remote {
   /** On an agent that evaluates: the controller's store, where an evaluation job pushes its derivations. */
   readonly store?: string;
   /**
+   * For a build the agent started as its own user: the host's command that publishes the build's outputs to
+   * the binary cache (Publish `outputs`). A worker in a unit asks its agent to instead (`bridged`).
+   */
+  readonly publish?: string;
+  /**
    * In a unit of an agent's host (`calder agent --units`): `url` leads to the agent's socket, where an
    * evaluation asks the agent to push its derivations (ControllerProxy `serve`'s `push`).
    */

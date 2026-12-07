@@ -40,6 +40,25 @@ describe("an infrastructure failure of a build", () => {
     ).toBe(`the store lost ${drv}`);
   });
 
+  it("is a system feature no builder of the host has", () => {
+    // Nix 2.34 on an agent's host, for a NixOS test that needs kvm.
+    expect(
+      infrastructure([
+        "error: Cannot build '\u001b[35;1m/nix/store/00000000000000000000000000000000-vm-test.drv\u001b[0m'.\nReason: \u001b[31;1mmissing system features\u001b[0m\nRequired features: {kvm, nixos-test}\nAvailable features: {benchmark, big-parallel}",
+      ]),
+    ).toBe("no builder here has the system features kvm, nixos-test");
+  });
+
+  it("is a dependency's system no builder of the host builds", () => {
+    // Nix 2.34 on an agent's host whose builders don't take the dependency's system.
+    expect(
+      infrastructure([
+        "error: Cannot build '\u001b[35;1m/nix/store/00000000000000000000000000000000-dep.drv\u001b[0m'.\nReason: \u001b[31;1mplatform mismatch\u001b[0m\nRequired system: '\u001b[35;1maarch64-linux\u001b[0m'\nCurrent system: '\u001b[35;1mx86_64-linux\u001b[0m'",
+        "error: Cannot build '/nix/store/00000000000000000000000000000000-app.drv'.\n       Reason: 1 dependency failed.",
+      ]),
+    ).toBe("no builder here builds for aarch64-linux");
+  });
+
   it("is a builder whose host refuses connections", () => {
     expect(
       infrastructure([

@@ -22,6 +22,7 @@ import { Mirror } from "#/controller/Mirror.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
 import * as Rows from "#/controller/Rows.ts";
 import {
+  CacheLooks,
   InfrastructureRetries,
   layerCore,
   RouseAfterStart,
@@ -121,6 +122,8 @@ export interface Drive {
   >;
   /** The controller's `untrustedBranches`, none by default. */
   readonly untrustedBranches?: ReadonlyArray<string>;
+  /** Whether the controller publishes to the binary cache (Config `cache.publish`), which agents' builds need. */
+  readonly publishes?: boolean;
   /** How long Gitea takes to take a commit status, none by default. */
   readonly statusDelay?: (
     context: string,
@@ -201,6 +204,7 @@ export const drive = ({
   project: configured = {},
   meanwhile = Effect.void,
   untrustedBranches,
+  publishes = false,
   deploys,
   defaultBranch,
   requisites,
@@ -352,6 +356,10 @@ export const drive = ({
         /** The host whose agent a host deploy went to, and what it got. */
         readonly host?: string;
         readonly deploy?: Extract<Job, { _tag: "Step" }>["deploy"];
+        /** The derivation a build that went to an agent that builds builds there. */
+        readonly build?: string;
+        /** The run the worker got, with what the agent's worker fetches instead of reading it here. */
+        readonly run?: Extract<Job, { _tag: "Step" }>["run"];
       }
     >();
 
@@ -380,6 +388,9 @@ export const drive = ({
         ...(deploys === undefined ? {} : { agents: { tokenFile: "", wake: [], deploys } }),
         ...(placementKey === undefined ? {} : { placementKey }),
         ...(untrustedBranches === undefined ? {} : { untrustedBranches }),
+        ...(publishes
+          ? { cache: { url: "http://cache.test", publish: ["nix-cache-publish"] } }
+          : {}),
         ...(stateDir === undefined ? {} : { stateDir }),
         ...(planSlots === undefined && jobMemory === undefined
           ? {}
@@ -392,6 +403,7 @@ export const drive = ({
             }),
       }),
       Layer.succeed(InfrastructureRetries)(["5 millis", "5 millis"]),
+      Layer.succeed(CacheLooks)(["0 millis", "5 millis"]),
       Layer.succeed(SpillEvery)("10 millis"),
       Layer.succeed(RouseAfterStart)(rouseAfterStart),
       Live.layer,
@@ -416,6 +428,8 @@ export const drive = ({
                   pools: ["trusted" as const],
                   deploys: null,
                   free: 2,
+                  builds: 0,
+                  freeBuilds: 0,
                   memory: null,
                   each: null,
                   room: null,
@@ -625,10 +639,11 @@ export const drive = ({
 
             if (job._tag === "Step" && job.evaluate === undefined) {
               placements.set(job.step, {
-                remote: options.agent === true,
+                remote: options.agent === true || options.build !== undefined,
                 offload: options.offload === true,
                 systems: options.systems ?? [],
                 ...(options.host === undefined ? {} : { host: options.host, deploy: job.deploy }),
+                ...(options.build === undefined ? {} : { build: options.build, run: job.run }),
               });
               prefers.set(job.step, options.prefer ?? []);
               timeouts.set(job.step, options.timeout);

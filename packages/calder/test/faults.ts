@@ -268,6 +268,8 @@ export const m1: AgentUsage = {
   pools: ["default-branch", "trusted", "pr"],
   deploys: null,
   free: 4,
+  builds: 0,
+  freeBuilds: 0,
   memory: null,
   each: null,
   room: null,

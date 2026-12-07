@@ -156,6 +156,11 @@ export class Jobs extends Context.Service<
          * that agent, however long the host is away.
          */
         readonly host?: string;
+        /**
+         * A build of this derivation on an agent of `platform` that builds (Agents `build`), in one of its
+         * build slots; with `offload`, only if one is free right now.
+         */
+        readonly build?: string;
         /** Hears what a job that waits for an agent waits for, whenever that changes. */
         readonly onWaiting?: (reason: string) => Effect.Effect<void>;
         /** Bytes the job is expected to hold at most on an agent, which reserves it there (Agents `memory`). */
@@ -605,6 +610,7 @@ export const layer = Layer.effect(Jobs)(
           options.agent === true ||
           options.evaluation === true ||
           options.host !== undefined ||
+          options.build !== undefined ||
           platform !== config.system;
 
         const persisted =
@@ -792,7 +798,9 @@ export const layer = Layer.effect(Jobs)(
               )
               .join("");
 
-            yield* log(`waiting for ${evaluation ? "an evaluator" : `a ${platform}`} agent${why}`);
+            yield* log(
+              `waiting for ${evaluation ? "an evaluator agent" : options.build !== undefined ? `a ${platform} agent that builds` : `a ${platform} agent`}${why}`,
+            );
           }
 
           const exited = yield* agents
@@ -810,6 +818,7 @@ export const layer = Layer.effect(Jobs)(
               evaluation: options.evaluation === true,
               background: options.background === true,
               ...(options.host === undefined ? {} : { host: options.host }),
+              ...(options.build === undefined ? {} : { build: options.build }),
               memory: options.memory ?? null,
               prefer: options.prefer ?? [],
               // The controller evaluates what no agent takes soon, as it did before agents evaluated.
@@ -823,11 +832,13 @@ export const layer = Layer.effect(Jobs)(
                       ? log(`deploying through ${agent}`)
                       : options.evaluation === true
                         ? log(`evaluating on ${agent}`)
-                        : job.spec.run.system !== platform
-                          ? log(
-                              `running on ${agent}, a ${job.spec.run.system} agent, in its dev shell`,
-                            )
-                          : Effect.void,
+                        : options.build !== undefined
+                          ? log(`building on ${agent}`)
+                          : job.spec.run.system !== platform
+                            ? log(
+                                `running on ${agent}, a ${job.spec.run.system} agent, in its dev shell`,
+                              )
+                            : Effect.void,
                   ),
                   Effect.andThen(onStart),
                 ),

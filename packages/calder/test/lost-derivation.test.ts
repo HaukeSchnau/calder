@@ -17,6 +17,7 @@ const processes = BunChildProcessSpawner.layer.pipe(
 );
 
 const self = {
+  remote: null,
   emit: () => Effect.void,
   log: () => Effect.void,
   redact: (text: string) => text,
