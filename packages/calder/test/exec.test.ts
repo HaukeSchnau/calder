@@ -68,10 +68,11 @@ describe("a streamed command that fails", { timeout: 30_000 }, () => {
 describe("a streamed command's process group", { timeout: 30_000 }, () => {
   /**
    * A command through a spawner whose process exits with `code` after `exits`, and whose group, once
-   * signalled, takes 100 ms to stop. Returns the waits Exec.stream asked for, how many of them saw the
-   * group stopped, and whether it told the spawner's own release to leave the group alone.
+   * signalled, takes 100 ms to stop. Its `unref` yields for `unrefs`, as a scheduler can between steps.
+   * Returns the waits Exec.stream asked for, how many of them saw the group stopped, and whether it told
+   * the spawner's own release to leave the group alone.
    */
-  const spawned = (code: number, exits: Duration.Input) => {
+  const spawned = (code: number, exits: Duration.Input, unrefs: Duration.Input = "0 millis") => {
     const seen = { waits: 0, stopped: 0, unref: false };
 
     const spawner = ChildProcessSpawner.make(() =>
@@ -91,11 +92,10 @@ describe("a streamed command's process group", { timeout: 30_000 }, () => {
           all: Stream.empty,
           getInputFd: () => Sink.drain,
           getOutputFd: () => Stream.empty,
-          unref: Effect.sync(() => {
-            seen.unref = true;
-
-            return Effect.void;
-          }),
+          unref: Effect.sync(() => void (seen.unref = true)).pipe(
+            Effect.andThen(Effect.sleep(unrefs)),
+            Effect.as(Effect.void),
+          ),
         }),
       ),
     );
@@ -126,5 +126,18 @@ describe("a streamed command's process group", { timeout: 30_000 }, () => {
 
       expect(seen.stopped).toBe(1);
     }),
+  );
+
+  it.live(
+    "has stopped when a caller gives up between telling the spawner and taking the wait over",
+    () =>
+      Effect.gen(function* () {
+        const { seen, run } = spawned(3, "1 second", "50 millis");
+        const running = yield* Effect.forkChild(run);
+        yield* Effect.sleep("20 millis");
+        yield* Fiber.interrupt(running);
+
+        expect(seen).toEqual({ waits: 1, stopped: 1, unref: true });
+      }),
   );
 });

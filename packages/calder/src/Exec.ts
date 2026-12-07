@@ -99,24 +99,25 @@ export const stream = <E = never, R = never>(
     Effect.gen(function* () {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
-      const handle = yield* spawner.spawn(
-        ChildProcess.make(argv[0]!, argv.slice(1), {
-          ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-          ...(options.env === undefined ? {} : { env: options.env, extendEnv: false }),
-          detached: true,
-          stdin: "ignore",
-          forceKillAfter: "10 seconds",
-        }),
-      );
-
       // The platform's release waits for the process group of a running command or one that succeeded,
       // but after a non-zero exit only signals it, and a service the failed command started would still be
       // stopping when the caller removes its files. So this waits for the group however the command ends,
-      // once, in a finalizer, which an interrupted caller waits for too. `unref` tells the release to leave
-      // the group to it rather than wait a second time.
-      yield* Effect.asVoid(handle.unref);
-      yield* Effect.addFinalizer(() =>
-        Effect.ignore(handle.kill({ forceKillAfter: "10 seconds" })),
+      // once, in a release, which an interrupted caller waits for too. `unref` tells the platform's release
+      // to leave the group to this one rather than wait a second time, in the same uninterruptible acquire,
+      // so no cancellation comes between them.
+      const handle = yield* Effect.acquireRelease(
+        spawner
+          .spawn(
+            ChildProcess.make(argv[0]!, argv.slice(1), {
+              ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+              ...(options.env === undefined ? {} : { env: options.env, extendEnv: false }),
+              detached: true,
+              stdin: "ignore",
+              forceKillAfter: "10 seconds",
+            }),
+          )
+          .pipe(Effect.tap((handle) => handle.unref)),
+        (handle) => Effect.ignore(handle.kill({ forceKillAfter: "10 seconds" })),
       );
 
       const lines = (
