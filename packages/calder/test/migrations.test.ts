@@ -59,7 +59,7 @@ describe("migrations", () => {
     ),
   );
 
-  it.effect("0037 gives results, file results and records the pool of the run that made them", () =>
+  it.live("0037 gives results, file results and records the pool of the run that made them", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* migrate("0036_wanted_setups");
@@ -113,7 +113,7 @@ describe("migrations", () => {
     ),
   );
 
-  it.effect("0037's file results get their provenance in chunks, every one of them", () =>
+  it.live("0037's file results get their provenance in chunks, every one of them", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* migrate("0036_wanted_setups");

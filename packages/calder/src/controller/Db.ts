@@ -482,6 +482,7 @@ export const fillFileProvenance = Effect.gen(function* () {
         else yield* sql`update file_provenance_backfill set upto = ${from}`;
       }),
     );
+    yield* Rows.pause;
   }
 });
 
