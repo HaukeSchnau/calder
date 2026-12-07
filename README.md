@@ -679,7 +679,10 @@ calder status <run>                    # a run's steps, how long each waited for
                                      # ones wait for, why failed ones failed, and links to outputs
 calder logs <run> [step] [-f] [--all]  # a step's output, or every step's with its name in front; of a failed
                                      # run only the failed steps', unless --all; -f follows until the step
-                                     # ends, or the run without a step
+                                     # ends, or the run without a step. It and the commands that follow a run
+                                     # (trigger, check) reconnect when the connection drops, as on each reload
+                                     # of the proxy in front of the controller, and give up once it stayed
+                                     # unreachable for 5 minutes
 calder rerun <run> [--force]           # runs the run's failed steps again in the same run, also while it still
                                      # runs, with the steps they blocked; passed steps keep their result. A run
                                      # with no failed step runs again as a new run, whose steps that passed in
