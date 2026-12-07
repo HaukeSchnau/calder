@@ -63,9 +63,8 @@ describe("the controller's event loop over production-sized plans", () => {
 
   // On srv-2's 5.7 GB database the same reads took seconds once the disk was busy, and a stall over 5 s
   // drops every agent (262 drops on 2 Dec). Here they are warm, so the budget compares a 1.4 MB plan with
-  // a small one: a run's steps may not keep the event loop busier for a larger plan. Today every step
-  // transition reads and parses the whole plan (Rows `loadRun`).
-  it.fails("is no busier for a run with a 1.4 MB plan", () => {
+  // a small one: a run's steps may not keep the event loop busier for a larger plan.
+  it("is no busier for a run with a 1.4 MB plan", () => {
     // Load on the host adds a couple of hundred ms to either; reading the plan on every step transition
     // added about 1,100.
     expect(large.busy, `${large.busy} ms against ${small.busy} ms`).toBeLessThan(small.busy + 400);

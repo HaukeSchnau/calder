@@ -28,8 +28,8 @@ describe("migrations", () => {
         values ('p-1', 'p', 1, '{}', 'a', 't', 'h', 1, 'trusted', 'passed', 1, 't', 's', '{"steps":[]}'),
           ('p-2', 'p', 2, '{}', 'b', 't', 'h', 2, 'trusted', 'errored', 2, 't', 's', null)`;
       yield* migrate("0026_run_plans");
-      expect((yield* Rows.loadRun("p-1"))?.plan).toBe('{"steps":[]}');
-      expect((yield* Rows.loadRun("p-2"))?.plan).toBeNull();
+      expect(yield* Rows.loadPlan("p-1")).toEqual({ steps: [] });
+      expect(yield* Rows.loadPlan("p-2")).toBeUndefined();
       const columns = yield* sql<{ name: string }>`select name from pragma_table_info('runs')`;
       expect(columns.map((c) => c.name)).not.toContain("plan");
     }).pipe(

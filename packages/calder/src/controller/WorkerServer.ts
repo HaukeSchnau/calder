@@ -181,11 +181,7 @@ export const handlers = WorkerRpcs.toLayer(
 
     /** The app a run's release deploys as: what its flake declares, else the project's name. */
     const appOf = (runId: string, project: string) =>
-      Effect.map(
-        db(Rows.loadRun(runId)),
-        (row) =>
-          (row?.plan ? (JSON.parse(row.plan) as { app?: string | null }).app : null) ?? project,
-      );
+      Effect.map(db(Rows.loadRun(runId)), (row) => row?.app ?? project);
 
     return {
       job: ({ job, token }) => Effect.map(jobs.authorize(job, token), (active) => active.spec),
