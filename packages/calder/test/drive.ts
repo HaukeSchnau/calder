@@ -429,6 +429,7 @@ export const drive = ({
                   memory: null,
                   each: null,
                   room: null,
+                  first: false,
                   live: false,
                   host: null,
                 },

@@ -248,6 +248,13 @@ describe("calder agent", () => {
       expect(agent(["--reach", "6442450944"])).toContain(
         "--reach places jobs by the host's memory",
       );
+      // A headroom of 0 would start uncapped units the controller doesn't admit by the host's memory.
+      expect(agent(["--headroom", "0", "--memory", "4294967296"])).toContain(
+        "--headroom is bytes above 0",
+      );
+      expect(agent(["--memory", "4294967296"], { CALDER_HEADROOM: "0" })).toContain(
+        "--headroom is bytes above 0",
+      );
       // With one of them, it starts, up to the token file it can't read.
       expect(agent(["--memory", "4294967296"], { CALDER_HEADROOM: "4294967296" })).toContain(
         "/nonexistent-token",

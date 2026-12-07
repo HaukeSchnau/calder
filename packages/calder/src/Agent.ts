@@ -463,7 +463,9 @@ export const run = (options: Options) =>
 
     let offering = offered();
 
-    const room = () => (options.headroom === null ? null : HostMemory.now(options.headroom));
+    // Whether it admits by its host's memory, as the controller decides it too.
+    const headroom = HostMemory.headroomOf(options.headroom);
+    const room = () => (headroom === null ? null : HostMemory.now(headroom));
 
     // An evaluation's worker in a unit asks the agent to push what it evaluated, since only the agent may
     // read the store's key.
@@ -574,7 +576,7 @@ export const run = (options: Options) =>
                 url: options.url,
                 sandbox: host,
                 push: pushes,
-                uncapped: options.headroom !== null,
+                uncapped: headroom !== null,
               },
               order,
             );
@@ -643,16 +645,16 @@ export const run = (options: Options) =>
         }
       });
 
-    if (options.slotsFile !== null || options.headroom !== null) {
+    if (options.slotsFile !== null || headroom !== null) {
       yield* Effect.gen(function* () {
         const slots = offered();
 
-        if (slots === offering && options.headroom === null) return;
+        if (slots === offering && headroom === null) return;
         yield* client.offer({ ...auth, slots, room: room() });
         offering = slots;
       }).pipe(
         Effect.ignore,
-        Effect.repeat(Schedule.spaced(options.headroom === null ? "10 seconds" : reportEvery)),
+        Effect.repeat(Schedule.spaced(headroom === null ? "10 seconds" : reportEvery)),
         Effect.forkScoped,
       );
     }
@@ -685,7 +687,7 @@ export const run = (options: Options) =>
           memory: options.memory,
           each: options.each,
           host: hostname(),
-          headroom: options.headroom,
+          headroom,
           reach: options.reach,
           room: room(),
         })

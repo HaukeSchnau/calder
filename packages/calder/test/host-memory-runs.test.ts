@@ -3,7 +3,8 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
-import type { PlannedStep } from "#/Protocol.ts";
+import type { AgentUsage } from "#/controller/Agents.ts";
+import { compatibility, type PlannedStep } from "#/Protocol.ts";
 import { drive, step } from "./drive.ts";
 import { insertStep } from "./sqlite.ts";
 
@@ -34,42 +35,167 @@ const go: PlannedStep = {
   action: { deploy: false, secrets: [], preview: false },
 };
 
+const task = (name: string, systems?: ReadonlyArray<string>): PlannedStep => ({
+  ...step,
+  name,
+  kind: "task",
+  needs: [],
+  detail: name,
+  task: {
+    shell: "devShells.x86_64-linux.ci",
+    keyBase: name,
+    inputs: [],
+    interpolates: [],
+    shards: null,
+    each: null,
+    deps: "deps",
+    outputs: [],
+    secrets: [],
+    platform: null,
+    offload: true,
+    ...(systems === undefined ? {} : { systems }),
+    preview: false,
+    lease: false,
+  },
+});
+
+/** `app-1`'s jobs of these steps, each of which held `peak`. */
+const measured = (peaks: Readonly<Record<string, number>>) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    for (const [name, peak] of Object.entries(peaks)) {
+      yield* insertStep("app-1", name, { started: 1000, finished: 2000 });
+      yield* sql`update steps set memory_peak = ${peak} where run_id = 'app-1' and name = ${name}`;
+    }
+  });
+
+/**
+ * Runs `first`'s job until `second`'s started or a second passed, and says whether `second` started
+ * beside it. The host has 3 GiB free and holds no more: a job without a peak of its own kind reserves
+ * 16 GiB, the jobs' memory over the one task slot.
+ */
+const beside = (
+  steps: ReadonlyArray<PlannedStep>,
+  first: string,
+  second: string,
+  peaks: Record<string, number>,
+) =>
+  Effect.gen(function* () {
+    const running = yield* Deferred.make<void>();
+    const done = yield* Deferred.make<void>();
+    const started = yield* Deferred.make<void>();
+    let together: boolean | undefined;
+
+    const { status } = yield* drive({
+      steps,
+      seed: measured(peaks),
+      jobMemory: 16 * GiB,
+      hostMemory: { live: () => ({ free: 3 * GiB, pressure: 0 }) },
+      work: (name) =>
+        name === first
+          ? Deferred.succeed(running, undefined).pipe(Effect.andThen(Deferred.await(done)))
+          : name === second
+            ? Deferred.succeed(started, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+      meanwhile: Effect.gen(function* () {
+        yield* Deferred.await(running);
+        together =
+          (yield* Deferred.await(started).pipe(Effect.timeoutOption("1 second")))._tag === "Some";
+        yield* Deferred.succeed(done, undefined);
+      }),
+    });
+
+    return { status, together };
+  });
+
 describe("this host's jobs, which share its memory", () => {
-  it.live("reserve what a build's and an action's last jobs held, not the fallback", () =>
+  it.live("an action reserves what its step's last jobs held, not the fallback", () =>
     Effect.gen(function* () {
-      const building = yield* Deferred.make<void>();
-      const built = yield* Deferred.make<void>();
-      const going = yield* Deferred.make<void>();
-      let besideBuild: boolean | undefined;
-
-      const { status } = yield* drive({
-        steps: [app, go],
-        // Each held 1 GiB; a job without a peak reserves 16 GiB, the jobs' memory over the one task slot.
-        seed: Effect.gen(function* () {
-          const sql = yield* SqlClient.SqlClient;
-
-          for (const name of ["app", "go"]) {
-            yield* insertStep("app-1", name, { started: 1000, finished: 2000 });
-            yield* sql`update steps set memory_peak = ${GiB} where run_id = 'app-1' and name = ${name}`;
-          }
-        }),
-        jobMemory: 16 * GiB,
-        hostMemory: { live: () => ({ free: 3 * GiB, pressure: 0 }) },
-        work: (name) =>
-          name === "app"
-            ? Deferred.succeed(building, undefined).pipe(Effect.andThen(Deferred.await(built)))
-            : Deferred.succeed(going, undefined).pipe(Effect.asVoid),
-        meanwhile: Effect.gen(function* () {
-          yield* Deferred.await(building);
-          // 1 GiB beside 1 GiB fits into the 3 GiB free.
-          besideBuild =
-            (yield* Deferred.await(going).pipe(Effect.timeoutOption("1 second")))._tag === "Some";
-          yield* Deferred.succeed(built, undefined);
-        }),
+      const { status, together } = yield* beside([task("hold"), go], "hold", "go", {
+        hold: GiB,
+        go: GiB,
       });
 
       expect(status).toBe("passed");
-      expect(besideBuild).toBe(true);
+      // 1 GiB beside 1 GiB fits into the 3 GiB free.
+      expect(together).toBe(true);
     }),
+  );
+
+  it.live("a Nix build reserves the fallback, not its worker's peak, which misses the build", () =>
+    Effect.gen(function* () {
+      // Its worker held 1 GiB; the build itself ran under nix-daemon, where nothing measured it.
+      const { status, together } = yield* beside([app, task("t")], "app", "t", {
+        app: GiB,
+        t: GiB,
+      });
+
+      expect(status).toBe("passed");
+      expect(together).toBe(false);
+    }),
+  );
+
+  it.live("a worker adopted after a restart reserves what it reserved when it started", () =>
+    Effect.gen(function* () {
+      // The adopted build declares 1 GiB and never ends here; the task's 1 GiB fits beside it.
+      const { status } = yield* drive({
+        steps: [
+          { ...app, build: { ...app.build!, reserve: { agent: "tasks", memory: GiB } } },
+          task("t"),
+        ],
+        adoptedBuild: "app",
+        seed: measured({ t: GiB }),
+        jobMemory: 16 * GiB,
+        hostMemory: { live: () => ({ free: 3 * GiB, pressure: 0 }) },
+        hold: () => Effect.void,
+        result: (name) =>
+          name === "app"
+            ? { _tag: "Passed", value: app.build!.out, outputs: {}, key: null }
+            : undefined,
+      });
+
+      expect(status).toBe("passed");
+    }),
+  );
+
+  it.live(
+    "an idle agent that admits by its host's memory takes a task larger than its room, once",
+    () =>
+      Effect.gen(function* () {
+        // The tower, idle: 2 GiB free beyond its headroom, a reach of 5.6 GiB, an 8 GiB task.
+        const tower: AgentUsage = {
+          name: "tower",
+          platform: "aarch64-linux",
+          slots: 3,
+          running: 0,
+          connected: true,
+          graced: false,
+          build: "b",
+          compatibility,
+          current: true,
+          evaluator: false,
+          evaluates: false,
+          portableOnly: false,
+          pools: ["trusted", "default-branch"],
+          deploys: null,
+          memory: 5.5625 * GiB,
+          each: 2.5 * GiB,
+          host: null,
+          live: true,
+          free: 3,
+          room: 2 * GiB,
+          first: true,
+        };
+
+        const { status, placements } = yield* drive({
+          steps: [task("static", ["aarch64-linux"])],
+          seed: measured({ static: 8 * GiB }),
+          agents: () => [tower],
+        });
+
+        expect(status).toBe("passed");
+        expect(placements.get("static")).toMatchObject({ remote: true });
+      }),
   );
 });

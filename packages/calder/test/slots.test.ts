@@ -624,6 +624,45 @@ describe("pools that share this host's memory", () => {
       }),
   );
 
+  it.effect("offer each pool's oldest claim, not the one its own queue puts first", () =>
+    Effect.gen(function* () {
+      const { plans, tasks } = pools(2, { free: 20 * GiB, pressure: 70 });
+      const started: Array<string> = [];
+
+      /** A job that runs until its own release. */
+      const job = (slots: Slots.Slots, name: string, claim: Slots.Claim) =>
+        Effect.gen(function* () {
+          const release = yield* Deferred.make<void>();
+          yield* Effect.forkChild(
+            slots.with(
+              claim,
+              Effect.sync(() => started.push(name)).pipe(Effect.andThen(Deferred.await(release))),
+            ),
+          );
+
+          return release;
+        });
+
+      const running = yield* job(tasks, "running", {
+        project: "app",
+        expected: minutes(1),
+        run: 0,
+      });
+
+      yield* Effect.yieldNow;
+      // Sol's case: an old long task, a plan, then a short task, which the tasks' own queue puts first.
+      yield* job(tasks, "long", { project: "fleet", expected: minutes(60), run: 0 });
+      yield* job(plans, "plan", { project: "studienbuch", expected: minutes(1), run: 0 });
+      yield* job(tasks, "short", { project: "hopwatch", expected: minutes(1), run: 0 });
+      yield* Effect.yieldNow;
+      expect(started).toEqual(["running"]);
+
+      yield* Deferred.succeed(running, undefined);
+      yield* Effect.yieldNow;
+      expect(started).toEqual(["running", "long"]);
+    }),
+  );
+
   it.effect("start only the first job while the host can't read its memory", () =>
     Effect.gen(function* () {
       const { tasks } = pools(2, null);

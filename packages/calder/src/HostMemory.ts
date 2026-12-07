@@ -34,6 +34,14 @@ const read = (file: string) => {
   }
 };
 
+/**
+ * The headroom an agent admits jobs by its host's memory with, or null where it doesn't: only bytes above
+ * 0 make it one. The agent, which then starts uncapped units, and the controller, which then admits it by
+ * its host's memory, both decide by this.
+ */
+export const headroomOf = (value: number | null | undefined): number | null =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+
 /** MemAvailable from /proc/meminfo's text, in bytes. */
 export const parseAvailable = (meminfo: string): number | undefined => {
   const kb = /^MemAvailable:\s+(\d+) kB$/m.exec(meminfo)?.[1];

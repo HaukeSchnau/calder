@@ -75,7 +75,8 @@ interface Gated {
 
 /**
  * Whether waiting claim `a` goes before `b` among a host's pools: critical work first and background work
- * nothing waits for last, then the one that waited longest.
+ * nothing waits for last, then the one that waited longest, then the one that queued first (`seq`, which
+ * the host's pools count together).
  */
 const ahead = (a: Waiter, b: Waiter) => {
   const rank = (w: Waiter) =>
@@ -85,7 +86,11 @@ const ahead = (a: Waiter, b: Waiter) => {
         ? 2
         : 1;
 
-  return rank(a) !== rank(b) ? rank(a) < rank(b) : a.since < b.since;
+  return rank(a) !== rank(b)
+    ? rank(a) < rank(b)
+    : a.since !== b.since
+      ? a.since < b.since
+      : a.seq < b.seq;
 };
 
 /**
@@ -111,6 +116,8 @@ export const hostGate = (options: {
     /** The running claims of its pools, and the bytes they reserved together. */
     admitted: 0,
     reserved: 0,
+    /** Counts the claims its pools queue, in the order they queue. */
+    queued: 0,
     pools,
     poke: () => {
       while (true) {
@@ -237,11 +244,24 @@ export const make = (options: {
   /** Whether a claim may have a slot now: a free one, and room on the host for it (`memory`). */
   const eligible = (w: Claim) => free(w) && roomy(w);
 
-  /** The waiting claim this pool grants next, if one may have a slot now. */
+  /**
+   * The waiting claim this pool grants next, if one may have a slot now. With `memory`, the one that goes
+   * first among the host's pools (`ahead`), so this pool's own order hides none from them: of a project
+   * within its share, if any.
+   */
   const next = (): Waiter | undefined => {
     const ready = waiters.filter(eligible);
 
     if (ready.length === 0) return undefined;
+
+    if (gate !== undefined) {
+      const fitting = ready.filter((w) => fits(w.project));
+
+      return (fitting.length > 0 ? fitting : ready).reduce((best, w) =>
+        ahead(w, best) ? w : best,
+      );
+    }
+
     const at = now();
     // Each project's front is its critical work first, then the claim that goes first by `before`.
     const fronts = new Map<string, Waiter>();
@@ -308,7 +328,7 @@ export const make = (options: {
       const waiter: Waiter = {
         ...claim,
         claim,
-        seq: seq++,
+        seq: gate === undefined ? seq++ : gate.queued++,
         since: now(),
         granted: Deferred.makeUnsafe<void>(),
       };
@@ -457,10 +477,11 @@ export const make = (options: {
       ),
     /**
      * Counts a job that already runs, such as one adopted after a restart, at once and even past
-     * capacity. Returns what gives the slot back.
+     * capacity, with as much of the host's memory as it reserved when it started (`memory`). Returns what
+     * gives the slot back.
      */
-    reserve: (project: string, label?: string) =>
-      release(take({ project, label: label ?? `${project} (adopted)` })),
+    reserve: (project: string, label?: string, memory?: number | null) =>
+      release(take({ project, label: label ?? `${project} (adopted)`, memory: memory ?? null })),
     usage: () => ({ running: holders.length, waiting: waiters.length, capacity: options.capacity }),
 
     /**

@@ -44,6 +44,18 @@ describe("a host's memory", () => {
     expect(HostMemory.admits(live, 4 * GiB, 5 * GiB)).toBe(false);
   });
 
+  it("is a headroom only in bytes above 0, for the agent and the controller alike", () => {
+    expect([0, -1, 1.5, Number.NaN, null, undefined].map(HostMemory.headroomOf)).toEqual([
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+    ]);
+    expect(HostMemory.headroomOf(4 * GiB)).toBe(4 * GiB);
+  });
+
   it("admits nothing while the host stalls on memory", () => {
     const live = { free: 20 * GiB, pressure: HostMemory.pressureLimit };
 

@@ -180,6 +180,7 @@ describe("Agents", () => {
           host: null,
           free: 0,
           room: null,
+          first: false,
           live: false,
         },
       ]);
@@ -1631,6 +1632,30 @@ describe("an agent that admits by its host's memory", () => {
       yield* ticks;
       expect(started(tower)).toEqual(["a"]);
     }),
+  );
+
+  it.effect(
+    "says the room its host's memory has, and apart from it, that it takes its first job",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        // The tower, idle, with 9 GiB free beyond its headroom and a reach of 5.6 GiB.
+        yield* connect(agents, {
+          name: "tower",
+          platform: "x86_64-linux",
+          slots: 3,
+          memory: 4 * GiB,
+          each: 2.5 * GiB,
+          headroom: 4 * GiB,
+          reach: 5.5625 * GiB,
+          room: { free: 9 * GiB, pressure: 0 },
+        });
+        expect(agents.usage()[0]).toMatchObject({ room: 9 * GiB, first: true });
+
+        yield* job(agents, "a", 8 * GiB);
+        yield* ticks;
+        expect(agents.usage()[0]).toMatchObject({ room: 1 * GiB, first: false });
+      }),
   );
 
   it.effect("admits by its host's memory without a memory or reach of its own", () =>

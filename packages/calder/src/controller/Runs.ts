@@ -405,6 +405,25 @@ export const layerCore = Layer.effect(RunsCore)(
     const builds = InFlight.make();
     const workspaces = new Map<string, Set<number>>();
 
+    /**
+     * Bytes of this host's memory a Nix build reserves: what it declares it holds (`Nix.build`'s
+     * `reserve`), or null for the fallback. Its worker's own peak says nothing of it: the build runs under
+     * nix-daemon, in another cgroup, and nothing measures it there.
+     */
+    const reserving = (build: { readonly reserve?: { readonly memory: number } | undefined }) =>
+      build.reserve?.memory ?? null;
+
+    /**
+     * The most memory a job of the step is expected to hold: its own last peaks, or for a step never
+     * measured, the most any of the project's steps held, so a new step doesn't crowd an agent.
+     */
+    const expectedMemory = (run: { readonly project: string }, step: string) =>
+      Effect.map(estimates.memory(run.project), (peaks) => {
+        const own = peaks.get(step);
+
+        return own ?? (peaks.size === 0 ? null : Math.max(...peaks.values()));
+      });
+
     // Workers adopted after a restart keep their slot and workspace until they finish, so no new job
     // lands in a workspace that is still in use.
     for (const adopted of jobs.adopted()) {
@@ -436,7 +455,15 @@ export const layerCore = Layer.effect(RunsCore)(
             ? slots.tasks
             : buildSlots(build.system);
 
-      const release = held.reserve(spec.run.project);
+      // As much of this host's memory as the job reserved when it started (Slots `hostGate`).
+      const memory =
+        spec.evaluate !== undefined
+          ? yield* estimates.evaluations(spec.run.project)
+          : build !== null
+            ? reserving(build)
+            : yield* expectedMemory(spec.run, spec.step);
+
+      const release = held.reserve(spec.run.project, undefined, memory);
       // A build's reserve too, so its agent takes no job into the memory the build still holds.
       const reserve = spec.evaluate === undefined ? build?.reserve : undefined;
       const holding = yield* Scope.make();
@@ -1442,18 +1469,7 @@ export const layerCore = Layer.effect(RunsCore)(
 
     /** Whether a job expected to hold `memory` bytes fits into what the agent's running jobs leave. */
     const roomFor = (a: AgentUsage, memory: number | null) =>
-      a.room === null || reservation(a, memory) <= a.room;
-
-    /**
-     * The most memory a job of the step is expected to hold: its own last peaks, or for a step never
-     * measured, the most any of the project's steps held, so a new step doesn't crowd an agent.
-     */
-    const expectedMemory = (run: Rows.RunRow, step: string) =>
-      Effect.map(estimates.memory(run.project), (peaks) => {
-        const own = peaks.get(step);
-
-        return own ?? (peaks.size === 0 ? null : Math.max(...peaks.values()));
-      });
+      a.room === null || reservation(a, memory) <= a.room || a.first;
 
     /** Agents that ran a setup of `deps` for the project's pool, newest last: they keep its prepared workspace. */
     const preparedOn = new Map<string, Array<string>>();
@@ -3090,9 +3106,9 @@ export const layerCore = Layer.effect(RunsCore)(
                   action: false,
                   shard: null,
                   workspace: false,
-                  // What the build declares it holds where it runs (`Nix.build`'s `reserve`), else what
-                  // the step's last jobs held, which this host's memory needs room for.
-                  memory: build.reserve?.memory ?? (yield* expectedMemory(run, name)),
+                  // What the build declares it holds where it runs (`Nix.build`'s `reserve`), else the
+                  // fallback (`reserving`).
+                  memory: reserving(build),
                   ...(drv === null
                     ? {}
                     : { flies: drv, stops: stopsBuild(run.project, drv, buildSlots(system)) }),
@@ -4641,6 +4657,8 @@ export const layerCore = Layer.effect(RunsCore)(
     yield* Effect.gen(function* () {
       for (const agent of helpers()) {
         let room = agent.room;
+        // An agent that admits by its host's memory takes its first job whatever its size, once.
+        let first = agent.first;
 
         for (let free = agent.free; free > 0; free--) {
           // A task goes to a smaller agent than it needs only while none of its kind holds all of it, as
@@ -4651,13 +4669,14 @@ export const layerCore = Layer.effect(RunsCore)(
             agent.portableOnly,
             agent.pools,
             (memory, spill) =>
-              (room === null || reservation(agent, memory) <= room) &&
+              (room === null || reservation(agent, memory) <= room || first) &&
               (holdsWhole(agent, memory) || !heldWhole(memory, spill.pool, spill.to)),
           );
 
           if (took === null) break;
 
           if (room !== null) room -= reservation(agent, took.memory);
+          first = false;
         }
       }
 

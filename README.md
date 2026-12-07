@@ -740,8 +740,11 @@ builds, tasks and actions, and the jobs that take no slot, a push's branch rules
 generated files. They share one first job, and a deploy always starts. When the host has room for one
 more, it goes to the job that goes first among all of them: critical work first, background work such as
 the audit last, then the one that waited longest. A job reserves what its own kind last held: a step's
-last ten jobs, a project's last ten evaluations, a build's declared `reserve`, or else `jobs.memory` over
-the task slots. An agent's `--headroom` needs `--reach` or `--memory`, and `--reach` needs `--headroom`.
+last ten jobs, a project's last ten evaluations, a Nix build's declared `reserve` (its worker's own peak
+misses the build, which runs under nix-daemon), or else `jobs.memory` over the task slots; a job adopted
+after a restart reserves the same again. An idle live agent takes its first job whatever its size, and its
+room otherwise is what its host's memory has free beside all its work reserved. An agent's `--headroom` is bytes above 0 and needs `--reach` or `--memory`, and `--reach` needs
+`--headroom`.
 
 An agent with `--evaluation-store <store>` takes the controller's build evaluations too, the job the first
 build a plan left unevaluated starts, and an evaluator agent (`--evaluator <store>`) only those: no task or

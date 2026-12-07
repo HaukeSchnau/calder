@@ -195,8 +195,17 @@ export interface AgentUsage {
   readonly live: boolean;
   /** How many jobs it would take right now: none while it is away, behind or stopping a worker. */
   readonly free: number;
-  /** Bytes of `memory` its running jobs leave, or null without `memory`. */
+  /**
+   * Bytes a job may still take there, or null where nothing bounds it: what `memory` leaves beside its
+   * running jobs, or for an agent that admits by its host's memory, what its host's memory, said recently,
+   * leaves beside all of what its work reserved.
+   */
   readonly room: number | null;
+  /**
+   * Whether it takes a job now whatever the job's size and its room: an agent that admits by its host's
+   * memory and runs nothing (`admitsOn`'s first job).
+   */
+  readonly first: boolean;
 }
 
 /**
@@ -826,19 +835,24 @@ export const make = (
     return admitsOn(c, holding(c.name, true) + waiting, reserve(c, expected), waiting === 0);
   };
 
-  /** Bytes a job may still take on the agent (`fits`), which has `memory`. */
+  /** Bytes the holds that wait for the agent and its drain keep. */
+  const waitingOn = (c: Connection, drain: Drain | null) =>
+    awaited(c.name) + (drain?.agent === c.name ? drain.bytes : 0);
+
+  /** Bytes a job may still take on the agent (`fits`) beside its work, its first job aside (`firstOn`). */
   const roomOn = (c: Connection, drain: Drain | null) => {
     const jobs = jobsReserved(c.name);
-    const waiting = awaited(c.name) + (drain?.agent === c.name ? drain.bytes : 0);
-    const kept = holding(c.name, true) + waiting;
+    const kept = holding(c.name, true) + waitingOn(c, drain);
 
     if (c.live === null) return c.memory! - jobs - kept;
-
-    if (waiting === 0 && !busy(c)) return c.memory ?? Number.MAX_SAFE_INTEGER;
     const sample = sampleOf(c);
 
     return sample === null ? 0 : HostMemory.room(sample, jobs + kept);
   };
+
+  /** Whether the agent takes its first job whatever its size (`admitsOn`). */
+  const firstOn = (c: Connection, drain: Drain | null) =>
+    c.live !== null && !busy(c) && waitingOn(c, drain) === 0;
 
   /**
    * Whether the hold fits beside the agent's jobs and granted holds: in its `memory`, or for an agent
@@ -1429,7 +1443,7 @@ export const make = (
                   `agent ${auth.name} says it deploys ${announced}, which the controller's config gives ${deployers[announced] ?? "no agent"}: it gets none of its deploys`,
                 );
 
-              const headroom = bytes(agent.headroom);
+              const headroom = HostMemory.headroomOf(agent.headroom);
 
               // An agent that admits by its host's memory places jobs by its reach; `memory` is what an
               // older controller would fill.
@@ -1637,6 +1651,7 @@ export const make = (
               : taking
                 ? Math.max(0, roomOn(connections.get(name)!, drain))
                 : 0,
+          first: taking && firstOn(connections.get(name)!, drain),
         };
       });
     },
