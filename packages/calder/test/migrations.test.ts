@@ -5,7 +5,7 @@ import * as Reactivity from "effect/reactivity/Reactivity";
 import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
-import { migrations } from "#/controller/Db.ts";
+import { fillFileProvenance, migrations } from "#/controller/Db.ts";
 import * as Rows from "#/controller/Rows.ts";
 import { client } from "./sqlite.ts";
 
@@ -98,10 +98,36 @@ describe("migrations", () => {
 
       const pools = ["default-branch", "trusted", "pr", "fork", "default-branch"];
       expect(yield* of("results")).toEqual(pools);
+      // File results get theirs once the controller started.
+      expect(yield* of("file_results")).toEqual([...pools, null].map(() => null));
+      yield* fillFileProvenance;
       expect(yield* of("file_results")).toEqual([...pools, null]);
+      expect(yield* sql`select upto from file_provenance_backfill`).toEqual([]);
       // Whose run ran for the default branch depends on the configuration (Rows `earlierPlan`).
       expect(yield* of("run_plans")).toEqual(pools.map(() => null));
       expect(yield* of("evaluations")).toEqual(["default-branch", "pr"]);
+    }).pipe(
+      Effect.provide(
+        Layer.effect(SqlClient.SqlClient)(client).pipe(Layer.provide(Reactivity.layer)),
+      ),
+    ),
+  );
+
+  it.effect("0037's file results get their provenance in chunks, every one of them", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* migrate("0036_wanted_setups");
+      yield* sql`insert into runs (id, project, number, event, sha, commit_title, author, commit_time, trust, status, created_at, trace_id, span_id)
+        values ('p-1', 'p', 1, '{"_tag":"PullRequest","number":1}', 'a', 't', 'h', 1, 'pr', 'passed', 1, 't', 's')`;
+      yield* sql`with recursive n(i) as (select 1 union all select i + 1 from n where i < 12001)
+        insert into file_results (key, project, step, file, run_id, trust, status, duration_ms, created_at)
+        select 'f-' || i, 'p', 's', 'a.test.ts', 'p-1', 'pr', 'passed', 1, 1 from n`;
+      yield* migrate("0037_provenance");
+      yield* fillFileProvenance;
+
+      expect(
+        yield* sql`select provenance, count(*) as n from file_results group by provenance`,
+      ).toEqual([{ provenance: "pr", n: 12001 }]);
     }).pipe(
       Effect.provide(
         Layer.effect(SqlClient.SqlClient)(client).pipe(Layer.provide(Reactivity.layer)),
