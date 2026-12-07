@@ -106,23 +106,45 @@ export const layer = Layer.effect(Runs)(
       return one;
     };
 
-    /** Runs being driven, each with what starts steps that run again while it drives. */
-    const driving = new Map<
-      string,
-      { relaunch: ((names: ReadonlyArray<string>) => Effect.Effect<void>) | null }
-    >();
+    /**
+     * What the driver of a run being driven runs, by step: a step it started, until its `step` returned.
+     * A retry takes the steps it reset out of `started`, so the driver starts them again.
+     */
+    interface Driver {
+      readonly started: Set<string>;
+      readonly running: Map<string, Deferred.Deferred<void>>;
+      /** Whether a build's output exists, as asked since a retry last reset it: null until it answers. */
+      readonly built: Map<string, { answer: boolean | null }>;
+    }
+
+    /** Lets the driver start the steps a retry reset again, and ask anew whether their outputs exist. */
+    const reset = (driver: Driver, names: ReadonlyArray<string>) => {
+      for (const n of names) {
+        driver.started.delete(n);
+        driver.built.delete(n);
+      }
+    };
+
+    /** Runs being driven. */
+    const driving = new Map<string, Driver>();
+
+    /** Waits until the `step`s of the run's steps `names` returned, which still report after their rows ended. */
+    const returned = (driver: Driver, names: ReadonlyArray<string>) =>
+      Effect.forEach(
+        names.flatMap((n) => driver.running.get(n) ?? []),
+        (done) => Deferred.await(done),
+        { discard: true },
+      );
 
     /**
-     * Drives a run: its plan, each step once its dependencies settled (a task asks for its setups itself
-     * once it knows it runs), then the outcome. Every stage reads and writes the journal and skips what
-     * already finished, so driving a run again after a restart continues where it stopped. Steps a retry
-     * puts back start at once; a blocked step whose dependencies passed on a retry runs too before the run
-     * finishes.
+     * Drives a run: its plan, then the steps by their rows. Whenever a step of the run changes, it starts
+     * each step whose row hasn't ended and whose dependencies' rows ended and `step`s returned (a task asks
+     * for its setups itself once it knows it runs), and once none runs and none can start, it runs again
+     * the blocked steps whose dependencies passed on a retry, or it finishes the run. Every stage reads and
+     * writes the journal and skips what already finished, so driving a run again after a restart continues
+     * where it stopped, and a retry only resets rows.
      */
-    const drive = (
-      runId: string,
-      entry: { relaunch: ((names: ReadonlyArray<string>) => Effect.Effect<void>) | null },
-    ) =>
+    const drive = (runId: string, driver: Driver) =>
       Effect.gen(function* () {
         const plan = yield* core.plan(runId);
 
@@ -141,83 +163,142 @@ export const layer = Layer.effect(Runs)(
           return;
         }
 
-        const done = new Map(plan.steps.map((s) => [s.name, Deferred.makeUnsafe<void>()]));
         const kinds = new Map(plan.steps.map((s) => [s.name, s.kind]));
-        const byName = new Map(plan.steps.map((s) => [s.name, s]));
-        const fibers = yield* FiberSet.make();
 
-        const launch = (name: string) =>
-          Effect.gen(function* () {
-            // The latch of this launch: a retry that launches the step again gives it a new one.
-            const mine = done.get(name)!;
-            const step = byName.get(name)!;
+        // What each step waits for before it starts, which edges its run's evaluation adds later aren't
+        // part of: `step` waits for those itself.
+        const deps = new Map(
+          plan.steps.map((s) => {
+            const setups = Rows.setupsOf(s, (n) => kinds.get(n));
 
-            if (!(step.build !== null && (yield* core.built(runId, step.name)))) {
-              const setups = Rows.setupsOf(step, (n) => kinds.get(n));
-
-              const deps = [...step.needs, ...step.exits, ...step.after].filter(
-                (dep) => !setups.includes(dep),
-              );
-
-              yield* Effect.forEach(deps, (dep) => Deferred.await(done.get(dep)!), {
-                discard: true,
-              });
-            }
-
-            yield* core.step(runId, step.name);
-            yield* Deferred.succeed(mine, undefined);
-          });
-
-        const relaunch = (names: ReadonlyArray<string>) =>
-          Effect.gen(function* () {
-            const known = names.filter((n) => byName.has(n));
-
-            for (const n of known) done.set(n, Deferred.makeUnsafe<void>());
-            yield* Effect.forEach(known, (n) => FiberSet.run(fibers, launch(n)), { discard: true });
-          });
-
-        // Under the lock, so a rerun either finds the relaunch or comes before the steps start, never both.
-        yield* lock(runId).withPermits(1)(
-          Effect.gen(function* () {
-            yield* Effect.forEach(plan.steps, (s) => FiberSet.run(fibers, launch(s.name)), {
-              discard: true,
-            });
-            entry.relaunch = relaunch;
+            return [
+              s.name,
+              [...s.needs, ...s.exits, ...s.after].filter((d) => !setups.includes(d)),
+            ];
           }),
         );
+
+        // A build whose output exists settles at once, without waiting for the builds it uses. Asked once
+        // per attempt, beside the driver's rounds, which the answer wakes: the store or the cache may take
+        // seconds.
+        const ready = (
+          name: string,
+          ended: (n: string) => boolean,
+          ask: (n: string, probe: { answer: boolean | null }) => void,
+        ) => {
+          if (deps.get(name)!.every(ended)) return true;
+
+          if (byName.get(name)!.build === null) return false;
+          let probe = driver.built.get(name);
+
+          if (probe === undefined) {
+            probe = { answer: null };
+            driver.built.set(name, probe);
+            ask(name, probe);
+          }
+
+          return probe.answer === true;
+        };
+
+        const byName = new Map(plan.steps.map((s) => [s.name, s]));
+        const fibers = yield* FiberSet.make();
         // Steps the driver ran again because what blocked them passed, so a step blocked for another reason runs once.
         const reconciled = new Set<string>();
 
         while (true) {
-          yield* FiberSet.awaitEmpty(fibers);
+          const change = core.changes(runId);
 
-          const ended = yield* lock(runId).withPermits(1)(
+          const next = yield* lock(runId).withPermits(1)(
             Effect.gen(function* () {
-              // A retry came in meanwhile.
-              if ((yield* FiberSet.size(fibers)) > 0) return false;
+              // A step that returns while the rows are read leaves them behind (`ended`).
+              const active = new Set(driver.running.keys());
+
+              const statuses = new Map(
+                (yield* db(
+                  sql<{
+                    name: string;
+                    status: Domain.StepStatus;
+                  }>`select name, status from steps where run_id = ${runId}`,
+                )).map((r) => [r.name, r.status]),
+              );
+
+              const ended = (n: string) =>
+                Rows.terminal(statuses.get(n) ?? "blocked") && !driver.running.has(n);
+
+              let launched = false;
+              const asks: Array<[string, { answer: boolean | null }]> = [];
+
+              for (const s of plan.steps) {
+                if (
+                  driver.started.has(s.name) ||
+                  ended(s.name) ||
+                  !ready(s.name, ended, (n, probe) => asks.push([n, probe]))
+                )
+                  continue;
+
+                launched = true;
+                const done = Deferred.makeUnsafe<void>();
+                driver.started.add(s.name);
+                driver.running.set(s.name, done);
+
+                yield* FiberSet.run(
+                  fibers,
+                  core.step(runId, s.name).pipe(
+                    Effect.ensuring(
+                      Effect.suspend(() => {
+                        if (driver.running.get(s.name) === done) driver.running.delete(s.name);
+
+                        return Deferred.succeed(done, undefined).pipe(
+                          Effect.andThen(core.changed(runId)),
+                        );
+                      }),
+                    ),
+                  ),
+                );
+              }
+
+              // An answer to a probe that a retry replaced since goes nowhere.
+              for (const [n, probe] of asks)
+                yield* FiberSet.run(
+                  fibers,
+                  core.built(runId, n).pipe(
+                    Effect.tap((answer) => Effect.sync(() => (probe.answer = answer))),
+                    Effect.andThen(core.changed(runId)),
+                  ),
+                );
+
+              // A step it started may have ended already, and so may one that ran as it read the rows: the
+              // rows read above are behind.
+              if (launched || [...active].some((n) => !driver.running.has(n)))
+                return "again" as const;
+
+              if (driver.running.size > 0) return "wait" as const;
+
               const again = (yield* core.unblocked(runId)).filter((n) => !reconciled.has(n));
 
               if (again.length > 0) {
                 for (const n of again) reconciled.add(n);
 
-                const reset = yield* core.retry(runId, "what blocked it passed when it ran again", {
+                const names = yield* core.retry(runId, "what blocked it passed when it ran again", {
                   only: again,
                   quiet: true,
                 });
 
-                yield* relaunch(reset);
+                reset(driver, names);
 
-                return false;
+                return "again" as const;
               }
 
               yield* core.finish(runId);
               driving.delete(runId);
 
-              return true;
+              return "done" as const;
             }),
           );
 
-          if (ended) return;
+          if (next === "done") return;
+
+          if (next === "wait") yield* change;
         }
       }).pipe(
         Effect.scoped,
@@ -235,12 +316,10 @@ export const layer = Layer.effect(Runs)(
       Effect.suspend(() => {
         if (driving.has(runId)) return Effect.void;
 
-        const entry: { relaunch: ((names: ReadonlyArray<string>) => Effect.Effect<void>) | null } =
-          { relaunch: null };
+        const driver: Driver = { started: new Set(), running: new Map(), built: new Map() };
+        driving.set(runId, driver);
 
-        driving.set(runId, entry);
-
-        return FiberMap.run(drivers, runId, drive(runId, entry)).pipe(Effect.asVoid);
+        return FiberMap.run(drivers, runId, drive(runId, driver)).pipe(Effect.asVoid);
       });
 
     /**
@@ -463,14 +542,18 @@ export const layer = Layer.effect(Runs)(
             const retried = yield* Effect.uninterruptible(
               lock(runId).withPermits(1)(
                 Effect.gen(function* () {
-                  const names = yield* core.retry(runId, reason);
+                  const driver = driving.get(runId);
+
+                  const names = yield* core.retry(runId, reason, {
+                    settled: (names) =>
+                      driver === undefined ? Effect.void : returned(driver, names),
+                  });
 
                   if (names.length === 0) return names;
-                  const entry = driving.get(runId);
 
-                  if (entry !== undefined && entry.relaunch !== null) yield* entry.relaunch(names);
-                  // A driver that hasn't launched its steps yet runs the reset ones with the rest.
-                  else if (entry === undefined) yield* start(runId);
+                  // The run's driver starts them again; one that ended starts anew.
+                  if (driver !== undefined) reset(driver, names);
+                  else yield* start(runId);
 
                   return names;
                 }),

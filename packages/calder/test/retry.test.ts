@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Schedule from "effect/Schedule";
@@ -222,6 +223,55 @@ describe("a rerun in place", () => {
           ofB.findIndex((h) => h.startsWith("calder/b: failure")),
         );
         expect(ofB.at(-1)).toMatch(/^calder\/b: success/);
+      }),
+  );
+
+  it.live(
+    "asks again whether a build's output exists, which came since its first attempt was blocked",
+    () =>
+      Effect.gen(function* () {
+        const b: PlannedStep = {
+          ...step,
+          name: "b",
+          kind: "build",
+          needs: ["a"],
+          detail: "checks.x86_64-linux.b",
+          build: {
+            attr: "checks.x86_64-linux.b",
+            drv: "/nix/store/00000000000000000000000000000000-b.drv",
+            out: "/nix/store/00000000000000000000000000000000-b",
+            system: "x86_64-linux",
+          },
+        };
+
+        let cached = false;
+        let as = 0;
+        const again = yield* Deferred.make<void>();
+        const ends = yield* Deferred.make<void>();
+
+        const { status } = yield* drive({
+          steps: [task("a"), b, action("x")],
+          result: failingOnce("a"),
+          cache: { has: () => Effect.sync(() => cached), publish: () => Effect.void },
+          // a's second job runs until b settled; x keeps the run going, so its driver retries in place.
+          work: (name) =>
+            name === "a" && as++ > 0
+              ? Deferred.await(again)
+              : name === "x"
+                ? Deferred.await(ends)
+                : Effect.void,
+          meanwhile: Effect.gen(function* () {
+            yield* until(statusOf("b"), (s) => s === "blocked");
+            cached = true;
+            yield* rerun;
+            yield* until(statusOf("b"), (s) => s === "passed" || s === "reused");
+            yield* Deferred.succeed(again, undefined);
+            yield* Deferred.succeed(ends, undefined);
+            yield* until(runOf, (r) => r.status === "passed");
+          }),
+        });
+
+        expect(status).toBe("passed");
       }),
   );
 
