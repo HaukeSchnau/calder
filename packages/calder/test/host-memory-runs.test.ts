@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
+import { hostname } from "node:os";
 import { vi } from "vite-plus/test";
 import type { AgentUsage } from "#/controller/Agents.ts";
 import { compatibility, type PlannedStep } from "#/Protocol.ts";
@@ -80,6 +81,7 @@ const beside = (
   first: string,
   second: string,
   peaks: Record<string, number>,
+  agents?: () => ReadonlyArray<AgentUsage>,
 ) =>
   Effect.gen(function* () {
     const running = yield* Deferred.make<void>();
@@ -94,6 +96,7 @@ const beside = (
       hostMemory: { live: () => ({ free: 3 * GiB, pressure: 0 }) },
       // A build's reserve on its agent is granted at once.
       hold: () => Effect.void,
+      ...(agents === undefined ? {} : { agents }),
       work: (name) =>
         name === first
           ? Deferred.succeed(running, undefined).pipe(Effect.andThen(Deferred.await(done)))
@@ -110,6 +113,38 @@ const beside = (
 
     return { status, together };
   });
+
+/** A build that reserves 5.5 GiB on `dev-hauke-tasks`, as fleet's rebuild drill does. */
+const drill: PlannedStep = {
+  ...app,
+  build: { ...app.build!, reserve: { agent: "dev-hauke-tasks", memory: 5.5 * GiB } },
+};
+
+/** `dev-hauke-tasks`, connected from `host`. */
+const tasksAgent = (host: string): AgentUsage => ({
+  name: "dev-hauke-tasks",
+  platform: "x86_64-linux",
+  slots: 4,
+  running: 0,
+  connected: true,
+  graced: false,
+  build: "b",
+  compatibility,
+  current: true,
+  evaluator: false,
+  evaluates: false,
+  portableOnly: false,
+  pools: ["trusted", "default-branch"],
+  deploys: null,
+  memory: 16 * GiB,
+  each: 2 * GiB,
+  host,
+  live: true,
+  free: 0,
+  room: 0,
+  first: false,
+  stale: false,
+});
 
 describe("this host's jobs, which share its memory", () => {
   it.live("an action reserves what its step's last jobs held, not the fallback", () =>
@@ -138,18 +173,27 @@ describe("this host's jobs, which share its memory", () => {
     }),
   );
 
-  it.live("a build that reserves on an agent holds none of this host's memory", () =>
+  it.live("a build that reserves on another host's agent holds none of this host's memory", () =>
     Effect.gen(function* () {
       // Nix sends it to the agent's host, which its reserve holds; the task's 1 GiB fits here beside it.
-      const drill: PlannedStep = {
-        ...app,
-        build: { ...app.build!, reserve: { agent: "dev-hauke-tasks", memory: 5.5 * GiB } },
-      };
-
-      const { status, together } = yield* beside([drill, task("t")], "app", "t", { t: GiB });
+      const { status, together } = yield* beside([drill, task("t")], "app", "t", { t: GiB }, () => [
+        tasksAgent(`not-${hostname()}`),
+      ]);
 
       expect(status).toBe("passed");
       expect(together).toBe(true);
+    }),
+  );
+
+  it.live("a build that reserves on this host's own agent holds its reserve here too", () =>
+    Effect.gen(function* () {
+      const { status, together } = yield* beside([drill, task("t")], "app", "t", { t: GiB }, () => [
+        tasksAgent(hostname()),
+      ]);
+
+      expect(status).toBe("passed");
+      // 5.5 GiB of the 3 GiB free leaves no room for the task's 1 GiB.
+      expect(together).toBe(false);
     }),
   );
 

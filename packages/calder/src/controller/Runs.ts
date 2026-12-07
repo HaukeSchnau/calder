@@ -11,6 +11,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { existsSync, readFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { basename, join } from "node:path";
 import * as Exec from "#/Exec.ts";
 import * as HostMemory from "#/HostMemory.ts";
@@ -1425,6 +1426,13 @@ export const layerCore = Layer.effect(RunsCore)(
         (sandboxed(pool) || (pool === "trusted" && theirs.length > 0)) &&
         !theirs.some((a) => a.pools.includes(pool))
       );
+    };
+
+    /** Whether the agent is known to run on another host than this one. */
+    const elsewhere = (agent: string) => {
+      const host = agents.usage().find((a) => a.name === agent)?.host ?? null;
+
+      return host !== null && host !== hostname();
     };
 
     /** Agents that take load off this host: connected, current, and not only for evaluations. */
@@ -3097,9 +3105,15 @@ export const layerCore = Layer.effect(RunsCore)(
                   action: false,
                   shard: null,
                   workspace: false,
-                  // A build that reserves on an agent runs on that agent's host (`Nix.build`'s `reserve`),
-                  // so it holds nothing of this host's; any other may build here, at the fallback.
-                  memory: build.reserve === undefined ? null : 0,
+                  // A build that reserves on an agent runs on that agent's host (`Nix.build`'s `reserve`):
+                  // its reserve is this host's memory unless that agent is known to run elsewhere. Any
+                  // other build may build here, at the fallback.
+                  memory:
+                    build.reserve === undefined
+                      ? null
+                      : elsewhere(build.reserve.agent)
+                        ? 0
+                        : build.reserve.memory,
                   ...(drv === null
                     ? {}
                     : { flies: drv, stops: stopsBuild(run.project, drv, buildSlots(system)) }),
