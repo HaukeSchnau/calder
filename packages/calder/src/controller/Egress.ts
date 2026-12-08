@@ -105,12 +105,14 @@ const numeric = (address: string): { readonly bits: number; readonly n: bigint }
 
 /** Whether `address` lies in `network`, an `address/prefix` as `os.networkInterfaces` gives it. */
 export const within = (address: string, network: string) => {
-  const [base, prefix] = network.split("/");
+  const [base = "", prefix] = network.split("/");
   const a = numeric(address);
-  const b = numeric(base ?? "");
+  const b = numeric(base);
 
   if (a === null || b === null || a.bits !== b.bits) return false;
-  const shift = BigInt(a.bits - Number(prefix));
+  // A base that carries IPv4 in IPv6 (`::ffff:10.0.0.0/104`) counts its prefix over 128 bits.
+  const bits = Number(prefix) - (b.bits === 32 && isIP(base.split("%")[0]!) === 6 ? 96 : 0);
+  const shift = BigInt(b.bits - Math.min(b.bits, Math.max(0, bits)));
 
   return a.n >> shift === b.n >> shift;
 };
@@ -120,11 +122,12 @@ export const within = (address: string, network: string) => {
  * however public the address is: the host's own address reaches services that listen on every interface,
  * such as the controller's sign-in-free `/rpc`, and a LAN with global IPv6 (m1's) holds the home's devices.
  * The agent's firewall rules (calder-sandbox pf) cover the job users, not the agent that opens the tunnel.
+ * An interface without a netmask still counts with its own address.
  */
 export const ownNetworks = (): ReadonlyArray<string> =>
   Object.values(networkInterfaces())
     .flatMap((entries) => entries ?? [])
-    .flatMap((entry) => (entry.cidr === null ? [] : [entry.cidr]));
+    .map((entry) => entry.cidr ?? `${entry.address}/${entry.family === "IPv4" ? 32 : 128}`);
 
 /** `*.example.org` matches subdomains, anything else the exact host. `admit` reads `*` itself. */
 export const allowed = (host: string, patterns: ReadonlyArray<string>) =>
@@ -238,8 +241,12 @@ export const serve = (path: string, egress: EgressPolicy, log: (message: string)
             ? [host]
             : (await Bun.dns.lookup(host, {}).catch(() => [])).map((a) => a.address);
 
-        // Read after the lookup, so the check sees the interfaces as they are when it dials.
-        const refused = admit(host, port, addresses, egress, ownNetworks());
+        // Read after the lookup, so the check sees the interfaces as they are when it dials. A host always
+        // has its loopback, so an empty list means the read failed, and nothing goes out on it.
+        const own = ownNetworks();
+
+        if (own.length === 0) return refuse(socket, "502 No Interfaces");
+        const refused = admit(host, port, addresses, egress, own);
 
         if (refused !== null) {
           if (refused.status !== "502 Unknown Host")

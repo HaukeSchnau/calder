@@ -127,6 +127,12 @@ describe("Egress", () => {
     expect(within("10.1.2.3", "10.0.0.0/8")).toBe(true);
     expect(within("::ffff:10.1.2.3", "10.0.0.0/8")).toBe(true);
     expect(within("2a02:8109:aa00:1b01::1", "2a02:8109:aa00:1b00::25/64")).toBe(false);
+    // A base carrying IPv4 counts its prefix over 128 bits; an address-only entry covers just itself.
+    expect(within("10.0.0.7", "::ffff:10.0.0.1/120")).toBe(true);
+    expect(within("10.0.1.7", "::ffff:10.0.0.1/120")).toBe(false);
+    expect(within("37.120.187.196", "37.120.187.196/32")).toBe(true);
+    expect(within("37.120.187.197", "37.120.187.196/32")).toBe(false);
+    expect(within("2a03:4000:6:1::1", "2a03:4000:6:1::1/128")).toBe(true);
     // The real list holds this host's loopback network, whatever else it has.
     expect(ownNetworks().some((network) => within("127.0.0.1", network))).toBe(true);
   });
