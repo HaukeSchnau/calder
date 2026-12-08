@@ -82,16 +82,49 @@ const normal = (address: string) => {
   return carried(canonical) ?? canonical;
 };
 
+/** An address as its width and number; IPv6 that carries IPv4 counts as that IPv4. */
+const numeric = (address: string): { readonly bits: number; readonly n: bigint } | null => {
+  const a = normal(address);
+
+  if (isIP(a) === 4) return { bits: 32, n: BigInt(v4(a)) };
+
+  if (isIP(a) !== 6) return null;
+  const [head, tail] = a.split("::");
+  const left = head ? head.split(":") : [];
+  const right = tail ? tail.split(":") : [];
+  const zeros = tail === undefined ? [] : Array<string>(8 - left.length - right.length).fill("0");
+
+  return {
+    bits: 128,
+    n: [...left, ...zeros, ...right].reduce(
+      (n, group) => (n << 16n) + BigInt(parseInt(group, 16)),
+      0n,
+    ),
+  };
+};
+
+/** Whether `address` lies in `network`, an `address/prefix` as `os.networkInterfaces` gives it. */
+export const within = (address: string, network: string) => {
+  const [base, prefix] = network.split("/");
+  const a = numeric(address);
+  const b = numeric(base ?? "");
+
+  if (a === null || b === null || a.bits !== b.bits) return false;
+  const shift = BigInt(a.bits - Number(prefix));
+
+  return a.n >> shift === b.n >> shift;
+};
+
 /**
- * The proxy host's own addresses. A connection to one of them stays on the host however public it is,
- * and reaches services that listen on every interface, such as the controller's sign-in-free `/rpc`.
+ * The networks the proxy host's interfaces sit on. A connection into one stays on the host or its LAN
+ * however public the address is: the host's own address reaches services that listen on every interface,
+ * such as the controller's sign-in-free `/rpc`, and a LAN with global IPv6 (m1's) holds the home's devices.
+ * The agent's firewall rules (calder-sandbox pf) cover the job users, not the agent that opens the tunnel.
  */
-export const ownAddresses = (): ReadonlySet<string> =>
-  new Set(
-    Object.values(networkInterfaces())
-      .flatMap((entries) => entries ?? [])
-      .map((entry) => normal(entry.address)),
-  );
+export const ownNetworks = (): ReadonlyArray<string> =>
+  Object.values(networkInterfaces())
+    .flatMap((entries) => entries ?? [])
+    .flatMap((entry) => (entry.cidr === null ? [] : [entry.cidr]));
 
 /** `*.example.org` matches subdomains, anything else the exact host. `admit` reads `*` itself. */
 export const allowed = (host: string, patterns: ReadonlyArray<string>) =>
@@ -102,8 +135,8 @@ const anyHostPorts: ReadonlySet<number> = new Set([80, 443]);
 
 /**
  * Why the proxy refuses `host:port`, or null. Without `addresses` it checks only the lists, before the
- * proxy resolves the host. A host in `allow` may resolve only to public addresses other than the proxy
- * host's own (`own`); a host that only `*` admits, only on ports 80 and 443. An entry of `allowPrivate`
+ * proxy resolves the host. A host in `allow` may resolve only to public addresses outside the proxy
+ * host's own networks (`own`); a host that only `*` admits, only on ports 80 and 443. An entry of `allowPrivate`
  * names one host and port exactly (`git.schnau.dev:443`), which may resolve to any address: the forge on
  * the Tailnet shares its address with every other port of its host.
  */
@@ -112,7 +145,7 @@ export const admit = (
   port: number,
   addresses: ReadonlyArray<string> | undefined,
   egress: EgressPolicy,
-  own: ReadonlySet<string> = new Set(),
+  own: ReadonlyArray<string> = [],
 ): { readonly status: string; readonly reason: string } | null => {
   const anywhere = egress.allowPrivate.includes(`${host}:${port}`);
   const anyHost = egress.allow.includes("*") && anyHostPorts.has(port);
@@ -127,8 +160,8 @@ export const admit = (
   if (!anywhere && addresses.some(isPrivate))
     return { status: "403 Private Address", reason: "private address" };
 
-  if (!anywhere && addresses.some((a) => own.has(normal(a))))
-    return { status: "403 Private Address", reason: "this host's own address" };
+  if (!anywhere && addresses.some((a) => own.some((network) => within(a, network))))
+    return { status: "403 Private Address", reason: "this host's own network" };
 
   return null;
 };
@@ -192,8 +225,7 @@ export const serve = (path: string, egress: EgressPolicy, log: (message: string)
       if (existsSync(path)) rmSync(path);
 
       const open = async (socket: Socket<Client>, host: string, port: number) => {
-        const own = ownAddresses();
-        const unlisted = admit(host, port, undefined, egress, own);
+        const unlisted = admit(host, port, undefined, egress);
 
         if (unlisted !== null) {
           log(`egress refused ${host}:${port}: ${unlisted.reason}`);
@@ -206,7 +238,8 @@ export const serve = (path: string, egress: EgressPolicy, log: (message: string)
             ? [host]
             : (await Bun.dns.lookup(host, {}).catch(() => [])).map((a) => a.address);
 
-        const refused = admit(host, port, addresses, egress, own);
+        // Read after the lookup, so the check sees the interfaces as they are when it dials.
+        const refused = admit(host, port, addresses, egress, ownNetworks());
 
         if (refused !== null) {
           if (refused.status !== "502 Unknown Host")

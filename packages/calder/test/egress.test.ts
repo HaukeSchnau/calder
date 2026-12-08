@@ -3,7 +3,14 @@ import { execFile } from "node:child_process";
 import { createServer } from "node:net";
 import type { AddressInfo } from "node:net";
 import { promisify } from "node:util";
-import { admit, allowed, connectTarget, isPrivate, ownAddresses } from "#/controller/Egress.ts";
+import {
+  admit,
+  allowed,
+  connectTarget,
+  isPrivate,
+  ownNetworks,
+  within,
+} from "#/controller/Egress.ts";
 import { environment } from "#/worker/Egress.ts";
 
 describe("Egress", () => {
@@ -98,20 +105,30 @@ describe("Egress", () => {
     expect(admit("git.schnau.dev", 443, ["100.118.194.2"], egress)).toBeNull();
   });
 
-  it("refuses the proxy host's own public addresses, in any notation", () => {
+  it("refuses the proxy host's own networks: its public address, its neighbours and a LAN's global IPv6", () => {
     const egress = { allow: ["*"], allowPrivate: [] };
-    const own = new Set(["37.120.187.196", "2a03:4000:6:1::1"]);
-    const refused = { status: "403 Private Address", reason: "this host's own address" };
+    // srv-2's public IPv4 and IPv6, and a home LAN's global IPv6 prefix as m1 sees it.
+    const own = ["37.120.187.196/22", "2a03:4000:6:1::1/64", "2a02:8109:aa00:1b00::25/64"];
+    const refused = { status: "403 Private Address", reason: "this host's own network" };
     expect(admit("srv-2.example.org", 443, ["37.120.187.196"], egress, own)).toEqual(refused);
     expect(admit("srv-2.example.org", 443, ["::ffff:37.120.187.196"], egress, own)).toEqual(
       refused,
     );
-    expect(admit("srv-2.example.org", 443, ["2a03:4000:6:1:0:0:0:1"], egress, own)).toEqual(
+    expect(admit("neighbour.example.org", 443, ["37.120.184.10"], egress, own)).toEqual(refused);
+    expect(admit("srv-2.example.org", 443, ["2a03:4000:6:1:0:0:0:abcd"], egress, own)).toEqual(
       refused,
     );
-    expect(admit("example.org", 443, ["93.184.215.14"], egress, own)).toBeNull();
-    // The real set holds this host's loopback, whatever else it has.
-    expect(ownAddresses().has("127.0.0.1")).toBe(true);
+    expect(
+      admit("tower.attacker.example", 443, ["2a02:8109:aa00:1b00:1c2e:ff:fe00:42"], egress, own),
+    ).toEqual(refused);
+    expect(
+      admit("example.org", 443, ["93.184.215.14", "2a03:4000:6:2::1"], egress, own),
+    ).toBeNull();
+    expect(within("10.1.2.3", "10.0.0.0/8")).toBe(true);
+    expect(within("::ffff:10.1.2.3", "10.0.0.0/8")).toBe(true);
+    expect(within("2a02:8109:aa00:1b01::1", "2a02:8109:aa00:1b00::25/64")).toBe(false);
+    // The real list holds this host's loopback network, whatever else it has.
+    expect(ownNetworks().some((network) => within("127.0.0.1", network))).toBe(true);
   });
 
   it("refuses local-use NAT64 and site-local IPv6, and passes the well-known NAT64 prefix by its IPv4", () => {
