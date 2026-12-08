@@ -1465,6 +1465,35 @@ describe("host deploys", () => {
   );
 });
 
+describe("a host's deploys", () => {
+  it.effect(
+    "wait for an away agent once it stayed away past its grace, or the controller's start",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1, [], null, { tower: "tower" });
+        yield* agents.started;
+
+        // Agents connect only after the controller started.
+        expect(yield* agents.hostAway("tower")).toBe(false);
+        yield* later("5 minutes");
+        expect(yield* agents.hostAway("tower")).toBe(true);
+
+        const tower = yield* connect(agents, {
+          name: "tower",
+          platform: "x86_64-linux",
+          deploys: "tower",
+        });
+
+        expect(yield* agents.hostAway("tower")).toBe(false);
+        yield* Fiber.interrupt(tower.fiber);
+        yield* later("4 minutes");
+        expect(yield* agents.hostAway("tower")).toBe(false);
+        yield* later("1 minute");
+        expect(yield* agents.hostAway("tower")).toBe(true);
+      }),
+  );
+});
+
 describe("an agent with memory", () => {
   const GiB = 1024 ** 3;
 

@@ -166,6 +166,8 @@ export const insertStep = (
     readonly exitCode?: number;
     /** Its failure's tag, such as a host deploy's `DeployFailed`. */
     readonly errorTag?: string;
+    /** A deploy of this host (`Deploy.host`). */
+    readonly deploys?: string;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -174,6 +176,9 @@ export const insertStep = (
     const spec = {
       ...(options.critical === true ? { critical: true } : {}),
       ...(options.noRetryCode === undefined ? {} : { task: { noRetryCode: options.noRetryCode } }),
+      ...(options.deploys === undefined
+        ? {}
+        : { deploy: { host: options.deploys, system: "system", probes: [] } }),
     };
 
     const error =

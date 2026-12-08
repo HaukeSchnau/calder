@@ -1,8 +1,10 @@
 import * as Cron from "effect/Cron";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
+import { Agents } from "./Agents.ts";
 import { Gitea } from "./Gitea.ts";
 import { type Project, Projects } from "./Projects.ts";
 import { Runs } from "./Workflow.ts";
@@ -20,13 +22,16 @@ interface Schedule {
  * commit hasn't ended, such as the push run of the commit, waits until none is left, checked every minute,
  * and a tick whose commit a run of the same schedule still runs is dropped: on 27 Nov fleet's hourly
  * schedule started two runs on a commit whose push run still evaluated, and both took evaluation slots
- * from every run behind them.
+ * from every run behind them. A run that only waits for hosts whose agents are away (`waitsForAway`) holds
+ * up no other schedule: on 8 Dec fleet's push run waited 4.5 hours for mbp, and its hourly and daily
+ * schedules with it.
  */
 export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const gitea = yield* Gitea;
   const runs = yield* Runs;
   const projects = yield* Projects;
+  const agents = yield* Agents;
 
   const schedule = (row: {
     readonly project: string;
@@ -67,35 +72,65 @@ export const make = Effect.gen(function* () {
     return one;
   };
 
+  /**
+   * Whether a run only waits for hosts whose agents are away, such as a deploy of a laptop that sleeps for
+   * days: it runs, and each of its queued and running steps is a deploy of such a host. Its pending steps
+   * wait for those, or as setups for the tasks that would ask for them. One whose upstream just ended is
+   * queued within a few statements.
+   */
+  const waitsForAway = (run: { readonly id: string; readonly status: string }) =>
+    Effect.gen(function* () {
+      if (run.status !== "running") return false;
+
+      const steps = yield* sql<{
+        host: string | null;
+      }>`select json_extract(spec, '$.deploy.host') as host
+        from steps where run_id = ${run.id} and status in ('queued', 'running')`;
+
+      for (const { host } of steps)
+        if (host === null || !(yield* agents.hostAway(host))) return false;
+
+      return steps.length > 0;
+    });
+
   const start = (schedule: Schedule) =>
     Effect.gen(function* () {
       const { project } = schedule;
       const sha = yield* gitea.head(project.repo, project.defaultBranch);
 
-      const [busy] = yield* sql<{ id: string; same: number }>`select id,
+      const unfinished = yield* sql<{ id: string; status: string; same: number }>`select id, status,
           json_extract(event, '$._tag') = 'Schedule' and json_extract(event, '$.cron') = ${schedule.text} as same
         from runs where project = ${project.name} and sha = ${sha} and trust = 'trusted'
           and status in ('queued', 'planning', 'running')
-        order by same desc limit 1`;
+        order by same desc`;
 
-      if (busy?.same === 1) {
+      // Also while that run only waits for an away host: another would add a deploy that waits for it too.
+      if (unfinished[0]?.same === 1) {
         waiting.delete(key(schedule));
 
         return yield* Effect.logInfo(
-          `${project.name}'s schedule ${schedule.text} skips a tick: ${busy.id} still runs it on ${sha.slice(0, 12)}`,
+          `${project.name}'s schedule ${schedule.text} skips a tick: ${unfinished[0].id} still runs it on ${sha.slice(0, 12)}`,
         );
       }
 
-      if (busy !== undefined) {
+      const busy = yield* Effect.findFirst(unfinished, (run) =>
+        Effect.map(waitsForAway(run), (away) => !away),
+      );
+
+      if (Option.isSome(busy)) {
         if (!waiting.has(key(schedule)))
           yield* Effect.logInfo(
-            `${project.name}'s schedule ${schedule.text} waits for ${busy.id}, which still runs ${sha.slice(0, 12)}`,
+            `${project.name}'s schedule ${schedule.text} waits for ${busy.value.id}, which still runs ${sha.slice(0, 12)}`,
           );
         waiting.add(key(schedule));
 
         return;
       }
 
+      if (unfinished.length > 0)
+        yield* Effect.logInfo(
+          `${project.name}'s schedule ${schedule.text} runs beside ${unfinished.map((r) => r.id).join(", ")}, which only wait for hosts whose agents are away`,
+        );
       yield* runs.create({
         project: project.name,
         event: { _tag: "Schedule", cron: schedule.text },
