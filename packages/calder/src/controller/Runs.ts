@@ -12,8 +12,10 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { existsSync, readFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { basename, join } from "node:path";
 import * as Exec from "#/Exec.ts";
+import * as HostMemory from "#/HostMemory.ts";
 import { nixSettings } from "#/NixSettings.ts";
 import { malformed, only, storeDrv, storePath } from "#/StorePaths.ts";
 import { placementToken, secretsDigest, sha256, taskKey } from "#/Keys.ts";
@@ -134,6 +136,14 @@ export class RunsCore extends Context.Service<
     readonly plan: (runId: string) => Effect.Effect<PlanSpec | null>;
     /** Audits a project's footprint records against a fresh evaluation of its default branch's head. */
     readonly audit: (project: string) => Effect.Effect<ReadonlyArray<Mismatch>>;
+    /**
+     * Runs `effect`, a job on this host that takes no slot, once this host's memory has room for it
+     * (Slots `hostGate`), as its slots' jobs do.
+     */
+    readonly local: <A, E, R>(
+      claim: Slots.Claim,
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>;
     readonly step: (runId: string, name: string) => Effect.Effect<Domain.StepStatus>;
     /** A build whose output already exists settles at once, without waiting for the builds it uses. */
     readonly built: (runId: string, name: string) => Effect.Effect<boolean>;
@@ -248,6 +258,12 @@ const publishFailure = (error: Exec.ExecError): string => {
   );
 };
 
+/** This host's memory now, keeping `headroom` bytes free (HostMemory `now`); tests give their own. */
+export const HostLive = Context.Reference<(headroom: number) => HostMemory.Live | null>(
+  "calder/controller/HostLive",
+  { defaultValue: () => (headroom) => HostMemory.now(headroom) },
+);
+
 /** How often agents' free slots are offered to the tasks waiting for this host's (Slots `spill`). */
 export const SpillEvery = Context.Reference<Duration.Input>("calder/controller/SpillEvery", {
   defaultValue: () => "5 seconds",
@@ -303,17 +319,37 @@ export const layerCore = Layer.effect(RunsCore)(
     // queue behind long checks: in studienbuch-20 a deploy waited 264 s for a task slot.
     const lane = 1;
 
+    // The jobs of every pool that runs here share this host's memory (Config `jobs.headroom`). Remote
+    // builds' pools don't: their memory is the builders'.
+    const hostLive = yield* HostLive;
+
+    const hostMemory =
+      config.jobs.headroom === undefined
+        ? undefined
+        : Slots.hostGate({
+            live: () => hostLive(config.jobs.headroom!),
+            each: Math.floor((config.jobs.memory ?? 0) / Math.max(1, config.jobs.slots.tasks)),
+          });
+
     const slots = {
       // One plan per project at a time: two of infra's plans side by side, a pull request's and a push's,
       // held 8.7 GB of the 8 GiB jobs slice and both ran past 30 minutes. A long plan also leaves the other
       // slots to other projects: three of infra's pull requests once held every plan slot for an hour while
       // every other project's runs stayed in planning.
-      plans: Slots.make({ capacity: config.jobs.slots.plans, maxPerProject: 1 }),
+      plans: Slots.make({
+        capacity: config.jobs.slots.plans,
+        maxPerProject: 1,
+        memory: hostMemory,
+      }),
       // Builds' evaluations, one per project at a time like plans, but apart from them: a plan leaves its
       // builds to them and holds at most 0.3 GiB, while one on srv-2 took up to 113 minutes, and infra's pull
       // requests' plans waited up to three hours behind them in one slot.
-      evaluations: Slots.make({ capacity: config.jobs.slots.plans, maxPerProject: 1 }),
-      builds: Slots.make({ capacity: config.jobs.slots.builds, lane }),
+      evaluations: Slots.make({
+        capacity: config.jobs.slots.plans,
+        maxPerProject: 1,
+        memory: hostMemory,
+      }),
+      builds: Slots.make({ capacity: config.jobs.slots.builds, lane, memory: hostMemory }),
       // Each other system's builds wait for its remote builders apart, so one that is unavailable stalls only its own.
       remoteBuilds: new Map<string, Slots.Slots>(),
       // One project's shards may not take every task slot, so other projects can always start.
@@ -321,8 +357,9 @@ export const layerCore = Layer.effect(RunsCore)(
         capacity: config.jobs.slots.tasks,
         perProject: Math.max(1, config.jobs.slots.tasks - 1),
         lane,
+        memory: hostMemory,
       }),
-      actions: Slots.make({ capacity: config.jobs.slots.actions, lane }),
+      actions: Slots.make({ capacity: config.jobs.slots.actions, lane, memory: hostMemory }),
       // Agents limit themselves; this only orders their jobs.
       agents: Slots.make({ capacity: 64 }),
       // Builds wait for agents' build slots in Agents itself, apart from other agent jobs: a fleet run's 80
@@ -331,6 +368,9 @@ export const layerCore = Layer.effect(RunsCore)(
       // Host deploys wait for their host's agent, which takes them without a slot, and each host's lease
       // lets one through at a time; this only orders them.
       deploys: Slots.make({ capacity: 64 }),
+      // Jobs here that take no slot, such as a push's branch rules and the audit's: only this host's memory
+      // holds them back.
+      unslotted: Slots.make({ capacity: Number.MAX_SAFE_INTEGER, memory: hostMemory }),
     };
 
     /** Every pool, the remote builds' of each system included. */
@@ -344,6 +384,7 @@ export const layerCore = Layer.effect(RunsCore)(
       slots.agents,
       slots.agentBuilds,
       slots.deploys,
+      slots.unslotted,
     ];
 
     const cancels = new Map<string, Deferred.Deferred<string>>();
@@ -416,6 +457,22 @@ export const layerCore = Layer.effect(RunsCore)(
     const builds = InFlight.make();
     const workspaces = new Map<string, Set<number>>();
 
+    /**
+     * Bytes of this host's memory a Nix build reserves: what it declares it holds (`Nix.build`'s
+     * `reserve`), or null for the fallback. Its worker's own peak says nothing of it: the build runs under
+     * nix-daemon, in another cgroup, and nothing measures it there.
+     */
+    /**
+     * The most memory a job of the step is expected to hold: its own last peaks, or for a step never
+     * measured, the most any of the project's steps held, so a new step doesn't crowd an agent.
+     */
+    const expectedMemory = (run: { readonly project: string }, step: string) =>
+      Effect.map(estimates.memory(run.project), (peaks) => {
+        const own = peaks.get(step);
+
+        return own ?? (peaks.size === 0 ? null : Math.max(...peaks.values()));
+      });
+
     // Workers adopted after a restart keep their slot and workspace until they finish, so no new job
     // lands in a workspace that is still in use.
     for (const adopted of jobs.adopted()) {
@@ -466,7 +523,8 @@ export const layerCore = Layer.effect(RunsCore)(
                 ? slots.tasks
                 : buildSlots(build.system);
 
-      const release = held.reserve(spec.run.project);
+      // Exactly as much of this host's memory as the job reserved when it started (Slots `hostGate`).
+      const release = held.reserve(spec.run.project, undefined, adopted.reserved);
       // Its task's key, so no other run starts the key while it runs. A shard's or file's own keys aren't
       // known here; those run again beside it as before.
       const at = `${spec.run.id}\0${spec.step}`;
@@ -922,15 +980,24 @@ export const layerCore = Layer.effect(RunsCore)(
           const pushes =
             known[0] === undefined
               ? yield* Effect.raceFirst(
-                  jobs
-                    .run(
+                  slots.unslotted
+                    .with(
                       {
-                        _tag: "Plan",
-                        run: runInfo(run, pipelineDir.dir),
-                        requiredChecks: [],
-                        rules: true,
+                        project: run.project,
+                        expected: 0,
+                        run: run.created_at,
+                        label: `${run.id}'s branch rules`,
+                        owner: run.id,
                       },
-                      { pool, onEvent: log },
+                      jobs.run(
+                        {
+                          _tag: "Plan",
+                          run: runInfo(run, pipelineDir.dir),
+                          requiredChecks: [],
+                          rules: true,
+                        },
+                        { pool, onEvent: log },
+                      ),
                     )
                     .pipe(
                       Effect.timeoutOption(planTimeout),
@@ -1644,6 +1711,13 @@ export const layerCore = Layer.effect(RunsCore)(
       );
     };
 
+    /** Whether the agent is known to run on another host than this one. */
+    const elsewhere = (agent: string) => {
+      const host = agents.usage().find((a) => a.name === agent)?.host ?? null;
+
+      return host !== null && host !== hostname();
+    };
+
     /**
      * How a step `refuses` settles, or null when it goes on. Until agents had `RefuseAfterStart` to connect
      * again, a step it would refuse waits for an agent of its platform, and is cancelled if its run is
@@ -1709,18 +1783,7 @@ export const layerCore = Layer.effect(RunsCore)(
 
     /** Whether a job expected to hold `memory` bytes fits into what the agent's running jobs leave. */
     const roomFor = (a: AgentUsage, memory: number | null) =>
-      a.room === null || reservation(a, memory) <= a.room;
-
-    /**
-     * The most memory a job of the step is expected to hold: its own last peaks, or for a step never
-     * measured, the most any of the project's steps held, so a new step doesn't crowd an agent.
-     */
-    const expectedMemory = (run: Rows.RunRow, step: string) =>
-      Effect.map(estimates.memory(run.project), (peaks) => {
-        const own = peaks.get(step);
-
-        return own ?? (peaks.size === 0 ? null : Math.max(...peaks.values()));
-      });
+      a.first || (!a.stale && (a.room === null || reservation(a, memory) <= a.room));
 
     /** Agents that ran a setup of `deps` for the project's pool, newest last: they keep its prepared workspace. */
     const preparedOn = new Map<string, Array<string>>();
@@ -2090,6 +2153,8 @@ export const layerCore = Layer.effect(RunsCore)(
         readonly pool?: Pool;
         /** Whether the job is on a deploy's or preview's critical path, when the step's own spec doesn't say. */
         readonly critical?: boolean;
+        /** A deploy, which starts whatever this host's memory (Slots `Claim.deploy`). */
+        readonly deploy?: boolean;
         /** Evaluates the project's flake, in the larger pull-request unit where the project asks for it (Jobs `large`). */
         readonly evaluates?: boolean;
         /** A build evaluation for an agent that evaluates (Jobs `evaluation`). */
@@ -2231,6 +2296,7 @@ export const layerCore = Layer.effect(RunsCore)(
             const done = yield* jobs.run(job(ws), {
               pool,
               onEvent,
+              reserved: options.slots.reservation(claim),
               // A job that waits for an agent, or that none takes, stays queued.
               onStart: Effect.suspend(() => {
                 startedAt = Date.now();
@@ -2283,6 +2349,8 @@ export const layerCore = Layer.effect(RunsCore)(
           ...(options.action ? {} : { owner: run.id }),
           ...(options.spill === undefined ? {} : { spill: options.spill }),
           ...(options.raised === undefined ? {} : { raised: options.raised }),
+          memory: options.memory ?? null,
+          ...(options.deploy === true ? { deploy: true } : {}),
         };
 
         const fresh = options.slots.with(claim, running, (busy) =>
@@ -2488,21 +2556,25 @@ export const layerCore = Layer.effect(RunsCore)(
      * asks for it, no build slot sits idle for the minutes it takes, and no plan waits for it.
      */
     const evaluateHere = (run: Rows.RunRow, row: Rows.StepRow, job: Job, critical: boolean) =>
-      execute(
-        run,
-        row,
-        () => job,
-        {
-          slots: slots.evaluations,
-          what: "an evaluation slot",
-          expected: 0,
-          action: false,
-          shard: null,
-          workspace: false,
-          critical,
-          evaluates: true,
-        },
-        { tests: [], attempts: 0 },
+      Effect.flatMap(estimates.evaluations(run.project), (memory) =>
+        execute(
+          run,
+          row,
+          () => job,
+          {
+            slots: slots.evaluations,
+            what: "an evaluation slot",
+            expected: 0,
+            action: false,
+            shard: null,
+            workspace: false,
+            critical,
+            evaluates: true,
+            // What the project's last evaluations held, which this host's memory needs room for.
+            memory,
+          },
+          { tests: [], attempts: 0 },
+        ),
       );
 
     /**
@@ -3532,6 +3604,15 @@ export const layerCore = Layer.effect(RunsCore)(
                   action: false,
                   shard: null,
                   workspace: false,
+                  // A build that reserves on an agent runs on that agent's host (`Nix.build`'s `reserve`):
+                  // its reserve is this host's memory unless that agent is known to run elsewhere. Any
+                  // other build may build here, at the fallback.
+                  memory:
+                    build.reserve === undefined
+                      ? null
+                      : elsewhere(build.reserve.agent)
+                        ? 0
+                        : build.reserve.memory,
                   ...(drv === null
                     ? {}
                     : {
@@ -3804,6 +3885,8 @@ export const layerCore = Layer.effect(RunsCore)(
               what: "an action slot",
               expected,
               action: true,
+              deploy: spec.action.deploy,
+              memory: yield* expectedMemory(run, name),
               shard: null,
               workspace: false,
               ...(preview ? { pool: "trusted" as const } : {}),
@@ -4127,6 +4210,8 @@ export const layerCore = Layer.effect(RunsCore)(
                       what: p.remote ? "an agent's slot" : "a task slot",
                       expected: perShard,
                       ...(preview ? { pool: "trusted" as const } : {}),
+                      // A deploy, as an action's (Rows `deploys`).
+                      ...(Rows.leased(task) ? { deploy: true } : {}),
                       action: false,
                       shard: sharded ? index : null,
                       workspace: true,
@@ -4459,6 +4544,7 @@ export const layerCore = Layer.effect(RunsCore)(
                     slots: p.remote ? slots.agents : slots.tasks,
                     what: p.remote ? "an agent's slot" : "a task slot",
                     expected: ms,
+                    ...(Rows.leased(task) ? { deploy: true } : {}),
                     action: false,
                     shard: index,
                     workspace: true,
@@ -5265,9 +5351,29 @@ export const layerCore = Layer.effect(RunsCore)(
               return [];
             }
 
-            const picked = yield* jobs.run(
-              { _tag: "Plan", run: info, requiredChecks: [], earlier: null, records, audit: true },
-              { pool: "default-branch", background: true, onEvent: told("picking records") },
+            // Nothing waits for it, so it goes after every other job that waits for this host's memory.
+            const auditClaim = (memory: number | null): Slots.Claim => ({
+              project,
+              expected: 0,
+              run: 0,
+              background: true,
+              label: `${project}'s audit`,
+              memory,
+            });
+
+            const picked = yield* slots.unslotted.with(
+              auditClaim(null),
+              jobs.run(
+                {
+                  _tag: "Plan",
+                  run: info,
+                  requiredChecks: [],
+                  earlier: null,
+                  records,
+                  audit: true,
+                },
+                { pool: "default-branch", background: true, onEvent: told("picking records") },
+              ),
             );
 
             if (picked.result._tag !== "Planned") {
@@ -5381,11 +5487,14 @@ export const layerCore = Layer.effect(RunsCore)(
                   : `the audit of ${short} evaluates here the ${left.evaluations.length} records ${agent} couldn't check`,
               );
 
-              const here = yield* jobs.run(check(left), {
-                pool: "default-branch",
-                background: true,
-                onEvent: told("evaluating here"),
-              });
+              const here = yield* slots.unslotted.with(
+                auditClaim(yield* estimates.evaluations(project)),
+                jobs.run(check(left), {
+                  pool: "default-branch",
+                  background: true,
+                  onEvent: told("evaluating here"),
+                }),
+              );
 
               const result = checked(here.result);
 
@@ -5478,6 +5587,8 @@ export const layerCore = Layer.effect(RunsCore)(
     yield* Effect.gen(function* () {
       for (const agent of helpers()) {
         let room = agent.room;
+        // An agent that admits by its host's memory takes its first job whatever its size, once.
+        let first = agent.first;
 
         for (let free = agent.free; free > 0; free--) {
           // A task goes to a smaller agent than it needs only while none of its kind holds all of it, as
@@ -5488,13 +5599,14 @@ export const layerCore = Layer.effect(RunsCore)(
             agent.portableOnly,
             agent.pools,
             (memory, spill) =>
-              (room === null || reservation(agent, memory) <= room) &&
+              (first || (!agent.stale && (room === null || reservation(agent, memory) <= room))) &&
               (holdsWhole(agent, memory) || !heldWhole(memory, spill.pool, spill.to)),
           );
 
           if (took === null) break;
 
           if (room !== null) room -= reservation(agent, took.memory);
+          first = false;
         }
       }
 
@@ -5511,7 +5623,13 @@ export const layerCore = Layer.effect(RunsCore)(
       );
 
       if (Date.now() >= rouseFrom) for (const platform of wanted) yield* agents.rouse(platform);
+
+      // Jobs that wait here for room on this host start once it came free (Slots `hostGate`).
+      hostMemory?.poke();
     }).pipe(Effect.andThen(Effect.sleep(spillEvery)), Effect.forever, Effect.forkScoped);
+
+    const local: RunsCore["Service"]["local"] = (claim, effect) =>
+      slots.unslotted.with(claim, effect);
 
     return {
       plan,
@@ -5526,6 +5644,7 @@ export const layerCore = Layer.effect(RunsCore)(
       unblocked,
       changes,
       changed,
+      local,
     };
   }),
 ).pipe(Layer.provideMerge(Estimates.layer));

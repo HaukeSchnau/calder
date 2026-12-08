@@ -77,6 +77,7 @@ const world = Effect.gen(function* () {
           cancel: unused,
           rerun: unused,
           audit: unused,
+          local: (_claim, effect) => effect,
         }),
         Layer.succeed(Closes)({ close: unused, catchUp: () => Effect.void }),
       ),

@@ -247,6 +247,7 @@ const setup = (
             rerun: unused,
             ensure: unused,
             audit: unused,
+            local: (_claim, effect) => effect,
           }),
           Layer.succeed(Gitea)({
             pull: (_repo, pr) =>

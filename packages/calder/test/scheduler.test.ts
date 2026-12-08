@@ -78,6 +78,7 @@ const scheduler = (
           cancel: unused,
           rerun: unused,
           audit: unused,
+          local: (_claim, effect) => effect,
         }),
         Layer.succeed(Gitea)({
           head: () =>

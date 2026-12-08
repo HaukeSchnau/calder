@@ -10,6 +10,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { readFileSync } from "node:fs";
 import * as Exec from "#/Exec.ts";
+import * as HostMemory from "#/HostMemory.ts";
 import { agentToken, sha256 } from "#/Keys.ts";
 import {
   type AgentOrder,
@@ -45,6 +46,13 @@ interface Connection {
   readonly each: number | null;
   /** The host it runs on, by its hostname; null from older agents. */
   readonly host: string | null;
+  /**
+   * For an agent that admits by its host's memory (`calder agent --headroom`): that memory as it last
+   * said it, null while it couldn't read it, and when the controller heard it. A job beside its others
+   * needs room there, and `memory` only places jobs (`holdsWhole`). Null for an agent that only `memory`
+   * bounds.
+   */
+  live: { sample: HostMemory.Live | null; at: number } | null;
   /** Builds of its platform it runs at once, beside `slots` (`calder agent --builds`). */
   readonly builds: number;
   readonly orders: Queue.Queue<AgentOrder, Cause.Done>;
@@ -197,31 +205,59 @@ export interface AgentUsage {
   readonly each: number | null;
   /** Its host's name, or null from older agents. */
   readonly host: string | null;
+  /** Whether it admits by its host's memory (`calder agent --headroom`); its `memory` then only places jobs. */
+  readonly live: boolean;
   /** Builds of its platform it runs at once (`calder agent --builds`). */
   readonly builds: number;
   /** How many jobs it would take right now: none while it is away, behind or stopping a worker. */
   readonly free: number;
   /** How many builds it would take right now, as `free` counts jobs. */
   readonly freeBuilds: number;
-  /** Bytes of `memory` its running jobs leave, or null without `memory`. */
+  /**
+   * Bytes a job may still take there, or null where nothing bounds it: what `memory` leaves beside its
+   * running jobs, or for an agent that admits by its host's memory, what its host's memory, said recently,
+   * leaves beside all of what its work reserved.
+   */
   readonly room: number | null;
+  /**
+   * Whether it takes a job now whatever the job's size and its room: an agent that admits by its host's
+   * memory and runs nothing (`admitsOn`'s first job).
+   */
+  readonly first: boolean;
+  /**
+   * Whether it admits by its host's memory and hasn't said it lately (HostMemory `freshFor`): its room is
+   * unknown, 0, not a sample with no room, and it takes only its first job.
+   */
+  readonly stale: boolean;
 }
 
 /**
- * Bytes a job holds a place for on an agent with `memory`: its expected peak, or without one the agent's
- * `each`, or its memory over the slots it offers now, at most all of its memory, so a job larger than every
- * agent's still runs there alone.
+ * Bytes a job holds a place for on an agent: its expected peak, or without one the agent's `each`, or its
+ * memory over the slots it offers now. On an agent that `memory` bounds, at most all of it, so a job larger
+ * than every agent's still runs there alone; on one that admits by its host's memory (`live`), all of it,
+ * since the host's memory, not the agent's `memory`, has to hold it.
  */
 export const reservation = (
-  agent: { readonly memory: number | null; readonly each: number | null; readonly slots: number },
+  agent: {
+    readonly memory: number | null;
+    readonly each: number | null;
+    readonly slots: number;
+    readonly live?: boolean;
+  },
   expected: number | null,
-) =>
-  agent.memory === null
-    ? 0
-    : Math.min(
-        agent.memory,
-        expected ?? agent.each ?? Math.max(1, Math.floor(agent.memory / Math.max(1, agent.slots))),
-      );
+) => {
+  const fallback = () =>
+    agent.each ??
+    (agent.memory === null ? 0 : Math.max(1, Math.floor(agent.memory / Math.max(1, agent.slots))));
+
+  // A job of no known size on an agent that admits by its host's memory and has no `each` or `memory` to
+  // size it by reserves all of it: it runs alone there, as its first job.
+  return agent.live === true
+    ? (expected ?? agent.each ?? (agent.memory === null ? Number.MAX_SAFE_INTEGER : fallback()))
+    : agent.memory === null
+      ? 0
+      : Math.min(agent.memory, expected ?? fallback());
+};
 
 /**
  * Whether the agent is known to have room for the whole of a job's expected peak once its other jobs
@@ -236,6 +272,16 @@ export const holdsWhole = (agent: { readonly memory: number | null }, expected: 
 /** A size in bytes an agent or a worker sent, or null when it isn't one. */
 const bytes = (value: number | null | undefined) =>
   value !== null && value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : null;
+
+/** The host memory an agent sent, or null when it isn't one. */
+const liveOf = (room: HostMemory.Live | null | undefined): HostMemory.Live | null =>
+  room !== null &&
+  room !== undefined &&
+  Number.isFinite(room.free) &&
+  Number.isFinite(room.pressure) &&
+  room.pressure >= 0
+    ? { free: room.free, pressure: room.pressure }
+    : null;
 
 /**
  * How long an agent's evaluation may run before the controller stops it (Jobs `expire`), so a hung one
@@ -378,6 +424,9 @@ export class Agents extends Context.Service<
         readonly memory?: number | null;
         readonly each?: number | null;
         readonly host?: string | null;
+        readonly headroom?: number | null;
+        readonly reach?: number | null;
+        readonly room?: HostMemory.Live | null;
         readonly builds?: number;
       },
     ) => Stream.Stream<AgentOrder, Unauthorized>;
@@ -389,6 +438,7 @@ export class Agents extends Context.Service<
     readonly offer: (
       auth: { readonly token: string; readonly name: string },
       slots: number,
+      room?: HostMemory.Live | null,
     ) => Effect.Effect<void, Unauthorized>;
     readonly usage: () => ReadonlyArray<AgentUsage>;
     /**
@@ -466,6 +516,7 @@ export const make = (
       readonly memory: number | null;
       readonly each: number | null;
       readonly host: string | null;
+      readonly live: boolean;
       readonly builds: number;
     }
   >();
@@ -670,9 +721,13 @@ export const make = (
    * most all of it, none of an agent without `memory`, and all it asked of one not seen since the start.
    */
   const holdSize = (h: Hold) => {
-    const memory = seen.get(h.agent)?.memory;
+    const known = seen.get(h.agent);
 
-    return memory === undefined ? h.bytes : memory === null ? 0 : Math.min(memory, h.bytes);
+    return known === undefined || known.live
+      ? h.bytes
+      : known.memory === null
+        ? 0
+        : Math.min(known.memory, h.bytes);
   };
 
   /** Bytes of the agent's holds that hold their memory, or with `held` false, of those that wait. */
@@ -682,9 +737,11 @@ export const make = (
       0,
     );
 
+  /** Bytes of the agent's `memory` its running jobs hold places for. */
+  const jobsReserved = (agent: string) => slotted(agent).reduce((sum, p) => sum + p.reserves, 0);
+
   /** Bytes of the agent's `memory` its running jobs and granted holds hold places for. */
-  const reserved = (agent: string) =>
-    slotted(agent).reduce((sum, p) => sum + p.reserves, 0) + holding(agent, true);
+  const reserved = (agent: string) => jobsReserved(agent) + holding(agent, true);
 
   /**
    * Bytes the holds that wait for the agent will take, which no job may take from them meanwhile; for an
@@ -798,7 +855,7 @@ export const make = (
           w,
         );
 
-    return agent === undefined ? null : { agent: agent.name, bytes: reservation(agent, w.memory) };
+    return agent === undefined ? null : { agent: agent.name, bytes: reserve(agent, w.memory) };
   };
 
   /**
@@ -815,19 +872,96 @@ export const make = (
     );
   };
 
+  /** Bytes a job expected to hold `expected` reserves on the agent (`reservation`). */
+  const reserve = (c: Connection, expected: number | null) =>
+    reservation({ ...c, live: c.live !== null }, expected);
+
+  /** When the controller last looked at the clock, for how old an agent's host memory is (`sampleOf`). */
+  let clock = 0;
+
+  /** Whether the agent runs work it admitted: a job in its slots or a granted hold. */
+  const busy = (c: Connection) =>
+    slotted(c.name).length > 0 || holds.some((h) => h.agent === c.name && since(h) !== null);
+
+  /** The agent's host's memory as it last said it, while that is recent enough (HostMemory `freshFor`). */
+  const sampleOf = (c: Connection) =>
+    c.live === null || c.live.sample === null || clock - c.live.at > HostMemory.freshFor
+      ? null
+      : c.live.sample;
+
+  /**
+   * Whether work of `bytes` may start on the agent, which has `memory`, beside its jobs' reservations and
+   * `kept`: what its granted holds, and for a job its waiting holds and drain, keep. An agent that doesn't
+   * say its host's memory fills its `memory`. One that does takes the first work while it runs none and
+   * nothing else waits for it (`first`), whatever its host holds, so CI always moves; beside other work,
+   * only while its host's memory, said recently, has room for all of it.
+   */
+  const admitsOn = (c: Connection, kept: number, bytes: number, first: boolean) => {
+    const jobs = jobsReserved(c.name);
+
+    if (c.live === null) return jobs + kept + bytes <= c.memory!;
+
+    if (first && !busy(c)) return true;
+    const sample = sampleOf(c);
+
+    return sample !== null && HostMemory.admits(sample, jobs + kept, bytes);
+  };
+
   /** Whether a job expected to hold `expected` bytes fits beside the agent's running jobs, holds and drain. */
   const fits = (
     c: Connection,
     expected: number | null,
     drain: Drain | null,
     before = Number.POSITIVE_INFINITY,
-  ) =>
-    c.memory === null ||
-    reserved(c.name) +
-      awaited(c.name, before) +
-      (drain?.agent === c.name ? drain.bytes : 0) +
-      reservation(c, expected) <=
-      c.memory;
+  ) => {
+    if (c.memory === null && c.live === null) return true;
+    const waiting = awaited(c.name, before) + (drain?.agent === c.name ? drain.bytes : 0);
+
+    return admitsOn(c, holding(c.name, true) + waiting, reserve(c, expected), waiting === 0);
+  };
+
+  /** Bytes the holds that wait for the agent and its drain keep. */
+  const waitingOn = (c: Connection, drain: Drain | null) =>
+    awaited(c.name) + (drain?.agent === c.name ? drain.bytes : 0);
+
+  /** Bytes a job may still take on the agent (`fits`) beside its work, its first job aside (`firstOn`). */
+  const roomOn = (c: Connection, drain: Drain | null) => {
+    const jobs = jobsReserved(c.name);
+    const kept = holding(c.name, true) + waitingOn(c, drain);
+
+    if (c.live === null) return c.memory! - jobs - kept;
+    const sample = sampleOf(c);
+
+    return sample === null ? 0 : HostMemory.room(sample, jobs + kept);
+  };
+
+  /** Whether the agent takes its first job whatever its size (`admitsOn`). */
+  const firstOn = (c: Connection, drain: Drain | null) =>
+    c.live !== null && !busy(c) && waitingOn(c, drain) === 0;
+
+  /**
+   * Whether the hold fits beside the agent's jobs and granted holds: in its `memory`, or for an agent
+   * that says its host's memory, there (`admitsOn`).
+   */
+  const holdFits = (h: Hold) => {
+    const c = connections.get(h.agent)!;
+
+    return c.live === null
+      ? c.memory === null || reserved(h.agent) + holdSize(h) <= c.memory
+      : admitsOn(c, holding(h.agent, true), holdSize(h), true);
+  };
+
+  /** What a hold waits for on an agent that says its host's memory (`holdFits`). */
+  const hostReasonFor = (h: Hold) => {
+    const c = connections.get(h.agent)!;
+    const sample = sampleOf(c);
+
+    return sample === null
+      ? `${gib(holdSize(h))} of ${h.agent}'s host, which hasn't said its memory lately`
+      : sample.pressure >= HostMemory.pressureLimit
+        ? `${gib(holdSize(h))} of ${h.agent}'s host, which stalls on memory (${Math.round(sample.pressure)}%)`
+        : `${gib(holdSize(h))} of ${h.agent}'s host, which has ${gib(Math.max(0, HostMemory.room(sample, reserved(h.agent))))} free beside its work`;
+  };
 
   const grant = (h: Hold, now: number) => {
     h.state = { since: now };
@@ -859,13 +993,15 @@ export const make = (
   /** Grants the waiting holds that fit now, in the order they asked, and tells the others what they wait for. */
   const grantHolds = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
+    clock = now;
     // Agents with an earlier hold that still waits: a later one doesn't overtake it.
     const behind = new Set<string>();
 
     for (const h of holds.slice()) {
       if (since(h) !== null) continue;
       h.state = "waiting";
-      const memory = connections.get(h.agent)?.memory;
+      const c = connections.get(h.agent);
+      const memory = c?.memory;
       let reason: string;
 
       // Background evaluations on its host stop first: one may hold the room the hold waits for.
@@ -876,8 +1012,9 @@ export const make = (
       if (memory === undefined) reason = `${h.agent} to connect`;
       // A worker it runs that the controller doesn't know, or stopped, holds memory nobody counts.
       else if (on(h.agent).some((p) => p.stopping)) reason = `${h.agent} to stop a worker`;
-      else if (memory !== null && (behind.has(h.agent) || reserved(h.agent) + holdSize(h) > memory))
-        reason = holdReason(h, memory);
+      else if ((memory !== null || c!.live !== null) && (behind.has(h.agent) || !holdFits(h)))
+        reason =
+          c!.live === null || behind.has(h.agent) ? holdReason(h, memory ?? 0) : hostReasonFor(h);
       else {
         // An evaluation on the host may take more than it reserved, and an evaluator agent's reserves
         // nothing here: dev-hauke's evaluator was OOM-killed beside a rebuild drill's locked VMs
@@ -1006,6 +1143,7 @@ export const make = (
   const assign = Effect.gen(function* () {
     // Read once, so nothing runs between seeing an agent's room and taking it.
     const now = yield* Clock.currentTimeMillis;
+    clock = now;
     // Holds first, so the jobs see the room they leave.
     yield* grantHolds;
 
@@ -1029,7 +1167,7 @@ export const make = (
       waiters.splice(waiters.indexOf(waiter), 1);
 
       const reserves =
-        waiter.host === null && waiter.build === null ? reservation(agent, waiter.memory) : 0;
+        waiter.host === null && waiter.build === null ? reserve(agent, waiter.memory) : 0;
 
       waiter.assigned({ name: agent.name, platform: agent.platform });
 
@@ -1514,10 +1652,23 @@ export const make = (
                   `agent ${auth.name} says it deploys ${announced}, which the controller's config gives ${deployers[announced] ?? "no agent"}: it gets none of its deploys`,
                 );
 
-              const memory = bytes(agent.memory);
+              const headroom = HostMemory.headroomOf(agent.headroom);
+
+              // An agent that admits by its host's memory places jobs by its reach; `memory` is what an
+              // older controller would fill.
+              const memory =
+                headroom === null
+                  ? bytes(agent.memory)
+                  : (bytes(agent.reach) ?? bytes(agent.memory));
+
               const each = bytes(agent.each);
               const host = agent.host ?? null;
               const builds = Math.max(0, agent.builds ?? 0);
+
+              const live =
+                headroom === null
+                  ? null
+                  : { sample: liveOf(agent.room), at: yield* Clock.currentTimeMillis };
 
               const connection: Connection = {
                 name: auth.name,
@@ -1532,6 +1683,7 @@ export const make = (
                 memory,
                 each,
                 host,
+                live,
                 builds,
                 orders,
               };
@@ -1562,6 +1714,7 @@ export const make = (
                 memory,
                 each,
                 host,
+                live: live !== null,
                 builds,
               });
               const unknown = agent.running.filter((job) => !placed.has(job));
@@ -1651,18 +1804,28 @@ export const make = (
           ),
         ),
       ),
-    offer: (auth, slots) =>
+    offer: (auth, slots, room) =>
       check(auth).pipe(
         Effect.andThen(
           Effect.gen(function* () {
             const connection = connections.get(auth.name);
             const known = seen.get(auth.name);
 
-            if (connection === undefined || known === undefined || connection.slots === slots)
-              return;
-            connection.slots = slots;
-            known.slots = slots;
-            yield* Effect.logInfo(`agent ${auth.name} offers ${slots} slots`);
+            if (connection === undefined || known === undefined) return;
+            const changed = connection.slots !== slots;
+
+            if (!changed && connection.live === null) return;
+
+            if (connection.live !== null)
+              connection.live = { sample: liveOf(room), at: yield* Clock.currentTimeMillis };
+
+            if (changed) {
+              connection.slots = slots;
+              known.slots = slots;
+              yield* Effect.logInfo(`agent ${auth.name} offers ${slots} slots`);
+            }
+
+            // What is free changes all the time, so a job that waits for room looks again at every report.
             yield* assign;
           }),
         ),
@@ -1688,17 +1851,13 @@ export const make = (
           freeBuilds: taking ? Math.max(0, a.builds - building(name)) : 0,
           // As `fits` sees it: what the waiting holds and the oldest waiting job keep is no job's room.
           room:
-            a.memory === null
+            a.memory === null && !a.live
               ? null
               : taking
-                ? Math.max(
-                    0,
-                    a.memory -
-                      reserved(name) -
-                      awaited(name) -
-                      (drain?.agent === name ? drain.bytes : 0),
-                  )
+                ? Math.max(0, roomOn(connections.get(name)!, drain))
                 : 0,
+          first: taking && firstOn(connections.get(name)!, drain),
+          stale: taking && a.live && sampleOf(connections.get(name)!) === null,
         };
       });
     },

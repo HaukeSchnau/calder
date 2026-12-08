@@ -870,9 +870,14 @@ export interface Memory {
 /**
  * 80% of what the job's cgroup lets it use before systemd throttles it, less what this worker holds: the
  * smallest `memory.high`, else `memory.max`, of the cgroup and its ancestors. In a pull request's job
- * (MemoryHigh 3.5G) that is about 2.6 GiB.
+ * (MemoryHigh 3.5G) that is about 2.6 GiB. A unit without memory limits names its own (`named`,
+ * worker-sandbox.nix), so its evaluator still goes on in a new one before it grows past it.
  */
-export const jobMemory = (root = "/sys/fs/cgroup", self = "/proc/self/cgroup"): Memory => {
+export const jobMemory = (
+  root = "/sys/fs/cgroup",
+  self = "/proc/self/cgroup",
+  named = process.env["CALDER_JOB_MEMORY"],
+): Memory => {
   const read = (file: string) => {
     try {
       return Number(readFileSync(file, "utf8").trim());
@@ -907,6 +912,10 @@ export const jobMemory = (root = "/sys/fs/cgroup", self = "/proc/self/cgroup"): 
   } catch {
     // Not cgroup v2: nothing limits the job.
   }
+
+  const own = Number(named);
+
+  if (named !== undefined && Number.isFinite(own) && own > 0) limit = Math.min(limit, own);
 
   // The slice the job's unit runs in, which other jobs share.
   const slice = unit === undefined ? undefined : dirname(unit);

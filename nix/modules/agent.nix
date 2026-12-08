@@ -92,7 +92,9 @@ let
     # An evaluation records what Nix read through strace (Resolve.ts `recorder`).
     ++ lib.optional evaluates strace;
   evaluates = cfg.evaluations.store != null;
-  workerUnit = pool: {
+  # A pool's unit, capped or uncapped. An agent with `headroom` starts the uncapped one (Agent.ts
+  # `unitOf`); an older Calder, which agent-follow runs while the controller advertises it, the capped one.
+  workerUnit = pool: uncapped: {
     description = "Calder ${pool} worker %i";
     # A host switch must not stop running jobs; new jobs pick up the new template.
     restartIfChanged = false;
@@ -119,6 +121,7 @@ let
       import ./worker-sandbox.nix {
         inherit pool;
         inherit (cfg) memory;
+        limits = !uncapped;
         slice = "${jobsSlice}.slice";
         writable = [
           "${jobsState}/workspaces/${pool}"
@@ -222,6 +225,18 @@ in
       default = null;
       example = 2684354560;
       description = "Bytes a job reserves with `memory` when the controller knows no peak of its project's steps (`--each`); `memory / slots` when null.";
+    };
+    reach = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      example = 33285996544;
+      description = "With `headroom`, the most its jobs could hold on the host, which the controller places jobs by instead of `memory` (CALDER_REACH). `memory` stays what a controller that doesn't know the headroom fills.";
+    };
+    headroom = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      example = 4294967296;
+      description = "Bytes of the host's available memory its jobs leave to the host's other work, with `memory` (CALDER_HEADROOM, which an older Calder ignores where it would refuse a flag). The agent then tells the controller what is available beyond it and the host's memory pressure every few seconds, and the controller gives it a job beside its running work only while that has room for the job's expected peak and the work's whole reservations and the host doesn't stall on memory; one job starts whenever none runs. Its jobs run in their pool's `calder-job-<pool>-uncapped@` unit, which has no memory limit of its own and swaps at most 1 GiB: one may grow into what is free, and the kernel kills jobs first when the host runs out. An older Calder, which agent-follow runs while the controller advertises it, ignores all this and starts the capped units by `memory`.";
     };
     memoryGate = lib.mkOption {
       type = lib.types.nullOr (
@@ -374,6 +389,10 @@ in
             message = "a Calder agent evaluates in its jobs' units: give services.calder.agent slots";
           }
           {
+            assertion = cfg.headroom == null || (cfg.memory != null && runsJobs && cfg.memoryGate == null);
+            message = "a Calder agent's headroom admits its jobs by the host's memory beside `memory`, in its jobs' units: give services.calder.agent memory and slots, and no memoryGate";
+          }
+          {
             assertion = cfg.builds == 0 || (runsJobs && cfg.publish != null);
             message = "a Calder agent builds in its jobs' units and publishes what it builds: give services.calder.agent slots and publish";
           }
@@ -419,13 +438,16 @@ in
           environment = {
             HOME = "${state}/home";
           }
-          # Not `--evaluation-store`: an agent that runs an older controller's Calder (agent-follow) would
-          # refuse a flag it doesn't know and never start. systemd expands no `%d` here.
+          # Not `--evaluation-store`, `--headroom` and `--reach`: an agent that runs an older controller's
+          # Calder (agent-follow) would refuse a flag it doesn't know and never start. systemd expands no
+          # `%d` here.
           // lib.optionalAttrs evaluates {
             CALDER_EVALUATION_STORE =
               lib.replaceStrings [ "%d" ] [ "/run/credentials/${cfg.service}.service" ]
                 cfg.evaluations.store;
           }
+          // lib.optionalAttrs (cfg.headroom != null) { CALDER_HEADROOM = toString cfg.headroom; }
+          // lib.optionalAttrs (cfg.reach != null) { CALDER_REACH = toString cfg.reach; }
           # Not `--builds` either, for the same reason: an older Calder ignores these.
           // lib.optionalAttrs (cfg.builds > 0) {
             CALDER_BUILDS = toString cfg.builds;
@@ -476,6 +498,7 @@ in
                 "--each"
                 (toString cfg.each)
               ]
+
               ++ [
                 "--workspaces"
                 "${state}/workspaces"
@@ -563,7 +586,7 @@ in
             if (action.id === "org.freedesktop.systemd1.manage-units" && subject.user === "${cfg.user}") {
               var unit = action.lookup("unit");
               var verb = action.lookup("verb");
-              if (unit && /^calder-job-(pr|fork|trusted|default-branch)@[0-9a-f]+\.service$/.test(unit) && (verb === "start" || verb === "stop")) {
+              if (unit && /^calder-job-(pr|fork|trusted|default-branch)(-uncapped)?@[0-9a-f]+\.service$/.test(unit) && (verb === "start" || verb === "stop")) {
                 return polkit.Result.YES;
               }
             }
@@ -596,10 +619,15 @@ in
           };
         };
 
-        systemd.services."calder-job-pr@" = workerUnit "pr";
-        systemd.services."calder-job-fork@" = workerUnit "fork";
-        systemd.services."calder-job-trusted@" = workerUnit "trusted";
-        systemd.services."calder-job-default-branch@" = workerUnit "default-branch";
+        systemd.services."calder-job-pr@" = workerUnit "pr" false;
+        systemd.services."calder-job-fork@" = workerUnit "fork" false;
+        systemd.services."calder-job-trusted@" = workerUnit "trusted" false;
+        systemd.services."calder-job-default-branch@" = workerUnit "default-branch" false;
+        # Also without `headroom`: an agent started with it keeps starting these until it restarts.
+        systemd.services."calder-job-pr-uncapped@" = workerUnit "pr" true;
+        systemd.services."calder-job-fork-uncapped@" = workerUnit "fork" true;
+        systemd.services."calder-job-trusted-uncapped@" = workerUnit "trusted" true;
+        systemd.services."calder-job-default-branch-uncapped@" = workerUnit "default-branch" true;
 
         # One per pool, as the pool's user: it waits for an instant no job of the pool runs, which a
         # busy pool reaches many times a day, and a job that starts meanwhile waits for it.

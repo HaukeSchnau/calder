@@ -60,6 +60,8 @@ export class Runs extends Context.Service<
     readonly ensure: (input: RunInput) => Effect.Effect<Domain.Run, RunError>;
     /** Audits a project's footprint records (RunsCore's `audit`). */
     readonly audit: (project: string) => Effect.Effect<ReadonlyArray<Domain.AuditMismatch>>;
+    /** Runs a job on this host that takes no slot once its memory has room for it (RunsCore's `local`). */
+    readonly local: RunsCore["Service"]["local"];
   }
 >()("calder/controller/Runs") {}
 
@@ -552,6 +554,7 @@ export const layer = Layer.effect(Runs)(
       create,
       ensure,
       cancel: core.cancel,
+      local: core.local,
       audit: (project) =>
         Effect.map(core.audit(project), (mismatches) =>
           mismatches.map((m) => ({

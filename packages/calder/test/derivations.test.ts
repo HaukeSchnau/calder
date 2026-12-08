@@ -823,7 +823,11 @@ describe("evaluating within the job's memory", () => {
     expect(jobMemory(root, self).room?.()).toBe(Math.floor(0.8 * 6 * GiB));
 
     writeFileSync(self, "0::/\n");
-    expect(jobMemory(root, self).budget).toBeNull();
-    expect(jobMemory(root, join(root, "missing")).budget).toBeNull();
+    expect(jobMemory(root, self, undefined).budget).toBeNull();
+    expect(jobMemory(root, join(root, "missing"), undefined).budget).toBeNull();
+    // An uncapped unit names what its evaluator may grow to.
+    const named = jobMemory(root, self, String(7 * GiB)).budget!;
+    expect(named).toBeLessThan(0.8 * 7 * GiB);
+    expect(named).toBeGreaterThan(0.8 * (7 * GiB - process.memoryUsage().rss - GiB / 4));
   });
 });

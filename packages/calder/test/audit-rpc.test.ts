@@ -74,6 +74,7 @@ describe("calder audit", () => {
             cancel: unused,
             rerun: unused,
             audit,
+            local: (_claim, effect) => effect,
           }),
           Layer.succeed(Merges)({} as never),
           Layer.succeed(Projects)({

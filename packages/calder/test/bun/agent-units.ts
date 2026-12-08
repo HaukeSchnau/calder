@@ -186,9 +186,13 @@ const result = await Effect.runPromise(
       }
     }
 
+    // An agent that admits by its host's memory runs it in the pool's uncapped unit.
     const stopping = yield* Effect.forkChild(
       Effect.scoped(
-        Agent.runInUnit(options, { _tag: "Start", job: "5709", token: "t", pool: "trusted" }),
+        Agent.runInUnit(
+          { ...options, uncapped: true },
+          { _tag: "Start", job: "5709", token: "t", pool: "trusted" },
+        ),
       ),
     );
 

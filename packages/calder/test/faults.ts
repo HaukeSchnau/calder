@@ -331,6 +331,9 @@ export const m1: AgentUsage = {
   each: null,
   room: null,
   host: "m1",
+  live: false,
+  first: false,
+  stale: false,
 };
 
 const terminalRun = new Set(["passed", "failed", "cancelled", "errored"]);
@@ -977,6 +980,7 @@ export const simulate = (scenario: Scenario) =>
               placement,
               finished,
               keepsResult,
+              reserved: null,
             })),
         reattach: (id) =>
           Effect.gen(function* () {

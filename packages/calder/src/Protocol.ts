@@ -622,6 +622,20 @@ export type AgentOrder = typeof AgentOrder.Type;
 
 const agentAuth = { token: Schema.String, name: Schema.String };
 
+/**
+ * The agent's host's memory now (`calder agent --headroom`, HostMemory `Live`): it takes a job beside its
+ * others only while that has room for it. An agent with a headroom sends none while it can't read it;
+ * older agents, and agents without a headroom, never send any.
+ */
+const room = Schema.NullOr(Schema.Struct({ free: Schema.Number, pressure: Schema.Number })).pipe(
+  Schema.withDecodingDefaultKey(Effect.succeed(null)),
+);
+
+/** A size in bytes an older agent doesn't send. */
+const newer = Schema.NullOr(Schema.Number).pipe(
+  Schema.withDecodingDefaultKey(Effect.succeed<number | null>(null)),
+);
+
 export class AgentRpcs extends RpcGroup.make(
   /**
    * The agent's orders while it is connected. `running` lists the jobs whose workers it still runs, so
@@ -682,6 +696,19 @@ export class AgentRpcs extends RpcGroup.make(
         Schema.withDecodingDefaultKey(Effect.succeed<string | null>(null)),
       ),
       /**
+       * Bytes of its host's available memory it leaves to the host's other work (`calder agent
+       * --headroom`): the controller then gives it a job beside its others only while its last `room`,
+       * recent enough, has room for it, and `memory` bounds nothing. Older agents send none.
+       */
+      headroom: newer,
+      /**
+       * With `headroom`, the most its jobs could hold on its host (`calder agent --reach`), which the
+       * controller places jobs by (Agents `holdsWhole`) instead of `memory`. `memory` stays what an older
+       * controller, which knows neither, fills by jobs' expected peaks.
+       */
+      reach: newer,
+      room,
+      /**
        * How many builds of its platform it runs at once (`calder agent --builds`), beside its `slots`: Nix's
        * daemon builds them, outside its jobs' units and memory, and the agent publishes their outputs to the
        * binary cache. Older agents send none and build nothing.
@@ -696,6 +723,12 @@ export class AgentRpcs extends RpcGroup.make(
     payload: { ...agentAuth, job: Schema.String, code: Schema.Number },
     error: Unauthorized,
   }),
-  /** How many jobs the agent takes from now on; workers already running go on. */
-  Rpc.make("offer", { payload: { ...agentAuth, slots: Schema.Number }, error: Unauthorized }),
+  /**
+   * How many jobs the agent takes from now on, and its host's memory now; workers already running go on.
+   * An older controller ignores `room`.
+   */
+  Rpc.make("offer", {
+    payload: { ...agentAuth, slots: Schema.Number, room },
+    error: Unauthorized,
+  }),
 ) {}

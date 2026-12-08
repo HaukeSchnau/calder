@@ -72,8 +72,10 @@ controller's), runs each job in its pool's unit below `<slice>-jobs`, and keeps 
 build users and trusted jobs off the host's own addresses and private networks with iptables, apart
 from `firewall.allowedIPv6Networks`. With `memory`, the controller gives it a job only while the job's
 expected peak fits beside the running jobs' (`each` for a job it knows nothing of), so `slots` can be
-higher than the largest jobs would allow. `memoryGate` offers only the slots whose jobs fit beside a
-reserve (agent-slots.py). With `slots = 0` and `deploys.enable` it only deploys the host. With
+higher than the largest jobs would allow. With `headroom` as well, it reports its host's free memory and
+memory pressure, the controller gives it a job beside others only while the host has room for it, and `reach`
+places jobs; its jobs then run in their pool's uncapped unit, which the module defines beside the capped one
+that an older Calder starts. The controller's `headroom` does the same for its own jobs. `memoryGate` offers only the slots whose jobs fit beside a reserve (agent-slots.py). With `slots = 0` and `deploys.enable` it only deploys the host. With
 `builds`, it also takes that many of the controller's builds of its platform at once, in its jobs' units,
 which the host's Nix daemon builds outside the jobs' slice, and `publish`, the host's command that puts
 paths into the binary cache, publishes their outputs; it runs as the agent's user.

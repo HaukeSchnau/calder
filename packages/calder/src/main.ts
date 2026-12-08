@@ -16,6 +16,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import * as Agent from "./Agent.ts";
+import * as HostMemory from "./HostMemory.ts";
 import * as Check from "./Check.ts";
 import * as Cli from "./Cli.ts";
 import * as Controller from "./controller/Main.ts";
@@ -123,6 +124,20 @@ const agent = Command.make(
       ),
       Flag.optional,
     ),
+    headroom: Flag.Int("headroom").pipe(
+      Flag.withDescription(
+        "Bytes of the host's available memory to leave to its other work: it reports the host's memory to the controller, which gives it a job beside others only while what is available beyond this has room for it and the host doesn't stall on memory, and starts each job in its pool's uncapped unit. Default: $CALDER_HEADROOM",
+      ),
+      Flag.withFallbackConfig(Config.Int("CALDER_HEADROOM")),
+      Flag.optional,
+    ),
+    reach: Flag.Int("reach").pipe(
+      Flag.withDescription(
+        "With --headroom, the most its jobs could hold on the host, which the controller places jobs by instead of --memory; --memory stays what a controller without --headroom fills. Default: $CALDER_REACH",
+      ),
+      Flag.withFallbackConfig(Config.Int("CALDER_REACH")),
+      Flag.optional,
+    ),
     workspaces: Flag.String("workspaces").pipe(
       Flag.withDescription("Where workers keep task slots and extracted .calder/ directories"),
     ),
@@ -203,58 +218,78 @@ const agent = Command.make(
 
     return Option.isSome(flags.deploys) !== Option.isSome(flags.switch)
       ? Effect.die(new Error("--deploys and --switch go together"))
-      : flags.builds < 0 || (flags.builds > 0 && Option.isNone(flags.publish))
-        ? Effect.die(
-            new Error(
-              "--builds needs --publish: the controller and other hosts read what an agent built from the binary cache",
-            ),
-          )
-        : Option.isSome(flags.evaluator) && Option.isSome(flags.evaluationStore)
-          ? Effect.die(
-              new Error(
-                "an evaluator agent takes evaluations only, and --evaluation-store has an agent take them too: choose one",
-              ),
-            )
-          : Option.isSome(flags.units) && Option.isSome(flags.evaluator)
+      : Option.isSome(flags.headroom) && HostMemory.headroomOf(flags.headroom.value) === null
+        ? Effect.die(new Error("--headroom is bytes above 0"))
+        : Option.isSome(flags.reach) && HostMemory.headroomOf(flags.reach.value) === null
+          ? Effect.die(new Error("--reach is bytes above 0"))
+          : Option.isSome(flags.headroom) &&
+              Option.isNone(flags.memory) &&
+              Option.isNone(flags.reach)
             ? Effect.die(
                 new Error(
-                  "an evaluator agent runs its workers itself: --units and --evaluator don't go together",
+                  "--headroom admits jobs by the host's memory and places them by --reach or --memory: give one",
                 ),
               )
-            : Option.isSome(flags.evaluationStore) &&
-                (Option.isNone(flags.units) || Option.isSome(flags.sandbox))
-              ? Effect.die(
-                  new Error(
-                    "--evaluation-store needs --units without --sandbox: an evaluation's unit is what bounds its memory, and a pull request's runs sandboxed there",
-                  ),
-                )
-              : Option.isSome(flags.sandbox) && Option.isNone(flags.units)
+            : Option.isSome(flags.reach) && Option.isNone(flags.headroom)
+              ? Effect.die(new Error("--reach places jobs by the host's memory, with --headroom"))
+              : flags.builds < 0 || (flags.builds > 0 && Option.isNone(flags.publish))
                 ? Effect.die(
-                    new Error("--sandbox needs --units, where its jobs get their directories"),
+                    new Error(
+                      "--builds needs --publish: the controller and other hosts read what an agent built from the binary cache",
+                    ),
                   )
-                : pools !== null && !pools.every(Schema.is(Pool))
+                : Option.isSome(flags.evaluator) && Option.isSome(flags.evaluationStore)
                   ? Effect.die(
-                      new Error(`--pools names a pool other than ${Pool.literals.join(", ")}`),
+                      new Error(
+                        "an evaluator agent takes evaluations only, and --evaluation-store has an agent take them too: choose one",
+                      ),
                     )
-                  : Agent.run({
-                      ...flags,
-                      platform: system,
-                      calder: [process.argv[0]!, process.argv[1]!],
-                      slotsFile: Option.getOrNull(flags.slotsFile),
-                      memory: Option.getOrNull(flags.memory),
-                      each: Option.getOrNull(flags.each),
-                      admission: Option.getOrNull(flags.admission),
-                      evaluator: Option.getOrNull(flags.evaluator),
-                      evaluationStore: Option.getOrNull(flags.evaluationStore),
-                      units: Option.getOrNull(flags.units),
-                      sandbox: Option.getOrNull(flags.sandbox),
-                      publish: Option.getOrNull(flags.publish),
-                      pools,
-                      deploys:
-                        Option.isSome(flags.deploys) && Option.isSome(flags.switch)
-                          ? { host: flags.deploys.value, switch: flags.switch.value }
-                          : null,
-                    });
+                  : Option.isSome(flags.units) && Option.isSome(flags.evaluator)
+                    ? Effect.die(
+                        new Error(
+                          "an evaluator agent runs its workers itself: --units and --evaluator don't go together",
+                        ),
+                      )
+                    : Option.isSome(flags.evaluationStore) &&
+                        (Option.isNone(flags.units) || Option.isSome(flags.sandbox))
+                      ? Effect.die(
+                          new Error(
+                            "--evaluation-store needs --units without --sandbox: an evaluation's unit is what bounds its memory, and a pull request's runs sandboxed there",
+                          ),
+                        )
+                      : Option.isSome(flags.sandbox) && Option.isNone(flags.units)
+                        ? Effect.die(
+                            new Error(
+                              "--sandbox needs --units, where its jobs get their directories",
+                            ),
+                          )
+                        : pools !== null && !pools.every(Schema.is(Pool))
+                          ? Effect.die(
+                              new Error(
+                                `--pools names a pool other than ${Pool.literals.join(", ")}`,
+                              ),
+                            )
+                          : Agent.run({
+                              ...flags,
+                              platform: system,
+                              calder: [process.argv[0]!, process.argv[1]!],
+                              slotsFile: Option.getOrNull(flags.slotsFile),
+                              memory: Option.getOrNull(flags.memory),
+                              each: Option.getOrNull(flags.each),
+                              headroom: Option.getOrNull(flags.headroom),
+                              reach: Option.getOrNull(flags.reach),
+                              admission: Option.getOrNull(flags.admission),
+                              evaluator: Option.getOrNull(flags.evaluator),
+                              evaluationStore: Option.getOrNull(flags.evaluationStore),
+                              units: Option.getOrNull(flags.units),
+                              sandbox: Option.getOrNull(flags.sandbox),
+                              publish: Option.getOrNull(flags.publish),
+                              pools,
+                              deploys:
+                                Option.isSome(flags.deploys) && Option.isSome(flags.switch)
+                                  ? { host: flags.deploys.value, switch: flags.switch.value }
+                                  : null,
+                            });
   },
 ).pipe(Command.withDescription("Run the controller's jobs for this host's platform"));
 
