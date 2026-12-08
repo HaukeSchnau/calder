@@ -1182,6 +1182,7 @@ export const simulate = (scenario: Scenario) =>
           get: () => project,
           all: () => [project],
           byRepo: () => Effect.succeed(project),
+          moved: unused,
         }),
         Layer.succeed(Mirror)({
           path: () => "/mirror",
@@ -1242,6 +1243,7 @@ export const simulate = (scenario: Scenario) =>
           dispatch: unused,
           repos: unused,
           hasFile: unused,
+          fullName: unused,
           pull: unused,
           mergedPull: unused,
           updatePull: unused,

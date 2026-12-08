@@ -54,7 +54,12 @@ const setup = Effect.gen(function* () {
         Layer.mergeAll(
           config(),
           Layer.succeed(SqlClient.SqlClient)(sql),
-          Layer.succeed(Projects)({ get: () => project, all: () => [project], byRepo: unused }),
+          Layer.succeed(Projects)({
+            get: () => project,
+            all: () => [project],
+            byRepo: unused,
+            moved: unused,
+          }),
           Layer.succeed(Gitea)({
             comment: (_repo, _pr, body) => Effect.sync(() => (posted.push(body), posted.length)),
             status: unused,
@@ -64,6 +69,7 @@ const setup = Effect.gen(function* () {
             dispatch: unused,
             repos: unused,
             hasFile: unused,
+            fullName: unused,
             pull: unused,
             updatePull: unused,
             mergedPull: unused,

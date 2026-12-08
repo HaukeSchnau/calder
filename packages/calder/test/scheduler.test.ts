@@ -55,6 +55,7 @@ const scheduler = (
           get: () => project,
           all: () => [project],
           byRepo: () => Effect.succeed(project),
+          moved: unused,
         }),
         Layer.succeed(Runs)({
           create: (input) =>
@@ -92,6 +93,7 @@ const scheduler = (
           dispatch: unused,
           repos: unused,
           hasFile: unused,
+          fullName: unused,
           pull: unused,
           mergedPull: unused,
           updatePull: unused,

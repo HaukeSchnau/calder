@@ -104,6 +104,8 @@ export interface Drive {
   readonly resume?: Effect.Effect<void, unknown, SqlClient.SqlClient>;
   /** The project's configuration besides its name and repository. */
   readonly project?: Partial<Project>;
+  /** The project is gone from Calder's projects, as Projects `moved` drops one, while its run is unfinished. */
+  readonly gone?: boolean;
   /**
    * The default branch a trusted run's fresh plan job finds once it asked the forge for the branch's required
    * checks, before it waits for a plan slot, as when the controller learned the project's anew meanwhile.
@@ -244,6 +246,7 @@ export const drive = ({
   read = Effect.void,
   resume = Effect.void,
   project: configured = {},
+  gone = false,
   defaultBranchLater,
   meanwhile = Effect.void,
   untrustedBranches,
@@ -644,9 +647,10 @@ export const drive = ({
         }),
       ),
       Layer.succeed(Projects)({
-        get: () => project,
-        all: () => [project],
+        get: () => (gone ? undefined : project),
+        all: () => (gone ? [] : [project]),
         byRepo: () => Effect.succeed(project),
+        moved: unused,
       }),
       Layer.succeed(Mirror)({
         path: () => "/mirror",
@@ -710,6 +714,7 @@ export const drive = ({
         dispatch: unused,
         repos: unused,
         hasFile: unused,
+        fullName: unused,
         pull: unused,
         mergedPull: unused,
         updatePull: unused,

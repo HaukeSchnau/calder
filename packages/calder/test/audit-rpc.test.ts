@@ -80,6 +80,7 @@ describe("calder audit", () => {
             get: () => project,
             all: () => [project],
             byRepo: unused,
+            moved: unused,
           }),
           Layer.succeed(Delivery)({} as never),
           Layer.succeed(Telemetry.Telemetry)({} as never),

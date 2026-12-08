@@ -25,7 +25,7 @@ export interface Project {
 /**
  * Every repository of an allowed owner that carries `.calder/ci.ts` is a project; configuration only adds
  * overrides (another name, fixed targets, secrets). Enrolled projects that ran are kept, so their
- * history stays.
+ * history stays, until Gitea calls their repository by another name (`moved`).
  */
 export class Projects extends Context.Service<
   Projects,
@@ -41,6 +41,13 @@ export class Projects extends Context.Service<
       repo: string,
       at?: { readonly sha?: string | undefined; readonly defaultBranch?: string | undefined },
     ) => Effect.Effect<Project | undefined>;
+    /**
+     * A project whose repository Gitea now calls `to`, after a rename or a transfer. Gitea redirects the old
+     * name, so the project would build the commits that the project of `to` builds. An enrolled one stops
+     * being a project once none of its runs is unfinished, and its runs stay for retention to prune like any
+     * other. Returns false for one the configuration declares, which stays a project and is logged once.
+     */
+    readonly moved: (project: Project, to: string) => Effect.Effect<boolean>;
   }
 >()("calder/controller/Projects") {}
 
@@ -84,8 +91,8 @@ export const layer = Layer.effect(Projects)(
 
     const hasPipeline = (repo: string, ref: string) => gitea.hasFile(repo, ref, ".calder/ci.ts");
 
-    const find = (repo: string) =>
-      [...projects.values()].find((p) => p.repo.toLowerCase() === repo.toLowerCase());
+    const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+    const find = (repo: string) => [...projects.values()].find((p) => same(p.repo, repo));
 
     const byRepo: Projects["Service"]["byRepo"] = (repo, at = {}) =>
       Effect.gen(function* () {
@@ -114,6 +121,8 @@ export const layer = Layer.effect(Projects)(
           (yield* hasPipeline(repo, project.defaultBranch));
 
         if (!carries) return undefined;
+
+        if (!same(yield* gitea.fullName(repo), repo)) return undefined;
 
         // Another event of the repository may have enrolled it meanwhile, or another repository has the name:
         // only the insert that took it enrolls it.
@@ -154,6 +163,43 @@ export const layer = Layer.effect(Projects)(
         yield* Effect.logInfo(
           `forgot ${project.repo}: it never ran and ${project.defaultBranch} has no .calder/ci.ts`,
         );
+      });
+
+    /** Declared projects whose repository moved, which Calder logged. */
+    const declaredMoved = new Set<string>();
+
+    const moved: Projects["Service"]["moved"] = (project, to) =>
+      Effect.gen(function* () {
+        if (config.projects[project.name] !== undefined) {
+          if (!declaredMoved.has(project.name))
+            yield* Effect.logWarning(
+              `Gitea calls ${project.repo} ${to} now, but the configuration declares ${project.name} with ${project.repo}`,
+            );
+          declaredMoved.add(project.name);
+
+          return false;
+        }
+
+        // Only while none of its runs is unfinished (Workflow.ts resumes those), decided in one statement: a run
+        // that ended outlives its project, one that still runs needs it. The map follows the row.
+        const gone = yield* Effect.uninterruptible(
+          sql`delete from projects where name = ${project.name} and not exists (select 1 from runs
+          where project = ${project.name}
+            and (status in ('queued', 'planning', 'running') or (status = 'cancelled' and finished_at is null)))
+          returning name`.pipe(
+            Effect.orDie,
+            Effect.tap((rows) =>
+              Effect.sync(() => rows.length > 0 && projects.delete(project.name)),
+            ),
+          ),
+        );
+
+        if (gone.length > 0)
+          yield* Effect.logInfo(
+            `dropped ${project.name}: Gitea calls ${project.repo} ${to} now, whose project builds its commits`,
+          );
+
+        return true;
       });
 
     // Webhooks enroll a repository on its next push; this finds the ones that carry ci.ts already.
@@ -206,6 +252,7 @@ export const layer = Layer.effect(Projects)(
       get: (name) => projects.get(name),
       all: () => [...projects.values()].toSorted((a, b) => a.name.localeCompare(b.name)),
       byRepo,
+      moved,
     };
   }),
 );
