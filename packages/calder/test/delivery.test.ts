@@ -30,6 +30,7 @@ const fakes = (options: { readonly giteaDown?: { count: number } } = {}) => {
       get: () => project,
       all: () => [project],
       byRepo: () => Effect.undefined,
+      moved: () => Effect.die("unused"),
     }),
     Layer.succeed(Runs)({
       rerun: (id: string) =>

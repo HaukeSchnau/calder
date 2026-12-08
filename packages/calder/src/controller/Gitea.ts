@@ -134,6 +134,8 @@ export class Gitea extends Context.Service<
       owner: string,
     ) => Effect.Effect<ReadonlyArray<{ readonly repo: string; readonly defaultBranch: string }>>;
     readonly hasFile: (repo: string, ref: string, path: string) => Effect.Effect<boolean>;
+    /** The repository's `owner/name` at Gitea, which differs from `repo` once it was renamed or transferred. */
+    readonly fullName: (repo: string) => Effect.Effect<string>;
     readonly pull: (
       repo: string,
       number: number,
@@ -421,6 +423,12 @@ export const layer = Layer.effect(Gitea)(
         client.get(`${base}/repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`).pipe(
           Effect.as(true),
           Effect.orElseSucceed(() => false),
+        ),
+      // Gitea redirects a repository's old name to its new one, which this follows.
+      fullName: (repo) =>
+        get(`/repos/${repo}`, Schema.Struct({ full_name: Schema.String })).pipe(
+          Effect.map((r) => r.full_name),
+          Effect.orDie,
         ),
     };
   }),

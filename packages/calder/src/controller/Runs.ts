@@ -696,14 +696,22 @@ export const layerCore = Layer.effect(RunsCore)(
         yield* comments.touch(runId);
       });
 
-    /** Sends Gitea a status of the run's commit, without waiting for it (Statuses.ts). */
-    const status = (run: Rows.RunRow, context: string, state: StatusState, description: string) =>
-      statuses.post(repoOf(run.project), run.sha, {
-        context,
-        state,
-        description,
-        targetUrl: link(run.id),
-      });
+    /**
+     * Sends Gitea a status of the run's commit, without waiting for it (Statuses.ts). A run whose project is
+     * gone, which the driver cancels and finishes, has no repository to send it to.
+     */
+    const status = (run: Rows.RunRow, context: string, state: StatusState, description: string) => {
+      const project = projects.get(run.project);
+
+      return project === undefined
+        ? Effect.void
+        : statuses.post(project.repo, run.sha, {
+            context,
+            state,
+            description,
+            targetUrl: link(run.id),
+          });
+    };
 
     /** The run's event, in which a pull request that runs like a fork's is one, so its plan has no previews. */
     const workerEvent = (run: Rows.RunRow): Domain.Event => {

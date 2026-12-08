@@ -26,6 +26,7 @@ const gitea = (
     dispatch: unused,
     repos: () => Effect.succeed(repos),
     hasFile: (repo, ref, path) => Effect.succeed(files.includes(`${repo}@${ref}:${path}`)),
+    fullName: (repo) => Effect.succeed(repo),
     pull: unused,
     updatePull: unused,
     mergedPull: unused,
