@@ -8,9 +8,10 @@
 # below are; a slice above may cap it sooner. At the fixed 6G, t3code's `static` (7.5 GiB) swapped into
 # its 30-minute timeout on dev-hauke, whose agent offers 7.5 GiB (5 Dec).
 #
-# Without `limits`, a job's unit has no memory limits of its own: the host admits jobs by its free memory
-# (agent.nix and controller.nix `headroom`), and one may grow into whatever is free. When the host runs out
-# anyway, the kernel kills a job first (OOMScoreAdjust below).
+# Without `limits`, a job's unit has no memory limit of its own: the host admits jobs by its free memory
+# (agent.nix and controller.nix `headroom`), and one may grow into whatever is free. It still swaps at most
+# 1 GiB, so a runaway job meets the OOM killer, which kills jobs first (OOMScoreAdjust below), instead of
+# pushing the host into swap: tower has 32 GiB of it on disk.
 {
   pool,
   writable,
@@ -29,7 +30,7 @@ let
   # Electron app thrashed for 30 minutes (61 GB read from disk, 1.5 minutes of CPU).
   memoryLimits =
     if !limits then
-      { }
+      { MemorySwapMax = "1G"; }
     else
       {
         MemoryHigh =

@@ -382,7 +382,7 @@ in
       type = lib.types.nullOr lib.types.ints.positive;
       default = null;
       example = 4294967296;
-      description = "Bytes of the host's available memory this host's jobs leave to its other work. A plan, evaluation, build, task or action then starts beside the jobs running here only while what is available beyond it has room for its expected peak, or `jobMemory` over the task slots for one without, beside all of what the running ones reserved, and the host doesn't stall on memory; the first starts whenever none runs, and so does a deploy. They run in their pool's `calder-job-<pool>-uncapped@` unit, which has no memory limits of its own: one may grow into what is free, and the kernel kills jobs first when the host runs out. A controller that doesn't know it, which runs until it restarts onto this build, ignores it and starts the capped units.";
+      description = "Bytes of the host's available memory this host's jobs leave to its other work. A plan, evaluation, build, task or action then starts beside the jobs running here only while what is available beyond it has room for its expected peak, or `jobMemory` over the task slots for one without, beside all of what the running ones reserved, and the host doesn't stall on memory; the first starts whenever none runs, and so does a deploy. They run in their pool's `calder-job-<pool>-uncapped@` unit, which has no memory limit of its own and swaps at most 1 GiB: one may grow into what is free, and the kernel kills jobs first when the host runs out. A controller that doesn't know it, which runs until it restarts onto this build, ignores it and starts the capped units.";
     };
 
     jobMemory = lib.mkOption {

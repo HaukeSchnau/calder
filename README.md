@@ -731,8 +731,9 @@ free, and a finished job's cgroup keeps its charge. The first job, or hold, star
 none, so CI always moves, whatever the host's other work holds; while the agent can't read its host's
 memory, or said it more than 30 seconds ago, only that first one does. `--reach` (or `CALDER_REACH`) then
 places jobs (`holdsWhole`) instead of `--memory`, which stays what a controller without live admission
-fills. Its jobs run in their pool's `calder-job-<pool>-uncapped@` unit, which has no memory limits of its
-own (worker-sandbox.nix), and the kernel kills jobs first when the host runs out anyway. An older Calder
+fills. Its jobs run in their pool's `calder-job-<pool>-uncapped@` unit, which has no memory limit of its
+own but swaps at most 1 GiB (worker-sandbox.nix), and the kernel kills jobs first when the host runs out
+anyway. An older Calder
 ignores the environment, and agent-follow may run one while the controller advertises it: it starts the
 capped units by `--memory`. Its reach only places jobs: a job reserves all of its expected peak, however
 large. The controller's `jobs.headroom` does the same for every job it runs itself: plans, evaluations,
