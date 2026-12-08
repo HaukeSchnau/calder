@@ -6,8 +6,8 @@ The README explains how Calder works. These are the traps agents walked into any
 
 1. **Calling a merged change live.** Merging deploys nothing. Fleet pins Calder in its root `flake.lock`, so a
    change ships with a fleet pull request that bumps it. That run rebuilds m1's and mbp's systems and can wait
-   hours for Mac build slots. Once fleet's main run has switched srv-2, the controller keeps running its old build
-   until `/idle` answers 200, or for up to a day, and agents move to the new build only after it. A restart takes
+   hours for Mac build slots. Fleet's main run restarts the controller as it switches srv-2, and agents move to the
+   new build only after it. A restart takes
    over the plans, actions and agents' jobs that run, but a push's plan that only reads ci.ts, the nightly audit
    and merges' generate jobs start over, and a deploy whose agent stays away for 30 minutes is lost. A restart by
    hand for a security fix that can't wait still needs a window from Hauke. Before you call a change live, read

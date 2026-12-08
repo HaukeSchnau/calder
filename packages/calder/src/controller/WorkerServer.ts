@@ -332,10 +332,12 @@ export const handlers = WorkerRpcs.toLayer(
 
           // Publishing signs what this store holds. A build reused from the binary cache, such as one this store
           // lost to its nightly collection, comes back from there first and stays until the run ends. The job holds
-          // its deploy lease meanwhile, so a substituter that stalls gives up after a few minutes.
+          // its deploy lease meanwhile, so a substituter that stalls gives up after a few minutes. A stop signal
+          // ends the fetch without failing it, as it does a publish (Cache `publish`).
           if (!existsSync(path)) {
             yield* Outputs.realiseBuilt(config.stateDir, active.spec.run.id, path).pipe(
               Effect.provideService(Exec.SpawnerTag, spawner),
+              Effect.catchIf(Exec.stopped, () => Effect.interrupt),
               Effect.timeoutOrElse({
                 duration: "5 minutes",
                 orElse: () =>
@@ -591,6 +593,18 @@ export const handlers = WorkerRpcs.toLayer(
 );
 
 /**
+ * The worker calls' RPC server, over the protocol of the worker socket or of agents' `/worker` WebSocket. A
+ * call that dies fails alone: Effect's server otherwise sends the defect to the whole connection, and the
+ * worker's client fails its next calls with it too. On 8 Dec a publish that died that way failed its tower
+ * deploy's lease release and result as well, so the worker exited without reporting, and the controller
+ * counted the deploy lost and started it again.
+ */
+export const server = RpcServer.layer(TrackedRpcs, { disableFatalDefects: true }).pipe(
+  Layer.provide(handlers),
+  Layer.provide(tracking),
+);
+
+/**
  * Effect's socket protocol, except that a stop or a lost worker can interrupt an answer's write. Effect
  * 4.0's RpcServer writes a call's answer uninterruptibly once the handler ends, and its stop waits for
  * every such write. The socket's write waits for `drain` while the worker doesn't take the answer, and
@@ -624,15 +638,13 @@ export const layer = Layer.unwrap(
       }),
     );
 
-    const server = named("WorkerServer's RPC server", RpcServer.layer(TrackedRpcs)).pipe(
-      Layer.provide(handlers),
-      Layer.provide(tracking),
+    const served = named("WorkerServer's RPC server", server).pipe(
       Layer.provide(protocol),
       Layer.provide(RpcSerialization.layerNdjson),
     );
 
     // Workers exit right after reporting, which resets their connection; that's not worth an error log.
-    return Layer.provideMerge(permissions, server).pipe(
+    return Layer.provideMerge(permissions, served).pipe(
       Layer.provide(named("WorkerServer's socket", BunSocketServer.layer({ path }))),
       Layer.provide(Layer.succeed(References.UnhandledLogLevel, "Debug")),
     );

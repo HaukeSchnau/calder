@@ -20,6 +20,19 @@ export class CommandFailed extends Schema.TaggedError<CommandFailed>("calder/Com
 
 export type ExecError = CommandFailed | PlatformError.PlatformError;
 
+/**
+ * Whether a stop signal, SIGTERM or SIGINT, ended the command rather than the command failing, as when
+ * systemd stops the service that ran it: it died of one, which Effect's spawner reports as a failure to read
+ * its exit code, or a shell that trapped one exited with 128 and the signal's number, as nix-cache-publish
+ * does. A SIGKILL, such as the OOM killer's, is a failure.
+ */
+export const stopped = (error: ExecError) =>
+  error._tag === "CommandFailed"
+    ? error.exitCode === 128 + 15 || error.exitCode === 128 + 2
+    : error.reason.module === "ChildProcess" &&
+      error.reason.method === "exitCode" &&
+      /'SIG(TERM|INT)'/.test(String(error.reason.cause));
+
 export type Spawner = ChildProcessSpawner.ChildProcessSpawner;
 
 export const SpawnerTag = ChildProcessSpawner.ChildProcessSpawner;
