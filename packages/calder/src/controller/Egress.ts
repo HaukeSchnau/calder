@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { chmodSync, chownSync, existsSync, rmSync } from "node:fs";
 import { isIP } from "node:net";
+import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import type { EgressPolicy } from "#/Protocol.ts";
 import * as Tunnel from "#/Tunnel.ts";
@@ -63,32 +64,60 @@ export const isPrivate = (address: string): boolean => {
   return (
     canonical === "::" ||
     /^f[cd]/.test(canonical) ||
-    /^fe[89ab]/.test(canonical) ||
-    canonical.startsWith("ff")
+    // Link-local, and the deprecated site-local fec0::/10.
+    /^fe[89a-f]/.test(canonical) ||
+    canonical.startsWith("ff") ||
+    // Local-use NAT64 (RFC 8215), which a network may route anywhere.
+    canonical.startsWith("64:ff9b:1:")
   );
 };
 
-/** `*` matches every host, `*.example.org` subdomains, anything else the exact host. */
-export const allowed = (host: string, patterns: ReadonlyArray<string>) =>
-  patterns.some((p) =>
-    p === "*" ? true : p.startsWith("*.") ? host.endsWith(p.slice(1)) : host === p,
+/** One spelling per address: IPv6 in canonical form, and one that carries IPv4 as that IPv4. */
+const normal = (address: string) => {
+  const bare = address.split("%")[0]!;
+
+  if (isIP(bare) !== 6) return bare;
+  const canonical = new URL(`http://[${bare}]`).hostname.slice(1, -1);
+
+  return carried(canonical) ?? canonical;
+};
+
+/**
+ * The proxy host's own addresses. A connection to one of them stays on the host however public it is,
+ * and reaches services that listen on every interface, such as the controller's sign-in-free `/rpc`.
+ */
+export const ownAddresses = (): ReadonlySet<string> =>
+  new Set(
+    Object.values(networkInterfaces())
+      .flatMap((entries) => entries ?? [])
+      .map((entry) => normal(entry.address)),
   );
+
+/** `*.example.org` matches subdomains, anything else the exact host. `admit` reads `*` itself. */
+export const allowed = (host: string, patterns: ReadonlyArray<string>) =>
+  patterns.some((p) => (p.startsWith("*.") ? host.endsWith(p.slice(1)) : host === p));
+
+/** The ports a host that only `*` admits may use: the web's, which every download needs. */
+const anyHostPorts: ReadonlySet<number> = new Set([80, 443]);
 
 /**
  * Why the proxy refuses `host:port`, or null. Without `addresses` it checks only the lists, before the
- * proxy resolves the host. A host in `allow` may resolve only to public addresses. An entry of
- * `allowPrivate` names one host and port exactly (`git.schnau.dev:443`), which may resolve to any
- * address: the forge on the Tailnet shares its address with every other port of its host.
+ * proxy resolves the host. A host in `allow` may resolve only to public addresses other than the proxy
+ * host's own (`own`); a host that only `*` admits, only on ports 80 and 443. An entry of `allowPrivate`
+ * names one host and port exactly (`git.schnau.dev:443`), which may resolve to any address: the forge on
+ * the Tailnet shares its address with every other port of its host.
  */
 export const admit = (
   host: string,
   port: number,
   addresses: ReadonlyArray<string> | undefined,
   egress: EgressPolicy,
+  own: ReadonlySet<string> = new Set(),
 ): { readonly status: string; readonly reason: string } | null => {
   const anywhere = egress.allowPrivate.includes(`${host}:${port}`);
+  const anyHost = egress.allow.includes("*") && anyHostPorts.has(port);
 
-  if (!anywhere && !allowed(host, egress.allow))
+  if (!anywhere && !anyHost && !allowed(host, egress.allow))
     return { status: "403 Not On The Allowlist", reason: "not on the allowlist" };
 
   if (addresses === undefined) return null;
@@ -98,7 +127,21 @@ export const admit = (
   if (!anywhere && addresses.some(isPrivate))
     return { status: "403 Private Address", reason: "private address" };
 
+  if (!anywhere && addresses.some((a) => own.has(normal(a))))
+    return { status: "403 Private Address", reason: "this host's own address" };
+
   return null;
+};
+
+/** The host and port of a CONNECT request line, or null for anything else or a port outside 1-65535. */
+export const connectTarget = (line: string) => {
+  const [method, target] = line.split(" ");
+  const match = /^\[?([^\]]+?)\]?:(\d{1,5})$/.exec(target ?? "");
+
+  if (method !== "CONNECT" || match === null) return null;
+  const port = Number(match[2]);
+
+  return port >= 1 && port <= 65535 ? { host: match[1]!.toLowerCase(), port } : null;
 };
 
 interface Client extends Tunnel.End {
@@ -149,7 +192,8 @@ export const serve = (path: string, egress: EgressPolicy, log: (message: string)
       if (existsSync(path)) rmSync(path);
 
       const open = async (socket: Socket<Client>, host: string, port: number) => {
-        const unlisted = admit(host, port, undefined, egress);
+        const own = ownAddresses();
+        const unlisted = admit(host, port, undefined, egress, own);
 
         if (unlisted !== null) {
           log(`egress refused ${host}:${port}: ${unlisted.reason}`);
@@ -162,7 +206,7 @@ export const serve = (path: string, egress: EgressPolicy, log: (message: string)
             ? [host]
             : (await Bun.dns.lookup(host, {}).catch(() => [])).map((a) => a.address);
 
-        const refused = admit(host, port, addresses, egress);
+        const refused = admit(host, port, addresses, egress, own);
 
         if (refused !== null) {
           if (refused.status !== "502 Unknown Host")
@@ -210,16 +254,18 @@ export const serve = (path: string, egress: EgressPolicy, log: (message: string)
 
             if (buffered.length > split + 4) socket.data.early.push(buffered.subarray(split + 4));
 
-            const [method, target] = buffered
-              .subarray(0, split)
-              .toString("latin1")
-              .split("\r\n")[0]!
-              .split(" ");
+            const line = buffered.subarray(0, split).toString("latin1").split("\r\n")[0]!;
+            const target = connectTarget(line);
 
-            const match = /^\[?([^\]]+?)\]?:(\d+)$/.exec(target ?? "");
-
-            if (method !== "CONNECT" || match === null) return refuse(socket, "405 Only CONNECT");
-            void open(socket, match[1]!.toLowerCase(), Number(match[2]));
+            if (target === null)
+              return refuse(
+                socket,
+                line.startsWith("CONNECT ") ? "400 Bad Target" : "405 Only CONNECT",
+              );
+            // A failure the checks didn't foresee closes this tunnel, not the whole proxy.
+            open(socket, target.host, target.port).catch(() =>
+              refuse(socket, "502 Connect Failed"),
+            );
           },
         },
       });
