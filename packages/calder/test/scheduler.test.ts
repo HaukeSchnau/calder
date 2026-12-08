@@ -59,6 +59,7 @@ const scheduler = (newest: number | null, options: { readonly failing?: boolean 
           cancel: unused,
           rerun: unused,
           audit: unused,
+          local: (_claim, effect) => effect,
         }),
         Layer.succeed(Gitea)({
           head: () =>
