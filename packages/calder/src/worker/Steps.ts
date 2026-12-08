@@ -1469,7 +1469,11 @@ const upload = (self: Job["Service"], name: string, path: string) =>
     const response = yield* Effect.tryPromise(() =>
       fetch(`${self.remote!.url}/outputs?name=${encodeURIComponent(name)}`, {
         method: "PUT",
-        body: Bun.file(archive),
+        // A stream, not the file itself: Bun sends a file body to an http:// URL with sendfile(2), and on
+        // macOS it fails the request with EAGAIN when sendfile reports EAGAIN after queueing every byte
+        // (oven-sh/bun#45929), which broke m1's desktop-package publishes. Pass the file again once
+        // fleet's Bun has that fix.
+        body: Bun.file(archive).stream(),
         headers: { Authorization: `Bearer ${self.id}:${self.token}` },
       }),
     );
