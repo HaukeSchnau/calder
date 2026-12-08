@@ -30,7 +30,14 @@ let
   # Electron app thrashed for 30 minutes (61 GB read from disk, 1.5 minutes of CPU).
   memoryLimits =
     if !limits then
-      { MemorySwapMax = "1G"; }
+      {
+        MemorySwapMax = "1G";
+        # Its evaluator still stops at 80% of this and goes on in a new one (worker/Resolve.ts
+        # `jobMemory`), as at a capped unit's MemoryHigh; 7G is the large units' MemoryHigh.
+        Environment = "CALDER_JOB_MEMORY=${
+          toString (if memory != null then memory else 7 * 1024 * 1024 * 1024)
+        }";
+      }
     else
       {
         MemoryHigh =
