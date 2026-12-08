@@ -27,8 +27,15 @@ import * as ControllerProxy from "./ControllerProxy.ts";
 import * as Egress from "./controller/Egress.ts";
 import * as Exec from "./Exec.ts";
 import { groupId } from "./Groups.ts";
+import * as HostMemory from "./HostMemory.ts";
 import * as Publish from "./Publish.ts";
 import { type AgentOrder, AgentRpcs, compatibility, type Pool, sandboxed } from "./Protocol.ts";
+
+/**
+ * How often an agent with a headroom tells the controller its host's memory: a job that waits for room
+ * starts within this of the room coming free, and one large job's growth shows within it.
+ */
+const reportEvery = "5 seconds";
 
 export interface Options {
   /** The controller's URL. */
@@ -46,6 +53,15 @@ export interface Options {
   readonly memory: number | null;
   /** Bytes a job without a recorded peak reserves (`work`'s `each`). */
   readonly each: number | null;
+  /**
+   * Bytes of the host's available memory it leaves to the host's other work: it tells the controller,
+   * at connect and every `reportEvery`, what is available beyond them and the host's memory pressure,
+   * and takes a job beside others only while that has room for it (HostMemory `admits`). Its jobs then
+   * run in their pool's uncapped unit (`unitOf`). Null where only `memory` counts.
+   */
+  readonly headroom: number | null;
+  /** With `headroom`, the most its jobs could hold on the host, which the controller places jobs by (`work`'s `reach`). */
+  readonly reach: number | null;
   /** Where workers keep their task slots and extracted `.calder/` directories. */
   readonly workspaces: string;
   /** argv that starts this calder, before `worker <job>`. */
@@ -200,8 +216,13 @@ export const poolsOf = (
   return pools;
 };
 
-/** The host's unit that runs a job of `pool` (`calder agent --units`), like the controller's. */
-export const unitOf = (pool: Pool, job: string) => `calder-job-${pool}@${job}.service`;
+/**
+ * The host's unit that runs a job of `pool` (`calder agent --units`), like the controller's. An agent that
+ * admits jobs by its host's memory (`headroom`) starts the pool's uncapped unit, which a host defines
+ * beside the capped one: an older Calder, which agent-follow may still run, starts only the capped one.
+ */
+export const unitOf = (pool: Pool, job: string, uncapped = false) =>
+  `calder-job-${pool}${uncapped ? "-uncapped" : ""}@${job}.service`;
 
 /** A derivation's store path, which an evaluation's worker may ask its agent to push (`push`). */
 export const { drvPath } = Publish;
@@ -338,6 +359,8 @@ export const runInUnit = (
     readonly push?:
       | ((drvs: ReadonlyArray<string>, signal: AbortSignal) => Promise<ControllerProxy.Pushed>)
       | null;
+    /** Starts the pool's uncapped unit (`unitOf`). */
+    readonly uncapped?: boolean;
     /**
      * For a build's worker: publishes the outputs of the derivation it builds (Publish `outputs`), until the
      * signal aborts.
@@ -422,7 +445,7 @@ export const runInUnit = (
       ).pipe(Effect.ensuring(stop));
     }
 
-    const unit = unitOf(pool, order.job);
+    const unit = unitOf(pool, order.job, options.uncapped === true);
 
     // However the wait ends, the unit doesn't outlive the job's directory: systemctl may lose systemd
     // while the unit runs on.
@@ -469,6 +492,10 @@ export const run = (options: Options) =>
     };
 
     let offering = offered();
+
+    // Whether it admits by its host's memory, as the controller decides it too.
+    const headroom = HostMemory.headroomOf(options.headroom);
+    const room = () => (headroom === null ? null : HostMemory.now(headroom));
 
     // An evaluation's worker in a unit asks the agent to push what it evaluated, since only the agent may
     // read the store's key.
@@ -537,7 +564,7 @@ export const run = (options: Options) =>
         "--plain",
         "--no-legend",
         "--state=active,activating,deactivating",
-        ...unitPools.map((pool) => unitOf(pool, "*")),
+        ...unitPools.flatMap((pool) => [unitOf(pool, "*"), unitOf(pool, "*", true)]),
       ]);
 
       const left = listed.stdout
@@ -593,6 +620,7 @@ export const run = (options: Options) =>
                 sandbox: host,
                 push: pushes,
                 publish: publishes,
+                uncapped: headroom !== null,
               },
               order,
             );
@@ -665,14 +693,18 @@ export const run = (options: Options) =>
         }
       });
 
-    if (options.slotsFile !== null) {
+    if (options.slotsFile !== null || headroom !== null) {
       yield* Effect.gen(function* () {
         const slots = offered();
 
-        if (slots === offering) return;
-        yield* client.offer({ ...auth, slots });
+        if (slots === offering && headroom === null) return;
+        yield* client.offer({ ...auth, slots, room: room() });
         offering = slots;
-      }).pipe(Effect.ignore, Effect.repeat(Schedule.spaced("10 seconds")), Effect.forkScoped);
+      }).pipe(
+        Effect.ignore,
+        Effect.repeat(Schedule.spaced(headroom === null ? "10 seconds" : reportEvery)),
+        Effect.forkScoped,
+      );
     }
 
     yield* Effect.logInfo(
@@ -706,6 +738,9 @@ export const run = (options: Options) =>
           memory: options.memory,
           each: options.each,
           host: hostname(),
+          headroom,
+          reach: options.reach,
+          room: room(),
           builds: options.publish === null ? 0 : options.builds,
         })
         .pipe(Stream.runForEach(obey));

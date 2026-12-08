@@ -44,6 +44,7 @@ describe("the status outbox", () => {
           dispatch: unused,
           repos: unused,
           hasFile: unused,
+          fullName: unused,
           pull: unused,
           mergedPull: unused,
           updatePull: unused,

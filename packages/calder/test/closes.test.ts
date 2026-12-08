@@ -72,6 +72,7 @@ const world = (pulls: ReadonlyArray<Pull>, headDelay: Duration.Input = 0) =>
             get: () => project,
             all: () => [project],
             byRepo: () => Effect.succeed(project),
+            moved: unused,
           }),
           Layer.succeed(Mirror)({
             path: () => "/mirror",
@@ -96,6 +97,7 @@ const world = (pulls: ReadonlyArray<Pull>, headDelay: Duration.Input = 0) =>
             cancel: (runId) => Effect.sync(() => void cancelled.push(runId)),
             rerun: unused,
             audit: unused,
+            local: (_claim, effect) => effect,
           }),
           Layer.succeed(Gitea)({
             head: () => Effect.succeed("main-sha").pipe(Effect.delay(headDelay)),
@@ -128,6 +130,7 @@ const world = (pulls: ReadonlyArray<Pull>, headDelay: Duration.Input = 0) =>
             dispatch: unused,
             repos: unused,
             hasFile: unused,
+            fullName: (repo) => Effect.succeed(repo),
             pull: unused,
             mergedPull: unused,
             updatePull: unused,

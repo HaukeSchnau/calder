@@ -102,7 +102,8 @@ let
         mode = "systemd";
         inherit (cfg) slots;
       }
-      // lib.optionalAttrs (cfg.jobMemory != null) { memory = cfg.jobMemory; };
+      // lib.optionalAttrs (cfg.jobMemory != null) { memory = cfg.jobMemory; }
+      // lib.optionalAttrs (cfg.headroom != null) { inherit (cfg) headroom; };
       inherit (cfg) owners untrustedBranches;
       fleet = map (e: if builtins.isString e then e else lib.filterAttrs (_: v: v != null) e) cfg.fleet;
       projects = lib.mapAttrs (
@@ -150,7 +151,9 @@ let
     [[ -n $calder && -x $calder/bin/calder ]] || calder=${cfg.package}
     CALDER_PACKAGE=$calder exec "$calder/bin/calder" worker "$1"
   '';
-  workerUnit = pool: {
+  # A pool's unit, capped or uncapped. With `headroom` the controller starts the uncapped one (Jobs.ts
+  # `templateOf`); an older one, which runs until it restarts onto this build, the capped one.
+  workerUnit = pool: uncapped: {
     description = "Calder ${pool} worker %i";
     # A host switch must not stop running jobs; new jobs pick up the new template.
     restartIfChanged = false;
@@ -165,6 +168,7 @@ let
     serviceConfig =
       import ./worker-sandbox.nix {
         inherit pool;
+        limits = !uncapped;
         slice = "${jobsSlice}.slice";
         writable = [
           "${stateDir}/workspaces/${pool}"
@@ -387,6 +391,13 @@ in
       description = "How many workers of each kind run at once on this host. Agents take what else they can.";
     };
 
+    headroom = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      example = 4294967296;
+      description = "Bytes of the host's available memory this host's jobs leave to its other work. A plan, evaluation, build, task or action then starts beside the jobs running here only while what is available beyond it has room for its expected peak, or `jobMemory` over the task slots for one without, beside all of what the running ones reserved, and the host doesn't stall on memory; the first starts whenever none runs, and so does a deploy. They run in their pool's `calder-job-<pool>-uncapped@` unit, which has no memory limit of its own and swaps at most 1 GiB: one may grow into what is free, and the kernel kills jobs first when the host runs out. A controller that doesn't know it, which runs until it restarts onto this build, ignores it and starts the capped units.";
+    };
+
     jobMemory = lib.mkOption {
       type = lib.types.nullOr lib.types.ints.positive;
       default = null;
@@ -537,7 +548,14 @@ in
       ++ map (secret: {
         assertion = cfg.secretFiles ? ${secret};
         message = "services.calder.controller.secretFiles has no file for the secret ${secret}, which projects name";
-      }) projectSecrets;
+      }) projectSecrets
+      ++ [
+        {
+          # Otherwise a task without a recorded peak reserves nothing, and many start at once.
+          assertion = cfg.headroom == null || cfg.jobMemory != null;
+          message = "services.calder.controller.headroom needs jobMemory, which sizes a task without a recorded peak";
+        }
+      ];
     users.groups = {
       calder.gid = (idOf "calder").gid or null;
       calder-workers.gid = (idOf "calder-workers").gid or null;
@@ -625,14 +643,20 @@ in
         };
       };
     }
-    // lib.listToAttrs (map (pool: lib.nameValuePair "calder-job-${pool}@" (workerUnit pool)) pools)
+    // lib.listToAttrs (
+      map (pool: lib.nameValuePair "calder-job-${pool}@" (workerUnit pool false)) pools
+    )
+    # Also without `headroom`: a controller started with it keeps starting these until it restarts.
+    // lib.listToAttrs (
+      map (pool: lib.nameValuePair "calder-job-${pool}-uncapped@" (workerUnit pool true)) pools
+    )
     # Pull requests' plans and build evaluations of projects with largeEvaluations: the pull-request
     # sandbox with the trusted pool's memory. Calder evaluates one flake per project at a time.
     // lib.listToAttrs (
       map (
         pool:
         lib.nameValuePair "calder-job-${pool}-large@" (
-          lib.recursiveUpdate (workerUnit pool) {
+          lib.recursiveUpdate (workerUnit pool false) {
             description = "Calder ${pool} worker %i with more memory";
             serviceConfig = {
               MemoryHigh = "7G";
@@ -646,7 +670,7 @@ in
     # result (Runs.ts `audit`): it yields CPU and disk to every other job and keeps to memory of its own
     # inside the jobs' slice, where on 5 Dec the old audit made srv-2 swap for 90 minutes.
     // {
-      "calder-job-default-branch-background@" = lib.recursiveUpdate (workerUnit "default-branch") {
+      "calder-job-default-branch-background@" = lib.recursiveUpdate (workerUnit "default-branch" false) {
         description = "Calder default-branch background worker %i";
         serviceConfig = {
           CPUWeight = 10;
@@ -665,7 +689,7 @@ in
         if (action.id === "org.freedesktop.systemd1.manage-units" && subject.user === "calder") {
           var unit = action.lookup("unit");
           var verb = action.lookup("verb");
-          if (unit && /^calder-job-(pr|pr-large|fork|fork-large|trusted|default-branch|default-branch-background)@[0-9a-f]+\.service$/.test(unit) && (verb === "start" || verb === "stop")) {
+          if (unit && /^calder-job-(pr|fork|trusted|default-branch|default-branch-background)(-large|-uncapped)?@[0-9a-f]+\.service$/.test(unit) && (verb === "start" || verb === "stop")) {
             return polkit.Result.YES;
           }
         }

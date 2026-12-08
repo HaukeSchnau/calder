@@ -35,7 +35,8 @@ if (verb === "show") {
 
 if (verb !== "start" && verb !== "run") process.exit(0);
 
-const unit = /^calder-job-(\w+)@(\w+)\.service$/.exec(rest.at(-1)!);
+// An agent with a headroom starts its pool's uncapped unit (Agent `unitOf`).
+const unit = /^calder-job-(\w+)(?:-uncapped)?@(\w+)\.service$/.exec(rest.at(-1)!);
 
 const [pool, job, dir] =
   verb === "run"

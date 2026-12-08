@@ -23,6 +23,7 @@ import { Mirror } from "#/controller/Mirror.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
 import * as Rows from "#/controller/Rows.ts";
 import {
+  HostLive,
   CacheLooks,
   InfrastructureRetries,
   layerCore,
@@ -34,6 +35,7 @@ import {
 import * as Statuses from "#/controller/Statuses.ts";
 import { Telemetry } from "#/controller/Telemetry.ts";
 import * as Workflow from "#/controller/Workflow.ts";
+import type * as HostMemory from "#/HostMemory.ts";
 import { taskKey } from "#/Keys.ts";
 import {
   compatibility,
@@ -104,6 +106,8 @@ export interface Drive {
   readonly resume?: Effect.Effect<void, unknown, SqlClient.SqlClient>;
   /** The project's configuration besides its name and repository. */
   readonly project?: Partial<Project>;
+  /** The project is gone from Calder's projects, as Projects `moved` drops one, while its run is unfinished. */
+  readonly gone?: boolean;
   /**
    * The default branch a trusted run's fresh plan job finds once it asked the forge for the branch's required
    * checks, before it waits for a plan slot, as when the controller learned the project's anew meanwhile.
@@ -151,6 +155,11 @@ export interface Drive {
   readonly planSlots?: number;
   /** Bytes one of the controller's jobs may hold (Config `jobs.memory`), unlimited by default. */
   readonly jobMemory?: number;
+  /**
+   * This host's memory, which its jobs share (Config `jobs.headroom`, Runs `HostLive`): what it says
+   * now, which a test may change as its jobs run. Without it, only slots count.
+   */
+  readonly hostMemory?: { readonly live: () => HostMemory.Live | null };
   /** Collects the `nix` commands Calder runs, which then succeed; without it they aren't found. */
   readonly nix?: Array<ReadonlyArray<string>>;
   /**
@@ -162,6 +171,8 @@ export interface Drive {
   readonly adoptedOn?: string;
   /** A build's worker this controller adopted from the one before its restart, for the step given. */
   readonly adoptedBuild?: string;
+  /** The bytes of this host's memory the adopted workers' slots reserved when they started. */
+  readonly adoptedReserved?: number;
   /**
    * Other steps' workers this controller adopted from the one before its restart, on this host or on
    * `agent`, which reattaching ends with `result`.
@@ -244,6 +255,7 @@ export const drive = ({
   read = Effect.void,
   resume = Effect.void,
   project: configured = {},
+  gone = false,
   defaultBranchLater,
   meanwhile = Effect.void,
   untrustedBranches,
@@ -256,6 +268,7 @@ export const drive = ({
   stateDir,
   planSlots,
   jobMemory,
+  hostMemory,
   nix,
   statusDelay = () => undefined,
   evaluator = false,
@@ -267,6 +280,7 @@ export const drive = ({
   adoptedEvaluations = [],
   adoptedOn,
   adoptedBuild,
+  adoptedReserved,
   adoptedSteps = [],
   adoptedPlan = false,
   valid,
@@ -363,6 +377,7 @@ export const drive = ({
               id: "adopted",
               startedAt: 1,
               pool: adoptedPool,
+              reserved: adoptedReserved ?? null,
               finished: false,
               placement: adoptedOn === undefined ? null : { ...on(adoptedOn)!, evaluation: true },
               keepsResult: false,
@@ -386,6 +401,7 @@ export const drive = ({
               id: "adopted-build",
               startedAt: 1,
               pool: adoptedPool,
+              reserved: adoptedReserved ?? null,
               finished: false,
               placement: null,
               keepsResult: false,
@@ -403,6 +419,7 @@ export const drive = ({
         id: `adopted-${step}-${shard?.index ?? 0}`,
         startedAt: 1,
         pool: adoptedPool,
+        reserved: null,
         finished: false,
         placement: agent === undefined ? null : { ...on(agent)!, build: build === true },
         keepsResult: keeps === true,
@@ -421,6 +438,7 @@ export const drive = ({
               id: "adopted-plan",
               startedAt: Date.now(),
               pool: (adoptedPlan !== true && adoptedPlan.pool) || adoptedPool,
+              reserved: null,
               finished: false,
               placement: null,
               keepsResult: false,
@@ -510,19 +528,21 @@ export const drive = ({
           ? { cache: { url: "http://cache.test", publish: ["nix-cache-publish"] } }
           : {}),
         ...(stateDir === undefined ? {} : { stateDir }),
-        ...(planSlots === undefined && jobMemory === undefined
+        ...(planSlots === undefined && jobMemory === undefined && hostMemory === undefined
           ? {}
           : {
               jobs: {
                 mode: "process",
                 slots: { plans: planSlots ?? 1, builds: 1, tasks: 1, actions: 1 },
                 ...(jobMemory === undefined ? {} : { memory: jobMemory }),
+                ...(hostMemory === undefined ? {} : { headroom: 1 }),
               },
             }),
       }),
       Layer.succeed(InfrastructureRetries)(["5 millis", "5 millis"]),
       Layer.succeed(CacheLooks)(["0 millis", "5 millis"]),
       Layer.succeed(SpillEvery)("10 millis"),
+      ...(hostMemory === undefined ? [] : [Layer.succeed(HostLive)(() => hostMemory.live())]),
       Layer.succeed(RouseAfterStart)(rouseAfterStart),
       Layer.succeed(RefuseAfterStart)(refuseAfterStart),
       Layer.succeed(Workflow.GiteaPatience)({ within: "1 second", again: "20 millis" }),
@@ -553,6 +573,9 @@ export const drive = ({
                   memory: null,
                   each: null,
                   room: null,
+                  first: false,
+                  stale: false,
+                  live: false,
                   host: null,
                 },
               ]
@@ -644,9 +667,10 @@ export const drive = ({
         }),
       ),
       Layer.succeed(Projects)({
-        get: () => project,
-        all: () => [project],
+        get: () => (gone ? undefined : project),
+        all: () => (gone ? [] : [project]),
         byRepo: () => Effect.succeed(project),
+        moved: unused,
       }),
       Layer.succeed(Mirror)({
         path: () => "/mirror",
@@ -710,6 +734,7 @@ export const drive = ({
         dispatch: unused,
         repos: unused,
         hasFile: unused,
+        fullName: unused,
         pull: unused,
         mergedPull: unused,
         updatePull: unused,

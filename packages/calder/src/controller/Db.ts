@@ -438,6 +438,12 @@ export const migrations = {
     // Records were only ever kept of the default branch's trusted runs and of same-repo pull requests.
     yield* sql`update evaluations set provenance = case when trust = 'trusted' then 'default-branch' else 'pr' end`;
   }),
+  "0038_job_reserved": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // The bytes of this host's memory a persisted worker's slot reserved (Jobs.ts `reserved`), which the
+    // controller that adopts it reserves again.
+    yield* sql`alter table jobs add column reserved integer`;
+  }),
 };
 
 /**

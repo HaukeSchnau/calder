@@ -150,7 +150,12 @@ const setup = (
         Layer.mergeAll(
           Layer.succeed(SqlClient.SqlClient)(sql),
           Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(spawner),
-          Layer.succeed(Projects)({ get: () => project, all: () => [project], byRepo: unused }),
+          Layer.succeed(Projects)({
+            get: () => project,
+            all: () => [project],
+            byRepo: unused,
+            moved: unused,
+          }),
           Layer.succeed(Mirror)({
             path: () => "/mirror",
             fetch: () => Effect.void,
@@ -242,6 +247,7 @@ const setup = (
             rerun: unused,
             ensure: unused,
             audit: unused,
+            local: (_claim, effect) => effect,
           }),
           Layer.succeed(Gitea)({
             pull: (_repo, pr) =>
@@ -263,6 +269,7 @@ const setup = (
             dispatch: unused,
             repos: unused,
             hasFile: unused,
+            fullName: unused,
             mergedPull: unused,
             updatePull: (_repo, pr) => Effect.sync(() => void updated.push(pr)),
             openPulls: unused,

@@ -254,7 +254,13 @@ const restarted = Effect.gen(function* () {
   for (const name of ["deploy-srv-2", "deploy-srv-1"]) {
     const spec = yield* deployStep(10, name);
     yield* before.jobs
-      .run(spec, { pool: "trusted", adoptable: true, onEvent: () => Effect.void })
+      .run(spec, {
+        pool: "trusted",
+        adoptable: true,
+        onEvent: () => Effect.void,
+        // What the slot reserved of this host's memory, which the controller after the restart reserves again.
+        reserved: name === "deploy-srv-2" ? 3 * 1024 ** 3 : null,
+      })
       .pipe(Effect.forkIn(before.scope));
   }
 
@@ -380,6 +386,14 @@ describe("a controller restart", () => {
         expect((yield* Fiber.join(waiting))._tag).toBe("Held");
         expect(after.leases.holder("app")?.job).toBe(srv1);
       }).pipe(Effect.provide(sqlite), Effect.scoped),
+  );
+
+  it.effect("keeps what an adopted worker's slot reserved of this host's memory", () =>
+    Effect.gen(function* () {
+      const { srv1, srv2, after } = yield* restarted;
+      const reserved = new Map(after.jobs.adopted().map((a) => [a.id, a.reserved]));
+      expect([reserved.get(srv2), reserved.get(srv1)]).toEqual([3 * 1024 ** 3, null]);
+    }).pipe(Effect.provide(sqlite), Effect.scoped),
   );
 
   it.effect("gives a worker it abandons to no step that reattaches meanwhile", () =>

@@ -50,6 +50,9 @@ const builder = (
   each: null,
   room: null,
   host: null,
+  live: false,
+  first: false,
+  stale: false,
 });
 
 /**

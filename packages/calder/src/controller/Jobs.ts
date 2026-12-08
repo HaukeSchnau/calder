@@ -112,6 +112,8 @@ export interface Adopted {
   readonly finished: boolean;
   /** Its worker's result is journaled before the controller answers it (`run`'s `keepsResult`). */
   readonly keepsResult: boolean;
+  /** Bytes of this host's memory its slot reserved when it started (`run`'s `reserved`), or null. */
+  readonly reserved: number | null;
 }
 
 /**
@@ -234,6 +236,8 @@ export class Jobs extends Context.Service<
          * stopping it: on this host where workers run in systemd units, and on any agent.
          */
         readonly adoptable?: boolean;
+        /** Bytes of this host's memory its slot reserved (Slots `hostGate`), which an adoption reserves again. */
+        readonly reserved?: number | null;
         /**
          * Its worker's result is journaled before the controller answers it (WorkerServer `finish`) and kept
          * until the step's outcome commits (Rows `forgetJobs`), so a controller that dies in between doesn't
@@ -390,8 +394,16 @@ export const layer = Layer.effect(Jobs)(
     const exec = (argv: ReadonlyArray<string>) =>
       Exec.exec(argv).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 
+    // With a headroom, this host admits its jobs by its memory (Runs `hostMemory`), and they run in their
+    // pool's uncapped unit, which the host defines only then: an older controller, whose config lacks it,
+    // starts the capped ones. An uncapped unit is as large as a large one. Background work keeps to its own
+    // small unit either way.
     const templateOf = (pool: Pool, large: boolean, background = false) =>
-      `calder-job-${pool}${large && sandboxed(pool) ? "-large" : background && pool === "default-branch" ? "-background" : ""}`;
+      background && pool === "default-branch"
+        ? "calder-job-default-branch-background"
+        : config.jobs.headroom !== undefined
+          ? `calder-job-${pool}-uncapped`
+          : `calder-job-${pool}${large && sandboxed(pool) ? "-large" : ""}`;
 
     const groupOf = (pool: Pool) => groupId(`calder-${pool}`);
 
@@ -625,6 +637,7 @@ export const layer = Layer.effect(Jobs)(
         placed: string | null;
         result: string | null;
         keeps: number;
+        reserved: number | null;
       }>`select * from jobs`,
     );
 
@@ -676,6 +689,7 @@ export const layer = Layer.effect(Jobs)(
         placement,
         finished: finished !== null,
         keepsResult: row.keeps === 1,
+        reserved: row.reserved,
       });
       jobs.set(row.id, {
         id: row.id,
@@ -723,6 +737,7 @@ export const layer = Layer.effect(Jobs)(
         "calder-job-fork-large@*.service",
         "calder-job-trusted@*.service",
         "calder-job-default-branch@*.service",
+        "calder-job-*-uncapped@*.service",
         "calder-job-default-branch-background@*.service",
       ]);
 
@@ -808,9 +823,9 @@ export const layer = Layer.effect(Jobs)(
 
           // An agent's job is journaled as it waits, and placed once an agent took it (`placing`).
           if (persisted) {
-            yield* db(sql`insert into jobs (id, token_hash, pool, template, spec, created_at, remote, keeps)
+            yield* db(sql`insert into jobs (id, token_hash, pool, template, spec, created_at, remote, keeps, reserved)
             values (${id}, ${job.tokenHash}, ${options.pool}, ${job.template}, ${journaled(spec)}, ${Date.now()}, ${remote ? 1 : 0},
-              ${job.keepsResult === true ? 1 : 0})`);
+              ${job.keepsResult === true ? 1 : 0}, ${options.reserved ?? null})`);
           }
         });
 

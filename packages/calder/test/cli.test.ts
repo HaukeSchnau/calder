@@ -204,6 +204,49 @@ describe("calder agent", () => {
       expect(`${ran.stdout}${ran.stderr}`).toContain("--evaluation-store needs --units");
     },
   );
+
+  it.skipIf(spawnSync("bun", ["--version"]).status !== 0)(
+    "refuses a headroom without what places its jobs, from CALDER_HEADROOM too",
+    () => {
+      const agent = (args: ReadonlyArray<string>, env: Readonly<Record<string, string>> = {}) => {
+        const ran = spawnSync(
+          "bun",
+          [
+            main,
+            "agent",
+            "--url",
+            "http://127.0.0.1:9",
+            "--token-file",
+            "/nonexistent-token",
+          ].concat(["--name", "a", "--workspaces", "/tmp", ...args]),
+          { encoding: "utf8", timeout: 60_000, env: { ...process.env, ...env } },
+        );
+
+        return `${ran.stdout}${ran.stderr}`;
+      };
+
+      expect(agent(["--headroom", "4294967296"])).toContain("places them by --reach or --memory");
+      expect(agent([], { CALDER_HEADROOM: "4294967296" })).toContain(
+        "places them by --reach or --memory",
+      );
+      expect(agent(["--reach", "6442450944"])).toContain(
+        "--reach places jobs by the host's memory",
+      );
+      // A headroom of 0 would start uncapped units the controller doesn't admit by the host's memory.
+      expect(agent(["--headroom", "0", "--memory", "4294967296"])).toContain(
+        "--headroom is bytes above 0",
+      );
+      expect(agent(["--memory", "4294967296"], { CALDER_HEADROOM: "0" })).toContain(
+        "--headroom is bytes above 0",
+      );
+      // With one of them, it starts, up to the token file it can't read.
+      expect(agent(["--memory", "4294967296"], { CALDER_HEADROOM: "4294967296" })).toContain(
+        "/nonexistent-token",
+      );
+    },
+    // Six starts of the CLI, which took 16 s on a busy CI host.
+    60_000,
+  );
 });
 
 /** What the CLI gets when Caddy reloads in front of the controller. */
