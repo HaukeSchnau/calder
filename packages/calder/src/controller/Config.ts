@@ -149,7 +149,7 @@ export const ConfigSchema = Schema.Struct({
   ),
   /**
    * Sandboxed workers reach the network only through the controller's egress proxy: hosts in `allow`
-   * (`*.example.org` for subdomains) on public addresses, and each `host:port` in `allowPrivate` on any.
+   * (`*` for any, `*.example.org` for subdomains) on public addresses, and each `host:port` in `allowPrivate` on any.
    */
   egress: Schema.NullOr(
     Schema.Struct({

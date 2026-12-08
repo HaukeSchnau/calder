@@ -74,6 +74,26 @@ describe("Egress", () => {
       }),
     ).toMatchObject({ status: "403 Not On The Allowlist" });
   });
+
+  it("admits any public host with `*`, and still no private address unless listed", () => {
+    const egress = { allow: ["*"], allowPrivate: ["git.schnau.dev:443"] };
+    expect(admit("pkgs.superlogical.com", 443, undefined, egress)).toBeNull();
+    expect(admit("pkgs.superlogical.com", 443, ["104.21.1.1"], egress)).toBeNull();
+    // The Tailnet, the home LAN and loopback stay closed, by name or by a public name that resolves there.
+    expect(admit("tower", 22, ["100.109.54.100"], egress)).toMatchObject({
+      status: "403 Private Address",
+    });
+    expect(admit("fritz.box", 80, ["192.168.178.1"], egress)).toMatchObject({
+      status: "403 Private Address",
+    });
+    expect(admit("rebind.example.org", 443, ["104.21.1.1", "127.0.0.1"], egress)).toMatchObject({
+      status: "403 Private Address",
+    });
+    expect(admit("git.schnau.dev", 443, ["100.118.194.2"], egress)).toBeNull();
+    expect(admit("git.schnau.dev", 22, ["100.118.194.2"], egress)).toMatchObject({
+      status: "403 Private Address",
+    });
+  });
 });
 
 /**

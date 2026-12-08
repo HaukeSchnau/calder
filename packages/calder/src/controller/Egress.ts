@@ -68,9 +68,11 @@ export const isPrivate = (address: string): boolean => {
   );
 };
 
-/** `*.example.org` matches subdomains, anything else the exact host. */
+/** `*` matches every host, `*.example.org` subdomains, anything else the exact host. */
 export const allowed = (host: string, patterns: ReadonlyArray<string>) =>
-  patterns.some((p) => (p.startsWith("*.") ? host.endsWith(p.slice(1)) : host === p));
+  patterns.some((p) =>
+    p === "*" ? true : p.startsWith("*.") ? host.endsWith(p.slice(1)) : host === p,
+  );
 
 /**
  * Why the proxy refuses `host:port`, or null. Without `addresses` it checks only the lists, before the
