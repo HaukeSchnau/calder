@@ -449,6 +449,13 @@ export class Agents extends Context.Service<
     readonly evaluating: (pool: Pool) => Effect.Effect<boolean>;
     /** The agent that took the job, until its worker exited or was lost. */
     readonly agentOf: (job: string) => string | undefined;
+    /**
+     * Whether the deploys of `host` wait for an agent that is away, as a sleeping laptop's do: no agent that
+     * deploys the host is connected or `graced`, and the controller started longer than `reconnectGrace`
+     * ago, since agents connect only after it. A deploy its agent took counts as away too then, as in
+     * `/idle` (Idle.ts `away`).
+     */
+    readonly hostAway: (host: string) => Effect.Effect<boolean>;
     /** How many builds of `platform` in `pool` wait for an agent that builds (`run`'s `build`). */
     readonly waitingBuilds: (platform: string, pool: Pool) => number;
     /**
@@ -1864,6 +1871,15 @@ export const make = (
     evaluating: (pool) => Effect.map(Clock.currentTimeMillis, (now) => evaluatorAround(now, pool)),
     started: Effect.flatMap(Clock.currentTimeMillis, (now) => evaluatorGone(now)),
     agentOf: (job) => placed.get(job)?.agent,
+    hostAway: (host) =>
+      Effect.map(
+        Clock.currentTimeMillis,
+        (now) =>
+          (startedAt === null || now - startedAt >= Duration.toMillis(reconnectGrace)) &&
+          ![...seen].some(
+            ([name, a]) => a.deploys === host && (connections.has(name) || graced.has(name)),
+          ),
+      ),
     waitingBuilds: (platform, pool) =>
       waiters.filter((w) => w.build !== null && w.platform === platform && w.pool === pool).length,
     rouse,
