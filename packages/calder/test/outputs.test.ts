@@ -68,6 +68,7 @@ const services = Layer.mergeAll(
     get: (name) => (name === "fleet" ? fleet : undefined),
     all: () => [fleet],
     byRepo: () => Effect.undefined,
+    moved: () => Effect.die("unused"),
   }),
   // The controller's platform streams the file; its content is what these tests compare.
   Layer.succeed(HttpPlatform.HttpPlatform)({

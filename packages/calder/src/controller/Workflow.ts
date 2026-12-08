@@ -160,6 +160,11 @@ export const layer = Layer.effect(Runs)(
      */
     const drive = (runId: string, driver: Driver) =>
       Effect.gen(function* () {
+        const run = yield* db(Rows.loadRun(runId));
+
+        // A run whose project is gone runs nothing, such as one created while Projects dropped it (`moved`).
+        if (run !== undefined && projects.get(run.project) === undefined)
+          yield* core.cancel(runId, `${run.project} is no longer a project`);
         const plan = yield* core.plan(runId);
 
         if (plan === null) {
@@ -565,8 +570,11 @@ export const layer = Layer.effect(Runs)(
           if (row === undefined) return yield* RunError.make({ message: `no run ${runId}` });
           const project = projects.get(row.project);
 
-          // Also a retry in place, which `create` doesn't see.
-          if (row.trust === "trusted" && project !== undefined) {
+          // Checked also for a retry in place, which `create` doesn't see.
+          if (project === undefined)
+            return yield* RunError.make({ message: `${row.project} is no longer a project` });
+
+          if (row.trust === "trusted") {
             const off = yield* notOnDefaultBranch(
               project,
               JSON.parse(row.event) as Domain.Event,

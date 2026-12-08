@@ -11,7 +11,8 @@ import { type RunInput, Runs } from "./Workflow.ts";
  * Gitea gives up on a webhook the controller missed while it restarted. Shortly after start and
  * every five minutes, each project's default branch head and open pull requests get the run they
  * should have, if they don't have it yet, and its closed pull requests their closed run (Closes.ts).
- * This is one such pass.
+ * A project whose repository Gitea now calls by another name gets none (Projects `moved`). This is one
+ * such pass.
  */
 export const make = Effect.gen(function* () {
   const projects = yield* Projects;
@@ -38,39 +39,49 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-  const sweep = Effect.forEach(
-    projects.all(),
-    (project) =>
-      Effect.gen(function* () {
-        const head = yield* gitea.head(project.repo, project.defaultBranch);
-        yield* ensure(project.name, head, {
-          project: project.name,
-          event: { _tag: "Push", branch: project.defaultBranch },
-          sha: head,
-        });
+  // Each pass reads the projects anew, as enrolling and dropping change them.
+  const sweep = Effect.suspend(() =>
+    Effect.forEach(
+      projects.all(),
+      (project) =>
+        Effect.gen(function* () {
+          const name = yield* gitea.fullName(project.repo);
 
-        for (const pull of yield* gitea.openPulls(project.repo)) {
-          yield* ensure(project.name, pull.sha, {
+          if (
+            name.toLowerCase() !== project.repo.toLowerCase() &&
+            (yield* projects.moved(project, name))
+          )
+            return;
+          const head = yield* gitea.head(project.repo, project.defaultBranch);
+          yield* ensure(project.name, head, {
             project: project.name,
-            event: {
-              _tag: "PullRequest",
-              number: pull.number,
-              base: pull.base,
-              head: pull.head,
-              fork: pull.fork,
-            },
-            sha: pull.sha,
-            fork: pull.fork,
+            event: { _tag: "Push", branch: project.defaultBranch },
+            sha: head,
           });
-        }
 
-        yield* closes.catchUp(project);
-      }).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning(`catching up on ${project.name} failed`, cause),
+          for (const pull of yield* gitea.openPulls(project.repo)) {
+            yield* ensure(project.name, pull.sha, {
+              project: project.name,
+              event: {
+                _tag: "PullRequest",
+                number: pull.number,
+                base: pull.base,
+                head: pull.head,
+                fork: pull.fork,
+              },
+              sha: pull.sha,
+              fork: pull.fork,
+            });
+          }
+
+          yield* closes.catchUp(project);
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning(`catching up on ${project.name} failed`, cause),
+          ),
         ),
-      ),
-    { discard: true },
+      { discard: true },
+    ),
   );
 
   return sweep;

@@ -95,6 +95,7 @@ const sweptOnce = (state: string) =>
           : undefined,
       all: () => [],
       byRepo: () => Effect.die("unused"),
+      moved: () => Effect.die("unused"),
     });
 
     const spawner = Layer.succeed(Exec.SpawnerTag)(
@@ -172,6 +173,7 @@ describe("Mirror", () => {
         }),
         all: () => [],
         byRepo: () => Effect.die("unused"),
+        moved: () => Effect.die("unused"),
       });
 
       const processes = BunChildProcessSpawner.layer.pipe(
@@ -263,6 +265,7 @@ describe("Mirror", () => {
           }),
           all: () => [],
           byRepo: () => Effect.die("unused"),
+          moved: () => Effect.die("unused"),
         });
 
         const processes = BunChildProcessSpawner.layer.pipe(
@@ -477,6 +480,7 @@ describe("Mirror", () => {
           }),
           all: () => [],
           byRepo: () => Effect.die("unused"),
+          moved: () => Effect.die("unused"),
         });
 
         const processes = BunChildProcessSpawner.layer.pipe(
