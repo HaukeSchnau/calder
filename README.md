@@ -816,6 +816,17 @@ Stopping them itself would wait on `systemctl stop`, which needs polkit, and the
 the controller stops polkit at the same moment, so srv-2's controller hung until systemd killed it two
 minutes later.
 
+When a restart cuts off work the controller does for a worker, such as publishing a deploy's system to the
+binary cache, the worker asks the next controller to do it again; a worker's calls keep trying for 15
+minutes once the controller is gone. Publishing copies only what the binary cache lacks, so the next
+controller goes on from where the cut-off publish got. systemd stops the controller with a SIGTERM to every
+process of its unit, nix-cache-publish included, and on 8 Dec the stopping controller still answered its
+workers for 20 s. So a publish that a stop signal ended is no failure: the worker's call ends as cut off,
+and the worker asks again. A SIGKILL, such as the OOM killer's, still fails it. A worker call that dies
+fails alone, and the worker's other calls go through. Effect's RPC server fails them all by default, and on
+8 Dec a deploy's failed publish took its result with it, so the controller counted the deploy lost and ran
+it again.
+
 A job whose worker ended without a result runs again, three times in all: an agent lost it, its agent was
 away for 5 minutes, or its worker exited on the agent before it sent one. It waits for the controller's slot
 again, where an agent that frees up may take it, or for an agent of its platform. The third such end fails
@@ -827,8 +838,7 @@ the next controller would adopt every job's worker and none holds a deploy lease
 each job it would cut off, such as `infra-912 plan starts over` or `infra-912 deploy-srv-1 holds the deploy
 lease infra`. What nobody adopts starts over, such as a push's plan that only reads ci.ts, the nightly
 audit and a merge's generate job; a job that still waits for an agent only waits again. srv-2's switch
-leaves the controller running, and infra's deferred restarts restart it once `/idle` answers 200, or a day
-later.
+restarts the controller at once.
 
 The controller wakes agents whose hosts sleep while idle. Its config's `agents.wake` lists them, each
 with its `name`, `platform` and the `command` that wakes its host, such as

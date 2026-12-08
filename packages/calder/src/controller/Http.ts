@@ -36,9 +36,7 @@ export const layer = Layer.unwrap(
       Layer.provide(RpcSerialization.layerJson),
     );
 
-    const workers = RpcServer.layer(WorkerServer.TrackedRpcs).pipe(
-      Layer.provide(WorkerServer.handlers),
-      Layer.provide(WorkerServer.tracking),
+    const workers = WorkerServer.server.pipe(
       Layer.provide(RpcServer.layerProtocolWebsocket({ path: "/worker" })),
       Layer.provide(RpcSerialization.layerJson),
     );

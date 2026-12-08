@@ -17,10 +17,15 @@ import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import * as References from "effect/References";
+import type * as RpcClient from "effect/rpc/RpcClient";
+import type * as RpcGroup from "effect/rpc/RpcGroup";
+import * as RpcTest from "effect/rpc/RpcTest";
 import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 import { mkdirSync, mkdtempSync, readlinkSync, rmSync, symlinkSync } from "node:fs";
@@ -33,9 +38,10 @@ import {
   make as makeAgents,
   type Placement,
 } from "#/controller/Agents.ts";
-import { Cache } from "#/controller/Cache.ts";
+import * as Cache from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
 import { migrations } from "#/controller/Db.ts";
+import { Fleet } from "#/controller/Fleet.ts";
 import { Gitea } from "#/controller/Gitea.ts";
 import { type ActiveJob, type Adopted, Jobs } from "#/controller/Jobs.ts";
 import * as Leases from "#/controller/Leases.ts";
@@ -53,6 +59,7 @@ import {
 import * as Statuses from "#/controller/Statuses.ts";
 import { Telemetry } from "#/controller/Telemetry.ts";
 import * as Workflow from "#/controller/Workflow.ts";
+import { handlers } from "#/controller/WorkerServer.ts";
 import { taskKey } from "#/Keys.ts";
 import {
   compatibility,
@@ -61,6 +68,8 @@ import {
   type PlannedStep,
   type PlanSpec,
   type Pool,
+  Unauthorized,
+  WorkerRpcs,
 } from "#/Protocol.ts";
 import { config } from "./config.ts";
 import { step as fields, unused } from "./drive.ts";
@@ -93,6 +102,12 @@ export interface Faults {
   readonly gitea?: (context: string, state: string) => number | "never";
   /** How Gitea answers the `n`th controller's ask for a branch's head, which it gives by default. */
   readonly head?: (controller: number) => "fails" | "never" | undefined;
+  /**
+   * Stops the first controller as systemd stops srv-2's, once a worker's publish runs on it: the SIGTERM
+   * reaches the controller's whole cgroup, so the publish's command exits with 143 at once, and the controller
+   * still answers its workers for `answering` ms before it is gone. On 8 Dec srv-2's answered for 20 s.
+   */
+  readonly stopWhilePublishing?: { readonly answering: number };
 }
 
 /** What the scenario saw of the world so far. */
@@ -138,6 +153,12 @@ interface Incarnation {
   ready: boolean;
   /** Completes when it died. */
   readonly died: Deferred.Deferred<void>;
+  /** Completes when systemd began to stop it (Faults `stopWhilePublishing`). */
+  readonly stopping: Deferred.Deferred<void>;
+  /** Its worker server, which workers call through (WorkerServer `handlers`). */
+  readonly workers: Deferred.Deferred<RpcClient.RpcClient<RpcGroup.Rpcs<typeof WorkerRpcs>>>;
+  /** What its worker server knows of each worker it started or adopted (Jobs `authorize`). */
+  readonly entries: Map<string, ActiveJob>;
   /** Completes once it started and its Leases restored what the one before held. */
   readonly leases: Deferred.Deferred<Leases.Leases["Service"]>;
   /** Completes once its agents connected again and the workers it doesn't know stopped. */
@@ -172,6 +193,13 @@ export interface Scenario {
   readonly outputs?: (step: string) => Readonly<Record<string, string>> | undefined;
   /** Whether the `n`th worker of a step fails, none by default. */
   readonly fails?: (step: string, n: number) => boolean;
+  /**
+   * The store path a leased step's worker publishes once it holds the lease, as a task does the artifacts it
+   * deploys (WorkerServer `cachePublish`).
+   */
+  readonly publishes?: (step: string) => string | undefined;
+  /** How long a publish's command runs, in ms; 20 by default. */
+  readonly publishing?: number;
   /**
    * When agents connect again to the next controller: so many ms after it started, 50 by default, or once
    * the world says so. It stops the workers they still run that it doesn't know, and gives them work only
@@ -222,6 +250,8 @@ export interface Outcome {
   readonly asked: World["asked"];
   /** Jobs left in the journal at the end. */
   readonly journal: number;
+  /** Each path a publish put in the binary cache, with the controller whose command did. */
+  readonly published: ReadonlyArray<{ readonly path: string; readonly controller: number }>;
 }
 
 export const sha = "5".repeat(40);
@@ -331,6 +361,7 @@ export const simulate = (scenario: Scenario) =>
     const contended: Array<string> = [];
     const asked: Array<World["asked"][number]> = [];
     const granted: Array<World["granted"][number]> = [];
+    const published: Array<Outcome["published"][number]> = [];
     const procs = new Map<string, Proc>();
     let current: Incarnation | undefined;
     /** Completes once the next controller is up. */
@@ -395,6 +426,22 @@ export const simulate = (scenario: Scenario) =>
       Deferred.doneUnsafe(incarnation.died, Effect.void);
       // Its fibers are interrupted in the background; every statement they still try fails.
       world(Scope.close(incarnation.scope, Exit.void));
+    };
+
+    /** Stops it as systemd does (Faults `stopWhilePublishing`): it answers a while longer, then dies. */
+    const stopBySystemd = (incarnation: Incarnation, answering: number) => {
+      if (Deferred.isDoneUnsafe(incarnation.stopping)) return;
+      Deferred.doneUnsafe(incarnation.stopping, Effect.void);
+
+      world(
+        Effect.sleep(answering).pipe(
+          Effect.andThen(
+            Effect.sync(() =>
+              kill(incarnation, statements.length, "stopped by systemd while it published"),
+            ),
+          ),
+        ),
+      );
     };
 
     const statement =
@@ -512,6 +559,13 @@ export const simulate = (scenario: Scenario) =>
 
           if (waits !== null) yield* reason(null);
 
+          // What it deploys, which the next controller's Leases gives the job of the worker it adopts.
+          if (granted._tag === "Held") {
+            const entry = controller.entries.get(proc.id)!;
+            entry.lease = { project, app: project, targets: null };
+            yield* leases.keep(project, proc.id, entry.lease);
+          }
+
           return granted._tag === "Held";
         });
 
@@ -585,6 +639,35 @@ export const simulate = (scenario: Scenario) =>
         end(proc, result);
       });
 
+    /**
+     * The worker publishes `path` through the worker server of the controller that is up (WorkerServer
+     * `cachePublish`) and, as `reconnecting` does, asks again, of the next controller once this one is gone,
+     * when the call ends interrupted or its controller dies before it answers. Returns why the publish failed,
+     * or null once it published.
+     */
+    const publish = (proc: Proc, path: string): Effect.Effect<string | null> =>
+      Effect.gen(function* () {
+        const controller = yield* reachable;
+
+        if (!controller.known.has(proc.id)) {
+          lose(proc, controller, "the controller it asked to publish doesn't know it");
+
+          return "lost";
+        }
+
+        const client = yield* Deferred.await(controller.workers);
+
+        const exit = yield* Effect.raceFirst(
+          Effect.exit(client.cachePublish({ job: proc.id, token: "", path, artifact: "BUNDLE" })),
+          Deferred.await(controller.died).pipe(Effect.as(undefined)),
+        );
+
+        if (exit === undefined || (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)))
+          return yield* Effect.sleep(5).pipe(Effect.andThen(publish(proc, path)));
+
+        return Exit.isSuccess(exit) ? null : Cause.pretty(exit.cause).split("\n")[0]!;
+      });
+
     const spawn = (
       incarnation: Incarnation,
       spec: Extract<Job, { _tag: "Step" }>,
@@ -637,7 +720,9 @@ export const simulate = (scenario: Scenario) =>
       started.push(label(proc));
       procs.set(proc.id, proc);
       incarnation.known.add(proc.id);
+      incarnation.entries.set(proc.id, { id: proc.id, spec, lease: undefined } as ActiveJob);
       const outputs = scenario.outputs?.(spec.step) ?? {};
+      const publishes = proc.leased ? scenario.publishes?.(spec.step) : undefined;
 
       proc.fiber = world(
         Effect.gen(function* () {
@@ -649,6 +734,10 @@ export const simulate = (scenario: Scenario) =>
               error: null,
               key: null,
             });
+
+          const failed = publishes === undefined ? null : yield* publish(proc, publishes);
+
+          if (failed !== null) return yield* report(proc, { _tag: "Died", message: failed });
 
           yield* Effect.sleep(scenario.duration?.(spec.step) ?? 20);
 
@@ -760,6 +849,9 @@ export const simulate = (scenario: Scenario) =>
             incarnation.adopted.add(p.id);
             const scope = Scope.makeUnsafe();
             world(Deferred.await(p.result).pipe(Effect.andThen(Scope.close(scope, Exit.void))));
+            // Its job from the journal, which Leases gives the lease its worker holds.
+            const entry = { id: p.id, spec: p.spec, lease: undefined, scope } as ActiveJob;
+            incarnation.entries.set(p.id, entry);
 
             return [
               p.id,
@@ -768,7 +860,7 @@ export const simulate = (scenario: Scenario) =>
                 placement: journaled.get(p.id)!.placement,
                 finished: journaled.get(p.id)!.finished,
                 keepsResult: journaled.get(p.id)!.keepsResult,
-                entry: { id: p.id, lease: undefined, scope },
+                entry,
               },
             ] as const;
           }),
@@ -915,7 +1007,14 @@ export const simulate = (scenario: Scenario) =>
             if (proc.keepsResult) lose(proc, incarnation, "the controller abandoned it");
             else stop(proc, "abandoned");
           }),
-        authorize: unused,
+        // The worker server takes calls only of the workers this controller started or adopted.
+        authorize: (id) => {
+          const entry = incarnation.entries.get(id);
+
+          return entry === undefined
+            ? Effect.fail(Unauthorized.make({ reason: `${id} is no job of this controller` }))
+            : Effect.succeed(entry);
+        },
         // Only Leases asks, for the holders of adopted workers.
         get: (id) => adopted.get(id)?.entry as unknown as ActiveJob | undefined,
         active: () => [],
@@ -936,14 +1035,122 @@ export const simulate = (scenario: Scenario) =>
       const alive = <A, E>(effect: Effect.Effect<A, E>) =>
         Effect.suspend(() => (incarnation.dead ? refused : effect));
 
-      const services = Layer.mergeAll(
-        config({
-          stateDir,
-          jobs: {
-            mode: "process",
-            slots: { plans: 1, builds: 1, tasks: scenario.tasks ?? 1, actions: 1 },
-          },
+      const settings = config({
+        stateDir,
+        jobs: {
+          mode: "process",
+          slots: { plans: 1, builds: 1, tasks: scenario.tasks ?? 1, actions: 1 },
+        },
+        cache: {
+          url: "http://cache.test",
+          publish: scenario.publishes === undefined ? null : ["nix-cache-publish"],
+        },
+      });
+
+      /**
+       * The binary cache's publish command (Cache `publish`), which runs `publishing` ms. One that runs as
+       * systemd begins to stop the controller dies of the SIGTERM it sends the whole cgroup; one the stopping
+       * controller starts after that runs on, as nothing signals it again.
+       */
+      const publishCommand = (path: string) => {
+        const answering = faults.stopWhilePublishing?.answering;
+
+        if (answering !== undefined && incarnation.n === 1)
+          world(
+            Effect.sleep(5).pipe(
+              Effect.andThen(Effect.sync(() => stopBySystemd(incarnation, answering))),
+            ),
+          );
+
+        const runs = scenario.publishing ?? 20;
+
+        const finishes = Effect.sync(() => {
+          published.push({ path, controller: incarnation.n });
+
+          return 0;
+        });
+
+        return (
+          Deferred.isDoneUnsafe(incarnation.stopping)
+            ? Effect.andThen(Effect.sleep(runs), finishes)
+            : Deferred.await(incarnation.stopping).pipe(
+                Effect.as(143),
+                Effect.timeoutOrElse({ duration: runs, orElse: () => finishes }),
+              )
+        ).pipe(Effect.map(ChildProcessSpawner.ExitCode));
+      };
+
+      // The store: roots are links in the state directory, as `nix-store --add-root` makes them.
+      const spawner = Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(
+        ChildProcessSpawner.make((command) => {
+          if (incarnation.dead) return refused;
+
+          const publishing =
+            ChildProcess.isStandardCommand(command) && command.command === "nix-cache-publish";
+
+          if (
+            !ChildProcess.isStandardCommand(command) ||
+            (command.command !== "nix-store" && !publishing)
+          )
+            return Effect.fail(
+              PlatformError.systemError({ _tag: "NotFound", module: "test", method: "spawn" }),
+            );
+
+          const at = command.args.indexOf("--add-root");
+
+          if (!publishing && at >= 0) {
+            const link = command.args[at + 1]!;
+            mkdirSync(dirname(link), { recursive: true });
+            rmSync(link, { force: true });
+            symlinkSync(command.args.at(-1)!, link);
+          }
+
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(1),
+              exitCode: publishing
+                ? publishCommand(command.args.at(-1)!)
+                : Effect.succeed(ChildProcessSpawner.ExitCode(at >= 0 ? 0 : 1)),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              stdin: Sink.drain,
+              stdout: Stream.empty,
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+              unref: Effect.succeed(Effect.void),
+            }),
+          );
         }),
+      );
+
+      // The binary cache serves what a publish put there.
+      const binaryCache = Cache.layer.pipe(
+        Layer.provide(settings),
+        Layer.provide(spawner),
+        Layer.provide(
+          Layer.succeed(HttpClient.HttpClient)(
+            HttpClient.make((request) =>
+              Effect.succeed(
+                HttpClientResponse.fromWeb(
+                  request,
+                  new Response(null, {
+                    status: published.some((p) =>
+                      request.url.endsWith(`/${Cache.hashOf(p.path)}.narinfo`),
+                    )
+                      ? 200
+                      : 404,
+                  }),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      const services = Layer.mergeAll(
+        settings,
         // A controller that dies logs every step it was in as crashed.
         Layer.succeed(References.MinimumLogLevel)("None"),
         Layer.succeed(InfrastructureRetries)(["5 millis", "5 millis"]),
@@ -968,44 +1175,9 @@ export const simulate = (scenario: Scenario) =>
           evaluating: () => Effect.succeed(false),
           rouse: () => Effect.void,
         }),
-        Layer.succeed(Cache)({ has: () => Effect.succeed(false), publish: unused }),
+        binaryCache,
         Layer.succeed(Comments)({ note: unused, touch: () => Effect.void }),
-        // The store: roots are links in the state directory, as `nix-store --add-root` makes them.
-        Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(
-          ChildProcessSpawner.make((command) => {
-            if (incarnation.dead) return refused;
-
-            if (!ChildProcess.isStandardCommand(command) || command.command !== "nix-store")
-              return Effect.fail(
-                PlatformError.systemError({ _tag: "NotFound", module: "test", method: "spawn" }),
-              );
-
-            const at = command.args.indexOf("--add-root");
-
-            if (at >= 0) {
-              const link = command.args[at + 1]!;
-              mkdirSync(dirname(link), { recursive: true });
-              rmSync(link, { force: true });
-              symlinkSync(command.args.at(-1)!, link);
-            }
-
-            return Effect.succeed(
-              ChildProcessSpawner.makeHandle({
-                pid: ChildProcessSpawner.ProcessId(1),
-                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(at >= 0 ? 0 : 1)),
-                isRunning: Effect.succeed(false),
-                kill: () => Effect.void,
-                stdin: Sink.drain,
-                stdout: Stream.empty,
-                stderr: Stream.empty,
-                all: Stream.empty,
-                getInputFd: () => Sink.drain,
-                getOutputFd: () => Stream.empty,
-                unref: Effect.succeed(Effect.void),
-              }),
-            );
-          }),
-        ),
+        spawner,
         Layer.succeed(Projects)({
           get: () => project,
           all: () => [project],
@@ -1096,7 +1268,17 @@ export const simulate = (scenario: Scenario) =>
         }),
       ).pipe(Layer.provideMerge(Leases.layer));
 
-      return Workflow.layer.pipe(
+      // Its worker server, which workers call through (WorkerServer `handlers`).
+      const workers = Layer.effectDiscard(
+        Effect.gen(function* () {
+          Deferred.doneUnsafe(
+            incarnation.workers,
+            Effect.succeed(yield* RpcTest.makeClient(WorkerRpcs)),
+          );
+        }),
+      ).pipe(Layer.provide(handlers), Layer.provide(Layer.succeed(Fleet)({} as Fleet["Service"])));
+
+      return Layer.mergeAll(Workflow.layer, workers).pipe(
         Layer.provideMerge(layerCore),
         Layer.provideMerge(Statuses.layer),
         Layer.provideMerge(leases),
@@ -1178,6 +1360,9 @@ export const simulate = (scenario: Scenario) =>
         dead: false,
         ready: false,
         died: Deferred.makeUnsafe<void>(),
+        stopping: Deferred.makeUnsafe<void>(),
+        workers: Deferred.makeUnsafe(),
+        entries: new Map(),
         leases: Deferred.makeUnsafe<Leases.Leases["Service"]>(),
         agentsBack: Deferred.makeUnsafe<void>(),
         sql: Deferred.makeUnsafe<SqlClient.SqlClient>(),
@@ -1287,5 +1472,6 @@ export const simulate = (scenario: Scenario) =>
       contended,
       asked,
       journal: all("select id from jobs").length,
+      published,
     } satisfies Outcome;
   }).pipe(Effect.scoped);

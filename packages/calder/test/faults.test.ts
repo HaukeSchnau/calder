@@ -393,6 +393,37 @@ describe("a deploy's worker that ran on while the controller restarted", () => {
       }
     }),
   );
+
+  /**
+   * m1's worker publishes the bundle it deploys, holding the lease, when systemd stops the controller: the
+   * SIGTERM ends the publish's command at once, and the controller answers for 20 ms more, too short for the
+   * publish the worker asks it for again. On 8 Dec this failed m1's deploy and ran tower's again.
+   */
+  it.live("publishes again through the next controller when systemd stops it mid-publish", () =>
+    Effect.gen(function* () {
+      const bundle = storePath("bundle");
+
+      const outcome = yield* simulate({
+        runs: [
+          {
+            id: "app-2",
+            event: push,
+            steps: [task("ship", { platform: "aarch64-darwin", lease: true, neverReuse: true })],
+          },
+        ],
+        agents: [m1],
+        publishes: (step) => (step === "ship" ? bundle : undefined),
+        publishing: 60,
+        faults: { stopWhilePublishing: { answering: 20 } },
+      });
+
+      expect(outcome.controllers).toBe(2);
+      expect(outcome.violations).toEqual([]);
+      expect(outcome.steps.get("app-2 ship")).toBe("passed");
+      expect(outcome.started).toEqual(["app-2 ship"]);
+      expect(outcome.published).toEqual([{ path: bundle, controller: 2 }]);
+    }),
+  );
 });
 
 describe("a rerun of a failed step, which only resets rows", () => {

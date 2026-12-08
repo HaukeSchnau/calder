@@ -31,6 +31,9 @@ export class Cache extends Context.Service<
      * Copies the path's closure into the cache, which keeps it for its retention. With `pin`, the cache also keeps
      * it as that name's release until the next pin. One publish runs at a time, except `urgent` ones, such as a
      * deploy's, which don't wait behind builds sharing their output. Without a publish command, nothing happens.
+     * A publish a stop signal ended didn't fail, so it ends interrupted: systemd stops the controller with a
+     * SIGTERM to its whole cgroup, which ended deploys' publishes on 8 Dec while the stopping controller still
+     * answered their workers. A worker asks again on an interrupt, and the next controller publishes again.
      */
     readonly publish: (
       path: string,
@@ -78,6 +81,7 @@ export const layer = Layer.effect(Cache)(
         return queue(
           Exec.run(argv).pipe(
             Effect.provideService(Exec.SpawnerTag, spawner),
+            Effect.catchIf(Exec.stopped, () => Effect.interrupt),
             Effect.timeoutOrElse({
               duration: "30 minutes",
               orElse: () =>
