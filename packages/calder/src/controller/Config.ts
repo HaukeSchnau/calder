@@ -157,10 +157,15 @@ export const ConfigSchema = Schema.Struct({
       allowPrivate: Schema.Array(Schema.String),
     }),
   ),
-  /** Agents on other hosts authenticate with the secret in this file. Without it none may connect. */
+  /**
+   * Agents on other hosts authenticate with their own token, which the controller derives from the key in
+   * `keyFile` (Keys `agentToken`), or with the one in `tokenFile`, which every agent shared before and any
+   * of them may present under any name. Without either none may connect.
+   */
   agents: Schema.NullOr(
     Schema.Struct({
-      tokenFile: Schema.String,
+      tokenFile: Schema.optional(Schema.NullOr(Schema.String)),
+      keyFile: Schema.optional(Schema.NullOr(Schema.String)),
       /**
        * Agents whose hosts sleep while idle. While a job waits for `platform` and no connected agent of it
        * has a free slot, the controller runs `command`, such as `systemctl start calder-wake@tower.service`,

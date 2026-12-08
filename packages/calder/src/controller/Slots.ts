@@ -24,6 +24,12 @@ export interface Claim {
    * of the lane's slots beyond capacity, so a preview never queues behind a long check.
    */
   readonly critical?: boolean;
+  /**
+   * Waits for a deploy of a default-branch run, such as the upload of a release its promotion deployed: it
+   * scores as if it had waited `followsHeadStart` longer. t3code's mobile-update waited 2.5 hours behind
+   * newer pull requests' tests on 3 Dec, and TestFlight waited for it.
+   */
+  readonly follows?: boolean;
   /** Who asks, such as `studienbuch-21 lint`, for the reason others wait. */
   readonly label?: string;
   /** The run it waits for, whose claims `withdraw` takes out of the queue when the run is superseded. */
@@ -137,6 +143,14 @@ export const hostGate = (options: {
 export type HostGate = ReturnType<typeof hostGate>;
 
 /**
+ * How much longer a claim that follows a deploy counts as having waited, a credit toward its queue age: it
+ * goes before another claim that waited less than an hour longer than it, give or take what the two are
+ * expected to take. A release's tail doesn't queue behind newer pull requests' steps, nor do they wait for
+ * it without end.
+ */
+export const followsHeadStart = 60 * 60_000;
+
+/**
  * A pool of slots. The waiting step expected to finish soonest goes first, minus the time it has waited,
  * within a project as across projects, so short work reports quickly and long work still starts once it
  * has waited as long as it is expected to take. Within a project that used to be run order, older runs
@@ -214,9 +228,13 @@ export const make = (options: {
     return holder;
   };
 
-  /** Lower goes first: what the claim is expected to take less what it has waited, then the older run. */
+  /** What the claim is expected to take less what it has waited, and the head start of one that `follows`. */
+  const score = (w: Waiter, at: number) =>
+    w.expected - (at - w.since) - (w.follows === true ? followsHeadStart : 0);
+
+  /** Lower goes first: the score, then the older run. */
   const before = (a: Waiter, b: Waiter, at: number) =>
-    a.expected - (at - a.since) - (b.expected - (at - b.since)) || a.run - b.run || a.seq - b.seq;
+    score(a, at) - score(b, at) || a.run - b.run || a.seq - b.seq;
 
   /** Whether the claim is background work that nothing else waits for yet. */
   const yields = (c: Claim) =>

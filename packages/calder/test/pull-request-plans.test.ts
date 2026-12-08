@@ -28,8 +28,8 @@ const pullRequest = (fork: boolean) =>
 /** Footprint records 1 of a trusted run and 2 of a pull request's. */
 const records = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
-  yield* sql`insert into evaluations (id, project, attr, footprint, count, digest, trust, run_id, created_at)
-    values (1, 'app', 'a', 1, 1, 'd', 'trusted', 'app-0', 1), (2, 'app', 'b', 1, 1, 'd', 'pr', 'app-0', 1)`;
+  yield* sql`insert into evaluations (id, project, attr, footprint, count, digest, trust, run_id, created_at, provenance)
+    values (1, 'app', 'a', 1, 1, 'd', 'trusted', 'app-0', 1, 'default-branch'), (2, 'app', 'b', 1, 1, 'd', 'pr', 'app-0', 1, 'pr')`;
 });
 
 describe("a pull request's plan", () => {
@@ -87,7 +87,7 @@ describe("a pull request's plan", () => {
           yield* sql`insert into runs (id, project, number, event, sha, branch, commit_title, author, commit_time, trust, status, created_at,
             trace_id, span_id, fork, tree)
           values ('app-0', 'app', 0, ${JSON.stringify(pullRequest(false))}, 'pr-head', 'feature', 't', 'h', 0, 'pr', 'passed', 0, 't', 's', 0, 'tree-1')`;
-          yield* sql`insert into run_plans (run_id, plan) values ('app-0', ${JSON.stringify(plan)})`;
+          yield* sql`insert into run_plans (run_id, plan, provenance) values ('app-0', ${JSON.stringify(plan)}, 'pr')`;
           yield* sql`insert into run_records (run_id, attr, evaluation) values ('app-0', 'a', 1), ('app-0', 'b', 2)`;
         });
 
@@ -114,5 +114,25 @@ describe("a pull request's plan", () => {
         expect(planJob?.earlier?.revision).toBe("pr-head");
         expect(read).toEqual([{ attr: "a", evaluation: 1 }]);
       }),
+  );
+});
+
+describe("a trusted run's plan", () => {
+  it.live("runs in the run's pool as its job gets a slot, which the plan carries", () =>
+    Effect.gen(function* () {
+      const { pools, read } = yield* drive({
+        steps: [check],
+        unplanned: true,
+        // main stops being the default branch while the plan job waits.
+        defaultBranchLater: "trunk",
+        read: Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) => sql`select provenance from run_plans where run_id = 'app-2'`,
+        ),
+      });
+
+      expect(pools.get("plan")).toBe("trusted");
+      expect(read).toEqual([{ provenance: "trusted" }]);
+    }),
   );
 });

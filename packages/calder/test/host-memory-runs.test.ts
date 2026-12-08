@@ -144,6 +144,8 @@ const tasksAgent = (host: string): AgentUsage => ({
   room: 0,
   first: false,
   stale: false,
+  builds: 0,
+  freeBuilds: 0,
 });
 
 describe("this host's jobs, which share its memory", () => {
@@ -265,6 +267,8 @@ describe("this host's jobs, which share its memory", () => {
           room: 2 * GiB,
           first: true,
           stale: false,
+          builds: 0,
+          freeBuilds: 0,
         };
 
         const { status, placements } = yield* drive({

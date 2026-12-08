@@ -141,3 +141,24 @@ describe("a streamed command's process group", { timeout: 30_000 }, () => {
       }),
   );
 });
+
+describe("a command that didn't succeed", () => {
+  // systemd stops a service with SIGTERM, to the commands it runs too, and the OOM killer sends SIGKILL.
+  it.live(
+    "was stopped when SIGTERM ended it, also through a shell's trap, and failed otherwise",
+    () =>
+      Effect.gen(function* () {
+        const stopped = (script: string) =>
+          Exec.run(["bash", "-c", script]).pipe(
+            Effect.flip,
+            Effect.map(Exec.stopped),
+            Effect.provide(processes),
+          );
+
+        expect(yield* stopped("kill -TERM $$")).toBe(true);
+        expect(yield* stopped("trap 'exit 143' TERM; kill -TERM $$; sleep 1")).toBe(true);
+        expect(yield* stopped("kill -KILL $$")).toBe(false);
+        expect(yield* stopped("exit 1")).toBe(false);
+      }),
+  );
+});

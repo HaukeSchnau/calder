@@ -28,6 +28,7 @@ import * as Egress from "./controller/Egress.ts";
 import * as Exec from "./Exec.ts";
 import { groupId } from "./Groups.ts";
 import * as HostMemory from "./HostMemory.ts";
+import * as Publish from "./Publish.ts";
 import { type AgentOrder, AgentRpcs, compatibility, type Pool, sandboxed } from "./Protocol.ts";
 
 /**
@@ -105,6 +106,17 @@ export interface Options {
    * none deploys only.
    */
   readonly deploys: { readonly host: string; readonly switch: string } | null;
+  /**
+   * Builds of its platform it runs at once, beside `slots` (`calder agent --builds`): Nix's daemon builds them,
+   * outside the jobs' units, and `publish` puts their outputs in the binary cache. Needs `publish`.
+   */
+  readonly builds: number;
+  /**
+   * The host's command that puts store paths, its arguments, into the binary cache and returns once the cache
+   * serves them (Publish `outputs`). A build's worker in a unit asks the agent to run it (`serve`'s
+   * `publish`), so its credentials stay with the agent; one the agent starts itself runs it.
+   */
+  readonly publish: string | null;
 }
 
 /**
@@ -213,7 +225,7 @@ export const unitOf = (pool: Pool, job: string, uncapped = false) =>
   `calder-job-${pool}${uncapped ? "-uncapped" : ""}@${job}.service`;
 
 /** A derivation's store path, which an evaluation's worker may ask its agent to push (`push`). */
-export const drvPath = /^\/nix\/store\/[0-9a-df-np-sv-z]{32}-[A-Za-z0-9+._?=-]+\.drv$/;
+export const { drvPath } = Publish;
 
 /**
  * Pushes derivations an evaluation's worker got, with their closure, to the controller's `store`, as the
@@ -349,6 +361,11 @@ export const runInUnit = (
       | null;
     /** Starts the pool's uncapped unit (`unitOf`). */
     readonly uncapped?: boolean;
+    /**
+     * For a build's worker: publishes the outputs of the derivation it builds (Publish `outputs`), until the
+     * signal aborts.
+     */
+    readonly publish?: ((drv: string, signal: AbortSignal) => Promise<Publish.Published>) | null;
   },
   order: Extract<AgentOrder, { readonly _tag: "Start" }>,
 ) => {
@@ -380,11 +397,19 @@ export const runInUnit = (
     );
     writeFileSync(join(dir, "token"), order.token, { mode: 0o600 });
     share(join(dir, "token"), 0o640);
-    yield* ControllerProxy.serve(
-      join(dir, "controller.sock"),
-      options.url,
-      order.evaluation === true ? (options.push ?? null) : null,
-    );
+    const build = order.build;
+
+    yield* ControllerProxy.serve(join(dir, "controller.sock"), options.url, {
+      push: order.evaluation === true ? (options.push ?? null) : null,
+      publish:
+        build === undefined || options.publish === undefined || options.publish === null
+          ? null
+          : (() => {
+              const publish = options.publish;
+
+              return (signal: AbortSignal) => publish(build, signal);
+            })(),
+    });
     share(join(dir, "controller.sock"), 0o660);
 
     if (sandboxed(pool)) {
@@ -487,6 +512,19 @@ export const run = (options: Options) =>
               { signal },
             ).catch(() => ({ ok: false, message: "the job ended during the push" }));
 
+    // A build's worker in a unit asks the agent to publish its outputs, since only the agent may use the
+    // host's command for it.
+    const publishes =
+      options.publish === null
+        ? null
+        : (drv: string, signal: AbortSignal) =>
+            Effect.runPromise(
+              Publish.outputs(options.publish!, drv).pipe(
+                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+              ),
+              { signal },
+            ).catch(() => ({ ok: false, message: "the job ended during the publish" }));
+
     /** Holds an admission slot for the scope. */
     const admitted = (command: string) =>
       Effect.gen(function* () {
@@ -581,6 +619,7 @@ export const run = (options: Options) =>
                 url: options.url,
                 sandbox: host,
                 push: pushes,
+                publish: publishes,
                 uncapped: headroom !== null,
               },
               order,
@@ -606,6 +645,10 @@ export const run = (options: Options) =>
                 ...(order.deploy === true && options.deploys !== null
                   ? { CALDER_DEPLOYS: options.deploys.host, CALDER_SWITCH: options.deploys.switch }
                   : {}),
+                // Only a build's, which publishes its own outputs as the agent's user.
+                ...(order.build === undefined || options.publish === null
+                  ? {}
+                  : { CALDER_PUBLISH: options.publish }),
               },
               extendEnv: true,
               stdin: "ignore",
@@ -670,7 +713,10 @@ export const run = (options: Options) =>
         : `agent ${options.name} evaluating for ${options.url}, pushing derivations to ${options.evaluator}`) +
         (options.deploys === null
           ? ""
-          : `, deploying ${options.deploys.host} with ${options.deploys.switch}`),
+          : `, deploying ${options.deploys.host} with ${options.deploys.switch}`) +
+        (options.builds === 0 || options.publish === null
+          ? ""
+          : `, building ${options.builds} at once and publishing with ${options.publish}`),
     );
 
     return yield* Effect.suspend(() => {
@@ -695,6 +741,7 @@ export const run = (options: Options) =>
           headroom,
           reach: options.reach,
           room: room(),
+          builds: options.publish === null ? 0 : options.builds,
         })
         .pipe(Stream.runForEach(obey));
     }).pipe(

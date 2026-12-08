@@ -18,7 +18,7 @@ import { Comments } from "./Comments.ts";
 import { Config } from "./Config.ts";
 import * as Fleet from "./Fleet.ts";
 import { Gitea } from "./Gitea.ts";
-import { type ActiveJob, Jobs, workersGroup } from "./Jobs.ts";
+import { type ActiveJob, Jobs, notStarted, workersGroup } from "./Jobs.ts";
 import { Leases } from "./Leases.ts";
 import { Live } from "./Live.ts";
 import * as Outputs from "./Outputs.ts";
@@ -181,46 +181,70 @@ export const handlers = WorkerRpcs.toLayer(
 
     /** The app a run's release deploys as: what its flake declares, else the project's name. */
     const appOf = (runId: string, project: string) =>
-      Effect.map(
-        db(Rows.loadRun(runId)),
-        (row) =>
-          (row?.plan ? (JSON.parse(row.plan) as { app?: string | null }).app : null) ?? project,
-      );
+      Effect.map(db(Rows.loadRun(runId)), (row) => row?.app ?? project);
 
     return {
-      job: ({ job, token }) => Effect.map(jobs.authorize(job, token), (active) => active.spec),
+      job: ({ job, token }) =>
+        Effect.gen(function* () {
+          const active = yield* jobs.authorize(job, token);
+
+          // A worker fetches its job once, as it starts. The journal keeps no secrets or records, so one that
+          // asks only after a restart can't have them: it runs again.
+          if (active.adopted === true) {
+            yield* Deferred.succeed(active.result, notStarted);
+
+            return yield* refuse("the controller restarted before this worker fetched its job");
+          }
+
+          return active.spec;
+        }),
       events: ({ job, token, events, batch }) =>
         Effect.gen(function* () {
           const active = yield* jobs.authorize(job, token);
           // A worker whose connection dropped before the answer sends the batch again, and the first try may
           // have arrived: on srv-2, while the controller stalled, heartbeats reached the log up to four times.
           // The drop also interrupts this handler, so a batch it took is logged whole or the retry would lose the rest.
-          yield* Effect.uninterruptible(
-            Effect.gen(function* () {
-              if (batch !== undefined) {
-                if (batch <= (active.batch ?? 0)) return;
-                active.batch = batch;
-              }
+          // One batch at a time, so the retry is answered only once the first try's events are in.
+          yield* active.delivering.withPermits(1)(
+            Effect.uninterruptible(
+              Effect.gen(function* () {
+                if (batch !== undefined && batch <= (active.batch ?? 0)) return;
 
-              const before = active.said;
+                const before = active.said;
 
-              for (const event of events)
-                if (event._tag === "Log")
-                  active.said = Math.max(active.said ?? event.timestamp, event.timestamp);
+                for (const event of events)
+                  if (event._tag === "Log")
+                    active.said = Math.max(active.said ?? event.timestamp, event.timestamp);
 
-              const minute = (at: number | undefined) =>
-                at === undefined ? -1 : Math.floor(at / 60_000);
+                const minute = (at: number | undefined) =>
+                  at === undefined ? -1 : Math.floor(at / 60_000);
 
-              yield* Effect.forEach(events, active.onEvent, { discard: true });
+                // What the step's outcome reads of them, such as which of an `each` task's files failed, the
+                // controller that adopts the worker replays.
+                const kept = events.filter((e) => e._tag === "Tests" || e._tag === "Attempt");
 
-              // A persisted worker's journal row keeps its latest line to the minute, for the controller
-              // that adopts it however this one stops: srv-2's controller has run until systemd's SIGKILL.
-              if (active.persisted && minute(active.said) !== minute(before))
-                yield* sql`update jobs set said = ${active.said!} where id = ${job}`.pipe(
-                  Effect.provideService(SqlClient.SqlClient, sql),
-                  Effect.ignore,
-                );
-            }),
+                if (active.persisted && kept.length > 0)
+                  yield* db(
+                    // None once its job's row went, as a cleanup that didn't wait for this batch drops it.
+                    sql`insert into job_events (job_id, batch, events)
+                      select ${job}, ${batch ?? null}, ${JSON.stringify(kept)}
+                      where exists (select 1 from jobs where id = ${job})`,
+                  );
+
+                yield* Effect.forEach(events, active.onEvent, { discard: true });
+
+                // A persisted worker's journal row keeps its latest line to the minute, for the controller
+                // that adopts it however this one stops: srv-2's controller has run until systemd's SIGKILL.
+                if (active.persisted && minute(active.said) !== minute(before))
+                  yield* sql`update jobs set said = ${active.said!} where id = ${job}`.pipe(
+                    Effect.provideService(SqlClient.SqlClient, sql),
+                    Effect.ignore,
+                  );
+
+                // Taken once it is in, which a retry of it waits for.
+                if (batch !== undefined) active.batch = batch;
+              }),
+            ),
           );
         }),
       finish: ({ job, token, result, memoryPeakBytes }) =>
@@ -234,6 +258,10 @@ export const handlers = WorkerRpcs.toLayer(
             memoryPeakBytes > 0
           )
             active.memoryPeak = memoryPeakBytes;
+
+          // The worker exits once it has the answer: a restart after that finds its result in the journal.
+          if (active.keepsResult === true)
+            yield* db(sql`update jobs set result = ${JSON.stringify(result)} where id = ${job}`);
           yield* Deferred.succeed(active.result, result);
         }),
       gitHead: ({ job, token, branch }) =>
@@ -298,12 +326,18 @@ export const handlers = WorkerRpcs.toLayer(
               ? Cache.pinName(`${project}-${active.spec.step}-${artifact}`)
               : undefined;
 
+          // What an agent built is in the binary cache and was never here: without a pin to set, there is
+          // nothing to publish, and fetching it into this store first would only copy it back.
+          if (pin === undefined && !existsSync(path) && (yield* cache.has(path))) return;
+
           // Publishing signs what this store holds. A build reused from the binary cache, such as one this store
           // lost to its nightly collection, comes back from there first and stays until the run ends. The job holds
-          // its deploy lease meanwhile, so a substituter that stalls gives up after a few minutes.
+          // its deploy lease meanwhile, so a substituter that stalls gives up after a few minutes. A stop signal
+          // ends the fetch without failing it, as it does a publish (Cache `publish`).
           if (!existsSync(path)) {
             yield* Outputs.realiseBuilt(config.stateDir, active.spec.run.id, path).pipe(
               Effect.provideService(Exec.SpawnerTag, spawner),
+              Effect.catchIf(Exec.stopped, () => Effect.interrupt),
               Effect.timeoutOrElse({
                 duration: "5 minutes",
                 orElse: () =>
@@ -336,6 +370,27 @@ export const handlers = WorkerRpcs.toLayer(
             return yield* Effect.die(
               new Error(`${path} is not in the binary cache after publishing`),
             );
+        }),
+      // A derivation's closure holds derivations and sources, which are content-addressed, so whoever asks for
+      // it gets nothing the agent's Nix would take on trust; only its own build's, so a job can't fill the cache.
+      cacheDerivation: ({ job, token }) =>
+        Effect.gen(function* () {
+          const active = yield* jobs.authorize(job, token);
+
+          if (!active.remote || active.spec._tag !== "Step" || active.spec.derivation === null)
+            return yield* refuse("only a build on an agent publishes its derivation");
+          const drv = active.spec.derivation;
+
+          if (Cache.hashOf(drv) === undefined)
+            return yield* Effect.die(new Error(`not a store path: ${drv}`));
+
+          // Its build waits for it, so it doesn't queue behind outputs that only share their builds.
+          yield* cache.publish(drv, { urgent: true }).pipe(
+            Effect.mapError(
+              (e) => new Error(`publishing ${drv} to the binary cache failed: ${e.message}`),
+            ),
+            Effect.orDie,
+          );
         }),
       pullRequestComment: ({ job, token, markdown }) =>
         Effect.gen(function* () {
@@ -538,6 +593,18 @@ export const handlers = WorkerRpcs.toLayer(
 );
 
 /**
+ * The worker calls' RPC server, over the protocol of the worker socket or of agents' `/worker` WebSocket. A
+ * call that dies fails alone: Effect's server otherwise sends the defect to the whole connection, and the
+ * worker's client fails its next calls with it too. On 8 Dec a publish that died that way failed its tower
+ * deploy's lease release and result as well, so the worker exited without reporting, and the controller
+ * counted the deploy lost and started it again.
+ */
+export const server = RpcServer.layer(TrackedRpcs, { disableFatalDefects: true }).pipe(
+  Layer.provide(handlers),
+  Layer.provide(tracking),
+);
+
+/**
  * Effect's socket protocol, except that a stop or a lost worker can interrupt an answer's write. Effect
  * 4.0's RpcServer writes a call's answer uninterruptibly once the handler ends, and its stop waits for
  * every such write. The socket's write waits for `drain` while the worker doesn't take the answer, and
@@ -571,15 +638,13 @@ export const layer = Layer.unwrap(
       }),
     );
 
-    const server = named("WorkerServer's RPC server", RpcServer.layer(TrackedRpcs)).pipe(
-      Layer.provide(handlers),
-      Layer.provide(tracking),
+    const served = named("WorkerServer's RPC server", server).pipe(
       Layer.provide(protocol),
       Layer.provide(RpcSerialization.layerNdjson),
     );
 
     // Workers exit right after reporting, which resets their connection; that's not worth an error log.
-    return Layer.provideMerge(permissions, server).pipe(
+    return Layer.provideMerge(permissions, served).pipe(
       Layer.provide(named("WorkerServer's socket", BunSocketServer.layer({ path }))),
       Layer.provide(Layer.succeed(References.UnhandledLogLevel, "Debug")),
     );

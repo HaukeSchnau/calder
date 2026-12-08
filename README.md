@@ -42,6 +42,19 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   Builds for another system than the controller's, which Nix sends to remote builders, take build
   slots of their own per system, as many per builder host of it (`/etc/nix/machines`) as the
   controller has, so a remote builder that admits nothing stalls only its system's builds.
+  An agent with `--builds n` builds too: up to `n` builds of its platform at once, beside its `--slots`,
+  since its host's Nix daemon builds them outside the jobs' units and `--memory`. A build of another
+  system than the controller's waits for such an agent while one that takes its run's pool is connected,
+  rather than for a slot here, from which Nix would send it to the same hosts through this host's store.
+  One of the controller's system goes to such an agent while one has a free build slot, and waits here
+  otherwise. The agent's Nix substitutes the derivation from the binary cache, into which the controller
+  copies it with its closure when the agent's store lacks it, and after the build the agent's `--publish
+  <command>`, such as fleet's `nix-cache-publish`, puts the outputs there. The step passes once the cache
+  serves the output, which later steps read it from, here or on other hosts. What goes wrong on the agent
+  other than the build itself, such as an agent that went away, a derivation it couldn't get, a system
+  feature none of its host's builders has, a publish that failed or a cache that lacks the output after
+  all, builds it here instead. A build with `reserve` stays here, since Nix picks its builder, and so does
+  every build while the controller has no `cache.publish`.
   `reserve: { agent, memory }` is for a build that holds much memory on the host Nix builds it on, which
   an agent with `--memory` shares with its jobs, such as fleet's rebuild drill, whose VMs lock 5 GiB of
   dev-hauke's memory. Once it has its slot, the build waits until `memory` bytes fit beside the agent's
@@ -62,7 +75,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   (`the builder 100.83.228.36 could not be reached: failed to start SSH connection`) rather than
   `BuildFailed`. It runs again after 30 s and again after 2 minutes, without its slot while it waits, and
   its log says so; only a third such failure fails the step. A derivation that failed to build is never an
-  infrastructure failure, even when an unreachable builder shows up beside it. A run's derivations, those
+  infrastructure failure, even when an unreachable builder shows up beside it. A build that failed because a dependency
+  failed to build names that dependency's derivation, and its log ends with the dependency's last 25 lines,
+  which Nix printed long before the end, where each derivation that needed it says only that a dependency failed. A run's derivations, those
   of its builds and of the dev shells its plan evaluated, have garbage collector roots in
   `derivations/<run>` under the controller's state directory from when its plan or its builds' evaluation
   has them until it ends, so a build that waits hours for a slot still finds its derivation; Nix's nightly
@@ -161,7 +176,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   request's preview included, dies before it runs, saying so. A run of the default branch is one of a commit
   on it: before Calder starts one, the commit (a full commit id) must be the branch's head at Gitea or one it
   descends from, so a webhook signed with a leaked secret can't start one for another branch's commit. A
-  restart cancels an unfinished one whose commit isn't, and a rerun of one is refused. A repository Calder
+  restart cancels an unfinished one whose commit isn't, and a rerun of one is refused. An unfinished one that
+  Gitea can't vouch for within 2 minutes of a restart starts nothing new until Gitea does, while the workers
+  it had running finish, and a "no" then cancels it. A repository Calder
   enrols by itself takes its default branch from Gitea, not from the webhook. A project with them names its `defaultBranch`,
   since Calder otherwise takes it to be `main` until Gitea told it. The worker replaces the job's secrets and its token
   with `***` in what leaves it, also where JSON, a URL, a form or base64 encodes them: logs, test messages,
@@ -374,7 +391,9 @@ runs and forks' runs take only trusted records, since a pull request's ci.ts run
 also when they take its plan: a record holds for other trees, whose ci.ts may differ from the default
 branch's, and the pull request may never merge. Same-repo pull requests take those of same-repo pull
 requests too; forks record nothing. A run's records count for its own trust, wherever it evaluated: an
-agent evaluates a pull request's builds in its pull-request unit, whose user its tasks share.
+agent evaluates a pull request's builds in its pull-request unit, whose user its tasks share. Every result,
+plan and record keeps its provenance, the pool of the run that made it, and these rules decide by it in one
+place (`packages/calder/src/controller/Trust.ts`).
 Every night, and on `calder audit <project>`, the controller checks the records a plan of each default
 branch's head would take: it evaluates their attributes afresh, through the mirror and without the
 recorder, as plans did before records, and drops the records that disagree. It logs each as `footprint
@@ -382,11 +401,14 @@ record wrong:` with the runs whose plans took it, those that reused such a plan 
 on that line), and the project's page shows it for two weeks. No run reuses a plan that took a record the
 audit found wrong. Nothing waits for an audit, so it holds nothing a run waits for: a plan job that
 evaluates nothing picks the records, without a plan slot, and an agent that evaluates checks them while no
-run's evaluation waits for one, and stops for the first that does or for a build's hold on its host. An
+run's evaluation waits for one, and stops for any job that would wait for that agent, once stopping it
+gives the job room, or for a build's hold on its host. An
 agent, or a later worker here, whose Nix settings differ from those of the plan job that picked the
 records checks none. What the agent gave no answer for, or
 everything where it gives no result within 45 minutes, the controller evaluates itself, also without a
-slot.
+slot. Its jobs here run in `calder-job-default-branch-background@`, with little CPU and disk weight and 3G
+of memory (4G at most), and what its jobs print goes to the controller's log. `calder audit` asks again
+when its connection drops, and the audit runs on without it.
 
 Calder decides whose code a run holds by its branch alone. The controller's `untrustedBranches` names the
 branches a bot such as `renovate` pushes, as Gitea's branch protection names them (`renovate/**`): a name
@@ -677,7 +699,10 @@ calder status <run>                    # a run's steps, how long each waited for
                                      # ones wait for, why failed ones failed, and links to outputs
 calder logs <run> [step] [-f] [--all]  # a step's output, or every step's with its name in front; of a failed
                                      # run only the failed steps', unless --all; -f follows until the step
-                                     # ends, or the run without a step
+                                     # ends, or the run without a step. It and the commands that follow a run
+                                     # (trigger, check) reconnect when the connection drops, as on each reload
+                                     # of the proxy in front of the controller, and give up once it stayed
+                                     # unreachable for 5 minutes
 calder rerun <run> [--force]           # runs the run's failed steps again in the same run, also while it still
                                      # runs, with the steps they blocked; passed steps keep their result. A run
                                      # with no failed step runs again as a new run, whose steps that passed in
@@ -699,6 +724,7 @@ calder agent --url <controller> --token-file <f> --name <n> --workspaces <dir> [
   [--evaluator <store>]              # with --evaluator, evaluates builds for the controller instead
   [--units <dir> [--sandbox <cmd>] [--pools pr,trusted]]  # also pull requests' jobs, sandboxed
   [--deploys <host> --switch <cmd>]  # also this host's deploys (Deploy.host); --slots 0 only deploys
+  [--builds <n> --publish <cmd>]     # also n builds of this platform at once, published to the cache
                                      # runs the controller's jobs for this host's platform
 ```
 
@@ -803,12 +829,30 @@ An agent gets jobs only while it has the controller's compatibility version (`co
 `packages/calder/src/Protocol.ts`), so deploying the controller stalls agents only when that version
 changed. The UI lists each agent's version and Calder build and marks an agent of another version as
 incompatible. A reconnecting agent reports the workers it still runs, and the controller stops those it
-doesn't know, such as jobs from before its restart, before it gives that agent new jobs. An agent that
-restarts stops the workers its earlier run left behind before it takes jobs, from the pids it keeps in
-`<workspaces>/.workers`. A controller that stops leaves its own workers running too: the next one adopts
-the steps' workers and stops the others, such as plans. Stopping them itself would wait on `systemctl stop`,
-which needs polkit, and the host switch that restarts the controller stops polkit at the same moment, so
-srv-2's controller hung until systemd killed it two minutes later.
+doesn't know before it gives that agent new jobs. An agent that restarts stops the workers its earlier run
+left behind before it takes jobs, from the pids it keeps in `<workspaces>/.workers`.
+
+A controller that stops leaves its workers running, and the next one takes them over from its journal
+(the `jobs` table): steps' and plans' workers on its own host, and every step's worker on an agent, deploys
+and evaluations included. A job on an agent is journaled with the agent that took it before that agent
+hears of it, so the next controller knows every worker an agent reports. An adopted worker keeps its
+slot, its workspace and the deploy lease it holds, and its step takes its result. An agent that comes back
+without the worker, or stays away for 5 minutes (30 for a deploy), lost it, and its step runs it again.
+The next controller stops the workers it doesn't know, and those no step took over within 10 minutes.
+Stopping them itself would wait on `systemctl stop`, which needs polkit, and the host switch that restarts
+the controller stops polkit at the same moment, so srv-2's controller hung until systemd killed it two
+minutes later.
+
+When a restart cuts off work the controller does for a worker, such as publishing a deploy's system to the
+binary cache, the worker asks the next controller to do it again; a worker's calls keep trying for 15
+minutes once the controller is gone. Publishing copies only what the binary cache lacks, so the next
+controller goes on from where the cut-off publish got. systemd stops the controller with a SIGTERM to every
+process of its unit, nix-cache-publish included, and on 8 Dec the stopping controller still answered its
+workers for 20 s. So a publish that a stop signal ended is no failure: the worker's call ends as cut off,
+and the worker asks again. A SIGKILL, such as the OOM killer's, still fails it. A worker call that dies
+fails alone, and the worker's other calls go through. Effect's RPC server fails them all by default, and on
+8 Dec a deploy's failed publish took its result with it, so the controller counted the deploy lost and ran
+it again.
 
 A job whose worker ended without a result runs again, three times in all: an agent lost it, its agent was
 away for 5 minutes, or its worker exited on the agent before it sent one. It waits for the controller's slot
@@ -817,11 +861,11 @@ the step with the reason and `(attempt 3 of 3)`. A worker that died on an agent 
 controller's host, or on an agent of its platform where it needs one. A step shows running only while one of its jobs runs, and queued otherwise until it ends.
 
 `GET /idle` on `listen` says whether a restart of the controller would cut anything off: `200 idle` while
-every job is a local step's worker that the next controller adopts and none holds a deploy lease, or 503
-with a line for each job it would cut off, such as `infra-912 plan starts over` or `infra-912 deploy-srv-1
-holds the deploy lease infra`. Plans, actions and agents' jobs start over; a job that still waits for an
-agent only waits again. srv-2's switch leaves the controller running, and infra's deferred restarts restart
-it once `/idle` answers 200, or a day later.
+the next controller would adopt every job's worker and none holds a deploy lease, or 503 with a line for
+each job it would cut off, such as `infra-912 plan starts over` or `infra-912 deploy-srv-1 holds the deploy
+lease infra`. What nobody adopts starts over, such as a push's plan that only reads ci.ts, the nightly
+audit and a merge's generate job; a job that still waits for an agent only waits again. srv-2's switch
+restarts the controller at once.
 
 The controller wakes agents whose hosts sleep while idle. Its config's `agents.wake` lists them, each
 with its `name`, `platform` and the `command` that wakes its host, such as

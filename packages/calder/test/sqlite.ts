@@ -20,48 +20,95 @@ export const client = Effect.gen(function* () {
   const db = new DatabaseSync(":memory:");
   yield* Effect.addFinalizer(() => Effect.sync(() => db.close()));
 
-  const all = (sql: string, params: ReadonlyArray<unknown>) =>
-    Effect.try({
-      try: () => db.prepare(sql).all(...(params as ReadonlyArray<SQLInputValue>)),
-      catch: (cause) =>
-        SqlError.SqlError.make({
-          reason: SqlError.classifySqliteError(cause, { message: sql, operation: "execute" }),
-        }),
+  return yield* clientOf(db);
+});
+
+export type Rows = ReadonlyArray<Record<string, unknown>>;
+
+/**
+ * A client of `db`, which its caller owns. `around` runs each statement, such as to refuse or slow it
+ * (faults.ts). With `yields`, other fibers run before each statement and each transaction, as they do while
+ * the controller's SQLite thread runs one, and a statement outside a transaction holds the connection
+ * until it is done, as a transaction does (Sqlite.ts).
+ */
+export const clientOf = (
+  db: DatabaseSync,
+  options: {
+    readonly around?: (
+      sql: string,
+      statement: Effect.Effect<Rows, SqlError.SqlError>,
+    ) => Effect.Effect<Rows, SqlError.SqlError>;
+    readonly yields?: boolean;
+  } = {},
+) =>
+  Effect.gen(function* () {
+    const all = (sql: string, params: ReadonlyArray<unknown>) => {
+      const statement = Effect.try({
+        try: () => db.prepare(sql).all(...(params as ReadonlyArray<SQLInputValue>)) as Rows,
+        catch: (cause) =>
+          SqlError.SqlError.make({
+            reason: SqlError.classifySqliteError(cause, { message: sql, operation: "execute" }),
+          }),
+      });
+
+      return options.around === undefined ? statement : options.around(sql, statement);
+    };
+
+    const values = (sql: string, params: ReadonlyArray<unknown>) =>
+      Effect.map(all(sql, params), (rows) => rows.map(Object.values));
+
+    const execute = (
+      sql: string,
+      params: ReadonlyArray<unknown>,
+      transform?: <A extends object>(rows: ReadonlyArray<A>) => ReadonlyArray<A>,
+    ) => (transform === undefined ? all(sql, params) : Effect.map(all(sql, params), transform));
+
+    const connection = {
+      execute,
+      executeRaw: all,
+      executeUnprepared: execute,
+      executeValues: values,
+      executeValuesUnprepared: values,
+      executeStream: () => Stream.die("not supported"),
+    };
+
+    const semaphore = yield* Semaphore.make(1);
+    const held = <A, E>(effect: Effect.Effect<A, E>) => semaphore.withPermits(1)(effect);
+
+    const alone = {
+      execute: (...args: Parameters<typeof execute>) => held(execute(...args)),
+      executeRaw: (sql: string, params: ReadonlyArray<unknown>) => held(all(sql, params)),
+      executeUnprepared: (...args: Parameters<typeof execute>) => held(execute(...args)),
+      executeValues: (sql: string, params: ReadonlyArray<unknown>) => held(values(sql, params)),
+      executeValuesUnprepared: (sql: string, params: ReadonlyArray<unknown>) =>
+        held(values(sql, params)),
+      executeStream: connection.executeStream,
+    };
+
+    const { acquirer, transactionAcquirer, onCommitFailure } = SqlClient.makeSqliteAcquirers({
+      connection: Effect.succeed(connection),
+      semaphore,
+      isTransaction: () => db.isTransaction,
     });
 
-  const values = (sql: string, params: ReadonlyArray<unknown>) =>
-    Effect.map(all(sql, params), (rows) => rows.map(Object.values));
+    // A statement that `around` may hold keeps the connection meanwhile, as one that yields does.
+    const holds = options.yields === true || options.around !== undefined;
 
-  const execute = (
-    sql: string,
-    params: ReadonlyArray<unknown>,
-    transform?: <A extends object>(rows: ReadonlyArray<A>) => ReadonlyArray<A>,
-  ) => (transform === undefined ? all(sql, params) : Effect.map(all(sql, params), transform));
-
-  const connection = {
-    execute,
-    executeRaw: all,
-    executeUnprepared: execute,
-    executeValues: values,
-    executeValuesUnprepared: values,
-    executeStream: () => Stream.die("not supported"),
-  };
-
-  const { acquirer, transactionAcquirer, onCommitFailure } = SqlClient.makeSqliteAcquirers({
-    connection: Effect.succeed(connection),
-    semaphore: yield* Semaphore.make(1),
-    isTransaction: () => db.isTransaction,
+    return yield* SqlClient.make({
+      acquirer: Effect.andThen(
+        options.yields === true ? Effect.yieldNow : Effect.void,
+        holds ? Effect.as(acquirer, alone) : acquirer,
+      ),
+      transactionAcquirer:
+        options.yields === true
+          ? Effect.andThen(Effect.yieldNow, transactionAcquirer)
+          : transactionAcquirer,
+      onCommitFailure,
+      compiler: Statement.makeCompilerSqlite(),
+      spanAttributes: [],
+      releaseSavepoint: (name) => `RELEASE SAVEPOINT ${name}`,
+    });
   });
-
-  return yield* SqlClient.make({
-    acquirer,
-    transactionAcquirer,
-    onCommitFailure,
-    compiler: Statement.makeCompilerSqlite(),
-    spanAttributes: [],
-    releaseSavepoint: (name) => `RELEASE SAVEPOINT ${name}`,
-  });
-});
 
 /** A fresh in-memory database with the controller's schema. */
 export const layer = Layer.effect(SqlClient.SqlClient)(

@@ -177,6 +177,90 @@ describe("evaluating a run's builds with an evaluator agent connected", () => {
       }),
   );
 
+  it.live(
+    "of a run whose branch stopped being the default runs in the run's pool, records nothing and leaves a plan no run takes",
+    () =>
+      Effect.gen(function* () {
+        const { status, read } = yield* drive({
+          steps: [deferred("srv-1")],
+          // It planned while main was the default branch, which trunk is now.
+          project: { defaultBranch: "trunk" },
+          result: (_step, job) => (job.evaluate === undefined ? undefined : evaluated),
+          read: Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`select (select count(*) from evaluations) as records,
+              (select provenance from run_plans where run_id = 'app-2') as plan`,
+          ),
+        });
+
+        expect(status).toBe("passed");
+        expect(read).toEqual([{ records: 0, plan: "trusted" }]);
+      }),
+  );
+
+  it.live(
+    "of a run that planned before plans carried their pool gives the plan the run's pool now",
+    () =>
+      Effect.gen(function* () {
+        const { read } = yield* drive({
+          steps: [deferred("srv-1")],
+          // main isn't the default branch now, so it evaluates in the trusted pool.
+          project: { defaultBranch: "trunk" },
+          resume: Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`update run_plans set provenance = null where run_id = 'app-2'`,
+          ),
+          result: (_step, job) => (job.evaluate === undefined ? undefined : evaluated),
+          read: Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`select provenance from run_plans where run_id = 'app-2'`,
+          ),
+        });
+
+        // Once main is the default again, what it evaluated still counts as a push of another branch's.
+        expect(read).toEqual([{ provenance: "trusted" }]);
+      }),
+  );
+
+  it.live(
+    "of a run that planned before plans carried their pool leaves it without one when it evaluates as the default branch's",
+    () =>
+      Effect.gen(function* () {
+        const { read } = yield* drive({
+          steps: [deferred("srv-1")],
+          resume: Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`update run_plans set provenance = null where run_id = 'app-2'`,
+          ),
+          result: (_step, job) => (job.evaluate === undefined ? undefined : evaluated),
+          read: Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`select provenance from run_plans where run_id = 'app-2'`,
+          ),
+        });
+
+        // main may not have been the default branch when it planned: its pool stays the one the default branch decides.
+        expect(read).toEqual([{ provenance: null }]);
+      }),
+  );
+
+  it.live("keeps an adopted evaluation's records as of the pool its worker ran in", () =>
+    Effect.gen(function* () {
+      const { read } = yield* drive({
+        steps: [deferred("srv-1")],
+        // Its worker started while main was the default branch, which trunk is now.
+        project: { defaultBranch: "trunk" },
+        evaluator: true,
+        adoptedEvaluations: ["srv-1"],
+        valid: () => true,
+        result: (_step, job) => (job.evaluate === undefined ? undefined : evaluated),
+        read: Effect.flatMap(SqlClient.SqlClient, (sql) => sql`select provenance from evaluations`),
+      });
+
+      expect(read).toEqual([{ provenance: "default-branch" }]);
+    }),
+  );
+
   it.live("evaluates here when the agent's derivations didn't reach this store", () =>
     Effect.gen(function* () {
       const { status, jobs, evaluations, records } = yield* drive({
@@ -425,6 +509,30 @@ describe("evaluating a run's builds with an evaluator agent connected", () => {
         expect(evaluations).toEqual([]);
         expect(jobs).toEqual(["srv-1 evaluates (adopted)", "srv-1"]);
         expect(records).toEqual([{ attr: "checks.aarch64-linux.srv-1", trust: "pr" }]);
+      }),
+  );
+
+  it.live(
+    "goes on in an agent's worker a restart left running, whose derivations this host's store must have as any agent's",
+    () =>
+      Effect.gen(function* () {
+        const { status, jobs, evaluations } = yield* drive({
+          steps: [deferred("srv-1")],
+          event: pullRequest,
+          evaluator: true,
+          adoptedEvaluations: ["srv-1"],
+          adoptedOn: "dev-hauke",
+          // The agent's push of its derivations never reached this host.
+          valid: () => false,
+          result: (_step, job) => (job.evaluate === undefined ? undefined : evaluated),
+        });
+
+        expect(status).toBe("passed");
+        expect(evaluations).toEqual([]);
+        expect(jobs.slice(0, 2)).toEqual([
+          "srv-1 evaluates (adopted on dev-hauke)",
+          "srv-1 evaluates",
+        ]);
       }),
   );
 

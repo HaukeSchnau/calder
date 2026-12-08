@@ -5,37 +5,54 @@ import * as Fiber from "effect/Fiber";
 import * as InFlight from "#/controller/InFlight.ts";
 
 describe("InFlight", () => {
-  it.effect("lets a run wait for keys another run's job is computing", () =>
+  it.effect("lets a run wait for keys another run's job holds, then holds them itself", () =>
     Effect.gen(function* () {
       const flights = InFlight.make();
-      const done = yield* Deferred.make<void>();
-      const job = yield* Effect.forkChild(flights.flying(["a", "b"], Deferred.await(done)));
-      yield* Effect.yieldNow;
+      const first = yield* flights.claim(["a", "b"]);
       expect(flights.has("a")).toBe(true);
-      const waiter = yield* Effect.forkChild(flights.landing(["b", "c"]));
+      const waiter = yield* Effect.forkChild(flights.claim(["b", "c"]));
       yield* Effect.yieldNow;
       expect(waiter.pollUnsafe()).toBeUndefined();
-      yield* Deferred.succeed(done, undefined);
-      yield* Fiber.join(job);
-      yield* Fiber.join(waiter);
+      // Taking nothing it waits for, it holds nothing yet.
+      expect(flights.has("c")).toBe(false);
+      yield* first.release();
+      const second = yield* Fiber.join(waiter);
       expect(flights.has("a")).toBe(false);
+      expect(flights.has("c")).toBe(true);
+      yield* second.release();
       // Nothing in flight: no wait.
-      yield* flights.landing(["a"]);
+      yield* flights.landing(["b", "c"]);
     }),
   );
 
-  it.effect("releases its keys when the job fails or is interrupted", () =>
+  it.effect("lets go of one key at a time, and takes only free keys without waiting", () =>
     Effect.gen(function* () {
       const flights = InFlight.make();
-      const job = yield* Effect.forkChild(flights.flying(["k"], Effect.never));
-      yield* Effect.yieldNow;
-      expect(flights.has("k")).toBe(true);
-      yield* Fiber.interrupt(job);
-      expect(flights.has("k")).toBe(false);
-      yield* flights.flying(["k"], Effect.fail("boom")).pipe(Effect.ignore);
-      expect(flights.has("k")).toBe(false);
+      const shards = yield* flights.claim(["one", "two"]);
+      yield* shards.release(["one"]);
+      expect(flights.has("one")).toBe(false);
+      expect(flights.has("two")).toBe(true);
+      const taken = yield* flights.take(["one", "two"]);
+      // "two" is still the first claim's.
+      yield* taken.release();
+      expect(flights.has("two")).toBe(true);
+      yield* shards.release();
+      expect(flights.has("two")).toBe(false);
     }),
   );
+
+  it.effect("raises the claim it waits for", () =>
+    Effect.gen(function* () {
+      const flights = InFlight.make();
+      const background = yield* flights.claim(["k"]);
+      const waiter = yield* Effect.forkChild(flights.claim(["k"], { raise: true }));
+      yield* Effect.yieldNow;
+      expect(Deferred.isDoneUnsafe(background.raised)).toBe(true);
+      yield* background.release();
+      yield* Fiber.join(waiter);
+    }),
+  );
+
   it.effect("keeps a key a second job marked in flight until that job lands too", () =>
     Effect.gen(function* () {
       const flights = InFlight.make();

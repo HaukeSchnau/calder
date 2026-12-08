@@ -26,10 +26,13 @@ const at = (time: string) => new Date(`2026-12-07T${time}`).getTime();
 const daily = "40 4 * * *";
 
 /**
- * The scheduler of `app`, whose newest hourly run started at `newest`, and the runs it starts. With
- * `failing`, Gitea fails its first answer.
+ * The scheduler of `app`, whose newest hourly run started at `newest`, and the runs it starts, which
+ * stay queued. With `failing`, Gitea fails its first answer; with `refusing`, the first start fails.
  */
-const scheduler = (newest: number | null, options: { readonly failing?: boolean } = {}) =>
+const scheduler = (
+  newest: number | null,
+  options: { readonly failing?: boolean; readonly refusing?: boolean } = {},
+) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* sql`insert into schedules (project, cron) values ('app', ${hourly}), ('app', ${daily})`;
@@ -42,9 +45,10 @@ const scheduler = (newest: number | null, options: { readonly failing?: boolean 
     // A newer run of another event says nothing about the schedule.
     yield* insertRun("app-2", { at: at("11:59:00") });
     let answers = 0;
+    let refused = options.refusing !== true;
     const started: Array<RunInput> = [];
 
-    const { catchUp } = yield* Scheduler.make.pipe(
+    const { tick, catchUp } = yield* Scheduler.make.pipe(
       Effect.provide([
         Layer.succeed(SqlClient.SqlClient)(sql),
         Layer.succeed(Projects)({
@@ -54,7 +58,21 @@ const scheduler = (newest: number | null, options: { readonly failing?: boolean 
         }),
         Layer.succeed(Runs)({
           create: (input) =>
-            Effect.sync(() => void started.push(input)).pipe(Effect.as({} as never)),
+            refused
+              ? Effect.gen(function* () {
+                  started.push(input);
+                  yield* insertRun(`app-${100 + started.length}`, {
+                    at: at("12:00:00"),
+                    status: "queued",
+                    sha: input.sha,
+                    event: JSON.stringify(input.event),
+                  }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
+
+                  return {} as never;
+                })
+              : Effect.sync(() => (refused = true)).pipe(
+                  Effect.andThen(Effect.die(new Error("the mirror is away"))),
+                ),
           ensure: unused,
           cancel: unused,
           rerun: unused,
@@ -83,7 +101,7 @@ const scheduler = (newest: number | null, options: { readonly failing?: boolean 
       ]),
     );
 
-    return { catchUp, started };
+    return { tick, catchUp, started };
   });
 
 describe("a schedule after the controller's start", () => {
@@ -142,6 +160,59 @@ describe("a schedule after the controller's start", () => {
       yield* catchUp(at("11:40:00"));
 
       expect(started).toEqual([]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+});
+
+describe("a schedule that comes due while its head's commit still runs", () => {
+  it.effect("waits until that run ended, then runs once", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const { tick, started } = yield* scheduler(at("10:23:01"));
+      // main's push run of the head's commit, still evaluating as fleet's was on 27 Nov.
+      yield* insertRun("app-3", { at: at("11:20:00"), status: "running", sha: "main-sha" });
+
+      yield* tick(new Date(at("11:23:00")));
+      yield* tick(new Date(at("11:24:00")));
+      expect(started).toEqual([]);
+
+      yield* sql`update runs set status = 'passed' where id = 'app-3'`;
+      yield* tick(new Date(at("11:25:00")));
+      yield* tick(new Date(at("11:26:00")));
+
+      expect(started).toEqual([
+        { project: "app", event: { _tag: "Schedule", cron: hourly }, sha: "main-sha" },
+      ]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+});
+
+describe("a schedule whose own run still runs its head's commit", () => {
+  it.effect("skips the tick", () =>
+    Effect.gen(function* () {
+      const { tick, catchUp, started } = yield* scheduler(at("09:23:01"));
+      yield* catchUp(at("11:40:00"));
+      yield* tick(new Date(at("12:23:00")));
+
+      expect(started.length).toBe(1);
+    }).pipe(Effect.provide(sqlite)),
+  );
+});
+
+describe("a schedule that waits for its head's commit", () => {
+  it.effect("keeps waiting when its start fails", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const { tick, started } = yield* scheduler(at("10:23:01"), { refusing: true });
+      yield* insertRun("app-3", { at: at("11:20:00"), status: "running", sha: "main-sha" });
+      yield* tick(new Date(at("11:23:00")));
+      yield* sql`update runs set status = 'passed' where id = 'app-3'`;
+      yield* tick(new Date(at("11:24:00")));
+      yield* tick(new Date(at("11:25:00")));
+
+      expect(started).toEqual([
+        { project: "app", event: { _tag: "Schedule", cron: hourly }, sha: "main-sha" },
+      ]);
     }).pipe(Effect.provide(sqlite)),
   );
 });

@@ -1,4 +1,5 @@
 import { Domain, NotFound, Refused, UiRpcs } from "@calder-ci/api";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -87,6 +88,16 @@ export const handlers = UiRpcs.toLayer(
 
     const statusCache = new Map<string, { at: number; value: Fleet.Status | null }>();
 
+    /**
+     * The audits `calder audit` started, by project while they run, and by project and request until ten
+     * minutes after they ended. Each runs in the handlers' scope, so a client that goes away, as when its
+     * connection drops after about 15 minutes, leaves it running, and one that asks again under its
+     * request joins it or gets its result.
+     */
+    const audits = new Map<string, Deferred.Deferred<ReadonlyArray<Domain.AuditMismatch>>>();
+    const requested = new Map<string, Deferred.Deferred<ReadonlyArray<Domain.AuditMismatch>>>();
+    const scope = yield* Effect.scope;
+
     const cachedStatus = (target: string, project: string) =>
       Effect.gen(function* () {
         const key = `${target}/${project}`;
@@ -102,14 +113,13 @@ export const handlers = UiRpcs.toLayer(
     /** The app the project's latest planned release deploys as. */
     const appOf = (project: string) =>
       Effect.map(
-        db(sql<{
-          plan: string;
-        }>`select plan from runs join run_plans on run_plans.run_id = runs.id where project = ${project}
-        order by created_at desc limit 1`),
-        (rows) =>
-          (rows[0] === undefined
-            ? null
-            : (JSON.parse(rows[0].plan) as { app?: string | null }).app) ?? project,
+        db(
+          sql<{
+            app: string | null;
+          }>`select runs.app from runs join run_plans on run_plans.run_id = runs.id where project = ${project}
+          order by created_at desc, number desc limit 1`,
+        ),
+        (rows) => rows[0]?.app ?? project,
       );
 
     const deployments = (project: Project) =>
@@ -557,10 +567,41 @@ export const handlers = UiRpcs.toLayer(
             .create({ project, event, sha })
             .pipe(Effect.mapError((e) => Refused.make({ reason: e.message })));
         }),
-      audit: ({ project }) =>
+      audit: ({ project, request }) =>
         enrolled.get(project) === undefined
           ? Effect.fail(NotFound.make({ what: `project ${project}` }))
-          : runs.audit(project),
+          : Effect.gen(function* () {
+              const key = request === undefined ? undefined : JSON.stringify([project, request]);
+
+              let done =
+                (key === undefined ? undefined : requested.get(key)) ?? audits.get(project);
+
+              if (done === undefined) {
+                const started = Deferred.makeUnsafe<ReadonlyArray<Domain.AuditMismatch>>();
+                done = started;
+                audits.set(project, started);
+
+                yield* runs.audit(project).pipe(
+                  Effect.exit,
+                  Effect.flatMap((exit) => Deferred.done(started, exit)),
+                  Effect.ensuring(Effect.sync(() => audits.delete(project))),
+                  Effect.forkIn(scope),
+                );
+              }
+
+              if (key !== undefined && !requested.has(key)) {
+                requested.set(key, done);
+
+                yield* Deferred.await(done).pipe(
+                  Effect.exit,
+                  Effect.andThen(Effect.sleep("10 minutes")),
+                  Effect.ensuring(Effect.sync(() => requested.delete(key))),
+                  Effect.forkIn(scope),
+                );
+              }
+
+              return yield* Deferred.await(done);
+            }),
       check: ({ repo, ref, sha, background }) =>
         Effect.gen(function* () {
           if (!ref.startsWith("calder/check/"))

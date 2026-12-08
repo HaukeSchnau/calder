@@ -108,13 +108,44 @@ export const make = (
     fences.set(`${project}/${holder.job}`, fence);
   }
 
+  /**
+   * Grants under way, which the same job asking again waits for: its fence counts once it is kept, and a
+   * grant that failed to be kept counts as none.
+   */
+  const granting = new Map<string, Deferred.Deferred<number | undefined>>();
+
   const grant = (project: string, holder: Holder) =>
     Effect.gen(function* () {
+      const key = `${project}/${holder.job}`;
+      const kept = Deferred.makeUnsafe<number | undefined>();
+      granting.set(key, kept);
       state(project).holder = holder;
-      newest.set(`${project}/${holder.step}`, Math.max(newestOf(project, holder.step), holder.run));
-      const fence = yield* store.nextFence(project);
-      fences.set(`${project}/${holder.job}`, fence);
-      yield* store.held(project, holder, fence);
+
+      const fence = yield* Effect.gen(function* () {
+        const fence = yield* store.nextFence(project);
+        yield* store.held(project, holder, fence);
+
+        return fence;
+      }).pipe(
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            granting.delete(key);
+
+            if (exit._tag === "Success") {
+              fences.set(key, exit.value);
+              newest.set(
+                `${project}/${holder.step}`,
+                Math.max(newestOf(project, holder.step), holder.run),
+              );
+              Deferred.doneUnsafe(kept, Effect.succeed(exit.value));
+            } else {
+              // Not kept: the lease is free again for whoever asks next.
+              if (state(project).holder === holder) state(project).holder = undefined;
+              Deferred.doneUnsafe(kept, Effect.undefined);
+            }
+          }),
+        ),
+      );
 
       return { _tag: "Held", fence } satisfies Grant;
     });
@@ -190,6 +221,21 @@ export const make = (
               !losers.some((x) => x.waiter === waiter),
           );
 
+          // The grant is kept before anyone hears of it. One that couldn't be kept fails its waiter alone:
+          // the others wait on, and the next handoff considers them again.
+          if (winner !== undefined) {
+            const granted = yield* Effect.exit(grant(project, winner));
+
+            if (granted._tag === "Failure") {
+              s.waiters = s.waiters.filter((waiter) => waiter !== winner);
+              yield* Deferred.done(winner.granted, granted);
+
+              return;
+            }
+
+            yield* Deferred.succeed(winner.granted, granted.value);
+          }
+
           s.waiters = s.waiters.filter(
             (waiter) =>
               waiter !== winner &&
@@ -197,8 +243,6 @@ export const make = (
               !losers.some((x) => x.waiter === waiter),
           );
 
-          if (winner !== undefined)
-            yield* Deferred.succeed(winner.granted, yield* grant(project, winner));
           yield* Effect.forEach(
             losers,
             ({ waiter, reason }) => Deferred.succeed(waiter.granted, { _tag: "Stale", reason }),
@@ -233,8 +277,15 @@ export const make = (
     acquire: (project, holder) =>
       Effect.gen(function* () {
         const s = state(project);
-        // A worker that lost its connection asks again for the lease it already holds.
-        const held = fences.get(`${project}/${holder.job}`);
+
+        // A worker that lost its connection asks again for the lease it already holds, or is being
+        // granted: the fence counts once the grant is kept.
+        const held =
+          fences.get(`${project}/${holder.job}`) ??
+          (yield* Effect.fromNullishOr(granting.get(`${project}/${holder.job}`)).pipe(
+            Effect.flatMap(Deferred.await),
+            Effect.orElseSucceed(() => undefined),
+          ));
 
         if (s.holder?.job === holder.job && held !== undefined)
           return { _tag: "Held", fence: held } satisfies Grant;

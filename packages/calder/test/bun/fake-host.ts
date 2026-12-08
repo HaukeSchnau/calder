@@ -136,6 +136,25 @@ const found = await Effect.runPromise(
           pushed: await push([drv]),
           pushedOther: await push(["/nix/store/00000000000000000000000000000000-secret"]),
           pushedLarge: await push(Array.from({ length: 40_000 }, () => drv)),
+          // A build asks its agent to publish its outputs, whatever it names; other jobs can't. One publish
+          // runs until the job ends.
+          ...(job === "b1b1"
+            ? await (async () => {
+                fetch(`${base}/publish`, { method: "POST" }).catch(() => {});
+
+                while (!existsSync(join(out, "publishing")))
+                  await new Promise((resolve) => setTimeout(resolve, 20));
+
+                return {};
+              })()
+            : {
+                published: await fetch(`${base}/publish`, {
+                  method: "POST",
+                  body: JSON.stringify({
+                    drv: "/nix/store/00000000000000000000000000000000-other.drv",
+                  }),
+                }).then(async (answer) => `${answer.status} ${await answer.text()}`),
+              }),
           // A push that runs until the job ends, and one that asks meanwhile.
           ...(job === "e0e0"
             ? await (async () => {

@@ -96,7 +96,59 @@ describe("a job's memory need", () => {
     expect(MemoryNeed.of(path, 60_000, root)?.bytes).toBe(g(6));
   });
 
+  it("is the most it held that the kernel can't reclaim, where reads saw it near its peak", () => {
+    // t3code's lint peaked at 5.4 GiB, mostly page cache, while it held 0.5 GiB on average.
+    const { root, path } = tree(g(7.5), {
+      "memory.peak": `${g(5.4)}\n`,
+      "memory.pressure": pressure(0),
+    });
+
+    expect(MemoryNeed.of(path, 60_000, root, { current: g(5.2), held: g(1.2) })).toEqual({
+      peak: g(5.4),
+      bytes: g(1.2),
+      starved: null,
+    });
+  });
+
+  it("is its peak where the reads missed it", () => {
+    // A 209 ms job reached 148 MiB, and its one read, before the command ran, saw 19 MiB.
+    const { root, path } = tree(g(7.5), {
+      "memory.peak": `${148 * 2 ** 20}\n`,
+      "memory.pressure": pressure(0),
+    });
+
+    expect(
+      MemoryNeed.of(path, 209, root, { current: 19 * 2 ** 20, held: 19 * 2 ** 20 })?.bytes,
+    ).toBe(148 * 2 ** 20);
+  });
+
   it("is nothing without the cgroup's files, as on macOS", () => {
     expect(MemoryNeed.of("/calder-job-pr@abc.service", 1000, "/nonexistent")).toBeNull();
+  });
+});
+
+describe("what a cgroup holds", () => {
+  it("is what it is charged less its page cache and reclaimable slab, shared memory kept", () => {
+    // Read from dev-hauke's CI class on 7 Dec: 812 MB charged, 361 MB of it page cache, 234 MB slab.
+    const { root, path } = tree("max", {
+      "memory.current": "812548096\n",
+      "memory.stat":
+        "anon 209969152\nfile 361148416\nkernel 240586752\nshmem 1048576\nslab_reclaimable 234267328\n",
+    });
+
+    expect(MemoryNeed.reading(join(root, path))).toEqual({
+      current: 812548096,
+      held: 812548096 - 361148416 + 1048576 - 234267328,
+    });
+    expect(
+      MemoryNeed.add({ current: g(1), held: 0 }, MemoryNeed.reading(join(root, path))),
+    ).toEqual({
+      current: g(1),
+      held: 812548096 - 361148416 + 1048576 - 234267328,
+    });
+  });
+
+  it("is nothing without the cgroup's files", () => {
+    expect(MemoryNeed.reading("/nonexistent")).toBeNull();
   });
 });

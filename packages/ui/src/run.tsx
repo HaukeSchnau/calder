@@ -772,7 +772,7 @@ function Inspector({
               ],
               step.memoryPeakBytes !== null && [
                 "memory",
-                <span className="tnum">{bytes(step.memoryPeakBytes)} peak</span>,
+                <span className="tnum">{bytes(step.memoryPeakBytes)} needed</span>,
               ],
               step.tests !== null && [
                 "tests",

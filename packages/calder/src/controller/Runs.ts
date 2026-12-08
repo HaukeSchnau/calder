@@ -4,6 +4,7 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -46,15 +47,17 @@ import * as Each from "./Each.ts";
 import * as Estimates from "./Estimates.ts";
 import * as InFlight from "./InFlight.ts";
 import { Gitea, type StatusState } from "./Gitea.ts";
-import { type Pool, Jobs, type Usage } from "./Jobs.ts";
+import { type Pool, Jobs, notStarted, type Usage } from "./Jobs.ts";
 import { Live } from "./Live.ts";
 import { Mirror } from "./Mirror.ts";
 import * as Outputs from "./Outputs.ts";
 import { Projects } from "./Projects.ts";
 import * as Rows from "./Rows.ts";
 import * as Slots from "./Slots.ts";
+import { Statuses } from "./Statuses.ts";
 import * as Telemetry from "./Telemetry.ts";
 import * as Tests from "./Tests.ts";
+import * as Trust from "./Trust.ts";
 import { deployRefusal, hostLeaseOf, leaseOf } from "./WorkerServer.ts";
 
 const activeStatuses = ["queued", "planning", "running"] as const;
@@ -69,6 +72,15 @@ export const InfrastructureRetries = Context.Reference<ReadonlyArray<Duration.In
   {
     defaultValue: () => ["30 seconds", "2 minutes"],
   },
+);
+
+/**
+ * When an agent's build output is looked for in the binary cache once its build passed, from then: its worker
+ * published it before it passed, so these only ride out a cache that answered slowly.
+ */
+export const CacheLooks = Context.Reference<ReadonlyArray<Duration.Input>>(
+  "calder/controller/CacheLooks",
+  { defaultValue: () => ["0 seconds", "5 seconds", "15 seconds", "40 seconds"] },
 );
 
 /** How often a superseded run's running build asks again whether it should stop. */
@@ -135,6 +147,19 @@ export class RunsCore extends Context.Service<
     readonly step: (runId: string, name: string) => Effect.Effect<Domain.StepStatus>;
     /** A build whose output already exists settles at once, without waiting for the builds it uses. */
     readonly built: (runId: string, name: string) => Effect.Effect<boolean>;
+    /**
+     * Ends what the run's workers that ran on while the controller restarted still do, for a run whose driver
+     * runs none of its steps, such as one cancelled or superseded before the restart, or one that waits for
+     * Gitea to vouch for its commit (Workflow.ts `resume`): waits for those whose
+     * result is journaled (an action, a host deploy, a task that holds a lease), as a cancel waits for an
+     * action, and settles their steps with it (`finishAdopted`). The others stop at once, its plan job's too,
+     * instead of holding their slots until Jobs' sweep. `stop` stops them all, as for a run Calder no longer
+     * trusts.
+     */
+    readonly settleAdopted: (
+      runId: string,
+      options?: { readonly stop?: boolean },
+    ) => Effect.Effect<void>;
     readonly finish: (runId: string) => Effect.Effect<void>;
     readonly cancel: (runId: string, reason: string) => Effect.Effect<void>;
     /**
@@ -145,7 +170,7 @@ export class RunsCore extends Context.Service<
     /**
      * Puts steps of a planned run back to pending so the run runs them again, in place: `only`, or every
      * failed or died step with what ended without success downstream of it (`retryable`). Reopens a run
-     * that ended. Returns the steps it reset; its driver has to run them (Workflow.ts).
+     * that ended. Returns the steps it reset, which the run's driver runs (Workflow.ts).
      */
     readonly retry: (
       runId: string,
@@ -154,10 +179,19 @@ export class RunsCore extends Context.Service<
         readonly only?: ReadonlyArray<string>;
         /** Neither counts as a retry of the run nor tells Gitea and the step's log, such as for a step the driver runs again itself. */
         readonly quiet?: boolean;
+        /** Waits until the `step`s of the steps it is about to reset returned, which still report after their rows ended. */
+        readonly settled?: (names: ReadonlyArray<string>) => Effect.Effect<void>;
       },
     ) => Effect.Effect<ReadonlyArray<string>>;
     /** Blocked steps none of whose dependencies failed, died or is blocked any more, such as after a retry passed. */
     readonly unblocked: (runId: string) => Effect.Effect<ReadonlyArray<string>>;
+    /**
+     * Completes once a step of the run changes after the call: its row, or what `changed` says. Taken
+     * before reading the rows, it misses no change that comes after the read.
+     */
+    readonly changes: (runId: string) => Effect.Effect<void>;
+    /** Says a step of the run changed, such as that its `step` returned, to what waits for `changes`. */
+    readonly changed: (runId: string) => Effect.Effect<void>;
   }
 >()("calder/controller/RunsCore") {}
 
@@ -245,6 +279,16 @@ export const RouseAfterStart = Context.Reference<Duration.Input>(
   { defaultValue: () => "3 minutes" },
 );
 
+/**
+ * How long after it starts the controller refuses no step for want of an agent of its platform
+ * (`refusal`): it knows no agent until each connected again, and it drives the runs before it listens for
+ * them. A pull request's aarch64-darwin task would otherwise die before m1 is back.
+ */
+export const RefuseAfterStart = Context.Reference<Duration.Input>(
+  "calder/controller/RefuseAfterStart",
+  { defaultValue: () => "3 minutes" },
+);
+
 export const layerCore = Layer.effect(RunsCore)(
   Effect.gen(function* () {
     const config = yield* Config;
@@ -253,6 +297,7 @@ export const layerCore = Layer.effect(RunsCore)(
     const agents = yield* Agents;
     const mirror = yield* Mirror;
     const gitea = yield* Gitea;
+    const statuses = yield* Statuses;
     const live = yield* Live;
     const telemetry = yield* Telemetry.Telemetry;
     const projects = yield* Projects;
@@ -261,10 +306,14 @@ export const layerCore = Layer.effect(RunsCore)(
     const comments = yield* Comments;
     const estimates = yield* Estimates.Estimates;
     const infrastructureRetries = yield* InfrastructureRetries;
+    const cacheLooks = yield* CacheLooks;
     const spillEvery = yield* SpillEvery;
 
     const rouseFrom =
       Date.now() + Duration.toMillis(Duration.fromInputUnsafe(yield* RouseAfterStart));
+
+    const refuseFrom =
+      Date.now() + Duration.toMillis(Duration.fromInputUnsafe(yield* RefuseAfterStart));
 
     // Steps a deploy or a preview waits for take one slot of each pool beyond its capacity, so they never
     // queue behind long checks: in studienbuch-20 a deploy waited 264 s for a task slot.
@@ -313,6 +362,9 @@ export const layerCore = Layer.effect(RunsCore)(
       actions: Slots.make({ capacity: config.jobs.slots.actions, lane, memory: hostMemory }),
       // Agents limit themselves; this only orders their jobs.
       agents: Slots.make({ capacity: 64 }),
+      // Builds wait for agents' build slots in Agents itself, apart from other agent jobs: a fleet run's 80
+      // builds would fill `agents` and keep tasks off idle agents.
+      agentBuilds: Slots.make({ capacity: Number.POSITIVE_INFINITY }),
       // Host deploys wait for their host's agent, which takes them without a slot, and each host's lease
       // lets one through at a time; this only orders them.
       deploys: Slots.make({ capacity: 64 }),
@@ -330,6 +382,7 @@ export const layerCore = Layer.effect(RunsCore)(
       slots.tasks,
       slots.actions,
       slots.agents,
+      slots.agentBuilds,
       slots.deploys,
       slots.unslotted,
     ];
@@ -351,37 +404,32 @@ export const layerCore = Layer.effect(RunsCore)(
     const supersedes = new Map<string, Deferred.Deferred<string>>();
     const supersedeSignal = signal(supersedes);
 
-    /** One latch per run and step, dropped when the run finishes. */
-    const latches = () => {
-      const runs = new Map<string, Map<string, Deferred.Deferred<void>>>();
+    /** Per run, what completes once one of its steps changes next (`changes`), replaced then. */
+    const changing = new Map<string, Deferred.Deferred<void>>();
 
-      return {
-        get: (runId: string, name: string) => {
-          const steps = runs.get(runId) ?? new Map<string, Deferred.Deferred<void>>();
-          runs.set(runId, steps);
-          let latch = steps.get(name);
+    /**
+     * Completes once a step of the run changes after the call: its row, as `publishStep` says, or what
+     * `changed` says. Taken before reading the rows, it misses no change that comes after the read.
+     */
+    const changes = (runId: string) => {
+      let change = changing.get(runId);
 
-          if (latch === undefined) {
-            latch = Deferred.makeUnsafe<void>();
-            steps.set(name, latch);
-          }
+      if (change === undefined) {
+        change = Deferred.makeUnsafe<void>();
+        changing.set(runId, change);
+      }
 
-          return latch;
-        },
-        drop: (runId: string) => runs.delete(runId),
-        /** The latch if one exists, without making one. */
-        peek: (runId: string, name: string) => runs.get(runId)?.get(name),
-        /** A step that runs again opens its latch anew. */
-        reset: (runId: string, name: string) => void runs.get(runId)?.delete(name),
-      };
+      return Deferred.await(change);
     };
 
-    /** Opens when `step` of the step returned. */
-    const stepped = latches();
-    /** The latch of each step whose `step` runs right now, by run and step. */
-    const attempts = new Map<string, Deferred.Deferred<void>>();
-    /** Opens when a task that starts from the setup runs. */
-    const wanted = latches();
+    const changed = (runId: string) =>
+      Effect.sync(() => {
+        const change = changing.get(runId);
+
+        if (change === undefined) return;
+        changing.delete(runId);
+        Deferred.doneUnsafe(change, Effect.void);
+      });
 
     /** Each builder host of another system gets as many build slots as this host. */
     const builders = buildersOf(
@@ -401,7 +449,10 @@ export const layerCore = Layer.effect(RunsCore)(
       return pool;
     };
 
-    const { flying, landing, has: inFlight } = InFlight.make();
+    /** Result keys a task's job runs for right now, in any run. */
+    const flights = InFlight.make();
+    /** What adopted workers hold until their steps take them over (`claimFor`), by `<run>\0<step>`. */
+    const adoptedClaims = new Map<string, InFlight.Claim>();
     /** Derivations a build job builds right now, in any run: a build of the same one waits for it without a slot. */
     const builds = InFlight.make();
     const workspaces = new Map<string, Set<number>>();
@@ -425,38 +476,74 @@ export const layerCore = Layer.effect(RunsCore)(
     // Workers adopted after a restart keep their slot and workspace until they finish, so no new job
     // lands in a workspace that is still in use.
     for (const adopted of jobs.adopted()) {
-      const { spec, pool } = adopted;
+      const { spec, pool, placement } = adopted;
+
+      // One whose worker reported its result runs nothing.
+      if (adopted.finished) continue;
+
+      // Taken before any run is driven again, or the run would claim the same slots for new jobs.
+      if (spec._tag === "Plan") {
+        const release = slots.plans.reserve(spec.run.project);
+        yield* jobs.settled(adopted.id).pipe(Effect.ensuring(release), Effect.forkScoped);
+        continue;
+      }
 
       const index =
         spec.workspace === null
           ? null
           : Number(/slot-(\d+)$/.exec(spec.workspace)?.[1] ?? Number.NaN);
 
-      const key = `local/${pool}/${spec.run.project}`;
+      const key = `${placement === null ? "local" : "agent"}/${pool}/${spec.run.project}`;
 
       if (index !== null && !Number.isNaN(index)) {
         workspaces.set(key, (workspaces.get(key) ?? new Set<number>()).add(index));
       }
 
-      // Taken before any run is driven again, or the run would claim the same slots for new jobs. A build's
-      // job holds a build slot, also before its derivation is known, and evaluating builds an evaluation slot.
+      // A build's job holds a build slot, also before its derivation is known, and evaluating builds an
+      // evaluation slot; an agent's job the slot that orders its agents' jobs, or their builds.
       const row = yield* Rows.loadStep(spec.run.id, spec.step).pipe(
         Effect.provideService(SqlClient.SqlClient, sql),
       );
 
-      const build = row === undefined ? null : Rows.spec(row).build;
+      const planned = row === undefined ? null : Rows.spec(row);
+      const build = planned?.build ?? null;
 
       const held =
-        spec.evaluate !== undefined
-          ? slots.evaluations
-          : build === null
-            ? slots.tasks
-            : buildSlots(build.system);
+        placement !== null
+          ? placement.deploy
+            ? slots.deploys
+            : placement.build
+              ? slots.agentBuilds
+              : slots.agents
+          : (planned?.action ?? null) !== null
+            ? slots.actions
+            : spec.evaluate !== undefined
+              ? slots.evaluations
+              : build === null
+                ? slots.tasks
+                : buildSlots(build.system);
 
       // Exactly as much of this host's memory as the job reserved when it started (Slots `hostGate`).
       const release = held.reserve(spec.run.project, undefined, adopted.reserved);
+      // Its task's key, so no other run starts the key while it runs. A shard's or file's own keys aren't
+      // known here; those run again beside it as before.
+      const at = `${spec.run.id}\0${spec.step}`;
+      const task = planned?.task ?? null;
+
+      if (
+        spec.evaluate === undefined &&
+        spec.shard === null &&
+        task !== null &&
+        task.each === null &&
+        row?.key !== null &&
+        row?.key !== undefined
+      )
+        adoptedClaims.set(at, yield* flights.hold([row.key]));
+
       // A build's reserve too, so its agent takes no job into the memory the build still holds.
-      const reserve = spec.evaluate === undefined ? build?.reserve : undefined;
+      const reserve =
+        spec.evaluate === undefined && placement === null ? build?.reserve : undefined;
+
       const holding = yield* Scope.make();
 
       if (reserve !== undefined)
@@ -467,14 +554,21 @@ export const layerCore = Layer.effect(RunsCore)(
           })
           .pipe(Scope.provide(holding));
 
-      yield* jobs
-        .settled(adopted.id)
-        .pipe(
-          Effect.ensuring(release),
-          Effect.ensuring(Scope.close(holding, Exit.void)),
-          Effect.ensuring(Effect.sync(() => index !== null && workspaces.get(key)?.delete(index))),
-          Effect.forkScoped,
-        );
+      yield* jobs.settled(adopted.id).pipe(
+        Effect.ensuring(release),
+        Effect.ensuring(Scope.close(holding, Exit.void)),
+        // Let go if no step took it over.
+        Effect.ensuring(
+          Effect.suspend(() => {
+            const claim = adoptedClaims.get(at);
+            adoptedClaims.delete(at);
+
+            return claim?.release() ?? Effect.void;
+          }),
+        ),
+        Effect.ensuring(Effect.sync(() => index !== null && workspaces.get(key)?.delete(index))),
+        Effect.forkScoped,
+      );
     }
 
     /** An agent's worker gets the path relative to its agent's workspace directory. */
@@ -503,6 +597,45 @@ export const layerCore = Layer.effect(RunsCore)(
     const db = <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
       effect.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
 
+    /** Reads the run's steps `names` whenever a step of the run changes, until `done` says what they came to. */
+    const until = <A>(
+      runId: string,
+      names: ReadonlyArray<string>,
+      done: (
+        rows: ReadonlyArray<{
+          readonly name: string;
+          readonly status: Domain.StepStatus;
+          readonly wanted: number;
+        }>,
+      ) => A | undefined,
+    ) =>
+      Effect.gen(function* () {
+        while (true) {
+          const change = changes(runId);
+
+          const rows = yield* db(
+            sql<{
+              name: string;
+              status: Domain.StepStatus;
+              wanted: number;
+            }>`select name, status, wanted from steps where run_id = ${runId} and ${sql.in("name", names)}`,
+          );
+
+          const outcome = done(rows);
+
+          if (outcome !== undefined) return outcome;
+          yield* change;
+        }
+      });
+
+    /** Waits until the run's steps `names` ended. */
+    const ended = (runId: string, names: ReadonlyArray<string>) =>
+      names.length === 0
+        ? Effect.void
+        : until(runId, names, (rows) =>
+            rows.every((r) => Rows.terminal(r.status)) ? true : undefined,
+          ).pipe(Effect.asVoid);
+
     // Runs that ended while the controller was down keep no roots for their derivations.
     const active = yield* db(
       sql<{ id: string }>`select id from runs where ${sql.in("status", activeStatuses)}`,
@@ -525,16 +658,7 @@ export const layerCore = Layer.effect(RunsCore)(
 
     /** Who a run's jobs run as. A run of the default branch is one of a commit on it (Workflow `create`). */
     const poolOf = (run: Rows.RunRow): Pool =>
-      run.trust === "trusted"
-        ? Rows.ofDefaultBranch(
-            JSON.parse(run.event) as Domain.Event,
-            projects.get(run.project)?.defaultBranch,
-          )
-          ? "default-branch"
-          : "trusted"
-        : run.fork === 1
-          ? "fork"
-          : "pr";
+      Rows.provenanceOf(run, projects.get(run.project)?.defaultBranch);
 
     /** A background check's run: its jobs take only slots nothing else wants (Slots `background`). */
     const backgroundOf = (run: Rows.RunRow) => {
@@ -557,6 +681,7 @@ export const layerCore = Layer.effect(RunsCore)(
 
     const publishStep = (runId: string, name: string) =>
       Effect.gen(function* () {
+        yield* changed(runId);
         const row = yield* db(Rows.loadStep(runId, name));
         const run = yield* db(Rows.loadRun(runId));
 
@@ -571,8 +696,9 @@ export const layerCore = Layer.effect(RunsCore)(
         yield* comments.touch(runId);
       });
 
+    /** Sends Gitea a status of the run's commit, without waiting for it (Statuses.ts). */
     const status = (run: Rows.RunRow, context: string, state: StatusState, description: string) =>
-      gitea.status(repoOf(run.project), run.sha, {
+      statuses.post(repoOf(run.project), run.sha, {
         context,
         state,
         description,
@@ -659,6 +785,7 @@ export const layerCore = Layer.effect(RunsCore)(
         where id = ${run.id} and status in ('queued', 'planning') returning id`);
 
         if (ended.length === 0) return null;
+        yield* db(Rows.forgetJobs(run.id, "plan"));
         yield* status(run, "calder", "error", message.split("\n")[0]!);
         yield* telemetry.exportSpan({
           traceId: run.trace_id,
@@ -690,6 +817,7 @@ export const layerCore = Layer.effect(RunsCore)(
           sql`update runs set status = 'cancelled', error = ${reason}, finished_at = ${Date.now()} where id = ${run.id}`,
         );
         yield* publishRun(run.id);
+        yield* db(Rows.forgetJobs(run.id));
         yield* db(sql`delete from runs where id = ${run.id}`);
         yield* Effect.logInfo(`${run.id} matches no rule, dropped`);
 
@@ -712,29 +840,112 @@ export const layerCore = Layer.effect(RunsCore)(
 
         if (run === undefined || run.status === "cancelled") return null;
 
-        if (run.plan !== null) return JSON.parse(run.plan) as PlanSpec;
+        const kept = yield* db(Rows.loadPlan(runId));
+        // The pool its plan job runs in, which the plan and its records carry: an adopted worker's, or the
+        // run's as a fresh job is dispatched, since the project's default branch may change while it waits.
+        let pool = poolOf(run);
+
+        if (kept !== undefined) {
+          // A run that planned before migration 0033, driven again such as by a retry, gets its columns now.
+          if (run.reuse === null || run.reuse === undefined)
+            yield* db(
+              sql`update runs set reuse = ${kept.reuse}, app = ${kept.app}, shells = ${JSON.stringify(Rows.shellsOf(kept))}
+              where id = ${runId}`,
+            );
+
+          return kept;
+        }
+
         const now = Date.now();
-        yield* db(
-          sql`update runs set status = 'planning', started_at = ${now} where id = ${runId}`,
+
+        // A cancel that came since the read wins: the driver then finishes the run.
+        const planning = yield* db(
+          sql`update runs set status = 'planning', started_at = ${now}
+          where id = ${runId} and status in ('queued', 'planning') returning id`,
         );
+
+        if (planning.length === 0) return null;
         yield* publishRun(runId);
 
-        const pipelineDir = yield* mirror.fetch(run.project).pipe(
-          Effect.andThen(mirror.pipelineDir(run.project, run.sha)),
-          Effect.map((dir) => ({ dir, error: null })),
-          Effect.catch((e) =>
-            Effect.succeed({
-              dir: null,
-              error: e._tag === "NoPipeline" ? "no .calder/ci.ts at this revision" : e.message,
-            }),
-          ),
-        );
+        const event = JSON.parse(run.event) as Domain.Event;
+        const log = logTo(run, "plan", run.span_id, null);
+        const earlier = yield* db(Rows.earlierPlan(run, projects.get(run.project)?.defaultBranch));
+
+        // The earlier plan the job takes, whose derivations its result is read against (Rows.trustedAttrs).
+        const handed =
+          earlier === null
+            ? null
+            : {
+                revision: earlier.revision,
+                derivations: earlier.derivations,
+                ...(earlier.app === undefined ? {} : { app: earlier.app }),
+              };
+
+        const stoppedRun = Effect.raceFirst(
+          Deferred.await(cancelSignal(runId)),
+          Deferred.await(supersedeSignal(runId)),
+        ).pipe(Effect.as(Option.none()));
+
+        // Its plan job's worker, which ran on while the controller restarted and holds its plan slot. It goes
+        // on only with the earlier plan this controller would hand a new job, and counts only if it started.
+        const found = jobs.adopted().find((a) => a.spec._tag === "Plan" && a.spec.run.id === runId);
+
+        const adopted =
+          found?.spec._tag === "Plan" &&
+          found.pool === pool &&
+          Equal.equals(found.spec.earlier ?? null, handed)
+            ? found
+            : undefined;
+
+        if (found !== undefined && adopted === undefined) yield* jobs.abandon(found.id);
+
+        const resumed =
+          adopted === undefined
+            ? undefined
+            : yield* Effect.raceFirst(
+                jobs.reattach(adopted.id, log).pipe(
+                  // One whose worker reported its result before the restart has it, however long that was.
+                  Effect.timeoutOption(
+                    adopted.finished
+                      ? Duration.infinity
+                      : Duration.millis(
+                          Math.max(
+                            0,
+                            Duration.toMillis(planTimeout) - (Date.now() - adopted.startedAt),
+                          ),
+                        ),
+                  ),
+                  Effect.map((done) =>
+                    Option.some(Option.getOrElse(done, () => ({ result: timedOut }))),
+                  ),
+                ),
+                stoppedRun,
+              );
+
+        const taken =
+          resumed !== undefined && Option.isSome(resumed) && resumed.value.result === notStarted
+            ? undefined
+            : resumed;
+
+        // What a fresh plan job reads from the forge, which an adopted one's worker already has.
+        const pipelineDir =
+          taken !== undefined
+            ? { dir: "", error: null }
+            : yield* mirror.fetch(run.project).pipe(
+                Effect.andThen(mirror.pipelineDir(run.project, run.sha)),
+                Effect.map((dir) => ({ dir, error: null })),
+                Effect.catch((e) =>
+                  Effect.succeed({
+                    dir: null,
+                    error:
+                      e._tag === "NoPipeline" ? "no .calder/ci.ts at this revision" : e.message,
+                  }),
+                ),
+              );
 
         if (pipelineDir.dir === null)
           return yield* unplanned(run, pipelineDir.error ?? "could not read the revision");
 
-        const event = JSON.parse(run.event) as Domain.Event;
-        const log = logTo(run, "plan", run.span_id, null);
         // A push to another branch than the default, such as one with a pull request open, which has its own
         // run, mostly matches no rule. Which branches the push rules name comes from an earlier plan of the
         // same pipeline, or else from a job that only reads ci.ts and needs no plan slot, so such a push
@@ -742,6 +953,7 @@ export const layerCore = Layer.effect(RunsCore)(
         const tree = yield* mirror.pipelineTree(run.project, run.sha);
 
         if (
+          taken === undefined &&
           event._tag === "Push" &&
           event.branch !== projects.get(run.project)?.defaultBranch &&
           tree !== null
@@ -776,7 +988,7 @@ export const layerCore = Layer.effect(RunsCore)(
                           requiredChecks: [],
                           rules: true,
                         },
-                        { pool: poolOf(run), onEvent: log },
+                        { pool, onEvent: log },
                       ),
                     )
                     .pipe(
@@ -811,24 +1023,15 @@ export const layerCore = Layer.effect(RunsCore)(
         }
 
         const required =
-          run.trust === "trusted" && run.branch !== null
+          taken === undefined && run.trust === "trusted" && run.branch !== null
             ? yield* gitea.requiredChecks(repoOf(run.project), run.branch)
             : [];
-
-        const earlier = yield* db(Rows.earlierPlan(run, projects.get(run.project)?.defaultBranch));
 
         const job: Job = {
           _tag: "Plan",
           run: runInfo(run, pipelineDir.dir),
           requiredChecks: required,
-          earlier:
-            earlier === null
-              ? null
-              : {
-                  revision: earlier.revision,
-                  derivations: earlier.derivations,
-                  ...(earlier.app === undefined ? {} : { app: earlier.app }),
-                },
+          earlier: handed,
         };
 
         const claim: Slots.Claim = {
@@ -843,7 +1046,7 @@ export const layerCore = Layer.effect(RunsCore)(
           owner: run.id,
         };
 
-        const waits = slots.plans.waitsFor(claim);
+        const waits = taken === undefined ? slots.plans.waitsFor(claim) : null;
 
         if (waits !== null)
           yield* log({
@@ -853,30 +1056,38 @@ export const layerCore = Layer.effect(RunsCore)(
             timestamp: Date.now(),
           });
 
-        const planned = yield* Effect.raceFirst(
-          // Records are read once the plan has its slot, so it sees what the plan ahead of it recorded.
-          slots.plans
-            .with(
-              claim,
-              Effect.flatMap(db(Rows.records(run)), (records) =>
-                jobs
-                  .run(
-                    { ...job, ...(records === undefined ? {} : { records }) },
-                    { pool: poolOf(run), onEvent: log, large: largeEvaluations(run) },
-                  )
-                  .pipe(Effect.timeoutOption(planTimeout)),
+        const planned =
+          taken ??
+          (yield* Effect.raceFirst(
+            // Records are read once the plan has its slot, so it sees what the plan ahead of it recorded.
+            slots.plans
+              .with(
+                claim,
+                Effect.suspend(() => {
+                  pool = poolOf(run);
+
+                  return Effect.flatMap(db(Rows.records(run, pool)), (records) =>
+                    jobs
+                      .run(
+                        { ...job, ...(records === undefined ? {} : { records }) },
+                        {
+                          pool,
+                          onEvent: log,
+                          large: largeEvaluations(run),
+                          adoptable: true,
+                        },
+                      )
+                      .pipe(Effect.timeoutOption(planTimeout)),
+                  );
+                }),
+              )
+              .pipe(
+                Effect.map((done) =>
+                  Option.some(Option.getOrElse(done, () => ({ result: timedOut }))),
+                ),
               ),
-            )
-            .pipe(
-              Effect.map((done) =>
-                Option.some(Option.getOrElse(done, () => ({ result: timedOut }))),
-              ),
-            ),
-          Effect.raceFirst(
-            Deferred.await(cancelSignal(runId)),
-            Deferred.await(supersedeSignal(runId)),
-          ).pipe(Effect.as(Option.none())),
-        );
+            stoppedRun,
+          ));
 
         live.finish(runId, "plan");
 
@@ -939,8 +1150,7 @@ export const layerCore = Layer.effect(RunsCore)(
         // Footprints go to their own tables, not into the stored plan, and only the controller says what a trusted run may take.
         const { recorded, held: _, trusted: _claimed, ...planned_ } = result.plan;
 
-        if (recorded !== undefined)
-          yield* db(Rows.keepRecords(run, projects.get(run.project)?.defaultBranch, recorded));
+        if (recorded !== undefined) yield* db(Rows.keepRecords(run, pool, recorded));
 
         for (const [attr, evaluation] of Object.entries(result.plan.fromRecords ?? {})) {
           yield* db(
@@ -1010,18 +1220,21 @@ export const layerCore = Layer.effect(RunsCore)(
           sql.withTransaction(
             Effect.gen(function* () {
               const updated =
-                yield* sql`update runs set status = 'running', planned_at = ${Date.now()}
+                yield* sql`update runs set status = 'running', planned_at = ${Date.now()}, reuse = ${spec.reuse},
+            app = ${spec.app}, shells = ${JSON.stringify(Rows.shellsOf(spec))}
           where id = ${runId} and status = 'planning' returning id`;
 
               if (updated.length === 0) return false;
-              yield* sql`insert into run_plans (run_id, plan) values (${runId}, ${JSON.stringify(spec)})
-          on conflict do update set plan = excluded.plan`;
+              yield* sql`insert into run_plans (run_id, plan, provenance) values (${runId}, ${JSON.stringify(spec)}, ${pool})
+          on conflict do update set plan = excluded.plan, provenance = excluded.provenance`;
 
               for (const [position, step] of spec.steps.entries()) {
                 yield* sql`insert into steps (run_id, name, kind, status, spec, position, span_id)
             values (${runId}, ${step.name}, ${step.kind}, 'pending', ${JSON.stringify(step)}, ${position}, ${Telemetry.spanId()})
             on conflict do nothing`;
               }
+
+              yield* Rows.forgetJobs(runId, "plan");
 
               return true;
             }),
@@ -1216,8 +1429,23 @@ export const layerCore = Layer.effect(RunsCore)(
         ),
       );
 
-    const settle = (run: Rows.RunRow, stale: Rows.StepRow, s: Settled) =>
+    /**
+     * Ends a step with `s`. Its outputs are rooted before any row names them, so a controller that dies in
+     * between leaves no row whose outputs the nightly collection may delete. `recorded` runs once the
+     * step's result is written, before Gitea hears of it: it lets go of the step's keys, which other runs
+     * wait for and then look up (InFlight `claim`).
+     */
+    const settle = (
+      run: Rows.RunRow,
+      stale: Rows.StepRow,
+      s: Settled,
+      recorded: Effect.Effect<void> = Effect.void,
+    ) =>
       Effect.gen(function* () {
+        // A step that ends cancelled before it reattached the worker a restart left it, such as one whose run
+        // was superseded while it waited for its setups, still takes a deploy's or an action's result.
+        if (s.status === "cancelled") yield* finishAdopted(run, stale.name);
+
         // The step's row changed while it ran (started_at, attempts); read it again.
         const row = (yield* db(Rows.loadStep(run.id, stale.name))) ?? stale;
         const now = Date.now();
@@ -1247,7 +1475,17 @@ export const layerCore = Layer.effect(RunsCore)(
             : yield* db(sql<{ run_id: string }>`select run_id from results
         where key = ${outcome.key} and status != ${outcome.status} and run_id != ${run.id} order by created_at desc limit 1`);
 
-        yield* db(sql`update steps set
+        // Outputs are rooted before rows name them, under `rooting`, which the output sweep waits for.
+        const applied = yield* Outputs.rooting.withPermits(1)(
+          Effect.gen(function* () {
+            yield* keep(s.outputs);
+
+            // The step's row and its result commit together: a passed step whose result went missing would leave
+            // other runs nothing to reuse. Only a row that hasn't ended takes an outcome.
+            return yield* db(
+              sql.withTransaction(
+                Effect.gen(function* () {
+                  const updated = yield* sql`update steps set
         status = ${s.status},
         finished_at = ${now},
         value = ${s.value === undefined ? null : JSON.stringify(s.value)},
@@ -1269,11 +1507,41 @@ export const layerCore = Layer.effect(RunsCore)(
         files_ran = ${s.files?.ran ?? null},
         files_flaky = ${s.files?.flaky ?? null},
         contradicts = ${contradicts?.run_id ?? null}
-        where run_id = ${run.id} and name = ${row.name}`);
+        where run_id = ${run.id} and name = ${row.name} and status in ('pending', 'queued', 'running')
+        returning name`;
+
+                  if (updated.length === 0) return false;
+
+                  if (outcome !== null)
+                    yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status, provenance)
+          values (${outcome.key}, ${run.id}, ${row.name}, ${run.trust}, ${JSON.stringify(s.value ?? null)}, ${JSON.stringify(s.outputs ?? {})}, ${now},
+            ${outcome.status}, ${poolOf(run)})`;
+
+                  // The results its jobs reported, which a restart would otherwise take again.
+                  yield* Rows.forgetJobs(run.id, { step: row.name });
+
+                  // What Gitea hears is queued with what it reports (Statuses.ts).
+                  if (row.kind !== "output") {
+                    const [state, description] = describe(s, row);
+                    yield* status(run, `calder/${row.name}`, state, description);
+                  }
+
+                  return true;
+                }),
+              ),
+            );
+          }),
+        );
+
+        // Another outcome came first, such as the cancel a run's end gives what never settled: it stands.
+        if (!applied) return (yield* db(Rows.loadStep(run.id, row.name)))?.status ?? s.status;
+
+        yield* recorded;
 
         if (counts !== null) {
+          const stored = yield* db(Tests.kept(run.project, tests));
           yield* db(
-            Rows.inChunks(tests, (chunk) =>
+            Rows.inChunks(stored, (chunk) =>
               sql.withTransaction(
                 Effect.forEach(
                   chunk,
@@ -1288,14 +1556,6 @@ export const layerCore = Layer.effect(RunsCore)(
           );
         }
 
-        if (outcome !== null) {
-          yield* db(sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status)
-          values (${outcome.key}, ${run.id}, ${row.name}, ${run.trust}, ${JSON.stringify(s.value ?? null)}, ${JSON.stringify(s.outputs ?? {})}, ${now},
-            ${outcome.status})`);
-        }
-
-        yield* keep(s.outputs);
-
         if (row.kind === "build" && typeof s.value === "string") {
           yield* Outputs.rootBuilt(config.stateDir, run.id, s.value).pipe(
             Effect.provideService(Exec.SpawnerTag, spawner),
@@ -1306,13 +1566,20 @@ export const layerCore = Layer.effect(RunsCore)(
         }
 
         yield* keepForDeploy(run, row, s.status);
+
+        // Workers of the step a restart left running that it settled without, such as an `each` task's
+        // whose files all passed elsewhere since, are of no use.
+        yield* Effect.forEach(
+          jobs
+            .adopted()
+            .filter(
+              (a) => a.spec._tag === "Step" && a.spec.run.id === run.id && a.spec.step === row.name,
+            ),
+          (a) => jobs.abandon(a.id),
+          { discard: true },
+        );
         live.finish(run.id, row.name);
         yield* publishStep(run.id, row.name);
-
-        if (row.kind !== "output") {
-          const [state, description] = describe(s, row);
-          yield* status(run, `calder/${row.name}`, state, description);
-        }
 
         // Gitea's combined state fails with the first failed step; the run's own status says it goes on.
         if (failed) {
@@ -1412,8 +1679,16 @@ export const layerCore = Layer.effect(RunsCore)(
      * takes only the default branch's, whose jobs run as Hauke's user there; the default branch's always
      * waits, as while an agent still runs with its old pools.
      */
-    const refuses = (run: Rows.RunRow, platform: string | null) => {
+    const refuses = (run: Rows.RunRow, name: string, platform: string | null) => {
       if (platform === null || platform === config.system) return false;
+
+      // A worker of the step a restart left running goes on, though its agent may not have connected yet.
+      if (
+        jobs
+          .adopted()
+          .some((a) => a.spec._tag === "Step" && a.spec.run.id === run.id && a.spec.step === name)
+      )
+        return false;
       const pool = poolOf(run);
 
       // As Agents `takes` places it: a portable-only agent takes no job of its own platform, and one of
@@ -1434,6 +1709,39 @@ export const layerCore = Layer.effect(RunsCore)(
 
       return host !== null && host !== hostname();
     };
+
+    /**
+     * How a step `refuses` settles, or null when it goes on. Until agents had `RefuseAfterStart` to connect
+     * again, a step it would refuse waits for an agent of its platform, and is cancelled if its run is
+     * cancelled or superseded meanwhile.
+     */
+    const refusal = (
+      run: Rows.RunRow,
+      name: string,
+      platform: string | null,
+    ): Effect.Effect<Settled | null> =>
+      Effect.gen(function* () {
+        const waits = () => refuses(run, name, platform) && Date.now() < refuseFrom;
+
+        if (waits()) {
+          yield* waiting(run.id, name, `an agent of ${platform} to connect again after a restart`);
+
+          const stopped = yield* Effect.raceFirst(
+            Effect.gen(function* () {
+              while (waits()) yield* Effect.sleep("1 second");
+
+              return false;
+            }),
+            stopping(run).pipe(Effect.as(true)),
+          );
+
+          yield* waiting(run.id, name, null);
+
+          if (stopped) return { status: "cancelled" };
+        }
+
+        return refuses(run, name, platform) ? agentsRefuse(run, platform) : null;
+      });
 
     /** Agents that take load off this host: connected, current, and not only for evaluations. */
     const helpers = () => agents.usage().filter((a) => a.connected && a.current && !a.evaluator);
@@ -1753,6 +2061,43 @@ export const layerCore = Layer.effect(RunsCore)(
      */
     const runningJobs = new Map<string, number>();
 
+    /** What a step's job reports: its log, and the test results and attempts its outcome reads. */
+    const heard =
+      (
+        run: Rows.RunRow,
+        row: Rows.StepRow,
+        shard: number | null,
+        collect: {
+          tests: Array<Extract<JobEvent, { _tag: "Tests" }>["results"][number]>;
+          attempts: number;
+        },
+      ) =>
+      (event: JobEvent) =>
+        Effect.gen(function* () {
+          yield* logTo(run, row.name, row.span_id, shard)(event);
+
+          if (event._tag === "Tests") collect.tests.push(...event.results);
+
+          if (event._tag === "Attempt")
+            collect.attempts = Math.max(collect.attempts, event.attempt);
+
+          if (event._tag === "Activity" && event.activity.end !== null) {
+            yield* telemetry.exportSpan({
+              traceId: run.trace_id,
+              spanId: Telemetry.spanId(),
+              parentId: row.span_id,
+              name: `nix ${event.activity.type} ${event.activity.drv?.replace(/^\/nix\/store\/[a-z0-9]{32}-/, "") ?? event.activity.text}`,
+              start: event.activity.start,
+              end: event.activity.end,
+              error: event.activity.failed,
+              attributes: {
+                "nix.activity": event.activity.type,
+                ...(event.activity.drv ? { "nix.drv": event.activity.drv } : {}),
+              },
+            });
+          }
+        });
+
     /**
      * Runs a job in a slot unless the run is cancelled first. Tasks get their workspace only once they
      * hold a slot, so waiting tasks don't each claim (and warm up) a workspace. Actions are never cut short.
@@ -1808,6 +2153,8 @@ export const layerCore = Layer.effect(RunsCore)(
         readonly evaluation?: boolean;
         /** A deploy of this host, for the agent that deploys it (Jobs `host`). */
         readonly host?: string;
+        /** A build of this derivation on an agent of `platform` that builds (Jobs `build`). */
+        readonly build?: string;
         /** Memory of an agent's the job holds while it runs, once it fits there (Agents `hold`). */
         readonly reserve?: { readonly agent: string; readonly memory: number };
       },
@@ -1817,33 +2164,10 @@ export const layerCore = Layer.effect(RunsCore)(
       },
     ) =>
       Effect.gen(function* () {
-        const onEvent = (event: JobEvent) =>
-          Effect.gen(function* () {
-            yield* logTo(run, row.name, row.span_id, options.shard)(event);
+        const onEvent = heard(run, row, options.shard, collect);
 
-            if (event._tag === "Tests") collect.tests.push(...event.results);
-
-            if (event._tag === "Attempt")
-              collect.attempts = Math.max(collect.attempts, event.attempt);
-
-            if (event._tag === "Activity" && event.activity.end !== null) {
-              yield* telemetry.exportSpan({
-                traceId: run.trace_id,
-                spanId: Telemetry.spanId(),
-                parentId: row.span_id,
-                name: `nix ${event.activity.type} ${event.activity.drv?.replace(/^\/nix\/store\/[a-z0-9]{32}-/, "") ?? event.activity.text}`,
-                start: event.activity.start,
-                end: event.activity.end,
-                error: event.activity.failed,
-                attributes: {
-                  "nix.activity": event.activity.type,
-                  ...(event.activity.drv ? { "nix.drv": event.activity.drv } : {}),
-                },
-              });
-            }
-          });
-
-        let landed: Effect.Effect<void> = Effect.void;
+        // Marked once however often the step starts, as when an adopted worker never started its job.
+        let landed: Effect.Effect<void> | null = null;
         const at = `${run.id}\0${row.name}`;
         let live = false;
 
@@ -1871,9 +2195,16 @@ export const layerCore = Layer.effect(RunsCore)(
             runningJobs.set(at, (runningJobs.get(at) ?? 0) + 1);
           }
 
-          if (options.flies !== undefined) landed = yield* builds.mark([options.flies]);
-          yield* db(sql`update steps set status = 'running', started_at = coalesce(started_at, ${Date.now()}), attempts = max(attempts, 1),
-          waiting = null where run_id = ${run.id} and name = ${row.name}`);
+          if (options.flies !== undefined && landed === null)
+            landed = yield* builds.mark([options.flies]);
+
+          // Only a step that hasn't ended runs: an outcome that came first, such as a cancel, stands.
+          const running =
+            yield* db(sql`update steps set status = 'running', started_at = coalesce(started_at, ${Date.now()}), attempts = max(attempts, 1),
+          waiting = null where run_id = ${run.id} and name = ${row.name} and status in ('pending', 'queued', 'running')
+          returning name`);
+
+          if (running.length === 0) return;
           yield* publishStep(run.id, row.name);
           yield* status(run, `calder/${row.name}`, "pending", "running");
         });
@@ -1890,27 +2221,38 @@ export const layerCore = Layer.effect(RunsCore)(
               : Rows.spec(row).timeout;
 
         // A worker that ran on while the controller restarted already holds its slot and workspace.
-        const adopted = options.action
-          ? undefined
-          : jobs
-              .adopted()
-              .find(
-                (a) =>
-                  a.spec.run.id === run.id &&
-                  a.spec.step === row.name &&
-                  (a.spec.shard?.index ?? null) === options.shard,
-              );
+        const adopted = jobs
+          .adopted()
+          .find(
+            (a) =>
+              a.spec._tag === "Step" &&
+              a.spec.run.id === run.id &&
+              a.spec.step === row.name &&
+              (a.spec.shard?.index ?? null) === options.shard,
+          );
 
-        // An adopted job's reserve is held from the controller's start until the job settles.
+        // An adopted job's reserve is held from the controller's start until the job settles. An action
+        // finishes what it started, as in `jobs.run`.
         const reattached =
           adopted === undefined
             ? undefined
             : Effect.gen(function* () {
                 startedAt = adopted.startedAt;
                 yield* started;
-                const done = yield* jobs.reattach(adopted.id, onEvent, timeout);
 
-                return { ...done, startedAt: adopted.startedAt };
+                const done = yield* jobs.reattach(adopted.id, onEvent, timeout, options.action);
+
+                // Its worker never started the job, so a new one runs it.
+                if (done.result === notStarted) {
+                  startedAt = null;
+
+                  return yield* fresh;
+                }
+
+                if (adopted.placement !== null && done.result._tag === "Passed")
+                  yield* options.prepared?.(adopted.placement.agent) ?? Effect.void;
+
+                return { ...done, startedAt: adopted.startedAt, pool: adopted.pool };
               });
 
         const pool = options.pool ?? poolOf(run);
@@ -1939,6 +2281,10 @@ export const layerCore = Layer.effect(RunsCore)(
               });
             let agent: string | undefined;
 
+            // A new job of the step's shard takes the place of the ones before, such as one an agent lost:
+            // what they reported counts no more.
+            yield* db(Rows.forgetJobs(run.id, { step: row.name, shard: options.shard }));
+
             const done = yield* jobs.run(job(ws), {
               pool,
               onEvent,
@@ -1957,10 +2303,14 @@ export const layerCore = Layer.effect(RunsCore)(
               systems: options.systems ?? [],
               evaluation: options.evaluation === true,
               ...(options.host === undefined ? {} : { host: options.host }),
+              ...(options.build === undefined ? {} : { build: options.build }),
               memory: options.memory ?? null,
               prefer: options.prefer ?? [],
               onAgent: (name) => Effect.sync(() => (agent = name)),
-              adoptable: !options.action,
+              adoptable: true,
+              // What would repeat what it did if it ran again.
+              keepsResult:
+                options.action || options.host !== undefined || Rows.leased(Rows.spec(row).task),
               onWaiting: (reason) => waiting(run.id, row.name, reason),
               ...(timeout === undefined ? {} : { timeout }),
             });
@@ -1968,7 +2318,7 @@ export const layerCore = Layer.effect(RunsCore)(
             if (agent !== undefined && done.result._tag === "Passed")
               yield* options.prepared?.(agent) ?? Effect.void;
 
-            return { ...done, startedAt };
+            return { ...done, startedAt, pool };
           }),
         );
 
@@ -1978,6 +2328,14 @@ export const layerCore = Layer.effect(RunsCore)(
           run: run.created_at,
           background: backgroundOf(run),
           critical: options.critical ?? Rows.spec(row).critical === true,
+          // A task's: a build or evaluation that follows a deploy is shared with work that doesn't.
+          follows:
+            row.kind === "task" &&
+            Rows.spec(row).afterDeploy === true &&
+            Rows.ofDefaultBranch(
+              JSON.parse(run.event) as Domain.Event,
+              projects.get(run.project)?.defaultBranch,
+            ),
           label: `${run.id} ${row.name}`,
           // An action waits on after its run was superseded, since nothing interrupts it.
           ...(options.action ? {} : { owner: run.id }),
@@ -1987,16 +2345,15 @@ export const layerCore = Layer.effect(RunsCore)(
           ...(options.deploy === true ? { deploy: true } : {}),
         };
 
-        const work = (
-          reattached ??
-          options.slots.with(claim, running, (busy) =>
-            waiting(run.id, row.name, `${options.what}: ${busy}`),
-          )
-        ).pipe(
+        const fresh = options.slots.with(claim, running, (busy) =>
+          waiting(run.id, row.name, `${options.what}: ${busy}`),
+        );
+
+        const work = (reattached ?? fresh).pipe(
           Effect.ensuring(
             Effect.andThen(
               ended,
-              Effect.suspend(() => landed),
+              Effect.suspend(() => landed ?? Effect.void),
             ),
           ),
         );
@@ -2007,6 +2364,7 @@ export const layerCore = Layer.effect(RunsCore)(
           usage: { cpuSeconds: null, memoryPeakBytes: null },
           id: "",
           startedAt: null,
+          pool,
         };
 
         const cancelled = Deferred.await(cancelSignal(run.id)).pipe(
@@ -2095,8 +2453,12 @@ export const layerCore = Layer.effect(RunsCore)(
      * waits for the first of them, or until all of them settled without asking. It runs at once when one
      * of them runs whatever earlier results exist, or when another kind of step waits for it.
      */
-    const asked = (run: Rows.PlannedRunRow, setup: string, steps: ReadonlyArray<Rows.StepRow>) => {
-      const reuse = (JSON.parse(run.plan ?? "{}") as PlanSpec).reuse;
+    const asked = (
+      run: Rows.RunRow,
+      reuse: PlanSpec["reuse"],
+      setup: string,
+      steps: ReadonlyArray<Rows.StepRow>,
+    ) => {
       const kinds = new Map(steps.map((s) => [s.name, s.kind]));
 
       const dependents = steps
@@ -2115,11 +2477,12 @@ export const layerCore = Layer.effect(RunsCore)(
 
       if (eager) return Effect.succeed(true);
 
-      return Effect.raceFirst(
-        Deferred.await(wanted.get(run.id, setup)).pipe(Effect.as(true)),
-        Effect.forEach(starters, (s) => Deferred.await(stepped.get(run.id, s.name)), {
-          discard: true,
-        }).pipe(Effect.as(false)),
+      return until(run.id, [setup, ...starters.map((s) => s.name)], (rows) =>
+        rows.some((r) => r.name === setup && r.wanted === 1)
+          ? true
+          : rows.every((r) => r.name === setup || Rows.terminal(r.status))
+            ? false
+            : undefined,
       );
     };
 
@@ -2130,9 +2493,10 @@ export const layerCore = Layer.effect(RunsCore)(
     const ready = (run: Rows.RunRow, row: Rows.StepRow, setups: ReadonlyArray<string>) =>
       Effect.gen(function* () {
         if (setups.length === 0) return null;
-        yield* Effect.forEach(setups, (s) => Deferred.succeed(wanted.get(run.id, s), undefined), {
-          discard: true,
-        });
+        yield* db(
+          sql`update steps set wanted = 1 where run_id = ${run.id} and ${sql.in("name", setups)} and wanted = 0`,
+        );
+        yield* changed(run.id);
 
         // A task whose setup still runs isn't waiting for a slot yet, so its queue time starts after.
         const waits = (yield* db(Rows.loadSteps(run.id))).some(
@@ -2141,18 +2505,18 @@ export const layerCore = Layer.effect(RunsCore)(
 
         if (waits) {
           yield* db(
-            sql`update steps set status = 'pending', waiting = ${`setup ${setups.join(", ")}`} where run_id = ${run.id} and name = ${row.name}`,
+            sql`update steps set status = 'pending', waiting = ${`setup ${setups.join(", ")}`} where run_id = ${run.id} and name = ${row.name}
+            and status in ('pending', 'queued', 'running')`,
           );
           yield* publishStep(run.id, row.name);
         }
 
-        yield* Effect.forEach(setups, (s) => Deferred.await(stepped.get(run.id, s)), {
-          discard: true,
-        });
+        yield* ended(run.id, setups);
 
         if (waits) {
           yield* db(
-            sql`update steps set status = 'queued', queued_at = ${Date.now()}, waiting = null where run_id = ${run.id} and name = ${row.name}`,
+            sql`update steps set status = 'queued', queued_at = ${Date.now()}, waiting = null where run_id = ${run.id} and name = ${row.name}
+            and status in ('pending', 'queued', 'running')`,
           );
           yield* publishStep(run.id, row.name);
         }
@@ -2274,18 +2638,23 @@ export const layerCore = Layer.effect(RunsCore)(
         } satisfies Job;
       });
 
-    /** What evaluations recorded, which counts for their run's trust wherever they ran. */
-    type Kept = ReadonlyArray<Records>;
+    /** What evaluations recorded, with the pool each ran in, which the records carry wherever they ran. */
+    type Kept = ReadonlyArray<{ readonly recorded: Records; readonly pool: Pool }>;
 
-    const recordsOf = (result: JobResult): Kept =>
-      result._tag === "Evaluated" && result.recorded !== undefined ? [result.recorded] : [];
+    const recordsOf = (result: JobResult, pool: Pool): Kept =>
+      result._tag === "Evaluated" && result.recorded !== undefined
+        ? [{ recorded: result.recorded, pool }]
+        : [];
 
-    /** Evaluates builds here, in an evaluation slot; what it records counts for the run's trust. */
+    /**
+     * Evaluates builds here, in an evaluation slot; what it records counts for the pool it ran in, which is
+     * among the `pools` of the evaluations its result comes from.
+     */
     const evaluateLocally = (run: Rows.RunRow, row: Rows.StepRow, job: Job, critical: boolean) =>
       Effect.map(evaluateHere(run, row, job, critical), (r) => {
         const result = sanitized(r.result);
 
-        return { ...r, result, records: recordsOf(result) };
+        return { ...r, result, records: recordsOf(result, r.pool), pools: [r.pool] };
       }).pipe(Effect.tap((r) => measured(run, r.result)));
 
     /**
@@ -2369,13 +2738,17 @@ export const layerCore = Layer.effect(RunsCore)(
             null,
           )({ _tag: "Log", stream: "calder", text, timestamp: Date.now() });
 
-        // A local worker that evaluated across a restart goes on, and `execute` reattaches to it: it ran in
-        // this host's sandbox, so its records count for the run's trust, whatever agent connected since.
+        // A worker that evaluated across a restart goes on where it runs, and `execute` reattaches to it: a
+        // local one ran in this host's sandbox, so its records count for the pool it ran in, whatever agent
+        // connected since; an agent's is checked as any agent's evaluation.
         const adopted = jobs
           .adopted()
-          .some(
+          .find(
             (a) =>
-              a.spec.run.id === run.id && a.spec.step === row.name && a.spec.evaluate !== undefined,
+              a.spec._tag === "Step" &&
+              a.spec.run.id === run.id &&
+              a.spec.step === row.name &&
+              a.spec.evaluate !== undefined,
           );
 
         // The plan's derivations go to the agent's commands as arguments: anything but a store path stays here.
@@ -2392,11 +2765,11 @@ export const layerCore = Layer.effect(RunsCore)(
         if (
           job._tag === "Step" &&
           job.evaluate !== undefined &&
-          !adopted &&
+          adopted?.placement !== null &&
           odd === undefined &&
           // An agent that evaluates is connected, or was moments ago (Agents `evaluating`). It evaluates in
           // the run's pool, a pull request's in its sandbox (Agents `takesEvaluation`).
-          (yield* agents.evaluating(poolOf(run)))
+          (adopted !== undefined || (yield* agents.evaluating(poolOf(run))))
         ) {
           const remote = yield* forEvaluator(job, run.project);
 
@@ -2419,7 +2792,7 @@ export const layerCore = Layer.effect(RunsCore)(
             { tests: [], attempts: 0 },
           );
 
-          if (stopped(r)) return { ...r, records: [] as Kept };
+          if (stopped(r)) return { ...r, records: [] as Kept, pools: [] };
           yield* measured(run, r.result);
 
           const odder =
@@ -2443,7 +2816,7 @@ export const layerCore = Layer.effect(RunsCore)(
             const missing = drvs.length === 0 ? [] : yield* invalid(drvs);
 
             if (missing.length === 0) {
-              const kept = recordsOf(agent);
+              const kept = recordsOf(agent, r.pool);
               const { recorded: _, ...result } = agent;
 
               // What Nix couldn't evaluate there (an error tryEval can't catch, such as an import from another
@@ -2452,7 +2825,8 @@ export const layerCore = Layer.effect(RunsCore)(
                 (b) => b.name in agent.tooLarge || agent.errors?.[b.name] !== undefined,
               );
 
-              if (failed.length === 0) return { ...r, result: result as JobResult, records: kept };
+              if (failed.length === 0)
+                return { ...r, result: result as JobResult, records: kept, pools: [r.pool] };
 
               const reason =
                 agent.tooLarge[failed[0]!.name] ?? agent.errors?.[failed[0]!.name] ?? "it threw";
@@ -2482,13 +2856,14 @@ export const layerCore = Layer.effect(RunsCore)(
               if (local.result._tag !== "Evaluated") {
                 yield* say(`evaluating them here failed too: ${why(local.result)}`);
 
-                return { ...r, result: result as JobResult, records: kept };
+                return { ...r, result: result as JobResult, records: kept, pools: [r.pool] };
               }
 
               return {
                 ...local,
                 result: merged(result as Evaluated, local.result),
                 records: [...kept, ...local.records],
+                pools: [r.pool, ...local.pools],
               };
             }
 
@@ -2498,7 +2873,7 @@ export const layerCore = Layer.effect(RunsCore)(
           } else if (!here && r.startedAt !== null && (yield* agents.evaluating(poolOf(run)))) {
             // An agent ran it and failed, such as at the push: it runs there once more. One that no agent
             // took evaluates here at once.
-            return { ...r, records: [] as Kept };
+            return { ...r, records: [] as Kept, pools: [] };
           } else {
             yield* say(
               `evaluating on an agent failed: ${why(r.result)}; the builds are evaluated here`,
@@ -2517,6 +2892,7 @@ export const layerCore = Layer.effect(RunsCore)(
       run: Rows.RunRow,
       result: Extract<JobResult, { _tag: "Evaluated" }>,
       records: Kept,
+      pools: ReadonlyArray<Pool>,
     ) =>
       Effect.gen(function* () {
         const { derivations, uses } = result;
@@ -2525,16 +2901,32 @@ export const layerCore = Layer.effect(RunsCore)(
           Object.values(derivations).flatMap((d) => (d === null ? [] : [d.drv])),
         );
 
-        for (const recorded of records)
-          yield* db(Rows.keepRecords(run, projects.get(run.project)?.defaultBranch, recorded));
+        for (const { recorded, pool } of records) yield* db(Rows.keepRecords(run, pool, recorded));
 
         const changed = yield* db(
           sql.withTransaction(
             Effect.gen(function* () {
-              const stored = (yield* Rows.loadRun(run.id))?.plan;
+              const plan = yield* Rows.loadPlan(run.id);
 
-              if (stored === null || stored === undefined) return [];
-              const plan = JSON.parse(stored) as PlanSpec;
+              if (plan === undefined) return [];
+
+              const [stored] = yield* sql<{
+                provenance: Pool | null;
+              }>`select provenance from run_plans where run_id = ${run.id}`;
+
+              const writer =
+                stored?.provenance ??
+                Rows.provenanceOf(run, projects.get(run.project)?.defaultBranch);
+
+              // An evaluation of another pool than the plan's, as when the default branch changed between them,
+              // leaves a plan no run takes: within a run only the default branch's pool and the trusted one
+              // differ, and the plan is then only as trusted as a push of another branch's. A plan from before
+              // migration 0037 gets its pool as of now, so a later change of the default branch can't promote
+              // what an evaluation added; as the default branch's it stays without one, since it may have
+              // planned while its branch wasn't.
+              const provenance = !pools.every((p) => p === writer)
+                ? "trusted"
+                : (stored?.provenance ?? (writer === "default-branch" ? null : writer));
 
               const deps = new Map(
                 plan.steps.map((s) => [s.name, new Set([...s.needs, ...s.after, ...s.exits])]),
@@ -2594,8 +2986,10 @@ export const layerCore = Layer.effect(RunsCore)(
                   ? {}
                   : { trusted: [...new Set([...plan.trusted, ...Object.keys(attrs)])].toSorted() };
 
-              yield* sql`update run_plans set plan = ${JSON.stringify({ ...plan, steps, derivations: { ...plan.derivations, ...attrs }, ...trusted })}
-          where run_id = ${run.id}`;
+              const merged = { ...plan.derivations, ...attrs };
+              yield* sql`update run_plans set plan = ${JSON.stringify({ ...plan, steps, derivations: merged, ...trusted })},
+          provenance = ${provenance} where run_id = ${run.id}`;
+              yield* sql`update runs set shells = ${JSON.stringify(Rows.shellsOf({ derivations: merged }))} where id = ${run.id}`;
 
               const updated = steps.filter(
                 // oxlint-disable-next-line schnau/no-json-stringify-equality -- a step changed when the spec its row stores as JSON would
@@ -2650,9 +3044,7 @@ export const layerCore = Layer.effect(RunsCore)(
               : [{ name: s.name, build: s.build, critical: s.critical === true }],
           );
 
-          const order =
-            (JSON.parse((yield* db(Rows.loadRun(run.id)))?.plan ?? "{}") as PlanSpec).deferred ??
-            [];
+          const order = (yield* db(Rows.loadPlan(run.id)))?.deferred ?? [];
 
           const rank = (attr: string) =>
             order.includes(attr) ? order.indexOf(attr) : order.length;
@@ -2668,8 +3060,13 @@ export const layerCore = Layer.effect(RunsCore)(
 
           // A worker that was evaluating when the controller restarted goes on, as its step's job.
           const by =
-            jobs.adopted().find((a) => a.spec.run.id === run.id && a.spec.evaluate !== undefined)
-              ?.spec.step ?? name;
+            jobs
+              .adopted()
+              .flatMap((a) =>
+                a.spec._tag === "Step" && a.spec.run.id === run.id && a.spec.evaluate !== undefined
+                  ? [a.spec.step]
+                  : [],
+              )[0] ?? name;
 
           const row = (yield* db(Rows.loadStep(run.id, by)))!;
           const critical = builds.some((b) => b.build.drv === null && b.critical);
@@ -2703,7 +3100,7 @@ export const layerCore = Layer.effect(RunsCore)(
             return new Map<string, string>();
           }
 
-          yield* applyEvaluated(run, r.result, r.records);
+          yield* applyEvaluated(run, r.result, r.records, r.pools);
 
           return new Map(Object.entries(r.result.tooLarge));
         });
@@ -2811,14 +3208,118 @@ export const layerCore = Layer.effect(RunsCore)(
         } satisfies Settled;
       });
 
-    const step = (runId: string, name: string) => {
-      // The latch of this attempt. A step's row ends before its Gitea status and telemetry do, so a retry
-      // (`retry`) waits for this attempt to return before it puts the step back and opens a new latch.
-      const latch = stepped.get(runId, name);
-      const attempt = `${runId}\0${name}`;
+    /**
+     * Takes `keys` for a step's jobs, waiting while other jobs hold them unless the step runs whatever
+     * results exist (`wait` false), and returns undefined once the run is cancelled or superseded meanwhile.
+     * A step whose worker the controller adopted takes over what that worker held. Released when the step
+     * ends, at the latest.
+     */
+    /** Completes once the run is cancelled or superseded. */
+    const stopping = (run: Rows.RunRow) =>
+      Effect.raceFirst(
+        Deferred.await(cancelSignal(run.id)),
+        Deferred.await(supersedeSignal(run.id)),
+      ).pipe(Effect.asVoid);
 
-      return Effect.gen(function* () {
-        attempts.set(attempt, latch);
+    /**
+     * Waits until no other job holds any of `keys`, raising those it waits for unless the run is background
+     * work; false once the run is cancelled or superseded meanwhile.
+     */
+    const landed = (run: Rows.RunRow, keys: ReadonlyArray<string>) =>
+      Effect.raceFirst(
+        flights.landing(keys, { raise: !backgroundOf(run) }).pipe(Effect.as(true)),
+        stopping(run).pipe(Effect.as(false)),
+      );
+
+    /**
+     * Takes `keys` for a step's jobs, waiting while other jobs hold them unless the step runs whatever
+     * results exist (`wait` false), and returns undefined once the run is cancelled or superseded meanwhile.
+     * A step whose worker the controller adopted takes over what that worker held. A claim is taken and
+     * given its release in one step, which no interrupt splits; only the wait before is interruptible.
+     * Released when the step ends, at the latest.
+     */
+    const claimFor = (run: Rows.RunRow, name: string, keys: ReadonlyArray<string>, wait: boolean) =>
+      Effect.gen(function* () {
+        const at = `${run.id}\0${name}`;
+
+        while (true) {
+          // Looks and takes in one synchronous step: a key another job took since the wait sends it back to
+          // waiting instead of leaving it a part of the keys.
+          const claim = yield* Effect.acquireRelease(
+            Effect.sync(() => {
+              const adopted = adoptedClaims.get(at);
+
+              if (adopted !== undefined) {
+                adoptedClaims.delete(at);
+
+                return adopted;
+              }
+
+              return wait && keys.some((k) => flights.has(k)) ? undefined : flights.takeNow(keys);
+            }),
+            (c) => c?.release() ?? Effect.void,
+          );
+
+          if (claim !== undefined) return claim;
+
+          if (!(yield* landed(run, keys))) return undefined;
+        }
+      });
+
+    /** The values of other steps that a task interpolates, which its key covers. */
+    const interpolated = (task: TaskSpec, byName: ReadonlyMap<string, Rows.StepRow>) =>
+      Object.fromEntries(
+        task.interpolates.map((n) => [n, JSON.parse(byName.get(n)?.value ?? "null")]),
+      );
+
+    /**
+     * Records how a shard of a task ended, and the result of its key once it passed. Its outputs are rooted
+     * before its rows name them, and its row and result commit together.
+     */
+    const recordShard = (
+      run: Rows.RunRow,
+      name: string,
+      index: number,
+      key: string,
+      r: { readonly result: JobResult; readonly usage: Usage; readonly startedAt: number | null },
+    ) =>
+      Effect.gen(function* () {
+        const now = Date.now();
+
+        yield* Outputs.rooting.withPermits(1)(
+          Effect.gen(function* () {
+            if (r.result._tag === "Passed") yield* keep(r.result.outputs);
+
+            yield* db(
+              sql.withTransaction(
+                Effect.gen(function* () {
+                  yield* sql`insert or replace into shards (run_id, step, shard, key, status, started_at, finished_at, cpu_seconds, memory_peak)
+                  values (${run.id}, ${name}, ${index}, ${key}, ${r.result._tag === "Passed" ? "passed" : "failed"}, ${r.startedAt}, ${now},
+                    ${r.usage.cpuSeconds}, ${r.usage.memoryPeakBytes})`;
+
+                  if (r.result._tag === "Passed")
+                    yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, provenance)
+                    values (${key}, ${run.id}, ${name}, ${run.trust}, ${JSON.stringify(r.result.value ?? null)},
+                      ${JSON.stringify(r.result.outputs ?? {})}, ${now}, ${poolOf(run)})`;
+                }),
+              ),
+            );
+          }),
+        );
+
+        if (r.startedAt !== null)
+          yield* estimates.shardSettled(run.project, {
+            run: run.id,
+            step: name,
+            index,
+            startedAt: r.startedAt,
+            finishedAt: now,
+            memoryPeak: r.usage.memoryPeakBytes,
+          });
+      });
+
+    const step = (runId: string, name: string) =>
+      Effect.gen(function* () {
         const run = yield* db(Rows.loadRun(runId));
         const row = yield* db(Rows.loadStep(runId, name));
 
@@ -2826,6 +3327,7 @@ export const layerCore = Layer.effect(RunsCore)(
 
         if (Rows.terminal(row.status)) return row.status;
 
+        // Such as one superseded since the restart, whose deploy goes on (`settle`).
         if (run.status === "cancelled") return yield* settle(run, row, { status: "cancelled" });
 
         const spec = Rows.spec(row);
@@ -2857,9 +3359,7 @@ export const layerCore = Layer.effect(RunsCore)(
         );
 
         if (late.length > 0) {
-          yield* Effect.forEach(late, (n) => Deferred.await(stepped.get(runId, n)), {
-            discard: true,
-          });
+          yield* ended(runId, late);
           all = yield* db(Rows.loadSteps(runId));
           byName = new Map(all.map((s) => [s.name, s]));
         }
@@ -2882,7 +3382,10 @@ export const layerCore = Layer.effect(RunsCore)(
           });
         }
 
-        if (spec.setup !== null && !(yield* asked(run, name, all))) {
+        // What the step needs of the run's plan, from its columns: the plan itself is up to 1.4 MB.
+        const { reuse, shells: planShells } = Rows.planned(run);
+
+        if (spec.setup !== null && !(yield* asked(run, reuse, name, all))) {
           const cancelled = (yield* db(Rows.loadRun(runId)))?.status === "cancelled";
 
           return yield* settle(
@@ -2895,7 +3398,8 @@ export const layerCore = Layer.effect(RunsCore)(
         }
 
         yield* db(
-          sql`update steps set status = 'queued', queued_at = ${Date.now()} where run_id = ${runId} and name = ${name}`,
+          sql`update steps set status = 'queued', queued_at = ${Date.now()} where run_id = ${runId} and name = ${name}
+          and status in ('pending', 'queued', 'running')`,
         );
         yield* publishStep(runId, name);
 
@@ -2907,19 +3411,8 @@ export const layerCore = Layer.effect(RunsCore)(
 
         const inputs = Object.fromEntries(read.map((n) => [n, outcomeOf(byName.get(n)!)]));
         const expected = Estimates.of(yield* estimates.steps(run.project), name);
-        const plan = JSON.parse(run.plan ?? "{}") as PlanSpec;
-
         // The dev shells the plan evaluated, which a task or setup enters without evaluating the flake again.
-        const shells =
-          spec.task === null && spec.setup === null
-            ? {}
-            : {
-                shells: Object.fromEntries(
-                  Object.entries(plan.derivations ?? {}).flatMap(([attr, d]) =>
-                    attr.startsWith("devShells.") && d !== null ? [[attr, d.drv]] : [],
-                  ),
-                ),
-              };
+        const shells = spec.task === null && spec.setup === null ? {} : { shells: planShells };
 
         const pipelineDir = yield* mirror.pipelineDir(run.project, run.sha).pipe(Effect.orDie);
         const info = runInfo(run, pipelineDir);
@@ -3004,7 +3497,7 @@ export const layerCore = Layer.effect(RunsCore)(
               if (stopped(alone)) return yield* settle(run, now, { status: "cancelled" });
 
               if (alone.result._tag === "Evaluated")
-                yield* applyEvaluated(run, alone.result, alone.records);
+                yield* applyEvaluated(run, alone.result, alone.records, alone.pools);
               evaluated = Rows.spec((yield* db(Rows.loadStep(runId, name))) ?? now);
               build = evaluated.build ?? build;
 
@@ -3028,9 +3521,7 @@ export const layerCore = Layer.effect(RunsCore)(
 
             // The builds it turned out to use, as a plan that evaluated it would have had it wait for.
             const uses = evaluated.needs.filter((n) => !spec.needs.includes(n));
-            yield* Effect.forEach(uses, (n) => Deferred.await(stepped.get(runId, n)), {
-              discard: true,
-            });
+            yield* ended(runId, uses);
 
             const after = new Map(
               (yield* db(Rows.loadSteps(runId))).map((s) => [s.name, s.status]),
@@ -3079,7 +3570,7 @@ export const layerCore = Layer.effect(RunsCore)(
           // A rerun of a run that ended has no roots left; one the plan made holds already.
           if (drv !== null) yield* rootDerivations(run, [drv]);
 
-          const once = () =>
+          const here = (): Effect.Effect<Executed> =>
             Effect.gen(function* () {
               return yield* execute(
                 run,
@@ -3116,16 +3607,123 @@ export const layerCore = Layer.effect(RunsCore)(
                         : build.reserve.memory,
                   ...(drv === null
                     ? {}
-                    : { flies: drv, stops: stopsBuild(run.project, drv, buildSlots(system)) }),
+                    : {
+                        flies: drv,
+                        stops: stopsBuild(
+                          run.project,
+                          drv,
+                          () => buildSlots(system).usage().waiting,
+                        ),
+                      }),
                   ...(build.reserve === undefined ? {} : { reserve: build.reserve }),
                 },
                 collect,
               );
             });
 
+          // The agent's worker fetches what local workers read from disk, like any agent's.
+          const remote = {
+            ...info,
+            flake: "",
+            mirror: `${config.url.replace(/\/$/, "")}/git/${run.project}.git`,
+            mirrors: {},
+            pipelineDir: "",
+            system: system ?? config.system,
+          };
+
+          const on = (derivation: string, offload: boolean) =>
+            execute(
+              run,
+              row,
+              () => stepJob({ run: remote, derivation }),
+              {
+                slots: slots.agentBuilds,
+                what: "an agent's build slot",
+                expected,
+                action: false,
+                shard: null,
+                workspace: false,
+                platform: system ?? config.system,
+                build: derivation,
+                offload,
+                flies: derivation,
+                // Only a build its agent can take: one of the same pool.
+                stops: stopsBuild(run.project, derivation, () =>
+                  agents.waitingBuilds(system ?? config.system, poolOf(run)),
+                ),
+              },
+              collect,
+            );
+
+          const log = (text: string) =>
+            logTo(
+              run,
+              name,
+              row.span_id,
+              null,
+            )({ _tag: "Log", stream: "calder", text, timestamp: Date.now() });
+
+          /**
+           * Builds where `builder` says: on an agent, whose worker publishes the outputs to the binary cache before
+           * it passes, or here. What goes wrong on the agent other than the build itself, such as an agent that
+           * went away or a cache that lacks the output after all, builds here instead.
+           */
+          const once = () =>
+            Effect.gen(function* () {
+              // A build a restart left running goes on where it ran, though its agent may not be back yet.
+              const resumed = jobs
+                .adopted()
+                .find(
+                  (a) =>
+                    a.spec._tag === "Step" &&
+                    a.spec.run.id === runId &&
+                    a.spec.step === name &&
+                    a.spec.evaluate === undefined,
+                );
+
+              const where =
+                drv === null
+                  ? null
+                  : resumed !== undefined
+                    ? resumed.placement === null
+                      ? null
+                      : "wait"
+                    : builder(run, system, build.reserve);
+
+              if (drv === null || where === null) return yield* here();
+              const r = yield* on(drv, where === "offload");
+
+              if (stopped(r)) return r;
+
+              // No agent took it: none had a build slot left once it came to it, or the last that builds its
+              // system left while it waited.
+              if (r.startedAt === null && r.result._tag === "Lost") {
+                if (where === "wait")
+                  yield* log(
+                    `no agent that builds ${system} is around any more, so it builds here`,
+                  );
+
+                return yield* here();
+              }
+
+              const out = r.result._tag === "Passed" ? r.result.value : null;
+
+              const failure =
+                r.result._tag === "Died" || r.result._tag === "Lost"
+                  ? r.result.message.split("\n")[0]
+                  : typeof out === "string" && !(yield* cached(out))
+                    ? `the binary cache doesn't have ${out}, which the agent built`
+                    : null;
+
+              if (failure === null) return { ...r, agent: true as const };
+              yield* log(`on the agent: ${failure}, so it builds here`);
+
+              return yield* here();
+            });
+
           // A build the controller restarted in the middle of goes on from the attempt it was at.
           let attempt = Math.max(1, row.attempts);
-          let r = yield* once();
+          let r: Executed & { readonly agent?: true } = yield* once();
 
           // An infrastructure failure, such as a builder that couldn't be reached, gets more attempts, each
           // after a wait without a slot. The step fails only once the last attempt failed the same way.
@@ -3148,7 +3746,8 @@ export const layerCore = Layer.effect(RunsCore)(
               null,
             )({ _tag: "Log", stream: "calder", text, timestamp: Date.now() });
             yield* db(sql`update steps set status = 'queued', waiting = ${`another attempt after an infrastructure failure: ${cause}`},
-            attempts = max(attempts, ${attempt}) where run_id = ${runId} and name = ${name}`);
+            attempts = max(attempts, ${attempt}) where run_id = ${runId} and name = ${name}
+            and status in ('pending', 'queued', 'running')`);
             yield* publishStep(runId, name);
 
             const ended = yield* Effect.raceFirst(
@@ -3165,7 +3764,8 @@ export const layerCore = Layer.effect(RunsCore)(
 
           if (stopped(r)) return yield* settle(run, row, { status: "cancelled" });
 
-          if (r.result._tag === "Passed" && typeof r.result.value === "string")
+          // An agent's build is in the binary cache already (`once`).
+          if (r.result._tag === "Passed" && typeof r.result.value === "string" && !r.agent)
             yield* share(run, name, r.result.value);
 
           return yield* settle(
@@ -3178,7 +3778,9 @@ export const layerCore = Layer.effect(RunsCore)(
         if (spec.setup !== null) {
           const { deps, platform, systems = [] } = spec.setup;
 
-          if (refuses(run, platform)) return yield* settle(run, row, agentsRefuse(run, platform));
+          const turned = yield* refusal(run, name, platform);
+
+          if (turned !== null) return yield* settle(run, row, turned);
 
           // A portable setup goes where its tasks may go, like them (`placed`): to an agent with room, or
           // to the first that frees up while it waits here. Its tasks then prefer that agent, which keeps
@@ -3389,16 +3991,12 @@ export const layerCore = Layer.effect(RunsCore)(
         }
 
         const task = spec.task!;
-
-        const values = Object.fromEntries(
-          task.interpolates.map((n) => [n, JSON.parse(byName.get(n)?.value ?? "null")]),
-        );
-
+        const values = interpolated(task, byName);
         const prepared = ready(run, row, setups);
 
         if (task.each !== null)
           return yield* eachTask(run, row, task, task.each, values, {
-            plan,
+            reuse,
             info,
             stepJob,
             collect,
@@ -3441,21 +4039,17 @@ export const layerCore = Layer.effect(RunsCore)(
 
         if (again !== undefined) return yield* settle(run, row, again);
 
-        const reusable = Rows.reusable(spec, plan.reuse);
-        // Pull-request runs take any result. Trusted runs take trusted ones, and with reuse "all" also
-        // those of same-repo pull requests, which the same people push.
-        const prResults = run.trust === "pr" || plan.reuse === "all";
+        const reusable = Rows.reusable(spec, reuse);
+        const takes = Trust.reusable(poolOf(run), "result", reuse);
 
         const lookup = (k: string) =>
           db(sql<{
             run_id: string;
             value: string | null;
             outputs: string | null;
-          }>`select results.run_id, results.value,
-            results.outputs from results join runs on runs.id = results.run_id
-          where results.key = ${k} and results.status = 'passed'
-            and (results.trust = 'trusted' or (${prResults ? 1 : 0} = 1 and runs.fork = 0))
-          order by results.created_at desc limit 1`).pipe(
+          }>`select run_id, value, outputs from results
+          where key = ${k} and status = 'passed' and ${sql.in("provenance", takes)}
+          order by created_at desc limit 1`).pipe(
             // A result whose outputs left the store, such as one from before Calder kept them, is no use.
             Effect.map((rows) =>
               rows.find((hit) =>
@@ -3479,39 +4073,38 @@ export const layerCore = Layer.effect(RunsCore)(
         });
 
         if (reusable) {
-          yield* landing(count === 1 ? [key] : shardKeys, { raise: !backgroundOf(run) });
-          const hit = yield* lookup(key);
+          const producing = shardKeys.some((k) => flights.has(k));
+          let hit = yield* lookup(key);
+
+          // Another run's job makes it right now, or made it while this one looked: wait for it before
+          // refusing a platform or preparing setups for nothing. Not for a worker this step adopted, whose
+          // key its own claim holds.
+          if (
+            hit === undefined &&
+            !adoptedClaims.has(`${runId}\0${name}`) &&
+            (producing || shardKeys.some((k) => flights.has(k)))
+          ) {
+            if (!(yield* landed(run, shardKeys)))
+              return yield* settle(run, row, { status: "cancelled" });
+            hit = yield* lookup(key);
+          }
 
           if (hit !== undefined) return yield* settle(run, row, reused(hit));
         }
 
-        // A preview's secrets stay on this host, so one of another platform has nowhere to run.
-        if (preview && task.platform !== null && task.platform !== config.system) {
-          return yield* settle(run, row, {
-            status: "died",
-            error: {
-              tag: "Died",
-              message: `a preview task gets secrets, which stay on ${config.system}, so it can't run on ${task.platform}`,
-              json: null,
-            },
-          });
-        }
-
-        if (refuses(run, task.platform))
-          return yield* settle(run, row, agentsRefuse(run, task.platform));
         const sharded = count > 1;
 
         // Shards that passed with the same key before don't run again.
-        const shardHits =
+        const shardHits: Array<Effect.Success<ReturnType<typeof lookup>>> =
           reusable && sharded
             ? yield* Effect.forEach(shardKeys, lookup)
             : shardKeys.map(() => undefined);
 
-        for (const [i, hit] of shardHits.entries()) {
-          if (hit === undefined) continue;
-          yield* db(sql`insert or replace into shards (run_id, step, shard, key, status, reused_from)
-          values (${runId}, ${name}, ${i + 1}, ${shardKeys[i]!}, 'reused', ${hit.run_id})`);
-        }
+        const reusedShard = (i: number) =>
+          db(sql`insert or replace into shards (run_id, step, shard, key, status, reused_from)
+          values (${runId}, ${name}, ${i + 1}, ${shardKeys[i]!}, 'reused', ${shardHits[i]!.run_id})`);
+
+        for (const [i, hit] of shardHits.entries()) if (hit !== undefined) yield* reusedShard(i);
 
         const perShard = sharded
           ? ((yield* estimates.shards(run.project)).get(name) ?? expected)
@@ -3519,88 +4112,130 @@ export const layerCore = Layer.effect(RunsCore)(
 
         const withdraw = Deferred.makeUnsafe<void>();
         let failed = false;
-        const pending = shardHits.flatMap((hit, i) => (hit === undefined ? [i + 1] : []));
+        let pending = shardHits.flatMap((hit, i) => (hit === undefined ? [i + 1] : []));
+
+        // Where it can run matters only for shards that run: one whose shards all passed before is reused.
+        if (pending.length > 0) {
+          // A preview's secrets stay on this host, so one of another platform has nowhere to run.
+          if (preview && task.platform !== null && task.platform !== config.system) {
+            return yield* settle(run, row, {
+              status: "died",
+              error: {
+                tag: "Died",
+                message: `a preview task gets secrets, which stay on ${config.system}, so it can't run on ${task.platform}`,
+                json: null,
+              },
+            });
+          }
+
+          const turned = yield* refusal(run, name, task.platform);
+
+          if (turned !== null) return yield* settle(run, row, turned);
+        }
+
         const instead = pending.length === 0 ? null : yield* prepared;
 
         if (instead !== null) return yield* settle(run, row, instead);
+
+        // The keys are taken once the setups are ready, and their results looked up again: another run that
+        // looked meanwhile waits for this one instead of finding nothing and running them too, and none holds
+        // a key while it waits for a setup. Each is let go once its result is recorded.
+        const claimed =
+          pending.length === 0
+            ? undefined
+            : yield* claimFor(
+                run,
+                name,
+                pending.map((i) => shardKeys[i - 1]!),
+                reusable,
+              );
+
+        if (pending.length > 0 && claimed === undefined)
+          return yield* settle(run, row, { status: "cancelled" });
+
+        if (reusable && claimed !== undefined) {
+          if (!sharded) {
+            const hit = yield* lookup(key);
+
+            if (hit !== undefined) {
+              yield* claimed.release();
+
+              return yield* settle(run, row, reused(hit));
+            }
+          } else {
+            for (const index of pending) {
+              shardHits[index - 1] = yield* lookup(shardKeys[index - 1]!);
+
+              if (shardHits[index - 1] === undefined) continue;
+              yield* reusedShard(index - 1);
+              yield* claimed.release([shardKeys[index - 1]!]);
+            }
+
+            pending = pending.filter((index) => shardHits[index - 1] === undefined);
+          }
+        }
 
         const shards = yield* Effect.forEach(
           pending,
           (index) =>
             Effect.gen(function* () {
-              const raised = Deferred.makeUnsafe<void>();
-
-              const r = yield* flying(
-                [count === 1 ? key : shardKeys[index - 1]!],
-                placed(
-                  run,
-                  row,
-                  info,
-                  task.platform,
-                  sharded ? index : null,
-                  (p) =>
-                    execute(
-                      run,
-                      row,
-                      (ws) =>
-                        stepJob({
-                          run: preview ? { ...p.where, trust: "trusted" } : p.where,
-                          workspace: ws,
-                          secrets,
-                          shard: sharded ? { index, count } : null,
-                          deps: task.deps,
-                        }),
-                      {
-                        slots: p.remote ? slots.agents : slots.tasks,
-                        what: p.remote ? "an agent's slot" : "a task slot",
-                        expected: perShard,
-                        ...(preview ? { pool: "trusted" as const } : {}),
-                        // A deploy, as an action's (Rows `deploys`).
-                        ...(Rows.leased(task) ? { deploy: true } : {}),
-                        action: false,
-                        shard: sharded ? index : null,
-                        workspace: true,
-                        platform: p.platform,
-                        remote: p.remote,
-                        offload: p.offload,
-                        systems: p.systems,
-                        spill: p.spill,
-                        memory: p.memory,
-                        prefer: preferred(run, task.deps),
-                        prepared: prepares(run, task.deps),
-                        withdraw,
-                        raised,
-                      },
-                      collect,
-                    ),
-                  { here: task.offload === false || preview, systems: task.systems ?? [] },
-                ),
-                raised,
+              const r = yield* placed(
+                run,
+                row,
+                info,
+                task.platform,
+                sharded ? index : null,
+                (p) =>
+                  execute(
+                    run,
+                    row,
+                    (ws) =>
+                      stepJob({
+                        run: preview ? { ...p.where, trust: "trusted" } : p.where,
+                        workspace: ws,
+                        secrets,
+                        shard: sharded ? { index, count } : null,
+                        deps: task.deps,
+                      }),
+                    {
+                      slots: p.remote ? slots.agents : slots.tasks,
+                      what: p.remote ? "an agent's slot" : "a task slot",
+                      expected: perShard,
+                      ...(preview ? { pool: "trusted" as const } : {}),
+                      // A deploy, as an action's (Rows `deploys`).
+                      ...(Rows.leased(task) ? { deploy: true } : {}),
+                      action: false,
+                      shard: sharded ? index : null,
+                      workspace: true,
+                      platform: p.platform,
+                      remote: p.remote,
+                      offload: p.offload,
+                      systems: p.systems,
+                      spill: p.spill,
+                      memory: p.memory,
+                      prefer: preferred(run, task.deps),
+                      prepared: prepares(run, task.deps),
+                      withdraw,
+                      raised: claimed!.raised,
+                    },
+                    collect,
+                  ),
+                { here: task.offload === false || preview, systems: task.systems ?? [] },
               );
 
-              if (!sharded || stopped(r)) return r;
-              const passed = r.result._tag === "Passed";
-              const now = Date.now();
-              yield* db(sql`insert or replace into shards (run_id, step, shard, key, status, started_at, finished_at, cpu_seconds, memory_peak)
-            values (${runId}, ${name}, ${index}, ${shardKeys[index - 1]!}, ${passed ? "passed" : "failed"}, ${r.startedAt}, ${now},
-              ${r.usage.cpuSeconds}, ${r.usage.memoryPeakBytes})`);
+              if (!sharded) return r;
 
-              if (r.startedAt !== null)
-                yield* estimates.shardSettled(run.project, {
-                  run: runId,
-                  step: name,
-                  index,
-                  startedAt: r.startedAt,
-                  finishedAt: now,
-                  memoryPeak: r.usage.memoryPeakBytes,
-                });
+              // A shard that stopped makes no result: another run may take its key at once.
+              if (stopped(r)) {
+                yield* claimed!.release([shardKeys[index - 1]!]);
 
-              if (r.result._tag === "Passed") {
-                yield* db(sql`insert into results (key, run_id, step, trust, value, outputs, created_at)
-              values (${shardKeys[index - 1]!}, ${runId}, ${name}, ${run.trust}, ${JSON.stringify(r.result.value ?? null)},
-                ${JSON.stringify(r.result.outputs ?? {})}, ${now})`);
-                yield* keep(r.result.outputs);
-              } else if (!failed) {
+                return r;
+              }
+
+              yield* recordShard(run, name, index, shardKeys[index - 1]!, r);
+              yield* claimed!.release([shardKeys[index - 1]!]);
+
+              if (r.result._tag !== "Passed" && !failed) {
                 // Shards still waiting stay out of it; running ones finish, so a rerun repeats only what failed.
                 failed = true;
                 yield* Deferred.succeed(withdraw, undefined);
@@ -3622,7 +4257,12 @@ export const layerCore = Layer.effect(RunsCore)(
           shards.some((r) => "cancelled" in r) ||
           (!failed && shards.some((r) => "withdrawn" in r))
         ) {
-          return yield* settle(run, row, { status: "cancelled" });
+          return yield* settle(
+            run,
+            row,
+            { status: "cancelled" },
+            claimed?.release() ?? Effect.void,
+          );
         }
 
         const ran = shards.filter((r) => !("withdrawn" in r));
@@ -3635,13 +4275,18 @@ export const layerCore = Layer.effect(RunsCore)(
         const failure = ran.find((r) => r.result._tag !== "Passed");
 
         if (failure !== undefined)
-          return yield* settle(run, row, {
-            ...fromResult(failure.result, usage, {
-              attempts: collect.attempts,
-              tests: collect.tests,
-            }),
-            key,
-          });
+          return yield* settle(
+            run,
+            row,
+            {
+              ...fromResult(failure.result, usage, {
+                attempts: collect.attempts,
+                tests: collect.tests,
+              }),
+              key,
+            },
+            claimed?.release() ?? Effect.void,
+          );
         const first = shardHits[0];
 
         if (ran.length === 0 && first !== undefined) return yield* settle(run, row, reused(first));
@@ -3650,16 +4295,22 @@ export const layerCore = Layer.effect(RunsCore)(
         const { value, outputs } =
           first === undefined ? fromResult(ran[0]!.result, usage) : reused(first);
 
-        return yield* settle(run, row, {
-          status: "passed",
-          value,
-          ...(outputs === undefined ? {} : { outputs }),
-          key,
-          usage,
-          attempts: collect.attempts,
-          tests: collect.tests,
-        });
+        return yield* settle(
+          run,
+          row,
+          {
+            status: "passed",
+            value,
+            ...(outputs === undefined ? {} : { outputs }),
+            key,
+            usage,
+            attempts: collect.attempts,
+            tests: collect.tests,
+          },
+          claimed?.release() ?? Effect.void,
+        );
       }).pipe(
+        Effect.scoped,
         Effect.catchCause((cause) =>
           Effect.gen(function* () {
             yield* Effect.logError(`step ${name} of ${runId} crashed`, cause);
@@ -3678,15 +4329,7 @@ export const layerCore = Layer.effect(RunsCore)(
             });
           }),
         ),
-        Effect.ensuring(
-          Effect.suspend(() => {
-            if (attempts.get(attempt) === latch) attempts.delete(attempt);
-
-            return Deferred.succeed(latch, undefined);
-          }),
-        ),
       );
-    };
 
     type TaskSpec = NonNullable<PlannedStep["task"]>;
 
@@ -3705,7 +4348,7 @@ export const layerCore = Layer.effect(RunsCore)(
       each: NonNullable<TaskSpec["each"]>,
       values: Record<string, unknown>,
       context: {
-        readonly plan: PlanSpec;
+        readonly reuse: PlanSpec["reuse"];
         readonly info: RunInfo;
         readonly stepJob: (extra: Partial<Extract<Job, { _tag: "Step" }>>) => Job;
         readonly collect: { tests: Array<TestRow>; attempts: number };
@@ -3733,8 +4376,8 @@ export const layerCore = Layer.effect(RunsCore)(
         const again = yield* fromRerun(run, row.name, { key }, { secrets, lease });
 
         if (again !== undefined) return yield* settle(run, row, again);
-        const reusable = Rows.reusable(Rows.spec(row), context.plan.reuse);
-        const prResults = run.trust === "pr" || context.plan.reuse === "all";
+        const reusable = Rows.reusable(Rows.spec(row), context.reuse);
+        const takes = Trust.reusable(poolOf(run), "result", context.reuse);
 
         const passed = new Map<string, string>();
 
@@ -3744,50 +4387,76 @@ export const layerCore = Layer.effect(RunsCore)(
               const hits = yield* db(sql<{
                 key: string;
                 run_id: string;
-              }>`select file_results.key, file_results.run_id
-              from file_results join runs on runs.id = file_results.run_id
-              where ${sql.in("file_results.key", wanted.slice(i, i + 400))} and file_results.status in ('passed', 'flaky')
-                and (file_results.trust = 'trusted' or (${prResults ? 1 : 0} = 1 and runs.fork = 0))`);
+              }>`select key, run_id from file_results
+              where ${sql.in("key", wanted.slice(i, i + 400))} and status in ('passed', 'flaky')
+                and ${sql.in("provenance", takes)}`);
 
               for (const hit of hits) passed.set(hit.key, hit.run_id);
             }
           });
 
         if (reusable) {
+          const producing = new Set([...keys.values()].filter((k) => flights.has(k)));
           yield* look([...keys.values()]);
 
-          // Files another run is checking right now: wait for them rather than check them twice.
-          const inAir = each
-            .filter((e) => !passed.has(keys.get(e.file)!) && inFlight(keys.get(e.file)!))
-            .map((e) => keys.get(e.file)!);
+          // Files another run checks right now: wait for them before refusing a platform or preparing
+          // setups for nothing.
+          const inAir = [...keys.values()].filter(
+            (k) => !passed.has(k) && (producing.has(k) || flights.has(k)),
+          );
 
           if (inAir.length > 0) {
-            yield* landing(inAir, { raise: !backgroundOf(run) });
+            if (!(yield* landed(run, inAir)))
+              return yield* settle(run, row, { status: "cancelled" });
             yield* look(inAir);
           }
         }
 
-        const misses = each
-          .filter((e) => e.always || !passed.has(keys.get(e.file)!))
-          .map((e) => e.file);
+        const missing = () =>
+          each.filter((e) => e.always || !passed.has(keys.get(e.file)!)).map((e) => e.file);
 
-        if (misses.length === 0) {
-          const from = passed.values().next().value ?? null;
-
-          return yield* settle(run, row, {
+        const allPassed = () =>
+          settle(run, row, {
             status: "reused",
             value: null,
             key,
-            reusedFrom: from,
+            reusedFrom: passed.values().next().value ?? null,
             files: { total: each.length, ran: 0, flaky: 0 },
           });
-        }
 
-        if (refuses(run, task.platform))
-          return yield* settle(run, row, agentsRefuse(run, task.platform));
+        let misses = missing();
+
+        if (misses.length === 0) return yield* allPassed();
+
+        const turned = yield* refusal(run, row.name, task.platform);
+
+        if (turned !== null) return yield* settle(run, row, turned);
         const instead = yield* context.prepared;
 
         if (instead !== null) return yield* settle(run, row, instead);
+
+        // Files another run checks right now are waited for rather than checked twice: their keys are taken
+        // once the setups are ready (InFlight `claim`), looked up again, and let go once their outcomes are
+        // recorded.
+        const claimed = yield* claimFor(
+          run,
+          row.name,
+          misses.map((f) => keys.get(f)!),
+          reusable,
+        );
+
+        if (claimed === undefined) return yield* settle(run, row, { status: "cancelled" });
+
+        if (reusable) {
+          const before = misses;
+          yield* look(before.map((f) => keys.get(f)!));
+          misses = missing();
+          yield* claimed.release(
+            before.filter((f) => !misses.includes(f)).map((f) => keys.get(f)!),
+          );
+
+          if (misses.length === 0) return yield* allPassed();
+        }
 
         const history = yield* db(sql<{
           file: string;
@@ -3801,58 +4470,89 @@ export const layerCore = Layer.effect(RunsCore)(
           history.map((h) => ({ file: h.file, durationMs: h.duration_ms })),
         );
 
-        const bins = Each.split(misses, duration, task.shards ?? 1);
-        const count = bins.length;
+        // Workers of the step a restart left running go on with the files they were given (Jobs `adopted`);
+        // the files none of them checks are split anew, after their shards.
+        const workers = jobs.adopted().flatMap((a) =>
+          a.spec._tag === "Step" &&
+          a.spec.run.id === run.id &&
+          a.spec.step === row.name &&
+          a.spec.shard !== null &&
+          a.spec.files !== null
+            ? [
+                {
+                  id: a.id,
+                  index: a.spec.shard.index,
+                  count: a.spec.shard.count,
+                  files: a.spec.files,
+                },
+              ]
+            : [],
+        );
+
+        // The job that ran failed files again reads the shards' outcomes, so it goes with them: a new one runs
+        // those files again if they still fail.
+        for (const w of workers) if (w.index > w.count) yield* jobs.abandon(w.id);
+        const resumed = workers.filter((w) => w.index <= w.count);
+
+        const taken = new Set(resumed.flatMap((b) => b.files));
+        const rest = misses.filter((f) => !taken.has(f));
+        const after = Math.max(0, ...resumed.map((b) => b.index));
+
+        const bins = [
+          ...resumed.map((b) => ({ ...b, ms: b.files.reduce((sum, f) => sum + duration(f), 0) })),
+          ...(rest.length === 0
+            ? []
+            : Each.split(rest, duration, Math.max(1, (task.shards ?? 1) - resumed.length)).map(
+                (b, i) => ({ ...b, index: after + i + 1 }),
+              )),
+        ];
+
+        const count = Math.max(...bins.map((b) => b.index));
 
         const job = (files: ReadonlyArray<string>, index: number, total: number, ms: number) =>
           Effect.gen(function* () {
             const mine = { tests: [] as Array<TestRow>, attempts: 0 };
-            const raised = Deferred.makeUnsafe<void>();
 
-            const r = yield* flying(
-              files.map((f) => keys.get(f)!),
-              placed(
-                run,
-                row,
-                context.info,
-                task.platform,
-                index,
-                (p) =>
-                  execute(
-                    run,
-                    row,
-                    (ws) =>
-                      context.stepJob({
-                        run: p.where,
-                        workspace: ws,
-                        secrets,
-                        shard: { index, count: total },
-                        deps: task.deps,
-                        files,
-                      }),
-                    {
-                      slots: p.remote ? slots.agents : slots.tasks,
-                      what: p.remote ? "an agent's slot" : "a task slot",
-                      expected: ms,
-                      ...(Rows.leased(task) ? { deploy: true } : {}),
-                      action: false,
-                      shard: index,
-                      workspace: true,
-                      platform: p.platform,
-                      remote: p.remote,
-                      offload: p.offload,
-                      systems: p.systems,
-                      spill: p.spill,
-                      memory: p.memory,
-                      prefer: preferred(run, task.deps),
-                      prepared: prepares(run, task.deps),
-                      raised,
-                    },
-                    mine,
-                  ),
-                { here: task.offload === false, systems: task.systems ?? [] },
-              ),
-              raised,
+            const r = yield* placed(
+              run,
+              row,
+              context.info,
+              task.platform,
+              index,
+              (p) =>
+                execute(
+                  run,
+                  row,
+                  (ws) =>
+                    context.stepJob({
+                      run: p.where,
+                      workspace: ws,
+                      secrets,
+                      shard: { index, count: total },
+                      deps: task.deps,
+                      files,
+                    }),
+                  {
+                    slots: p.remote ? slots.agents : slots.tasks,
+                    what: p.remote ? "an agent's slot" : "a task slot",
+                    expected: ms,
+                    ...(Rows.leased(task) ? { deploy: true } : {}),
+                    action: false,
+                    shard: index,
+                    workspace: true,
+                    platform: p.platform,
+                    remote: p.remote,
+                    offload: p.offload,
+                    systems: p.systems,
+                    spill: p.spill,
+                    memory: p.memory,
+                    prefer: preferred(run, task.deps),
+                    prepared: prepares(run, task.deps),
+                    raised: claimed.raised,
+                  },
+                  mine,
+                ),
+              { here: task.offload === false, systems: task.systems ?? [] },
             );
 
             context.collect.tests.push(...mine.tests);
@@ -3867,13 +4567,13 @@ export const layerCore = Layer.effect(RunsCore)(
           readonly files: ReadonlyArray<string>;
         }) => Each.outcomes(done.files, done.tests, done.r.result._tag === "Passed");
 
-        const first = yield* Effect.forEach(
-          bins.map((b, i) => [b, i] as const),
-          ([b, i]) => job(b.files, i + 1, count, b.ms),
-          { concurrency: "unbounded" },
-        );
+        const first = yield* Effect.forEach(bins, (b) => job(b.files, b.index, count, b.ms), {
+          concurrency: "unbounded",
+        });
 
-        const jobOf = new Map(first.flatMap((d, i) => d.files.map((f) => [f, i + 1] as const)));
+        const jobOf = new Map(
+          first.flatMap((d, i) => d.files.map((f) => [f, bins[i]!.index] as const)),
+        );
 
         // Jobs that finished keep their results even when the run was cancelled or replaced meanwhile.
         const results = new Map(
@@ -3908,23 +4608,25 @@ export const layerCore = Layer.effect(RunsCore)(
               Effect.forEach(
                 chunk,
                 ([file, o]) =>
-                  sql`insert into file_results (key, project, step, file, run_id, trust, status, duration_ms, created_at, job)
+                  sql`insert into file_results (key, project, step, file, run_id, trust, status, duration_ms, created_at, job,
+              provenance)
             values (${keys.get(file)!}, ${run.project}, ${row.name}, ${file}, ${run.id}, ${run.trust},
-              ${o.status}, ${o.ms}, ${now}, ${jobOf.get(file) ?? null})`,
+              ${o.status}, ${o.ms}, ${now}, ${jobOf.get(file) ?? null}, ${poolOf(run)})`,
                 { discard: true },
               ),
             ),
           ),
         );
+        yield* claimed.release();
 
         if (interrupted || (retry !== undefined && stopped(retry.r)))
           return yield* settle(run, row, { status: "cancelled" });
 
-        const jobs = retry === undefined ? first : [...first, retry];
+        const done = retry === undefined ? first : [...first, retry];
 
         const usage: Usage = {
-          cpuSeconds: jobs.reduce((sum, d) => sum + (d.r.usage.cpuSeconds ?? 0), 0),
-          memoryPeakBytes: Math.max(0, ...jobs.map((d) => d.r.usage.memoryPeakBytes ?? 0)),
+          cpuSeconds: done.reduce((sum, d) => sum + (d.r.usage.cpuSeconds ?? 0), 0),
+          memoryPeakBytes: Math.max(0, ...done.map((d) => d.r.usage.memoryPeakBytes ?? 0)),
         };
 
         const extra = {
@@ -3938,7 +4640,7 @@ export const layerCore = Layer.effect(RunsCore)(
           .map(([file]) => file);
 
         if (bad.length > 0) {
-          const failed = jobs.find(
+          const failed = done.find(
             (d) => d.r.result._tag !== "Passed" && d.files.some((f) => bad.includes(f)),
           );
 
@@ -3959,15 +4661,15 @@ export const layerCore = Layer.effect(RunsCore)(
     /**
      * Whether a superseded run's running build of `drv` should stop. Not while a run that goes on builds the
      * same derivation, which waits for it (`builds`): stopping would make that run build it from the start.
-     * Otherwise it stops when another claim waits for its slots, or when no run of the project may still
-     * want it, that is none still plans or has builds left to evaluate. A run that replaces it is created and
-     * supersedes it before it plans, so while nobody waits for the slot, the build runs on until that run
+     * Otherwise it stops when another build waits for its slots (`waiting`), or when no run of the project may
+     * still want it, that is none still plans or has builds left to evaluate. A run that replaces it is created
+     * and supersedes it before it plans, so while nobody waits for the slot, the build runs on until that run
      * knows what it builds.
      */
-    const stopsBuild = (project: string, drv: string, pool: Slots.Slots) =>
+    const stopsBuild = (project: string, drv: string, waiting: () => number) =>
       Effect.map(
         db(Rows.liveBuilds(project)),
-        (live) => !live.drvs.includes(drv) && (pool.usage().waiting > 0 || !live.unknown),
+        (live) => !live.drvs.includes(drv) && (waiting() > 0 || !live.unknown),
       );
 
     /**
@@ -4011,6 +4713,55 @@ export const layerCore = Layer.effect(RunsCore)(
           Effect.logWarning(`could not keep ${run.id}'s derivations from the garbage collector`, e),
         ),
       );
+
+    /**
+     * Where a build goes, of its derivation's `system`: to an agent of the system that builds (Agents `build`),
+     * which publishes what it builds to the binary cache, or null for this host's slots. This host builds its own
+     * system itself, so such a build goes to an agent only while one has a free build slot (`offload`). Another
+     * system's builds Nix sends from here to builders that are the agents' hosts, holding this host's slots and
+     * copying their closures through its store, so they wait for an agent while one that builds is around. A build
+     * with a `reserve` stays here, since Nix picks the builder its reserve names, and so does every build while
+     * this controller can't publish the derivations the agents fetch.
+     */
+    const builder = (
+      run: Rows.RunRow,
+      system: string | null,
+      reserve: unknown,
+    ): "wait" | "offload" | null => {
+      if (reserve !== undefined || config.cache.publish === null) return null;
+      const of = system ?? config.system;
+      const pool = poolOf(run);
+
+      const builders = agents
+        .usage()
+        .filter(
+          (a) =>
+            (a.connected || a.graced) &&
+            a.current &&
+            !a.evaluator &&
+            a.builds > 0 &&
+            a.platform === of &&
+            a.pools.includes(pool),
+        );
+
+      if (builders.length === 0) return null;
+
+      if (of !== config.system) return "wait";
+
+      return builders.some((a) => a.freeBuilds > 0) ? "offload" : null;
+    };
+
+    /** Whether the binary cache serves an agent's build output, at one of the `CacheLooks`. */
+    const cached = (out: string) =>
+      Effect.gen(function* () {
+        for (const wait of cacheLooks) {
+          yield* Effect.sleep(wait);
+
+          if (yield* cache.has(out)) return true;
+        }
+
+        return false;
+      });
 
     /** Whether a build output exists here or in the binary cache, which means its derivation built before. */
     const available = (out: string) =>
@@ -4105,67 +4856,207 @@ export const layerCore = Layer.effect(RunsCore)(
       };
     };
 
+    // ---------------------------------------------------------------------------------- settleAdopted
+
+    /**
+     * Ends what a step that won't run, such as a cancelled run's, has of the workers a restart left running. Those whose result is
+     * journaled (an action, a host deploy, a task that holds a lease) are waited for, as a cancel waits for an
+     * action, and an unsharded one's result settles the step. A sharded step's result needs all its shards,
+     * so the run's end cancels it, as it does one whose worker never started its job or was lost; each
+     * shard's outcome and result are kept, as when its run was superseded while it ran. The other workers
+     * stop at once.
+     */
+    const finishAdopted = (run: Rows.RunRow, name: string): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        const mine = jobs.adopted().flatMap((a) =>
+          a.spec._tag === "Step" && a.spec.run.id === run.id && a.spec.step === name
+            ? [
+                {
+                  id: a.id,
+                  keeps: a.keepsResult,
+                  shard: a.spec.shard ?? null,
+                  startedAt: a.startedAt,
+                },
+              ]
+            : [],
+        );
+
+        if (mine.length === 0) return;
+        const row = yield* db(Rows.loadStep(run.id, name));
+
+        const kept =
+          row === undefined || Rows.terminal(row.status) ? [] : mine.filter((w) => w.keeps);
+
+        yield* Effect.forEach(
+          mine.filter((w) => !kept.includes(w)),
+          (w) => jobs.abandon(w.id),
+          { discard: true },
+        );
+
+        if (row === undefined || kept.length === 0) return;
+        const spec = Rows.spec(row);
+        const task = spec.task;
+
+        // A task with `each` keeps what its files did instead (`eachTask`).
+        const byName =
+          task !== null && task.each === null && kept.some((w) => w.shard !== null)
+            ? new Map((yield* db(Rows.loadSteps(run.id))).map((s) => [s.name, s]))
+            : undefined;
+
+        const collect = {
+          tests: [] as Array<Extract<JobEvent, { _tag: "Tests" }>["results"][number]>,
+          attempts: 0,
+        };
+
+        yield* Effect.acquireUseRelease(
+          // What the worker held of its task's key, let go once the step's result is in.
+          Effect.sync(() => {
+            const claim = adoptedClaims.get(`${run.id}\0${name}`);
+            adoptedClaims.delete(`${run.id}\0${name}`);
+
+            return claim;
+          }),
+          () =>
+            Effect.gen(function* () {
+              const done = yield* Effect.forEach(
+                kept,
+                (w) =>
+                  Effect.gen(function* () {
+                    const d = yield* jobs.reattach(
+                      w.id,
+                      heard(run, row, w.shard?.index ?? null, collect),
+                      spec.timeout,
+                      true,
+                    );
+
+                    if (w.shard !== null && byName !== undefined && d.result._tag !== "Lost")
+                      yield* recordShard(
+                        run,
+                        name,
+                        w.shard.index,
+                        taskKey(task!.keyBase, interpolated(task!, byName), w.shard),
+                        { ...d, startedAt: w.startedAt },
+                      );
+
+                    return { ...d, shard: w.shard };
+                  }),
+                { concurrency: "unbounded" },
+              );
+
+              const r = done.find((d) => d.shard === null && d.result._tag !== "Lost");
+
+              if (r === undefined) return;
+
+              // A task's result is kept under the step's key, as its own `step` would keep it.
+              yield* settle(run, row, {
+                ...fromResult(r.result, r.usage, {
+                  attempts: collect.attempts,
+                  tests: collect.tests,
+                }),
+                ...(spec.task !== null && row.key !== null ? { key: row.key } : {}),
+              });
+            }),
+          (claim) => claim?.release() ?? Effect.void,
+        );
+      });
+
+    const settleAdopted = (runId: string, options: { readonly stop?: boolean } = {}) =>
+      Effect.gen(function* () {
+        const run = yield* db(Rows.loadRun(runId));
+        const adopted = jobs.adopted().filter((a) => a.spec.run.id === runId);
+        const stops = run === undefined || options.stop === true;
+
+        yield* Effect.forEach(
+          stops ? adopted : adopted.filter((a) => a.spec._tag !== "Step"),
+          (a) => jobs.abandon(a.id),
+          { discard: true },
+        );
+
+        if (stops) return;
+
+        yield* Effect.forEach(
+          new Set(adopted.flatMap((a) => (a.spec._tag === "Step" ? [a.spec.step] : []))),
+          (name) => finishAdopted(run, name),
+          { concurrency: "unbounded", discard: true },
+        );
+      });
+
     // ----------------------------------------------------------------------------------------- finish
 
     const finish = (runId: string) =>
       Effect.gen(function* () {
-        const run = yield* db(Rows.loadRun(runId));
+        // Read, decided and written in one transaction, so a cancel that comes meanwhile isn't overwritten.
+        const decided = yield* db(
+          sql.withTransaction(
+            Effect.gen(function* () {
+              const run = yield* Rows.loadRun(runId);
 
-        if (run === undefined) return;
-        const steps = yield* db(Rows.loadSteps(runId));
+              if (run === undefined) return undefined;
+              const steps = yield* Rows.loadSteps(runId);
 
-        const failed = steps.some(
-          (s) => s.status === "failed" || s.status === "died" || s.status === "blocked",
+              const failed = steps.some(
+                (s) => s.status === "failed" || s.status === "died" || s.status === "blocked",
+              );
+
+              const cancelled =
+                run.status === "cancelled" || steps.some((s) => s.status === "cancelled");
+
+              const final: Domain.RunStatus =
+                run.status === "errored"
+                  ? "errored"
+                  : failed
+                    ? "failed"
+                    : cancelled
+                      ? "cancelled"
+                      : "passed";
+
+              const now = Date.now();
+              yield* sql`update runs set status = ${final}, finished_at = coalesce(finished_at, ${now}) where id = ${runId}`;
+              // A rerun's tasks ask for their setups anew: one that reuses its result wants none.
+              yield* sql`update steps set wanted = 0 where run_id = ${runId} and wanted = 1`;
+
+              // A run cancelled across a restart or while planning can leave steps that never settled.
+              const left = yield* sql<{
+                name: string;
+                kind: string;
+              }>`update steps set status = 'cancelled', finished_at = ${now}
+              where run_id = ${runId} and status in ('pending', 'queued', 'running') returning name, kind`;
+
+              // What Gitea hears is queued with what it reports (Statuses.ts).
+              for (const s of left)
+                if (s.kind !== "output")
+                  yield* status(run, `calder/${s.name}`, "error", "cancelled");
+
+              const failing = steps
+                .filter((s) => s.status === "failed" || s.status === "died")
+                .map((s) => s.name);
+
+              yield* status(
+                run,
+                "calder",
+                final === "passed" ? "success" : final === "failed" ? "failure" : "error",
+                final === "passed"
+                  ? `passed in ${duration(now - (run.started_at ?? run.created_at))}`
+                  : failing.length > 0
+                    ? `failed: ${failing.join(", ")}`
+                    : final,
+              );
+
+              return { run, final, now, left };
+            }),
+          ),
         );
 
-        const cancelled = run.status === "cancelled" || steps.some((s) => s.status === "cancelled");
-
-        const final: Domain.RunStatus =
-          run.status === "errored"
-            ? "errored"
-            : failed
-              ? "failed"
-              : cancelled
-                ? "cancelled"
-                : "passed";
-
-        const now = Date.now();
-        yield* db(
-          sql`update runs set status = ${final}, finished_at = coalesce(finished_at, ${now}) where id = ${runId}`,
-        );
-
-        // A run cancelled across a restart or while planning can leave steps that never settled.
-        const left = yield* db(sql<{
-          name: string;
-          kind: string;
-        }>`update steps set status = 'cancelled', finished_at = ${now}
-        where run_id = ${runId} and status in ('pending', 'queued', 'running') returning name, kind`);
+        if (decided === undefined) return;
+        const { run, final, now, left } = decided;
 
         yield* Effect.forEach(
           left,
           (s) =>
-            Effect.gen(function* () {
-              live.finish(runId, s.name);
-              yield* publishStep(runId, s.name);
-
-              if (s.kind !== "output") yield* status(run, `calder/${s.name}`, "error", "cancelled");
-            }),
+            Effect.sync(() => live.finish(runId, s.name)).pipe(
+              Effect.andThen(publishStep(runId, s.name)),
+            ),
           { concurrency: 4, discard: true },
-        );
-
-        const failing = steps
-          .filter((s) => s.status === "failed" || s.status === "died")
-          .map((s) => s.name);
-
-        yield* status(
-          run,
-          "calder",
-          final === "passed" ? "success" : final === "failed" ? "failure" : "error",
-          final === "passed"
-            ? `passed in ${duration(now - (run.started_at ?? run.created_at))}`
-            : failing.length > 0
-              ? `failed: ${failing.join(", ")}`
-              : final,
         );
         yield* telemetry.exportSpan({
           traceId: run.trace_id,
@@ -4184,9 +5075,10 @@ export const layerCore = Layer.effect(RunsCore)(
         });
         cancels.delete(runId);
         supersedes.delete(runId);
-        stepped.drop(runId);
-        wanted.drop(runId);
         evaluations.delete(runId);
+        // What none of its steps committed, such as a job of a step a cancel ended.
+        yield* db(Rows.forgetJobs(runId));
+        yield* changed(runId);
         yield* Outputs.unrootDerivations(config.stateDir, runId).pipe(
           Effect.catch((e) => Effect.logWarning(`could not drop ${runId}'s derivation roots`, e)),
         );
@@ -4194,43 +5086,63 @@ export const layerCore = Layer.effect(RunsCore)(
         yield* comments.touch(runId);
       }).pipe(Effect.catchCause((cause) => Effect.logError("finish failed", cause)));
 
+    // The row and the signal that stops the run's work change together, also when the caller goes away.
     const cancel = (runId: string, reason: string) =>
       Effect.gen(function* () {
-        const rows = yield* db(sql<{
-          id: string;
-        }>`update runs set status = 'cancelled', error = ${reason}
-        where id = ${runId} and ${sql.in("status", activeStatuses)} returning id`);
+        const rows = yield* Effect.uninterruptible(
+          db(sql<{
+            id: string;
+          }>`update runs set status = 'cancelled', error = ${reason}
+        where id = ${runId} and ${sql.in("status", activeStatuses)} returning id`).pipe(
+            Effect.tap((rows) =>
+              rows.length === 0 ? Effect.void : Deferred.succeed(cancelSignal(runId), reason),
+            ),
+          ),
+        );
 
         if (rows.length === 0) return;
-        yield* Deferred.succeed(cancelSignal(runId), reason);
         yield* publishRun(runId);
       });
 
     const supersede = (runId: string, reason: string) =>
       Effect.gen(function* () {
-        const rows = yield* db(sql<{
-          id: string;
-        }>`update runs set status = 'cancelled', error = ${reason}
-        where id = ${runId} and ${sql.in("status", activeStatuses)} returning id`);
+        const rows = yield* Effect.uninterruptible(
+          db(sql<{
+            id: string;
+          }>`update runs set status = 'cancelled', error = ${reason}
+        where id = ${runId} and ${sql.in("status", activeStatuses)} returning id`).pipe(
+            Effect.tap((rows) =>
+              rows.length === 0
+                ? Effect.void
+                : Effect.suspend(() => {
+                    // Before the signal: the run's queued claims leave the queues at once, so no slot goes
+                    // to them and none counts as a claim waiting for a superseded build's slot (`stopsBuild`).
+                    for (const pool of pools()) pool.withdraw(runId);
+
+                    return Deferred.succeed(supersedeSignal(runId), reason);
+                  }),
+            ),
+          ),
+        );
 
         if (rows.length === 0) return;
-
-        // Before the signal: the run's queued claims leave the queues at once, so no slot goes to them and
-        // none counts as a claim waiting for a superseded build's slot (`stopsBuild`).
-        for (const pool of pools()) pool.withdraw(runId);
-        yield* Deferred.succeed(supersedeSignal(runId), reason);
         yield* publishRun(runId);
       });
 
     const retry = (
       runId: string,
       reason: string,
-      options: { readonly only?: ReadonlyArray<string>; readonly quiet?: boolean } = {},
+      options: {
+        readonly only?: ReadonlyArray<string>;
+        readonly quiet?: boolean;
+        readonly settled?: (names: ReadonlyArray<string>) => Effect.Effect<void>;
+      } = {},
     ) =>
       Effect.gen(function* () {
         const run = yield* db(Rows.loadRun(runId));
 
-        if (run === undefined || run.plan === null || run.status === "cancelled") return [];
+        if (run === undefined || run.status === "cancelled" || !(yield* db(Rows.hasPlan(runId))))
+          return [];
         const ended = (yield* db(Rows.loadSteps(runId))).filter((r) => Rows.terminal(r.status));
 
         const again =
@@ -4276,16 +5188,8 @@ export const layerCore = Layer.effect(RunsCore)(
         }
 
         const names = [...again, ...gone.keys()];
-        // An attempt whose row ended still reports it; its status would land after the retry's.
-        yield* Effect.forEach(
-          names,
-          (n) => {
-            const tail = attempts.get(`${runId}\0${n}`);
-
-            return tail === undefined ? Effect.void : Deferred.await(tail);
-          },
-          { discard: true },
-        );
+        // An attempt whose row ended still reports it, such as its tests; that would land after the reset.
+        yield* options.settled?.(names) ?? Effect.void;
 
         const reset = yield* db(
           sql.withTransaction(
@@ -4325,7 +5229,6 @@ export const layerCore = Layer.effect(RunsCore)(
         if (evaluated !== undefined && Deferred.isDoneUnsafe(evaluated)) evaluations.delete(runId);
 
         for (const r of reset) {
-          stepped.reset(runId, r.name);
           yield* publishStep(runId, r.name);
 
           if (options.quiet === true) continue;
@@ -4392,8 +5295,9 @@ export const layerCore = Layer.effect(RunsCore)(
      *
      * Nothing waits for an audit, so it holds nothing a run waits for. A plan job that evaluates nothing
      * picks the records (Resolve.ts `heldRecords`), without a plan slot. An agent that evaluates then evaluates
-     * them as background work, which any run's evaluation stops (Agents `background`), for at most
-     * `evaluationCap`; where that gives no result, this host evaluates them, also without a slot. On 5 Dec
+     * them as background work, which any job that waits for that agent stops (Agents `background`), for at
+     * most `evaluationCap`; where that gives no result, this host evaluates them, also without a slot. Its
+     * jobs here are background jobs too, in a unit with little CPU, disk and memory (Jobs `background`). On 5 Dec
      * fleet's audit evaluated all of fleet's attributes on srv-2 in fleet's only plan slot for 90 minutes,
      * and 9 fleet runs waited for it.
      */
@@ -4410,6 +5314,12 @@ export const layerCore = Layer.effect(RunsCore)(
             const dir = yield* mirror.pipelineDir(project, sha);
             const short = `${project}@${sha.slice(0, 12)}`;
 
+            // What its jobs say goes to this log, which tells where a slow audit spent its time.
+            const told = (job: string) => (event: JobEvent) =>
+              event._tag === "Log"
+                ? Effect.logInfo(`the audit of ${short} (${job}): ${plain(event.text)}`)
+                : Effect.void;
+
             const info: RunInfo = {
               id: `${project}-audit`,
               project,
@@ -4425,7 +5335,7 @@ export const layerCore = Layer.effect(RunsCore)(
               system: config.system,
             };
 
-            const records = yield* db(Rows.records({ project, trust: "trusted", fork: 0 }));
+            const records = yield* db(Rows.records({ project }, "default-branch"));
 
             if (records === undefined) {
               yield* Effect.logInfo(`audited ${short}: it has no records`);
@@ -4454,7 +5364,7 @@ export const layerCore = Layer.effect(RunsCore)(
                   records,
                   audit: true,
                 },
-                { pool: "default-branch", onEvent: () => Effect.void },
+                { pool: "default-branch", background: true, onEvent: told("picking records") },
               ),
             );
 
@@ -4525,7 +5435,7 @@ export const layerCore = Layer.effect(RunsCore)(
                   background: true,
                   memory: (yield* estimates.evaluations(project)) ?? Number.MAX_SAFE_INTEGER,
                   timeout: Duration.toMillis(evaluationTimeout),
-                  onEvent: () => Effect.void,
+                  onEvent: told("evaluating on an agent"),
                   onAgent: (name) => Effect.sync(() => (placed = name)),
                 })
                 .pipe(
@@ -4571,7 +5481,11 @@ export const layerCore = Layer.effect(RunsCore)(
 
               const here = yield* slots.unslotted.with(
                 auditClaim(yield* estimates.evaluations(project)),
-                jobs.run(check(left), { pool: "default-branch", onEvent: () => Effect.void }),
+                jobs.run(check(left), {
+                  pool: "default-branch",
+                  background: true,
+                  onEvent: told("evaluating here"),
+                }),
               );
 
               const result = checked(here.result);
@@ -4709,6 +5623,20 @@ export const layerCore = Layer.effect(RunsCore)(
     const local: RunsCore["Service"]["local"] = (claim, effect) =>
       slots.unslotted.with(claim, effect);
 
-    return { plan, step, built, finish, cancel, supersede, audit, retry, unblocked, local };
+    return {
+      plan,
+      step,
+      built,
+      settleAdopted,
+      finish,
+      cancel,
+      supersede,
+      audit,
+      retry,
+      unblocked,
+      changes,
+      changed,
+      local,
+    };
   }),
 ).pipe(Layer.provideMerge(Estimates.layer));

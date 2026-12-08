@@ -236,6 +236,8 @@ const mac: AgentUsage = {
   pools: ["pr", "default-branch"],
   deploys: null,
   free: 1,
+  builds: 0,
+  freeBuilds: 0,
 };
 
 describe("a step for an agent of another platform", () => {

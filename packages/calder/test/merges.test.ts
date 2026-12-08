@@ -48,6 +48,8 @@ const setup = (
     /** Pull requests whose base is `release` now. */
     readonly retargeted?: ReadonlyArray<number>;
     readonly protected?: boolean;
+    /** Pull requests whose head has no .calder/ci.ts. */
+    readonly noPipeline?: ReadonlyArray<number>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -152,9 +154,10 @@ const setup = (
           Layer.succeed(Mirror)({
             path: () => "/mirror",
             fetch: () => Effect.void,
-            hasPipeline: unused,
+            hasPipeline: (_project, sha) =>
+              Effect.succeed(!(options.noPipeline ?? []).some((pr) => sha === `sha-${pr}`)),
             pipelineTree: unused,
-            commit: unused,
+            commit: () => Effect.succeed({} as never),
             between: unused,
             contains: unused,
             pipelineDir: unused,
@@ -284,6 +287,7 @@ const setup = (
             adopted: () => [],
             reattach: unused,
             settled: unused,
+            abandon: unused,
             authorize: unused,
             get: () => undefined,
             active: () => [],
@@ -481,7 +485,7 @@ describe("the merge queue", () => {
 
   it.effect("cancels a train whose base moved and builds a new one on the new base", () =>
     Effect.gen(function* () {
-      const { sql, cancelled, pushed, state, layer } = yield* setup({ contained: false });
+      const { sql, cancelled, comments, pushed, state, layer } = yield* setup({ contained: false });
       yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
       yield* insertRun("app-2", { at: 2, status: "passed", sha: "sha-2" });
       yield* sql`update runs set pr = substr(id, 5)`;
@@ -497,6 +501,54 @@ describe("the merge queue", () => {
       expect(pushed).toEqual([
         "train-1 refs/calder/check/train-main",
         "train-2 refs/calder/check/train-main",
+      ]);
+      // Its members heard of the first train, and the second has the same.
+      expect(comments).toEqual([
+        "#1: Calder lands this in a train with #2: run app-t1.",
+        "#2: Calder lands this in a train with #1: run app-t1.",
+      ]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("forgets that a head had no pipeline once a push brought one and its run runs", () =>
+    Effect.gen(function* () {
+      const { sql, state, layer } = yield* setup({ contained: false, noPipeline: [1] });
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at) values ('app', 1, 'main', 'waiting', null, 1)`;
+
+      const request = yield* Effect.gen(function* () {
+        const queue = yield* Merges;
+        yield* TestClock.adjust("1 second");
+        state.heads[1] = "pushed-sha";
+        yield* insertRun("app-1", { at: 2, status: "running", sha: "pushed-sha" });
+        yield* sql`update runs set pr = 1 where id = 'app-1'`;
+        yield* TestClock.adjust("30 seconds");
+
+        return (yield* queue.list("app"))[0];
+      }).pipe(Effect.provide(layer));
+
+      expect(request).toMatchObject({ status: "waiting", message: null });
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("says once why it doesn't merge a pull request whose head has no pipeline", () =>
+    Effect.gen(function* () {
+      const { sql, comments, layer } = yield* setup({ contained: false, noPipeline: [1] });
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at) values ('app', 1, 'main', 'waiting', null, 1)`;
+
+      const request = yield* Effect.gen(function* () {
+        const queue = yield* Merges;
+        yield* TestClock.adjust("1 second");
+        yield* TestClock.adjust("30 seconds");
+
+        return (yield* queue.list("app"))[0];
+      }).pipe(Effect.provide(layer));
+
+      expect(request).toMatchObject({
+        status: "waiting",
+        message: expect.stringContaining("its head sha-1 has no .calder/ci.ts"),
+      });
+      expect(comments).toEqual([
+        "#1: Calder didn't merge this yet: its head sha-1 has no .calder/ci.ts, so no run checks it; Calder merges this once a push brings one.",
       ]);
     }).pipe(Effect.provide(sqlite)),
   );

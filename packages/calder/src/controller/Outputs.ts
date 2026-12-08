@@ -1,4 +1,5 @@
 import * as Effect from "effect/Effect";
+import * as Semaphore from "effect/Semaphore";
 import * as HttpRouter from "effect/http/HttpRouter";
 import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
@@ -22,6 +23,14 @@ import { Projects } from "./Projects.ts";
 import * as Rows from "./Rows.ts";
 
 const roots = (stateDir: string) => join(stateDir, "gcroots");
+
+const rootingPermits = 1_000;
+
+/**
+ * A settle holds a permit while it roots outputs and writes the rows that name them; the output sweep
+ * holds every permit while it removes the roots nothing names.
+ */
+export const rooting = Semaphore.makeUnsafe(rootingPermits);
 
 /**
  * Keeps an output from Nix's garbage collector with an indirect root: a link in Calder's state directory
@@ -251,12 +260,21 @@ export const named = Effect.gen(function* () {
  */
 export const sweep = (stateDir: string) =>
   Effect.gen(function* () {
-    // Roots first: a step that settles in between writes its row before its root, so it is named.
-    const rooted = existsSync(roots(stateDir)) ? readdirSync(roots(stateDir)) : [];
-    const keep = yield* named;
+    // A step roots its outputs before its rows name them, holding a permit of `rooting` until they commit
+    // (Runs.ts `settle`): with all of them, no root comes between this look and the removal.
+    const keep = yield* rooting.withPermits(rootingPermits)(
+      Effect.gen(function* () {
+        const rooted = existsSync(roots(stateDir)) ? readdirSync(roots(stateDir)) : [];
+        const named_ = yield* named;
 
-    for (const name of rooted)
-      if (!keep.has(`/nix/store/${name}`)) rmSync(join(roots(stateDir), name), { force: true });
+        for (const name of rooted)
+          if (!named_.has(`/nix/store/${name}`))
+            rmSync(join(roots(stateDir), name), { force: true });
+
+        return named_;
+      }),
+    );
+
     yield* Effect.forEach(
       [...keep].filter((path) => existsSync(path)),
       (path) =>

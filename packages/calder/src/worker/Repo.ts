@@ -12,7 +12,9 @@ export const gitEnv = {
 
 /**
  * Git environment that fetches each URL from its mirror instead, for every process of a job: a path on
- * this host, or a URL of the controller's git endpoint for an agent's worker. `extra` goes first.
+ * this host, or a URL of the controller's git endpoint for an agent's worker. A push to the URL itself, or
+ * to a remote with that URL and no `pushurl`, still goes there, such as fleet's snapshot of its public
+ * directory to fleet-kit, which would land in the mirror otherwise. `extra` goes first.
  */
 export const insteadOf = (
   mirrors: Readonly<Record<string, string>>,
@@ -20,13 +22,10 @@ export const insteadOf = (
 ): Record<string, string> => {
   const entries: ReadonlyArray<readonly [string, string]> = [
     ...extra,
-    ...Object.entries(mirrors).map(
-      ([url, mirror]) =>
-        [
-          `url.${/^https?:\/\//.test(mirror) ? mirror : `file://${mirror}`}.insteadOf`,
-          url,
-        ] as const,
-    ),
+    ...Object.entries(mirrors).flatMap(([url, mirror]) => [
+      [`url.${/^https?:\/\//.test(mirror) ? mirror : `file://${mirror}`}.insteadOf`, url] as const,
+      [`url.${url}.pushInsteadOf`, url] as const,
+    ]),
   ];
 
   return Object.fromEntries([

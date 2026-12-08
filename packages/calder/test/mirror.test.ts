@@ -584,6 +584,40 @@ describe("Mirror", () => {
   );
 });
 
+describe("a job's git", () => {
+  it("pushes to another project's repository itself, not to its mirror", () => {
+    const dir = mkdtempSync(join(tmpdir(), "calder-push-"));
+    const mirror = join(dir, "fleet-kit.git");
+    const forge = join(dir, "forge.git");
+    const work = join(dir, "work");
+
+    for (const repo of [mirror, forge]) execFileSync("git", ["init", "-q", "--bare", repo]);
+    execFileSync("git", ["init", "-q", work]);
+    execFileSync("git", ["-C", work, "commit", "-q", "--allow-empty", "-m", "snapshot"], {
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "a",
+        GIT_AUTHOR_EMAIL: "a@b",
+        GIT_COMMITTER_NAME: "a",
+        GIT_COMMITTER_EMAIL: "a@b",
+      },
+    });
+    const url = `file://${forge}`;
+    const env = { ...process.env, ...Repo.insteadOf({ [url]: mirror }) };
+
+    execFileSync("git", ["-C", work, "push", "-q", url, "HEAD:refs/heads/main"], { env });
+
+    expect(execFileSync("git", ["--git-dir", forge, "branch"], { encoding: "utf8" })).toContain(
+      "main",
+    );
+    expect(execFileSync("git", ["--git-dir", mirror, "branch"], { encoding: "utf8" })).toBe("");
+    // Fetches still come from the mirror.
+    expect(
+      execFileSync("git", ["ls-remote", "--get-url", url], { env, encoding: "utf8" }).trim(),
+    ).toBe(`file://${mirror}`);
+  });
+});
+
 describe("flake inputs", () => {
   it("come from the project's mirror under every URL a flake input names its repository with", () => {
     const mirror = join(mkdtempSync(join(tmpdir(), "calder-mirror-")), "studienbuch.git");

@@ -1,4 +1,4 @@
-import { SqliteClient, SqliteMigrator } from "@effect/sql-sqlite-bun";
+import { SqliteMigrator } from "@effect/sql-sqlite-bun";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { Config } from "./Config.ts";
 import * as Outputs from "./Outputs.ts";
 import * as Rows from "./Rows.ts";
+import * as Sqlite from "./Sqlite.ts";
 
 export const migrations = {
   "0001_init": Effect.gen(function* () {
@@ -361,13 +362,135 @@ export const migrations = {
     yield* sql`create table evaluation_peaks (project text not null, run_id text not null, peak integer not null,
       finished_at integer not null, primary key (project, run_id))`;
   }),
-  "0032_job_reserved": Effect.gen(function* () {
+  "0032_failed_tests": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // The tests that failed, whose passes the tests table keeps (Tests.ts `kept`).
+    yield* sql`create index tests_failed on tests (project, suite, name) where status in ('failed', 'timeout')`;
+  }),
+  "0033_plan_columns": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // What a run's steps need of its plan as they move on: whether they take other runs' results, the dev
+    // shells they enter, and the app its release deploys as. Each step transition read the whole plan for
+    // them, up to 1.4 MB (Runs.ts `step`).
+    yield* sql`alter table runs add column reuse text`;
+    yield* sql`alter table runs add column app text`;
+    yield* sql`alter table runs add column shells text`;
+    // Runs that go on, and each project's newest plan, which names its app. Older runs get them if they run
+    // again (Runs.ts `plan`).
+    yield* sql`update runs set
+      reuse = (select json_extract(plan, '$.reuse') from run_plans where run_id = runs.id),
+      app = (select json_extract(plan, '$.app') from run_plans where run_id = runs.id),
+      shells = (select json_group_object(d.key, json_extract(d.value, '$.drv'))
+        from run_plans, json_each(run_plans.plan, '$.derivations') as d
+        where run_plans.run_id = runs.id and d.key glob 'devShells.*' and d.type = 'object')
+      where id in (select run_id from run_plans) and (status in ('queued', 'planning', 'running') or id in (
+        select id from (select runs.id, row_number() over (partition by project order by created_at desc, number desc) as n
+          from runs join run_plans on run_plans.run_id = runs.id) where n = 1))`;
+  }),
+  "0034_statuses": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Commit statuses on their way to Gitea (Statuses.ts), each context's sent in the order of its ids, and
+    // tried again from `due_at` after `attempts` failed, the first at `failing_since`.
+    yield* sql`create table statuses (id integer primary key autoincrement, repo text not null, sha text not null,
+      context text not null, state text not null, description text not null, target_url text not null,
+      created_at integer not null, attempts integer not null default 0, due_at integer not null default 0,
+      failing_since integer)`;
+    yield* sql`create index statuses_context on statuses (repo, sha, context, id)`;
+  }),
+  "0035_agent_jobs": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Agents' jobs too, so a restarted controller takes over their workers (Jobs.ts `persisted`): `placed`
+    // says which agent took one and what of it the job holds (Agents `Placement`), null while it waits.
+    // `result` is what the worker of a job that `keeps` it reported, kept until its step's outcome commits
+    // (Rows `forgetJobs`).
+    yield* sql`alter table jobs add column remote integer not null default 0`;
+    yield* sql`alter table jobs add column placed text`;
+    yield* sql`alter table jobs add column keeps integer not null default 0`;
+    yield* sql`alter table jobs add column result text`;
+    // The events of its worker that its step's outcome reads, in the batches the worker sent them, which the
+    // controller that adopts it replays (WorkerServer `events`). They go with their job.
+    yield* sql`create table job_events (job_id text not null, batch integer, events text not null)`;
+    yield* sql`create index job_events_job on job_events (job_id)`;
+    yield* sql`create trigger jobs_events after delete on jobs begin
+      delete from job_events where job_id = old.id;
+    end`;
+  }),
+  "0036_wanted_setups": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // A setup a task that starts from it asked for (Runs.ts `ready`), which then runs (`asked`).
+    yield* sql`alter table steps add column wanted integer not null default 0`;
+  }),
+  "0037_provenance": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    for (const table of ["results", "file_results", "evaluations", "run_plans"])
+      yield* sql.unsafe(`alter table ${table} add column provenance text`);
+
+    yield* sql.unsafe(
+      `update results set provenance = (select ${earlierPool} from runs where runs.id = results.run_id)`,
+    );
+
+    // srv-2's half a million file results get theirs once the controller started (`fillFileProvenance`):
+    // rewriting them here held its start up for 6 to 10 s. Meanwhile no run takes one without.
+    yield* sql`create table file_provenance_backfill (upto integer not null)`;
+    yield* sql`insert into file_provenance_backfill (upto) select coalesce(max(rowid), 0) from file_results`;
+
+    // Records were only ever kept of the default branch's trusted runs and of same-repo pull requests.
+    yield* sql`update evaluations set provenance = case when trust = 'trusted' then 'default-branch' else 'pr' end`;
+  }),
+  "0038_job_reserved": Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     // The bytes of this host's memory a persisted worker's slot reserved (Jobs.ts `reserved`), which the
     // controller that adopts it reserves again.
     yield* sql`alter table jobs add column reserved integer`;
   }),
 };
+
+/**
+ * Who could have written a result from before migration 0037: the pool of the run that made it (Rows
+ * `provenanceOf`), which Trust.ts decides who may take it by. A trusted run's is the default branch's when it
+ * ran for a push to that branch, a manual run on it, or a schedule (Rows `ofDefaultBranch`). Which branch is
+ * the default the configuration says, which a migration can't read: the projects table's is close enough for
+ * results, which every run takes of either trusted pool, and a plan from before keeps none (Rows
+ * `earlierPlan`).
+ */
+const earlierPool = `case
+  when runs.trust = 'pr' then case when runs.fork = 1 then 'fork' else 'pr' end
+  when json_extract(runs.event, '$._tag') = 'Schedule'
+    or (json_extract(runs.event, '$._tag') in ('Push', 'Manual')
+      and json_extract(runs.event, '$.branch') = (select default_branch from projects where projects.name = runs.project))
+    then 'default-branch'
+  else 'trusted' end`;
+
+/**
+ * Gives the file results from before migration 0037 their provenance, newest first and 5000 at a time, so
+ * other statements get their turn on the controller's SQLite thread. Each chunk commits how far it got,
+ * which a restart goes on from.
+ */
+export const fillFileProvenance = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  while (true) {
+    const [left] = yield* sql<{ upto: number }>`select upto from file_provenance_backfill`;
+
+    if (left === undefined) return;
+    const from = Math.max(0, left.upto - 5000);
+
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        yield* sql.unsafe(
+          `update file_results set provenance = (select ${earlierPool} from runs where runs.id = file_results.run_id)
+          where rowid > ? and rowid <= ? and provenance is null`,
+          [from, left.upto],
+        );
+
+        if (from === 0) yield* sql`delete from file_provenance_backfill`;
+        else yield* sql`update file_provenance_backfill set upto = ${from}`;
+      }),
+    );
+    yield* Rows.pause;
+  }
+});
 
 /**
  * Prunes runs that finished more than `days` ago, one at a time so other queries get their turn: their
@@ -394,7 +517,7 @@ export const prune = (days: number, now = Date.now()) =>
       select id, project, event, json_extract(event, '$._tag') as tag, fork, created_at from runs
       where finished_at < ${cutoff} and status not in ('queued', 'planning', 'running')
         and id not in (select id from (
-          select id, row_number() over (partition by project order by created_at desc) as n from runs join run_plans on run_plans.run_id = runs.id
+          select id, row_number() over (partition by project order by created_at desc, number desc) as n from runs join run_plans on run_plans.run_id = runs.id
         ) where n = 1)
       order by finished_at`;
 
@@ -467,11 +590,11 @@ export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* Config;
     const filename = join(config.stateDir, "calder.db");
-    const client = SqliteClient.layer({ filename });
+    const client = Sqlite.layer({ filename });
 
     // The client runs in WAL mode, where a power loss can drop the last commits but never corrupts the
-    // database. The default (full) syncs every commit, and each sync blocks the event loop. So would the
-    // checkpoints a commit runs, which Checkpoints.ts runs on its own thread instead.
+    // database. The default (full) syncs every commit, and every statement waits for each sync. So would
+    // they for the checkpoints a commit runs, which Checkpoints.ts runs on its own connection instead.
     const synchronous = Layer.effectDiscard(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
@@ -512,7 +635,16 @@ export const layer = Layer.unwrap(
       ),
     );
 
-    return retention.pipe(
+    const backfill = Layer.effectDiscard(
+      fillFileProvenance.pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("giving file results their provenance failed", cause),
+        ),
+        Effect.forkScoped,
+      ),
+    );
+
+    return Layer.mergeAll(retention, backfill).pipe(
       Layer.provideMerge(migrate),
       Layer.provideMerge(synchronous),
       Layer.provideMerge(client),

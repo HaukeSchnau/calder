@@ -58,8 +58,11 @@ describe("the critical path", () => {
       action: { deploy: false, secrets: [], preview: true },
     }),
     p("e2e-web", { after: ["preview-url"] }),
+    // A release's upload after its promotion, and the store submission that reads the upload's value.
+    p("mobile-update", { after: ["deploy-beta"] }),
+    p("testflight", { needs: ["mobile-update"] }),
     // A plan's own word doesn't count.
-    p("bulk", { critical: true }),
+    p("bulk", { critical: true, afterDeploy: true }),
   ];
 
   it("is every step whose value a deploy reads or that gates it, not the checks a deploy merely waits for", () => {
@@ -70,6 +73,14 @@ describe("the critical path", () => {
     ).toEqual(["deps", "bundle", "node", "smoke", "deploy-beta", "preview", "preview-url"]);
   });
   it("is empty for a fork's run", () => {
-    expect(criticalPath(steps, true).filter((s) => s.critical)).toEqual([]);
+    expect(criticalPath(steps, true).filter((s) => s.critical || s.afterDeploy)).toEqual([]);
+  });
+
+  it("leaves what waits for a deploy, directly or through other steps, after it", () => {
+    expect(
+      criticalPath(steps, false)
+        .filter((s) => s.afterDeploy)
+        .map((s) => s.name),
+    ).toEqual(["e2e-web", "mobile-update", "testflight"]);
   });
 });
