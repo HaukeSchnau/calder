@@ -3,12 +3,13 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
+import * as Agents from "#/controller/Agents.ts";
 import { Gitea } from "#/controller/Gitea.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
 import * as Scheduler from "#/controller/Scheduler.ts";
 import { type RunInput, Runs } from "#/controller/Workflow.ts";
 import { unused } from "./drive.ts";
-import { insertRun, layer as sqlite } from "./sqlite.ts";
+import { insertRun, insertStep, layer as sqlite } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -28,10 +29,15 @@ const daily = "40 4 * * *";
 /**
  * The scheduler of `app`, whose newest hourly run started at `newest`, and the runs it starts, which
  * stay queued. With `failing`, Gitea fails its first answer; with `refusing`, the first start fails.
+ * The agents of the hosts in `away` are away.
  */
 const scheduler = (
   newest: number | null,
-  options: { readonly failing?: boolean; readonly refusing?: boolean } = {},
+  options: {
+    readonly failing?: boolean;
+    readonly refusing?: boolean;
+    readonly away?: ReadonlyArray<string>;
+  } = {},
 ) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -51,6 +57,10 @@ const scheduler = (
     const { tick, catchUp } = yield* Scheduler.make.pipe(
       Effect.provide([
         Layer.succeed(SqlClient.SqlClient)(sql),
+        Layer.succeed(Agents.Agents)({
+          ...Agents.make(null),
+          hostAway: (host) => Effect.succeed(options.away?.includes(host) === true),
+        }),
         Layer.succeed(Projects)({
           get: () => project,
           all: () => [project],
@@ -185,6 +195,66 @@ describe("a schedule that comes due while its head's commit still runs", () => {
       expect(started).toEqual([
         { project: "app", event: { _tag: "Schedule", cron: hourly }, sha: "main-sha" },
       ]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+});
+
+describe("a schedule that comes due while its head's commit only waits for a host that is away", () => {
+  it.effect("runs beside that run", () =>
+    Effect.gen(function* () {
+      const { tick, started } = yield* scheduler(at("10:23:01"), { away: ["mbp"] });
+      // fleet-1757 on 8 Dec: every step ended but the deploy of mbp, which slept for hours.
+      yield* insertRun("app-3", { at: at("11:20:00"), status: "running", sha: "main-sha" });
+      yield* insertStep("app-3", "mbp-system");
+      yield* insertStep("app-3", "deploy-mbp", { status: "queued", deploys: "mbp" });
+      // A check after the deploy, and the setup it starts from, which waits for the check to ask for it.
+      yield* insertStep("app-3", "smoke", { status: "pending" });
+      yield* insertStep("app-3", "install", { status: "pending" });
+
+      yield* tick(new Date(at("11:23:00")));
+
+      expect(started).toEqual([
+        { project: "app", event: { _tag: "Schedule", cron: hourly }, sha: "main-sha" },
+      ]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("waits while that run works on something else, then runs once", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const { tick, started } = yield* scheduler(at("10:23:01"), { away: ["mbp"] });
+      yield* insertRun("app-3", { at: at("11:20:00"), status: "running", sha: "main-sha" });
+      yield* insertStep("app-3", "deploy-mbp", { status: "queued", deploys: "mbp" });
+      // tower's agent is there and deploys it.
+      yield* insertStep("app-3", "deploy-tower", { status: "running", deploys: "tower" });
+
+      yield* tick(new Date(at("11:23:00")));
+      expect(started).toEqual([]);
+
+      yield* sql`update steps set status = 'passed' where run_id = 'app-3' and name = 'deploy-tower'`;
+      yield* tick(new Date(at("11:24:00")));
+      yield* tick(new Date(at("11:25:00")));
+
+      expect(started).toEqual([
+        { project: "app", event: { _tag: "Schedule", cron: hourly }, sha: "main-sha" },
+      ]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("skips the tick while its own run waits for that host, adding no deploy of it", () =>
+    Effect.gen(function* () {
+      const { tick, started } = yield* scheduler(at("10:23:01"), { away: ["mbp"] });
+      yield* insertRun("app-3", {
+        at: at("11:23:01"),
+        status: "running",
+        sha: "main-sha",
+        event: JSON.stringify({ _tag: "Schedule", cron: hourly }),
+      });
+      yield* insertStep("app-3", "deploy-mbp", { status: "queued", deploys: "mbp" });
+
+      yield* tick(new Date(at("12:23:00")));
+
+      expect(started).toEqual([]);
     }).pipe(Effect.provide(sqlite)),
   );
 });
