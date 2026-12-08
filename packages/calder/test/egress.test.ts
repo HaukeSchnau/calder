@@ -3,7 +3,14 @@ import { execFile } from "node:child_process";
 import { createServer } from "node:net";
 import type { AddressInfo } from "node:net";
 import { promisify } from "node:util";
-import { admit, allowed, isPrivate } from "#/controller/Egress.ts";
+import {
+  admit,
+  allowed,
+  connectTarget,
+  isPrivate,
+  ownNetworks,
+  within,
+} from "#/controller/Egress.ts";
 import { environment } from "#/worker/Egress.ts";
 
 describe("Egress", () => {
@@ -73,6 +80,83 @@ describe("Egress", () => {
         allowPrivate: ["*.git.schnau.dev:443"],
       }),
     ).toMatchObject({ status: "403 Not On The Allowlist" });
+  });
+
+  it("admits any public host on the web's ports with `*`, and still no private address unless listed", () => {
+    const egress = { allow: ["*", "github.com"], allowPrivate: ["git.schnau.dev:443"] };
+    expect(admit("pkgs.superlogical.com", 443, undefined, egress)).toBeNull();
+    expect(admit("pkgs.superlogical.com", 443, ["104.21.1.1"], egress)).toBeNull();
+    expect(admit("example.org", 80, ["93.184.215.14"], egress)).toBeNull();
+    // A host only `*` admits gets no other port, so no SMTP; a host listed by name keeps every port.
+    expect(admit("mail.example.org", 25, undefined, egress)).toMatchObject({
+      status: "403 Not On The Allowlist",
+    });
+    expect(admit("github.com", 22, ["140.82.121.3"], egress)).toBeNull();
+    // The Tailnet, the home LAN and loopback stay closed, by name or by a public name that resolves there.
+    expect(admit("tower", 443, ["100.109.54.100"], egress)).toMatchObject({
+      status: "403 Private Address",
+    });
+    expect(admit("fritz.box", 80, ["192.168.178.1"], egress)).toMatchObject({
+      status: "403 Private Address",
+    });
+    expect(admit("rebind.example.org", 443, ["104.21.1.1", "127.0.0.1"], egress)).toMatchObject({
+      status: "403 Private Address",
+    });
+    expect(admit("git.schnau.dev", 443, ["100.118.194.2"], egress)).toBeNull();
+  });
+
+  it("refuses the proxy host's own networks: its public address, its neighbours and a LAN's global IPv6", () => {
+    const egress = { allow: ["*"], allowPrivate: [] };
+    // srv-2's public IPv4 and IPv6, and a home LAN's global IPv6 prefix as m1 sees it.
+    const own = ["37.120.187.196/22", "2a03:4000:6:1::1/64", "2a02:8109:aa00:1b00::25/64"];
+    const refused = { status: "403 Private Address", reason: "this host's own network" };
+    expect(admit("srv-2.example.org", 443, ["37.120.187.196"], egress, own)).toEqual(refused);
+    expect(admit("srv-2.example.org", 443, ["::ffff:37.120.187.196"], egress, own)).toEqual(
+      refused,
+    );
+    expect(admit("neighbour.example.org", 443, ["37.120.184.10"], egress, own)).toEqual(refused);
+    expect(admit("srv-2.example.org", 443, ["2a03:4000:6:1:0:0:0:abcd"], egress, own)).toEqual(
+      refused,
+    );
+    expect(
+      admit("tower.attacker.example", 443, ["2a02:8109:aa00:1b00:1c2e:ff:fe00:42"], egress, own),
+    ).toEqual(refused);
+    expect(
+      admit("example.org", 443, ["93.184.215.14", "2a03:4000:6:2::1"], egress, own),
+    ).toBeNull();
+    expect(within("10.1.2.3", "10.0.0.0/8")).toBe(true);
+    expect(within("::ffff:10.1.2.3", "10.0.0.0/8")).toBe(true);
+    expect(within("2a02:8109:aa00:1b01::1", "2a02:8109:aa00:1b00::25/64")).toBe(false);
+    // A base carrying IPv4 counts its prefix over 128 bits; an address-only entry covers just itself.
+    expect(within("10.0.0.7", "::ffff:10.0.0.1/120")).toBe(true);
+    expect(within("10.0.1.7", "::ffff:10.0.0.1/120")).toBe(false);
+    expect(within("37.120.187.196", "37.120.187.196/32")).toBe(true);
+    expect(within("37.120.187.197", "37.120.187.196/32")).toBe(false);
+    expect(within("2a03:4000:6:1::1", "2a03:4000:6:1::1/128")).toBe(true);
+    // The real list holds this host's loopback network, whatever else it has.
+    expect(ownNetworks().some((network) => within("127.0.0.1", network))).toBe(true);
+  });
+
+  it("refuses local-use NAT64 and site-local IPv6, and passes the well-known NAT64 prefix by its IPv4", () => {
+    expect(isPrivate("64:ff9b:1::a00:1")).toBe(true);
+    expect(isPrivate("fec0::1")).toBe(true);
+    expect(isPrivate("64:ff9b::808:808")).toBe(false);
+    expect(isPrivate("64:ff9b::a00:5")).toBe(true);
+  });
+
+  it("reads a CONNECT line's host and port, and nothing outside ports 1 to 65535", () => {
+    expect(connectTarget("CONNECT Example.org:443 HTTP/1.1")).toEqual({
+      host: "example.org",
+      port: 443,
+    });
+    expect(connectTarget("CONNECT [2606:4700::1]:443 HTTP/1.1")).toEqual({
+      host: "2606:4700::1",
+      port: 443,
+    });
+
+    for (const port of ["0", "65536", "99999", "443443"])
+      expect(connectTarget(`CONNECT example.org:${port} HTTP/1.1`)).toBeNull();
+    expect(connectTarget("GET http://example.org/ HTTP/1.1")).toBeNull();
   });
 });
 

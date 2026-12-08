@@ -369,7 +369,7 @@ in
       allow = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
-        description = "Hosts pull-request workers may reach through the egress proxy, on public addresses only; `*.example.org` for subdomains.";
+        description = "Hosts pull-request workers may reach through the egress proxy, on public addresses other than the proxy host's own; `*` for any host on ports 80 and 443, `*.example.org` for subdomains.";
       };
       allowPrivate = lib.mkOption {
         type = lib.types.listOf lib.types.str;
