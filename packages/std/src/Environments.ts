@@ -43,6 +43,13 @@ export interface Options<A> {
      * them few and quick, such as a smoke test of what it deploys.
      */
     readonly after?: ReadonlyArray<Step.Any>;
+    /**
+     * An exit code with which the stack deploys no preview and that's no failure, such as when the host
+     * has no room for another or the pull request changes nothing that deploys. The preview, its link
+     * and `then` end as skipped, with the last line the stack printed as the reason, and the run can
+     * still pass.
+     */
+    readonly skipCode?: number;
     /** Steps such as E2E tests against the preview. Like the rest of a pull request's, they may not have grants. */
     readonly then?: (
       deployed: Step.Step<A, any, any, any, any>,
@@ -90,7 +97,7 @@ export const deploy = <A>(
  */
 export const preview = <A>(
   options: Pick<Options<A>, "stack" | "artifacts" | "readiness">,
-  preview: Pick<NonNullable<Options<A>["previews"]>, "url" | "then"> & {
+  preview: Pick<NonNullable<Options<A>["previews"]>, "url" | "then" | "skipCode"> & {
     readonly gate?: ReadonlyArray<Step.Any>;
     readonly after?: ReadonlyArray<Step.Any>;
   },
@@ -99,6 +106,7 @@ export const preview = <A>(
     url: preview.url,
     ...(preview.gate === undefined ? {} : { gate: preview.gate }),
     ...(preview.after === undefined ? {} : { after: preview.after }),
+    ...(preview.skipCode === undefined ? {} : { skipCode: preview.skipCode }),
     ...(options.artifacts === undefined ? {} : { artifacts: options.artifacts }),
     ...(options.readiness === undefined ? {} : { readiness: options.readiness }),
   });
@@ -137,6 +145,9 @@ export const project = <A = void>(options: Options<A>): Calder.Project => {
           url: options.previews.url,
           ...(options.previews.after === undefined ? {} : { gate: options.previews.after }),
           ...(options.previews.then === undefined ? {} : { then: options.previews.then }),
+          ...(options.previews.skipCode === undefined
+            ? {}
+            : { skipCode: options.previews.skipCode }),
         });
 
   const environments = Object.entries(options.environments).map(([name, environment]) => {
