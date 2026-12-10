@@ -1765,17 +1765,22 @@ export const layerCore = Layer.effect(RunsCore)(
       (a.portableOnly ? to.slice(1) : to).includes(a.platform);
 
     /**
-     * Whether an agent of the job's kind holds the whole of its expected peak (Agents `holdsWhole`): while
-     * one does, the job goes to no smaller agent, nor runs here when it is larger than this host's jobs may
-     * hold. One that left for less than its grace still counts, as it does for the jobs that wait for agents.
+     * Agents of the job's kind that offer slots and hold the whole of its expected peak (Agents
+     * `holdsWhole`): while there is one, the job goes to no smaller agent, nor runs here when it is larger
+     * than this host's jobs may hold, or when it may run on another system an agent of which on another host
+     * holds it (`place`). One that left for less than its grace still counts, as it does for the jobs that
+     * wait for agents.
      */
-    const heldWhole = (memory: number | null, pool: Pool, to: ReadonlyArray<string>) =>
+    const holders = (memory: number | null, pool: Pool, to: ReadonlyArray<string>) =>
       agents
         .usage()
-        .some(
+        .filter(
           (a) =>
             (a.connected || a.graced) && kin(a, pool, to) && a.slots > 0 && holdsWhole(a, memory),
         );
+
+    const heldWhole = (memory: number | null, pool: Pool, to: ReadonlyArray<string>) =>
+      holders(memory, pool, to).length > 0;
 
     /** Whether a job expected to hold `memory` bytes fits into what one of this host's jobs may hold. */
     const fitsHere = (memory: number | null) =>
@@ -1808,6 +1813,9 @@ export const layerCore = Layer.effect(RunsCore)(
         }
       });
 
+    /** How long a portable task waits for agents before it may take this host's slot (`place`). */
+    const agentsFirst: Duration.Input = "20 minutes";
+
     /**
      * Where a job runs: here, or on an agent, whose workers fetch what local ones read from disk. A job
      * of another platform needs an agent of it. Other jobs go to a connected agent with a free slot that
@@ -1816,6 +1824,15 @@ export const layerCore = Layer.effect(RunsCore)(
      * may still go to such an agent once one has a free slot (`spill`). Without `offloads`, it waits here,
      * unless it is larger than this host's jobs may hold (Config `jobs.memory`) and a connected agent holds
      * the whole of it: then it waits for such an agent.
+     *
+     * One that may run on other systems gets no slot here while an agent of them on another host holds the
+     * whole of it (`elsewhere`), for `agentsFirst` at most: it waits for that agent's slot, and takes one
+     * here only once no such agent is left or it waited that long, as one too large for the room the agents'
+     * smaller jobs leave may. This host's own slots are for what only it runs, such as previews and deploys:
+     * on 9 and 10 Dec, 450 portable tasks that waited here ran on srv-2, which shares its CPU with T3's
+     * agents, while the agents' hosts had idle cores. It waits until `until`, which a job's placements after
+     * its first keep (`placed`): 0 for a job an agent lost, which a broken agent may lose again, so it takes
+     * a slot here as before.
      */
     const place = (
       run: Rows.RunRow,
@@ -1825,6 +1842,7 @@ export const layerCore = Layer.effect(RunsCore)(
       systems: ReadonlyArray<string> = [],
       offloads = true,
       memory: number | null = null,
+      until = Date.now() + Duration.toMillis(agentsFirst),
     ) => {
       const foreign = platform !== null && platform !== config.system;
       const spills = !foreign && !here;
@@ -1861,9 +1879,23 @@ export const layerCore = Layer.effect(RunsCore)(
         platform: remote ? system : platform,
         systems: offload || away ? systems : [],
         memory,
+        until,
         spill:
           spills && !offload && !away
-            ? { to, pool, signal: Deferred.makeUnsafe<void>(), memory }
+            ? {
+                to,
+                pool,
+                signal: Deferred.makeUnsafe<void>(),
+                memory,
+                // An agent on this host would take no load off it. An older agent, which doesn't say its
+                // host, counts as one elsewhere.
+                elsewhere: () =>
+                  systems.length > 0 &&
+                  Date.now() < until &&
+                  holders(memory, pool, to).some(
+                    (a) => a.platform !== config.system && a.host !== hostname(),
+                  ),
+              }
             : undefined,
       };
     };
@@ -1924,6 +1956,7 @@ export const layerCore = Layer.effect(RunsCore)(
                 options.systems,
                 "spilled" in r,
                 memory,
+                placement.until,
               );
               r = yield* attempt(placement);
             }
@@ -1988,7 +2021,7 @@ export const layerCore = Layer.effect(RunsCore)(
               `${result.message}, so it runs again (attempt ${tries} of ${lostAttempts})`,
             );
             ({ r, placement } = yield* runs(
-              place(run, info, platform, options.here, options.systems, false, memory),
+              place(run, info, platform, options.here, options.systems, false, memory, 0),
             ));
             continue;
           }
@@ -2013,7 +2046,16 @@ export const layerCore = Layer.effect(RunsCore)(
               `${result.message}, so it runs again, on an agent if one has room (attempt ${tries} of ${tries})`,
             );
             ({ r, placement } = yield* runs(
-              place(run, info, platform, options.here, options.systems, true, memory),
+              place(
+                run,
+                info,
+                platform,
+                options.here,
+                options.systems,
+                true,
+                memory,
+                placement.until,
+              ),
             ));
           } else {
             yield* again(
@@ -5682,8 +5724,10 @@ export const layerCore = Layer.effect(RunsCore)(
 
       if (Date.now() >= rouseFrom) for (const platform of wanted) yield* agents.rouse(platform);
 
-      // Jobs that wait here for room on this host start once it came free (Slots `hostGate`).
+      // Jobs that wait here for room on this host start once it came free (Slots `hostGate`), and those that
+      // waited for agents that left start here (Slots `elsewhere`).
       hostMemory?.poke();
+      slots.tasks.poke();
     }).pipe(Effect.andThen(Effect.sleep(spillEvery)), Effect.forever, Effect.forkScoped);
 
     const local: RunsCore["Service"]["local"] = (claim, effect) =>

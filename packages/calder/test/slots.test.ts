@@ -241,6 +241,44 @@ describe("Slots", () => {
     }),
   );
 
+  it.effect(
+    "gives no slot to a claim an agent elsewhere may take, which holds no other work back",
+    () =>
+      Effect.gen(function* () {
+        const slots = Slots.make({ capacity: 3 });
+        const { order, hold, job } = yield* harness(slots);
+        let elsewhere = true;
+
+        const spill = {
+          to: ["aarch64-linux", "x86_64-linux"],
+          pool: "pr" as const,
+          signal: yield* Deferred.make<void>(),
+          elsewhere: () => elsewhere,
+        };
+
+        yield* job("test", { project: "t3code", expected: 0, run: 0, spill });
+        yield* Effect.yieldNow;
+        expect(order).toEqual([]);
+        expect(slots.waitsFor({ project: "t3code", expected: 0, run: 0, spill })).toBe(
+          "none for it while an agent of x86_64-linux may take it",
+        );
+        // Background work starts beside it, and a later claim sees nothing ahead of it.
+        yield* job("check", { project: "t3code", expected: 0, run: 1, background: true });
+        yield* Effect.yieldNow;
+        expect(order).toEqual(["check"]);
+        // Critical work takes its slot whatever an agent elsewhere may take.
+        yield* job("smoke", { project: "t3code", expected: 0, run: 2, critical: true, spill });
+        yield* Effect.yieldNow;
+        expect(order).toEqual(["check", "smoke"]);
+        // Once no agent elsewhere may take it, it takes a free slot.
+        elsewhere = false;
+        slots.poke();
+        yield* Effect.yieldNow;
+        expect(order).toEqual(["check", "smoke", "test"]);
+        yield* Deferred.succeed(hold, undefined);
+      }),
+  );
+
   it.effect("gives background work only slots nothing else wants, keeping one free", () =>
     Effect.gen(function* () {
       const slots = Slots.make({ capacity: 3 });
