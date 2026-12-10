@@ -139,12 +139,9 @@ in
     environment.etc."calder-deploy/start".source = startScript;
 
     # Moves the agent onto the controller's Calder when that changes.
+    launchd.user.agents.calder-deploy-follow.command = "${lib.getExe follow} check";
     launchd.user.agents.calder-deploy-follow.serviceConfig = {
       Label = "${cfg.label}-follow";
-      ProgramArguments = [
-        (lib.getExe follow)
-        "check"
-      ];
       StartInterval = 30;
       EnvironmentVariables = {
         HOME = home;
