@@ -160,6 +160,22 @@ describe("calder status", () => {
       "#1 on agent tower as job a1, last line 3m 12s ago; #2 on srv-2 in job b2, no line yet",
     ]);
   });
+
+  it("says a step that passed ran more than once", () => {
+    // A worker that exited on srv-2 without a result, whose second attempt passed (Runs `placed`).
+    const retried = {
+      kind: "task",
+      status: "passed",
+      name: "runtime-ios",
+      queuedAt: 0,
+      startedAt: 1_000,
+      finishedAt: 61_000,
+      error: null,
+      attempts: 2,
+    } as unknown as Domain.StepRun;
+
+    expect(Cli.timings([retried], 100_000)[0]!.at(-1)).toBe("2 attempts; `calder logs` says why");
+  });
 });
 
 describe("calder rerun", () => {

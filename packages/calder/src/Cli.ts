@@ -151,7 +151,7 @@ export const whereRuns = (workers: ReadonlyArray<Domain.Worker>, now: number) =>
 
 /**
  * A run's steps as rows of a table: status, name, how long it waited for a slot and how long it ran, and
- * what it waits for, where it runs or why it failed. `·` marks steps on a deploy's or a preview's critical path.
+ * what it waits for, where it runs, why it failed or how often it ran. `·` marks steps on a deploy's or a preview's critical path.
  */
 export const timings = (steps: ReadonlyArray<Domain.StepRun>, now: number) =>
   steps
@@ -173,7 +173,9 @@ export const timings = (steps: ReadonlyArray<Domain.StepRun>, now: number) =>
           ? whereRuns(s.workers!, now)
           : s.error !== null && s.status !== "passed"
             ? s.error.message.split("\n")[0]!
-            : "",
+            : s.attempts > 1
+              ? `${s.attempts} attempts; \`calder logs\` says why`
+              : "",
     ]);
 
 /** The steps that made a run fail: those that failed or died, not those blocked behind them. */

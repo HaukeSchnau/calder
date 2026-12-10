@@ -454,7 +454,11 @@ export const JobResult = Schema.Union([
   }),
   /** A generate job's output. */
   Schema.TaggedStruct("Generated", { output: Schema.String }),
-  Schema.TaggedStruct("Died", { message: Schema.String }),
+  Schema.TaggedStruct("Died", {
+    message: Schema.String,
+    /** The worker exited without a result rather than report why it died (Jobs), so it may run again. */
+    exited: Schema.optional(Schema.Boolean),
+  }),
   /** A task that didn't do its work: a newer run's same step took the deploy lease, or it exited with its `skipCode`. */
   Schema.TaggedStruct("Skipped", { reason: Schema.String }),
   /** The controller's own: an agent lost the job or none took it, so it may run again elsewhere. */

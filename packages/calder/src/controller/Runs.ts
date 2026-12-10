@@ -1885,7 +1885,9 @@ export const layerCore = Layer.effect(RunsCore)(
      * still take it, unless its platform needs an agent: t3code-1961's knip, lost on tower, waited for this
      * host's slots alone for over 40 minutes. A job whose worker died on an agent (which can't always reach
      * this host), and a setup that failed on an agent it was only offloaded to, run once more here, if it
-     * fits here. One
+     * fits here. A job whose worker exited here without a result runs once more, on an agent if one has
+     * room, unless it holds a deploy lease: studienbuch-1852's runtime-ios and runtime-android died so on
+     * srv-2, and their run failed. A job runs once more after a death in all, and ends at the next. One
      * that no agent took when it was offloaded never started, and waits here without counting.
      */
     const placed = <E, Q>(
@@ -1929,7 +1931,11 @@ export const layerCore = Layer.effect(RunsCore)(
             return { r, placement };
           });
 
-        // Only a job that started has a log that needs to say why it runs again.
+        // A job the controller restarted in the middle of goes on from the attempt its step was at
+        // (`attempts` counts a step's, not a shard's).
+        let tries = Math.max(1, row.attempts);
+
+        // Only a job that started has a log that needs to say why it runs again, and counts as an attempt.
         const again = (r: Executed, text: string) =>
           r.startedAt === null
             ? Effect.void
@@ -1938,31 +1944,48 @@ export const layerCore = Layer.effect(RunsCore)(
                 row.name,
                 row.span_id,
                 shard,
-              )({ _tag: "Log", stream: "calder", text, timestamp: Date.now() });
+              )({ _tag: "Log", stream: "calder", text, timestamp: Date.now() }).pipe(
+                Effect.andThen(
+                  db(sql`update steps set attempts = max(attempts, ${tries})
+                  where run_id = ${run.id} and name = ${row.name} and status in ('pending', 'queued', 'running')`),
+                ),
+                Effect.andThen(publishStep(run.id, row.name)),
+              );
 
         let { r, placement } = yield* runs(
           place(run, info, platform, options.here, options.systems, true, memory),
         );
 
-        let lost = 1;
-        let here = false;
+        // Whether the job ran again after it died (`there` or `exited`), which it does once: the next death or
+        // loss ends it. Resumed after a restart, it can't tell a death's retry from a loss's, so only a death
+        // ends it then, and a loss keeps its budget.
+        let once = false;
+        const resumed = tries > 1;
+        // A task that holds a deploy lease may have deployed before its worker exited.
+        const leased = (Rows.spec(row).task?.lease ?? false) !== false;
 
         while (!stopped(r)) {
           const { result } = r;
 
+          if ((result._tag === "Died" && (once || resumed)) || (result._tag === "Lost" && once))
+            return {
+              ...r,
+              result: {
+                ...result,
+                message: `${result.message} (attempt ${tries} of ${tries})`,
+              },
+            };
+
           if (result._tag === "Lost") {
-            if (lost === lostAttempts)
+            if (tries >= lostAttempts)
               return {
                 ...r,
-                result: {
-                  ...result,
-                  message: `${result.message} (attempt ${lost} of ${lostAttempts})`,
-                },
+                result: { ...result, message: `${result.message} (attempt ${tries} of ${tries})` },
               };
-            lost++;
+            tries++;
             yield* again(
               r,
-              `${result.message}, so it runs again (attempt ${lost} of ${lostAttempts})`,
+              `${result.message}, so it runs again (attempt ${tries} of ${lostAttempts})`,
             );
             ({ r, placement } = yield* runs(
               place(run, info, platform, options.here, options.systems, false, memory),
@@ -1970,15 +1993,35 @@ export const layerCore = Layer.effect(RunsCore)(
             continue;
           }
 
-          const there =
-            (placement.remote && result._tag === "Died") ||
-            (options.setup === true && placement.offload && result._tag === "Failed");
+          // Only this host's own workers exit so (Jobs), even one adopted after a restart.
+          const local = result._tag === "Died" && result.exited === true;
+          const exited = local && !leased;
 
           // One larger than this host's jobs may hold would only swap here.
-          if (here || !there || !fitsHere(memory)) return r;
-          here = true;
-          yield* again(r, `on the agent: ${result.message.split("\n")[0]}, so it runs again here`);
-          ({ r, placement } = yield* runs(place(run, info, platform, true, [], true, memory)));
+          const there =
+            ((placement.remote && result._tag === "Died" && !local) ||
+              (options.setup === true && placement.offload && result._tag === "Failed")) &&
+            fitsHere(memory);
+
+          if (once || (!exited && !there)) return r;
+          once = true;
+          tries++;
+
+          if (exited) {
+            yield* again(
+              r,
+              `${result.message}, so it runs again, on an agent if one has room (attempt ${tries} of ${tries})`,
+            );
+            ({ r, placement } = yield* runs(
+              place(run, info, platform, options.here, options.systems, true, memory),
+            ));
+          } else {
+            yield* again(
+              r,
+              `on the agent: ${result.message.split("\n")[0]}, so it runs again here (attempt ${tries} of ${tries})`,
+            );
+            ({ r, placement } = yield* runs(place(run, info, platform, true, [], true, memory)));
+          }
         }
 
         return r;
