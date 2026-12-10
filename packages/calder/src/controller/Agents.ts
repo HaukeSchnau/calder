@@ -21,6 +21,7 @@ import {
   Unauthorized,
 } from "#/Protocol.ts";
 import { Config } from "./Config.ts";
+import * as Slots from "./Slots.ts";
 
 interface Connection {
   readonly name: string;
@@ -73,6 +74,8 @@ export interface Placement {
   readonly evaluation: boolean;
   /** Bytes of the agent's `memory` the job holds a place for. */
   readonly reserves: number;
+  /** Whose job it is, for the project's share of the agents (`load`). Unknown for one placed before it was recorded. */
+  readonly project?: string;
 }
 
 interface Placed extends Placement {
@@ -85,7 +88,8 @@ interface Placed extends Placement {
   stopping: boolean;
 }
 
-interface Waiter {
+/** A job that waits for an agent. Agents take the waiting jobs in the order the controller's pools take claims (Slots `first`). */
+interface Waiter extends Slots.Queued {
   readonly job: { readonly id: string; readonly token: string };
   readonly platform: string;
   /**
@@ -370,6 +374,8 @@ export class Agents extends Context.Service<
         readonly memory?: number | null;
         /** Agents that go first among those that may take it, such as the one with its prepared workspace. */
         readonly prefer?: ReadonlyArray<string>;
+        /** How it goes among the waiting jobs, as a claim in the controller's pools; as if expected to take no time otherwise. */
+        readonly rank?: Slots.Rank;
         /** A build of this derivation: only an agent of `platform` that builds takes it, in a build slot. */
         readonly build?: string;
         /**
@@ -441,6 +447,8 @@ export class Agents extends Context.Service<
       room?: HostMemory.Live | null,
     ) => Effect.Effect<void, Unauthorized>;
     readonly usage: () => ReadonlyArray<AgentUsage>;
+    /** How many of the project's jobs take slots of agents of `platforms` now, for queues that spill to agents (Slots `spill`). */
+    readonly load: (project: string, ...platforms: ReadonlyArray<string>) => number;
     /**
      * Whether an evaluation of `pool` would wait for an agent (`run` with `evaluation`): one with the
      * controller's compatibility that takes its evaluations is connected, or the last one that evaluates
@@ -684,6 +692,38 @@ export const make = (
 
   /** The jobs that take the agent's slots: all but deploys and builds. */
   const slotted = (agent: string) => on(agent).filter((p) => !p.deploy && !p.build);
+
+  /**
+   * How many of the project's jobs take slots of agents of `platforms`, evaluations aside, which agents that
+   * evaluate take: the fewer, the sooner its next job goes.
+   */
+  const load = (project: string, ...platforms: ReadonlyArray<string>) =>
+    [...placed.values()].filter(
+      (p) =>
+        p.project === project &&
+        !p.deploy &&
+        !p.build &&
+        !p.evaluation &&
+        platforms.includes(seen.get(p.agent)?.platform ?? ""),
+    ).length;
+
+  /**
+   * The waiters in the order agents take them (Slots `first`), background evaluations last. Each is picked
+   * once those before it were placed or not, so a project's share counts the jobs placed just now.
+   */
+  function* inTurn(list: ReadonlyArray<Waiter>, at: number) {
+    const left = [...list];
+
+    while (left.length > 0) {
+      const urgent = left.filter((w) => !w.background);
+      const from = urgent.length > 0 ? urgent : left;
+
+      // A project's share counts on the agents a job may go to only: jobs of other platforms take other slots.
+      const w = Slots.fairly(from, at, (w) => load(w.project, w.platform, ...w.also))!;
+      left.splice(left.indexOf(w), 1);
+      yield w;
+    }
+  }
 
   /** The builds the agent runs, each in one of its build slots. */
   const building = (agent: string) => on(agent).filter((p) => p.build).length;
@@ -1135,9 +1175,12 @@ export const make = (
     return holders(w).length > 0 ? able.filter((c) => holdsWhole(c, w.memory)) : able;
   };
 
-  /** The room the oldest job that no agent takes keeps, as `assign` sees it (`drainFor`). */
+  /** The room the first job in turn (`inTurn`) that no agent takes keeps, as `assign` sees it (`drainFor`). */
   const drained = () => {
-    for (const w of waiters.filter((w) => !w.background && w.build === null))
+    for (const w of inTurn(
+      waiters.filter((w) => !w.background && w.build === null),
+      clock,
+    ))
       if (pick(candidates(w, null), w) === undefined) {
         const drain = drainFor(w);
 
@@ -1156,12 +1199,9 @@ export const make = (
 
     let drain: Drain | null = null;
 
-    // A copy, since assigning a waiter takes it out of the list; background evaluations last, and only
-    // while no other evaluation waits.
-    for (const waiter of [
-      ...waiters.filter((w) => !w.background),
-      ...waiters.filter((w) => w.background),
-    ]) {
+    // In turn, from a copy, since assigning a waiter takes it out of the list; background evaluations
+    // only while no other evaluation waits.
+    for (const waiter of inTurn(waiters, now)) {
       if (waiter.background && waiters.some((w) => w.evaluation && !w.background)) continue;
 
       const agent = pick(candidates(waiter, drain), waiter);
@@ -1187,6 +1227,8 @@ export const make = (
         background: waiter.background,
         evaluation: waiter.evaluation,
         reserves,
+        // An unranked job (Waiter `rank`) counts for no project.
+        ...(waiter.project === "" ? {} : { project: waiter.project }),
         stopping: false,
       };
 
@@ -1436,7 +1478,14 @@ export const make = (
           onWaiting: options?.onWaiting ?? (() => Effect.void),
           told: null,
           onLog: options?.onLog ?? (() => Effect.void),
-          order: asked++,
+          order: asked,
+          seq: asked++,
+          since: yield* Clock.currentTimeMillis,
+          project: options?.rank?.project ?? "",
+          expected: options?.rank?.expected ?? 0,
+          run: options?.rank?.run ?? 0,
+          critical: options?.rank?.critical,
+          follows: options?.rank?.follows,
         };
 
         waiters.push(waiter);
@@ -1550,6 +1599,7 @@ export const make = (
               background: taken.background,
               evaluation: taken.evaluation,
               reserves: taken.reserves,
+              ...(taken.project === undefined ? {} : { project: taken.project }),
             }) ?? Effect.void
           ).pipe(
             Effect.andThen(start(waiter, taken)),
@@ -1837,6 +1887,7 @@ export const make = (
           }),
         ),
       ),
+    load,
     usage: () => {
       const drain = drained();
 

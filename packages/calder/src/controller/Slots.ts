@@ -150,18 +150,112 @@ export type HostGate = ReturnType<typeof hostGate>;
  */
 export const followsHeadStart = 60 * 60_000;
 
+/** What a queue orders its claims by (`first`). */
+export interface Queued {
+  readonly project: string;
+  readonly expected: number;
+  readonly run: number;
+  readonly critical?: boolean | undefined;
+  readonly follows?: boolean | undefined;
+  /** When it queued. */
+  readonly since: number;
+  /** Counts the claims as they queue: the last tie-break. */
+  readonly seq: number;
+}
+
+/** What a job tells a queue it doesn't wait in from the start, such as the agents', to be ordered there like a claim. */
+export type Rank = Pick<Queued, "project" | "expected" | "run" | "critical" | "follows">;
+
+/** What the claim is expected to take less what it has waited, and the head start of one that `follows`. */
+const score = (w: Queued, at: number) =>
+  w.expected - (at - w.since) - (w.follows === true ? followsHeadStart : 0);
+
+/** Lower goes first: the score, then the older run. */
+const before = (a: Queued, b: Queued, at: number) =>
+  score(a, at) - score(b, at) || a.run - b.run || a.seq - b.seq;
+
 /**
- * A pool of slots. The waiting step expected to finish soonest goes first, minus the time it has waited,
+ * The waiting claim that goes first: the one expected to finish soonest, minus the time it has waited,
  * within a project as across projects, so short work reports quickly and long work still starts once it
  * has waited as long as it is expected to take. Within a project that used to be run order, older runs
  * first, which kept infra's one-file pull requests behind whole-fleet rebuilds of older runs; between
- * claims that score the same, the older run still goes first. `perProject` keeps one project from
- * holding every slot while another project waits; while nobody else waits, it may use them all.
- * `maxPerProject` holds even then. Critical claims go before all others and have `lane` slots beyond
- * `capacity` to themselves.
+ * claims that score the same, the older run still goes first. A project that `fits` its share goes before
+ * one over it, and critical claims before all others. The controller's pools and the agents' queue
+ * (Agents `assign`, Runs' spill to agents) both take their next claim here.
  */
+export const first = <W extends Queued>(
+  waiting: ReadonlyArray<W>,
+  at: number,
+  fits: (project: string) => boolean = () => true,
+): W | undefined => {
+  // Each project's front is its critical work first, then the claim that goes first by `before`.
+  const fronts = new Map<string, W>();
+
+  for (const waiter of waiting) {
+    const front = fronts.get(waiter.project);
+
+    const goes =
+      front === undefined ||
+      ((waiter.critical === true) !== (front.critical === true)
+        ? waiter.critical === true
+        : before(waiter, front, at) < 0);
+
+    if (goes) fronts.set(waiter.project, waiter);
+  }
+
+  // A project over its share goes only when no other project's front fits; critical work goes first among those that do.
+  const fitting = [...fronts.values()].filter((w) => fits(w.project));
+  const pool = fitting.length > 0 ? fitting : [...fronts.values()];
+  const critical = pool.filter((w) => w.critical === true);
+  const candidates = critical.length > 0 ? critical : pool;
+
+  return candidates.reduce<W | undefined>(
+    (best, w) => (best === undefined || before(w, best, at) < 0 ? w : best),
+    undefined,
+  );
+};
+
+/**
+ * How long past what it is expected to take a claim waits before it goes whatever its project's share
+ * (`fairly`), so a project that keeps more jobs running than another can't hold its next job back for good.
+ */
+export const overdue = 60 * 60_000;
+
+/**
+ * The waiting claim that goes first where no project has a fixed share, as for agents' slots: critical
+ * work and claims that waited `overdue` first, then the claims whose project runs the fewest jobs where
+ * they may go (`load`), then by `first`. A project with few jobs running goes before one that holds most
+ * of the slots.
+ */
+export const fairly = <W extends Queued>(
+  waiting: ReadonlyArray<W>,
+  at: number,
+  load: (claim: W) => number,
+): W | undefined => {
+  const late = (w: W) => at - w.since - w.expected > overdue;
+  const urgent = waiting.filter((w) => w.critical === true || late(w));
+  const from = urgent.length > 0 ? urgent : waiting;
+  const loads = new Map(from.map((w) => [w, load(w)]));
+  const fewest = Math.min(...loads.values());
+  const fit = from.filter((w) => loads.get(w) === fewest || late(w));
+
+  if (urgent.length === 0) return first(fit, at);
+
+  // Critical and overdue claims go by score alike, so a stream of critical work can't hold an overdue claim back.
+  return first(
+    fit.map((w) => ({ ...w, critical: false, claim: w })),
+    at,
+  )?.claim;
+};
+
 const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
 
+/**
+ * A pool of slots, which grants its waiting claims in the order `first` puts them. `perProject` keeps one
+ * project from holding every slot while another project waits; while nobody else waits, it may use them
+ * all. `maxPerProject` holds even then. Critical claims go before all others and have `lane` slots beyond
+ * `capacity` to themselves.
+ */
 export const make = (options: {
   readonly capacity: number;
   readonly perProject?: number;
@@ -228,14 +322,6 @@ export const make = (options: {
     return holder;
   };
 
-  /** What the claim is expected to take less what it has waited, and the head start of one that `follows`. */
-  const score = (w: Waiter, at: number) =>
-    w.expected - (at - w.since) - (w.follows === true ? followsHeadStart : 0);
-
-  /** Lower goes first: the score, then the older run. */
-  const before = (a: Waiter, b: Waiter, at: number) =>
-    score(a, at) - score(b, at) || a.run - b.run || a.seq - b.seq;
-
   /** Whether the claim is background work that nothing else waits for yet. */
   const yields = (c: Claim) =>
     c.background === true && (c.raised === undefined || !Deferred.isDoneUnsafe(c.raised));
@@ -278,29 +364,7 @@ export const make = (options: {
 
     if (gate !== undefined) return ready.reduce((best, w) => (admittedBefore(w, best) ? w : best));
 
-    const at = now();
-    // Each project's front is its critical work first, then the claim that goes first by `before`.
-    const fronts = new Map<string, Waiter>();
-
-    for (const waiter of ready) {
-      const front = fronts.get(waiter.project);
-
-      const first =
-        front === undefined ||
-        ((waiter.critical === true) !== (front.critical === true)
-          ? waiter.critical === true
-          : before(waiter, front, at) < 0);
-
-      if (first) fronts.set(waiter.project, waiter);
-    }
-
-    // A project over its share goes only when no other project's front fits; critical work goes first among those that do.
-    const fitting = [...fronts.values()].filter((w) => fits(w.project));
-    const pool = fitting.length > 0 ? fitting : [...fronts.values()];
-    const critical = pool.filter((w) => w.critical === true);
-    const candidates = critical.length > 0 ? critical : pool;
-
-    return candidates.reduce((best, w) => (before(w, best, at) < 0 ? w : best));
+    return first(ready, now(), fits);
   };
 
   const admit = (waiter: Waiter) => {
@@ -536,14 +600,16 @@ export const make = (options: {
      * take (`Claim.spill`), and that `fits` it by its expected memory and where it may go, to that agent:
      * takes it out of the queue and completes its signal. Returns the claim's expected memory, or null when no
      * such claim waits. An agent that takes only other systems' jobs (`othersOnly`) takes none whose own
-     * platform it has.
+     * platform it has. Among the projects that wait, those that run the fewest jobs on agents (`load`) go
+     * first (`fairly`), as in the agents' own queue. Returns the claim's project too, which then counts.
      */
     spill: (
       platform: string,
       othersOnly = false,
       pools: ReadonlyArray<Pool> = ["trusted"],
       fits: (memory: number | null, spill: NonNullable<Claim["spill"]>) => boolean = () => true,
-    ): { readonly memory: number | null } | null => {
+      load: (claim: Claim) => number = () => 0,
+    ): { readonly memory: number | null; readonly project: string } | null => {
       const takers = waiters.filter(
         (w) =>
           w.spill !== undefined &&
@@ -552,25 +618,16 @@ export const make = (options: {
           fits(w.spill.memory ?? null, w.spill),
       );
 
-      if (takers.length === 0) return null;
-      const at = now();
+      const next = fairly(takers, now(), (w) => load(w.claim));
 
-      const next = takers.reduce((best, w) =>
-        (w.critical === true) !== (best.critical === true)
-          ? w.critical === true
-            ? w
-            : best
-          : before(w, best, at) < 0
-            ? w
-            : best,
-      );
+      if (next === undefined) return null;
 
       waiters.splice(waiters.indexOf(next), 1);
       Deferred.doneUnsafe(next.spill!.signal, Effect.void);
       // Background work may have waited only for this claim.
       grant();
 
-      return { memory: next.spill!.memory ?? null };
+      return { memory: next.spill!.memory ?? null, project: next.project };
     },
     /** Where and for whom the claims waiting right now may spill (`Claim.spill`). */
     spilling: (): ReadonlyArray<{ readonly to: ReadonlyArray<string>; readonly pool: Pool }> =>

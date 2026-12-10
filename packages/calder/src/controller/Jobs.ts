@@ -32,6 +32,7 @@ import type { Job, JobEvent, JobResult, Pool } from "#/Protocol.ts";
 import { compatibility, sandboxed, Unauthorized } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
 import { Agents, type Placement } from "./Agents.ts";
+import type * as Slots from "./Slots.ts";
 import { Config } from "./Config.ts";
 
 export type { Pool } from "#/Protocol.ts";
@@ -229,6 +230,8 @@ export class Jobs extends Context.Service<
         readonly memory?: number | null;
         /** Agents that go first among those that may take it, such as the one with its prepared workspace. */
         readonly prefer?: ReadonlyArray<string>;
+        /** How it goes among the jobs that wait for an agent, as its claim does in the controller's pools (Agents `rank`). */
+        readonly rank?: Slots.Rank;
         /** Hears the agent that took it. */
         readonly onAgent?: (agent: string) => Effect.Effect<void>;
         /**
@@ -1000,6 +1003,7 @@ export const layer = Layer.effect(Jobs)(
               ...(options.build === undefined ? {} : { build: options.build }),
               memory: options.memory ?? null,
               prefer: options.prefer ?? [],
+              ...(options.rank === undefined ? {} : { rank: options.rank }),
               // The controller evaluates what no agent takes soon, as it did before agents evaluated.
               ...(options.evaluation === true ? { within: evaluatorWait } : {}),
               // With the system its agent gave it (`assigned`), and when its timeout starts counting.

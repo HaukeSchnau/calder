@@ -1578,6 +1578,44 @@ describe("an agent with memory", () => {
       }),
   );
 
+  it.effect(
+    "takes waiting jobs as the controller's pools would: a project with fewer jobs running first, then the shortest",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const tasks = yield* connect(agents, { name: "tasks", slots: 2, platform: "x86_64-linux" });
+
+        const job = (id: string, project: string, expected: number, run: number) =>
+          Effect.forkChild(
+            agents.run({ id, token: id }, "x86_64-linux", {
+              rank: { project, expected, run },
+            }),
+          );
+
+        const started = () => tasks.orders.flatMap((o) => (o._tag === "Start" ? [o.job] : []));
+        yield* job("shard-1", "t3code", 5 * 60_000, 1);
+        yield* job("shard-2", "t3code", 5 * 60_000, 1);
+        yield* job("shard-3", "t3code", 5 * 60_000, 2);
+        yield* job("shard-4", "t3code", 5 * 60_000, 2);
+        yield* ticks;
+        yield* later("10 minutes");
+        yield* job("fmt", "studienbuch", 5_000, 3);
+        yield* job("test", "studienbuch", 60_000, 3);
+        yield* ticks;
+        expect(started()).toEqual(["shard-1", "shard-2"]);
+
+        // The shards waited longer, but t3code holds both slots while studienbuch holds none.
+        yield* agents.exited({ ...auth, name: "tasks" }, "shard-1", 0);
+        yield* ticks;
+        expect(started()).toEqual(["shard-1", "shard-2", "fmt"]);
+
+        // t3code still runs a shard and studienbuch nothing.
+        yield* agents.exited({ ...auth, name: "tasks" }, "fmt", 0);
+        yield* ticks;
+        expect(started()).toEqual(["shard-1", "shard-2", "fmt", "test"]);
+      }),
+  );
+
   it.effect("goes to the agent the job prefers first", () =>
     Effect.gen(function* () {
       const agents = Agents.make("secret", 1);
