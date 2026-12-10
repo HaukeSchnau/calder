@@ -5,6 +5,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Schedule from "effect/Schedule";
 import { vi } from "vite-plus/test";
 import type { AgentUsage } from "#/controller/Agents.ts";
+import * as Rows from "#/controller/Rows.ts";
+import { RunsCore } from "#/controller/Runs.ts";
 import { compatibility, type PlannedStep } from "#/Protocol.ts";
 import { drive, step } from "./drive.ts";
 import { insertStep } from "./sqlite.ts";
@@ -533,6 +535,60 @@ describe("a setup whose tasks may run on another Linux system", () => {
         systems: ["aarch64-linux"],
       });
       expect(prefers.get("test")).toEqual(["agent"]);
+    }),
+  );
+
+  it.live("stops waiting for a busy agent once another run's critical step waits for it", () =>
+    Effect.gen(function* () {
+      // `app-3`, a run of the same commit, joins `app-2`'s install from a step on its preview's critical path.
+      const joined = Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+
+        const steps = [
+          { ...install, critical: true },
+          { ...task("preview"), needs: ["install"], critical: true },
+        ];
+
+        yield* sql`insert into runs (id, project, number, event, sha, branch, pr, commit_title, author, commit_time, trust,
+            status, created_at, started_at, trace_id, span_id, fork, reuse, app, shells)
+          select 'app-3', project, 3, event, sha, branch, pr, commit_title, author, commit_time, trust, status, 3, 3,
+            trace_id, span_id, fork, reuse, app, shells from runs where id = 'app-2'`;
+        yield* sql`insert into run_plans (run_id, plan, provenance)
+          select 'app-3', json_set(plan, '$.steps', json(${JSON.stringify(steps)})), provenance from run_plans
+          where run_id = 'app-2'`;
+
+        for (const [position, s] of steps.entries()) {
+          yield* sql`insert into steps (run_id, name, kind, status, spec, position, span_id)
+            values ('app-3', ${s.name}, ${s.kind}, 'pending', ${JSON.stringify(s)}, ${position}, 's')`;
+        }
+
+        const core = yield* RunsCore;
+        // Runs them to their end: the fibers `meanwhile` forks end with it.
+        yield* Effect.forEach(steps, (s) => core.step("app-3", s.name), {
+          concurrency: "unbounded",
+        });
+      }).pipe(Effect.orDie);
+
+      const held = Effect.gen(function* () {
+        const row = yield* Rows.loadStep("app-2", "install").pipe(Effect.orDie);
+
+        return row?.waiting?.startsWith("a task slot: none for it while an agent") === true;
+      });
+
+      const { status, placements } = yield* drive({
+        steps: [install, { ...task("test"), needs: ["install"] }],
+        agents: () => [{ ...agent("m1-linux", "aarch64-linux", 1), running: 1, free: 0 }],
+        value,
+        meanwhile: held.pipe(
+          Effect.repeat({ until: (h) => h, schedule: Schedule.spaced("5 millis") }),
+          Effect.timeout("3 seconds"),
+          Effect.orDie,
+          Effect.andThen(joined),
+        ),
+      });
+
+      expect(status).toBe("passed");
+      expect(placements.get("install")).toEqual({ remote: false, offload: false, systems: [] });
     }),
   );
 

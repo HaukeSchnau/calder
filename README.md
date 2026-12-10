@@ -148,7 +148,8 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   task says `offload: false` because it needs the controller's host. A task that may run on other systems
   (`systems`) gets no controller slot while an agent of them on another host offers slots and holds its
   expected peak: it waits for that agent, so the controller's slots stay for what only the controller
-  runs, and takes one only once no such agent is left. Pull-request
+  runs. It takes one once no such agent is left or after 20 minutes. Critical work, such as a step a
+  preview or deploy waits for, and a job an agent lost don't wait so. Pull-request
   tasks run on the controller, or on an agent that sandboxes them like it: `--units` starts each job in its
   host's systemd unit of its pool, and on a host without systemd, such as a Mac, `--sandbox <command>` runs
   it through the host's command (`<command> run <pool> <job> <dir> <calder...>`, then `<command> stop <pool>
