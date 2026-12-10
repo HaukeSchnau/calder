@@ -2,9 +2,11 @@
 // times, queued while it waits, and the controller enforces the step's timeout on every job.
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
+import type { AgentUsage } from "#/controller/Agents.ts";
 import * as Rows from "#/controller/Rows.ts";
-import type { JobResult, PlannedStep } from "#/Protocol.ts";
+import { compatibility, type JobResult, type PlannedStep } from "#/Protocol.ts";
 import { drive, step } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -96,9 +98,204 @@ describe("a step whose worker died on an agent", () => {
         expect(jobs).toEqual(["smoke", "smoke"]);
         expect(steps.get("smoke")).toMatchObject({
           status: "died",
-          error: { message: "the worker failed to run: boom" },
+          attempts: 2,
+          error: { message: "the worker failed to run: boom (attempt 2 of 2)" },
         });
       }),
+  );
+});
+
+// studienbuch-1852's runtime-ios on 2 Dec: its worker on srv-2 exited without a result, and the run failed.
+const exitedHere: JobResult = {
+  _tag: "Died",
+  message: "the worker exited without a result (exit-code)",
+  exited: true,
+};
+
+const tower: AgentUsage = {
+  name: "tower",
+  platform: "x86_64-linux",
+  slots: 4,
+  running: 0,
+  connected: true,
+  graced: false,
+  build: "b",
+  compatibility,
+  current: true,
+  evaluator: false,
+  evaluates: false,
+  portableOnly: false,
+  pools: ["trusted", "default-branch"],
+  deploys: null,
+  memory: null,
+  each: null,
+  host: null,
+  live: true,
+  free: 4,
+  room: null,
+  first: false,
+  stale: false,
+  builds: 0,
+  freeBuilds: 0,
+};
+
+describe("a step whose worker exited here without a result", () => {
+  it.live("runs once more, on an agent that has room by then, and shows it ran twice", () =>
+    Effect.gen(function* () {
+      let tries = 0;
+
+      const { status, jobs, steps, placements } = yield* drive({
+        steps: [task("runtime-ios")],
+        // No agent had room when it first ran.
+        agents: () => (tries === 0 ? [] : [tower]),
+        result: () => (tries++ === 0 ? exitedHere : undefined),
+      });
+
+      expect(status).toBe("passed");
+      expect(jobs).toEqual(["runtime-ios", "runtime-ios"]);
+      expect(placements.get("runtime-ios")).toMatchObject({ remote: true });
+      expect(steps.get("runtime-ios")).toMatchObject({ status: "passed", attempts: 2 });
+    }),
+  );
+
+  it.live("dies when it exits so again, saying it ran twice", () =>
+    Effect.gen(function* () {
+      const { status, jobs, steps } = yield* drive({
+        steps: [task("runtime-ios")],
+        result: () => exitedHere,
+      });
+
+      expect(status).toBe("failed");
+      expect(jobs).toEqual(["runtime-ios", "runtime-ios"]);
+      expect(steps.get("runtime-ios")).toMatchObject({
+        status: "died",
+        attempts: 2,
+        error: {
+          tag: "Died",
+          message: "the worker exited without a result (exit-code) (attempt 2 of 2)",
+        },
+      });
+    }),
+  );
+
+  it.live("ends when the agent it runs on then loses it", () =>
+    Effect.gen(function* () {
+      let tries = 0;
+
+      const { jobs, steps } = yield* drive({
+        steps: [task("runtime-ios")],
+        agents: () => (tries === 0 ? [] : [tower]),
+        result: () => (tries++ === 0 ? exitedHere : exited),
+      });
+
+      expect(jobs).toEqual(["runtime-ios", "runtime-ios"]);
+      expect(steps.get("runtime-ios")).toMatchObject({
+        status: "died",
+        attempts: 2,
+        error: { message: `${exited.message} (attempt 2 of 2)` },
+      });
+    }),
+  );
+
+  it.live("ends when the controller restarted during its second attempt and that exits too", () =>
+    Effect.gen(function* () {
+      const { jobs, steps } = yield* drive({
+        steps: [task("runtime-ios")],
+        adoptedSteps: [{ step: "runtime-ios" }],
+        resume: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`update steps set status = 'running', started_at = 1, attempts = 2 where run_id = 'app-2' and name = 'runtime-ios'`;
+        }),
+        agents: () => [tower],
+        result: () => exitedHere,
+      });
+
+      expect(jobs).toEqual(["runtime-ios (adopted)"]);
+      expect(steps.get("runtime-ios")).toMatchObject({
+        status: "died",
+        attempts: 2,
+        error: { message: `${exitedHere.message} (attempt 2 of 2)` },
+      });
+    }),
+  );
+
+  it.live("keeps a lost job's third attempt when the controller restarted during its second", () =>
+    Effect.gen(function* () {
+      let tries = 0;
+
+      const { jobs, steps } = yield* drive({
+        steps: [task("knip")],
+        adoptedSteps: [{ step: "knip" }],
+        resume: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`update steps set status = 'running', started_at = 1, attempts = 2 where run_id = 'app-2' and name = 'knip'`;
+        }),
+        result: () => (tries++ === 0 ? exited : undefined),
+      });
+
+      expect(jobs).toEqual(["knip (adopted)", "knip"]);
+      expect(steps.get("knip")).toMatchObject({ status: "passed", attempts: 3 });
+    }),
+  );
+
+  it.live("ends a lost job resumed past its last attempt", () =>
+    Effect.gen(function* () {
+      const { jobs, steps } = yield* drive({
+        steps: [task("knip")],
+        adoptedSteps: [{ step: "knip" }],
+        // Two losses, then a death's retry, before the controller restarted.
+        resume: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`update steps set status = 'running', started_at = 1, attempts = 4 where run_id = 'app-2' and name = 'knip'`;
+        }),
+        result: () => exited,
+      });
+
+      expect(jobs).toEqual(["knip (adopted)"]);
+      expect(steps.get("knip")).toMatchObject({
+        status: "died",
+        error: { message: `${exited.message} (attempt 4 of 4)` },
+      });
+    }),
+  );
+
+  it.live("doesn't run again when it holds a deploy lease, which it may have used", () =>
+    Effect.gen(function* () {
+      const { jobs, steps } = yield* drive({
+        steps: [{ ...task("upload"), task: { ...task("upload").task!, lease: true } }],
+        result: () => exitedHere,
+      });
+
+      expect(jobs).toEqual(["upload"]);
+      expect(steps.get("upload")).toMatchObject({
+        status: "died",
+        error: { message: exitedHere.message },
+      });
+    }),
+  );
+
+  it.live("is the only failure that runs again here: a failed test and an OOM kill don't", () =>
+    Effect.gen(function* () {
+      const { jobs, steps } = yield* drive({
+        steps: [task("test-server"), task("static")],
+        result: (name): JobResult =>
+          name === "test-server"
+            ? {
+                _tag: "Failed",
+                error: null,
+                tag: "TestsFailed",
+                message: "1 test failed",
+                key: null,
+              }
+            : { _tag: "Died", message: "the worker ran out of memory and was killed" },
+      });
+
+      expect(jobs.toSorted()).toEqual(["static", "test-server"]);
+      expect(steps.get("test-server")).toMatchObject({ status: "failed" });
+      expect(steps.get("static")).toMatchObject({ status: "died" });
+      expect(steps.get("test-server")?.attempts).toBeLessThan(2);
+      expect(steps.get("static")?.attempts).toBeLessThan(2);
+    }),
   );
 });
 

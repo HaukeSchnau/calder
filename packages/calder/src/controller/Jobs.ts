@@ -489,13 +489,16 @@ export const layer = Layer.effect(Jobs)(
             const done = yield* Deferred.poll(job.result);
 
             if (Option.isNone(done)) {
-              yield* Deferred.succeed(job.result, {
-                _tag: "Died",
-                message:
-                  state.result === "oom-kill"
-                    ? "the worker ran out of memory and was killed"
-                    : `the worker exited without a result (${state.result || "unknown"})`,
-              });
+              yield* Deferred.succeed(
+                job.result,
+                state.result === "oom-kill"
+                  ? { _tag: "Died", message: "the worker ran out of memory and was killed" }
+                  : {
+                      _tag: "Died",
+                      message: `the worker exited without a result (${state.result || "unknown"})`,
+                      exited: true,
+                    },
+              );
             }
           }
         }).pipe(Effect.repeat(Schedule.spaced("2 seconds")), Effect.forkScoped);
@@ -931,6 +934,7 @@ export const layer = Layer.effect(Jobs)(
                   Deferred.succeed(result, {
                     _tag: "Died",
                     message: `the worker exited with ${code} without a result`,
+                    exited: true,
                   }),
                 ),
               ),
