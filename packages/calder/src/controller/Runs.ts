@@ -1832,7 +1832,7 @@ export const layerCore = Layer.effect(RunsCore)(
      * on 9 and 10 Dec, 450 portable tasks that waited here ran on srv-2, which shares its CPU with T3's
      * agents, while the agents' hosts had idle cores. It waits until `until`, which a job's placements after
      * its first keep (`placed`): 0 for a job an agent lost, which a broken agent may lose again, so it takes
-     * a slot here as before.
+     * a slot here as before. A setup another run's critical step waits for (`once`, `urgent`) waits no longer.
      */
     const place = (
       run: Rows.RunRow,
@@ -1843,6 +1843,7 @@ export const layerCore = Layer.effect(RunsCore)(
       offloads = true,
       memory: number | null = null,
       until = Date.now() + Duration.toMillis(agentsFirst),
+      urgent?: Deferred.Deferred<void>,
     ) => {
       const foreign = platform !== null && platform !== config.system;
       const spills = !foreign && !here;
@@ -1892,6 +1893,7 @@ export const layerCore = Layer.effect(RunsCore)(
                 elsewhere: () =>
                   systems.length > 0 &&
                   Date.now() < until &&
+                  (urgent === undefined || !Deferred.isDoneUnsafe(urgent)) &&
                   holders(memory, pool, to).some(
                     (a) => a.platform !== config.system && a.host !== hostname(),
                   ),
@@ -1933,6 +1935,8 @@ export const layerCore = Layer.effect(RunsCore)(
         readonly setup?: boolean;
         readonly here?: boolean;
         readonly systems?: ReadonlyArray<string>;
+        /** Completes once critical work waits for this shared setup (`once`). */
+        readonly urgent?: Deferred.Deferred<void>;
       } = {},
     ) =>
       Effect.gen(function* () {
@@ -1957,6 +1961,7 @@ export const layerCore = Layer.effect(RunsCore)(
                 "spilled" in r,
                 memory,
                 placement.until,
+                options.urgent,
               );
               r = yield* attempt(placement);
             }
@@ -1986,7 +1991,17 @@ export const layerCore = Layer.effect(RunsCore)(
               );
 
         let { r, placement } = yield* runs(
-          place(run, info, platform, options.here, options.systems, true, memory),
+          place(
+            run,
+            info,
+            platform,
+            options.here,
+            options.systems,
+            true,
+            memory,
+            undefined,
+            options.urgent,
+          ),
         );
 
         // Whether the job ran again after it died (`there` or `exited`), which it does once: the next death or
@@ -2055,6 +2070,7 @@ export const layerCore = Layer.effect(RunsCore)(
                 true,
                 memory,
                 placement.until,
+                options.urgent,
               ),
             ));
           } else {
@@ -2085,12 +2101,16 @@ export const layerCore = Layer.effect(RunsCore)(
     /** A job that never ran to a result: its run was cancelled, or replaced before the job started. */
     const stopped = (r: object) => "cancelled" in r || "withdrawn" in r;
 
-    /** Each setup that runs for several runs (`once`): its outcome, its claim's raise (Slots `raised`) and its run. */
+    /**
+     * Each setup that runs for several runs (`once`): its outcome, its claim's raise (Slots `raised`), whether
+     * critical work waits for it (`urgent`), and its run.
+     */
     const preparing = new Map<
       string,
       {
         readonly done: Deferred.Deferred<Option.Option<Executed>>;
         readonly raised: Deferred.Deferred<void>;
+        readonly urgent: Deferred.Deferred<void>;
         readonly run: string;
       }
     >();
@@ -2098,13 +2118,18 @@ export const layerCore = Layer.effect(RunsCore)(
     /**
      * Runs a setup once for concurrent runs that need the same prepared workspace: the others wait and
      * reuse it, or try themselves if it didn't pass. One that isn't background work raises the job it
-     * waits for, and says whose it is.
+     * waits for, and says whose it is. A critical one, such as a preview's, keeps it from waiting for an
+     * agent elsewhere (`place`).
      */
     const once = <E, R>(
       key: string,
       run: Rows.RunRow,
       name: string,
-      setup: (raised: Deferred.Deferred<void>) => Effect.Effect<Executed, E, R>,
+      critical: boolean,
+      setup: (
+        raised: Deferred.Deferred<void>,
+        urgent: Deferred.Deferred<void>,
+      ) => Effect.Effect<Executed, E, R>,
     ): Effect.Effect<{ readonly executed: Executed; readonly reused: boolean }, E, R> =>
       Effect.suspend(() => {
         const running = preparing.get(key);
@@ -2112,12 +2137,14 @@ export const layerCore = Layer.effect(RunsCore)(
         if (running !== undefined) {
           if (!backgroundOf(run)) Deferred.doneUnsafe(running.raised, Effect.void);
 
+          if (critical) Deferred.doneUnsafe(running.urgent, Effect.void);
+
           return waiting(run.id, name, `${running.run}'s setup of the same dependencies`).pipe(
             Effect.andThen(Deferred.await(running.done)),
             Effect.tap(() => waiting(run.id, name, null)),
             Effect.flatMap(
               Option.match({
-                onNone: () => once(key, run, name, setup),
+                onNone: () => once(key, run, name, critical, setup),
                 onSome: (executed) => Effect.succeed({ executed, reused: true }),
               }),
             ),
@@ -2127,12 +2154,13 @@ export const layerCore = Layer.effect(RunsCore)(
         const entry = {
           done: Deferred.makeUnsafe<Option.Option<Executed>>(),
           raised: Deferred.makeUnsafe<void>(),
+          urgent: Deferred.makeUnsafe<void>(),
           run: run.id,
         };
 
         preparing.set(key, entry);
 
-        return setup(entry.raised).pipe(
+        return setup(entry.raised, entry.urgent).pipe(
           Effect.onExit((exit) =>
             Effect.suspend(() => {
               preparing.delete(key);
@@ -3884,7 +3912,8 @@ export const layerCore = Layer.effect(RunsCore)(
             `${poolOf(run)}/${run.project}/${platform ?? config.system}/${deps}`,
             run,
             name,
-            (raised) =>
+            Rows.spec(row).critical === true,
+            (raised, urgent) =>
               placed(
                 run,
                 row,
@@ -3916,7 +3945,7 @@ export const layerCore = Layer.effect(RunsCore)(
                     },
                     collect,
                   ),
-                { setup: true, systems },
+                { setup: true, systems, urgent },
               ),
           ).pipe(Effect.map(({ executed, reused }) => ({ ...executed, reused })));
 
