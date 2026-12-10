@@ -45,6 +45,11 @@ export interface Claim {
     readonly signal: Deferred.Deferred<void>;
     /** Bytes the job is expected to hold at most, which the agent needs room for (Agents `reservation`). */
     readonly memory?: number | null;
+    /**
+     * Whether an agent on another host may take it now, connected or not yet past its grace: while it says
+     * so, the claim gets no slot here and waits for an agent (Runs `place`).
+     */
+    readonly elsewhere?: () => boolean;
   };
   /** Bytes the job is expected to hold at most, which a pool with `memory` needs room for here. */
   readonly memory?: number | null;
@@ -322,6 +327,12 @@ export const make = (options: {
     return holder;
   };
 
+  /**
+   * Whether the claim waits for an agent elsewhere, not for a slot here (`Claim.spill.elsewhere`). Critical
+   * work, such as a step a preview waits for, takes its slot or the lane here.
+   */
+  const away = (c: Claim) => c.critical !== true && c.spill?.elsewhere?.() === true;
+
   /** Whether the claim is background work that nothing else waits for yet. */
   const yields = (c: Claim) =>
     c.background === true && (c.raised === undefined || !Deferred.isDoneUnsafe(c.raised));
@@ -337,13 +348,14 @@ export const make = (options: {
 
     if (w.critical === true) return running < options.capacity + lane;
 
-    if (yields(w)) return regular < options.capacity - 1 && !waiters.some((o) => !yields(o));
+    if (yields(w))
+      return regular < options.capacity - 1 && !waiters.some((o) => !yields(o) && !away(o));
 
     return regular < options.capacity;
   };
 
   /** Whether a claim may have a slot now: a free one, and room on the host for it (`memory`). */
-  const eligible = (w: Claim) => free(w) && roomy(w);
+  const eligible = (w: Claim) => free(w) && roomy(w) && !away(w);
 
   /**
    * Whether `a` goes before `b` in a pool with `memory`: by priority, then a claim of a project within its
@@ -380,7 +392,7 @@ export const make = (options: {
     for (let waiter = next(); waiter !== undefined; waiter = next()) admit(waiter);
   };
 
-  const gated: Gated = { next, admit, waiting: () => waiters.filter(free) };
+  const gated: Gated = { next, admit, waiting: () => waiters.filter((w) => free(w) && !away(w)) };
   gate?.pools.add(gated);
 
   const release = (holder: Holder) =>
@@ -469,6 +481,9 @@ export const make = (options: {
 
     if (mine === undefined && eligible(claim) && fits(claim.project) && !waiters.some(eligible))
       return null;
+
+    if (away(claim))
+      return `none for it while an agent of ${claim.spill!.to.slice(1).join(" or ")} may take it`;
     // The waiters the queue's order puts first: critical ones, then by `before`.
     const at = now();
 
@@ -486,6 +501,7 @@ export const make = (options: {
       waiters.filter(
         (w) =>
           w !== mine &&
+          !away(w) &&
           (gate !== undefined
             ? admittedBefore(w, self)
             : (w.critical === true) !== (self.critical === true)
@@ -629,6 +645,8 @@ export const make = (options: {
 
       return { memory: next.spill!.memory ?? null, project: next.project };
     },
+    /** Grants what may have a slot now, such as a claim an agent elsewhere no longer may take (`elsewhere`). */
+    poke: () => grant(),
     /** Where and for whom the claims waiting right now may spill (`Claim.spill`). */
     spilling: (): ReadonlyArray<{ readonly to: ReadonlyArray<string>; readonly pool: Pool }> =>
       waiters.flatMap((w) =>

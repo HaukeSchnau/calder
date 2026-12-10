@@ -110,8 +110,7 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   instead of the root, and put its `node_modules/.bin` on PATH. A setup and its tasks run on one platform, so tasks for
   another platform's agents name an install with that `platform` (`Pnpm.install({ platform: "x86_64-linux", name: ... })`).
   A setup without a `platform` whose tasks may run on another Linux system's agents may go there too, like
-  those tasks: to such an agent with room when it starts, or to the first that frees up while it waits for
-  the controller's slot. The agent keeps the prepared workspace, and the setup's tasks go to it first. A
+  those tasks: to such an agent with room when it starts, or to the first that frees up while it waits. The agent keeps the prepared workspace, and the setup's tasks go to it first. A
   task that runs elsewhere sets up its own workspace when it finds none prepared for its key.
 - **task** (`Task.make`): a command in a dev shell, run in a persistent workspace of the repository.
   The worker enters the dev shell from the derivation the plan evaluated, the one the task's key names,
@@ -146,7 +145,10 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   the store, so it may hold secrets the schema leaves out. A task with another `platform`
   than the controller's runs on an agent of that platform (`calder agent`, trusted runs only). An agent of
   the controller's platform with a free slot also takes trusted tasks off the controller, unless the
-  task says `offload: false` because it needs the controller's host. Pull-request
+  task says `offload: false` because it needs the controller's host. A task that may run on other systems
+  (`systems`) gets no controller slot while an agent of them on another host offers slots and holds its
+  expected peak: it waits for that agent, so the controller's slots stay for what only the controller
+  runs, and takes one only once no such agent is left. Pull-request
   tasks run on the controller, or on an agent that sandboxes them like it: `--units` starts each job in its
   host's systemd unit of its pool, and on a host without systemd, such as a Mac, `--sandbox <command>` runs
   it through the host's command (`<command> run <pool> <job> <dir> <calder...>`, then `<command> stop <pool>
