@@ -256,6 +256,8 @@ export const preview = <A = void>(
     readonly gate?: ReadonlyArray<Step.Any>;
     readonly artifacts?: Artifacts;
     readonly readiness?: (outputs: A) => string;
+    /** `Task`'s `skipCode`: the stack exits with it when it deploys no preview this time. */
+    readonly skipCode?: number;
   },
 ) => {
   const upload = Task.make("preview", {
@@ -267,6 +269,7 @@ export const preview = <A = void>(
     reuse: "never",
     run: run(stack, "deploy", [{ text: "pr-" }, Cmd.pullRequest]),
     ...(options.artifacts === undefined ? {} : { artifacts: options.artifacts }),
+    ...(options.skipCode === undefined ? {} : { skipCode: options.skipCode }),
     ...valueOf(stack),
   });
 

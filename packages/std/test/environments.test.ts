@@ -82,12 +82,13 @@ describe("Environments.project", () => {
           stack,
           checks,
           artifacts: { CALDER_BUNDLE: bundle },
-          previews: { url: (_pr, outputs) => outputs.url, after: [smoke] },
+          previews: { url: (_pr, outputs) => outputs.url, after: [smoke], skipCode: 75 },
           environments: { beta: { on: { push: "main" }, after: checks } },
         });
 
         const pr = yield* Calder.plan(gated, Event.pullRequest({ number: 5 }));
         expect(pr.get("preview")).toMatchObject({ after: ["serverSmoke"], gates: ["serverSmoke"] });
+        expect(pr.get("preview")?.step.def).toMatchObject({ skipCode: 75 });
         const push = yield* Calder.plan(gated, Event.push("main"));
         expect(push.get("deploy-beta")).toMatchObject({
           after: ["lint", "serverSmoke"],
