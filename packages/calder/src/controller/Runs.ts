@@ -2357,6 +2357,7 @@ export const layerCore = Layer.effect(RunsCore)(
               ...(options.build === undefined ? {} : { build: options.build }),
               memory: options.memory ?? null,
               prefer: options.prefer ?? [],
+              rank: claim,
               onAgent: (name) => Effect.sync(() => (agent = name)),
               adoptable: true,
               // What would repeat what it did if it ran again.
@@ -5628,6 +5629,9 @@ export const layerCore = Layer.effect(RunsCore)(
     // while agents freed up beside it. A sleeping agent's host is woken for them, unless the agent said it
     // doesn't run their pool's jobs.
     yield* Effect.gen(function* () {
+      // The jobs given to agents here count toward their project's load at once, before their agent takes them.
+      const given = new Map<string, number>();
+
       for (const agent of helpers()) {
         let room = agent.room;
         // An agent that admits by its host's memory takes its first job whatever its size, once.
@@ -5644,9 +5648,20 @@ export const layerCore = Layer.effect(RunsCore)(
             (memory, spill) =>
               (first || (!agent.stale && (room === null || reservation(agent, memory) <= room))) &&
               (holdsWhole(agent, memory) || !heldWhole(memory, spill.pool, spill.to)),
+            // On every platform the claim may go to.
+            (claim) => {
+              const platforms = claim.spill?.to ?? [agent.platform];
+
+              return (
+                agents.load(claim.project, ...platforms) +
+                platforms.reduce((sum, p) => sum + (given.get(`${p} ${claim.project}`) ?? 0), 0)
+              );
+            },
           );
 
           if (took === null) break;
+          const at = `${agent.platform} ${took.project}`;
+          given.set(at, (given.get(at) ?? 0) + 1);
 
           if (room !== null) room -= reservation(agent, took.memory);
           first = false;

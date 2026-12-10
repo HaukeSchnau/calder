@@ -783,6 +783,29 @@ describe("pools that share this host's memory", () => {
   );
 });
 
+describe("fairly", () => {
+  it("lets a claim that waited an hour past what it takes go whatever its project's load", () => {
+    const claim = (project: string, expected: number, since: number, seq: number) => ({
+      project,
+      expected,
+      run: 0,
+      since,
+      seq,
+    });
+
+    const shard = claim("t3code", minutes(5), 0, 1);
+    const fmt = claim("studienbuch", 5_000, minutes(60), 2);
+    const load = (w: { readonly project: string }) => (w.project === "t3code" ? 3 : 0);
+    expect(Slots.fairly([shard, fmt], minutes(60), load)).toBe(fmt);
+    expect(Slots.fairly([shard, fmt], minutes(66), load)).toBe(shard);
+
+    // Nor does critical work hold it back.
+    const preview = { ...claim("studienbuch", 5_000, minutes(66), 3), critical: true };
+    expect(Slots.fairly([shard, fmt, preview], minutes(66), load)).toBe(shard);
+    expect(Slots.fairly([fmt, preview], minutes(66), load)).toBe(preview);
+  });
+});
+
 describe("a build's expected time", () => {
   it("follows how many derivations it would build against how many the step usually builds, never above its usual time", () => {
     const usual = minutes(50);
@@ -849,6 +872,52 @@ describe("a build's expected time", () => {
       }),
   );
 
+  it.effect(
+    "spills critical claims first, then a claim of the project that runs the fewest jobs on agents",
+    () =>
+      Effect.gen(function* () {
+        const slots = Slots.make({ capacity: 1 });
+        const { hold, job } = yield* harness(slots);
+
+        const spill = () => ({
+          to: ["x86_64-linux"],
+          pool: "trusted" as const,
+          signal: Deferred.makeUnsafe<void>(),
+        });
+
+        const running = yield* job("running", { project: "other", expected: 0, run: 0 });
+        const shard = spill();
+        yield* job("shard", { project: "t3code", expected: minutes(5), run: 1, spill: shard });
+        yield* TestClock.adjust(minutes(20));
+        const fmt = spill();
+        yield* job("fmt", { project: "studienbuch", expected: 5_000, run: 2, spill: fmt });
+        yield* Effect.yieldNow;
+
+        // The shard waited 15 minutes past what it takes, but t3code runs three jobs on agents.
+        const load = (claim: Slots.Claim) => (claim.project === "t3code" ? 3 : 0);
+        expect(slots.spill("x86_64-linux", false, ["trusted"], () => true, load)).not.toBeNull();
+        expect(Deferred.isDoneUnsafe(fmt.signal)).toBe(true);
+        expect(Deferred.isDoneUnsafe(shard.signal)).toBe(false);
+
+        // Critical work goes first, whatever its project's load.
+        const preview = spill();
+        yield* job("preview", {
+          project: "t3code",
+          expected: minutes(5),
+          run: 3,
+          critical: true,
+          spill: preview,
+        });
+        yield* Effect.yieldNow;
+        expect(slots.spill("x86_64-linux", false, ["trusted"], () => true, load)).not.toBeNull();
+        expect(Deferred.isDoneUnsafe(preview.signal)).toBe(true);
+        expect(Deferred.isDoneUnsafe(shard.signal)).toBe(false);
+
+        yield* Deferred.succeed(hold, undefined);
+        yield* Fiber.join(running);
+      }),
+  );
+
   it.effect("spills only a claim whose expected memory fits the agent's room", () =>
     Effect.gen(function* () {
       const slots = Slots.make({ capacity: 1 });
@@ -871,6 +940,7 @@ describe("a build's expected time", () => {
       // The big one goes first in the queue, but only the small one fits into 2.
       expect(slots.spill("x86_64-linux", false, ["trusted"], (m) => (m ?? 0) <= 2)).toEqual({
         memory: 1,
+        project: "a",
       });
       expect(Deferred.isDoneUnsafe(small.signal)).toBe(true);
       expect(Deferred.isDoneUnsafe(big.signal)).toBe(false);
