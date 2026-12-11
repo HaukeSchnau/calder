@@ -13,6 +13,7 @@ import { Config } from "./Config.ts";
 import { Jobs } from "./Jobs.ts";
 import { type Build, Mirror, type TrainHead } from "./Mirror.ts";
 import { Projects } from "./Projects.ts";
+import * as Rows from "./Rows.ts";
 import { Runs } from "./Workflow.ts";
 
 export type MergeStatus = "waiting" | "updating" | "merged" | "failed" | "closed";
@@ -50,6 +51,7 @@ export class Merges extends Context.Service<
   {
     readonly request: (project: string, pr: number) => Effect.Effect<MergeRequest, MergeRefused>;
     readonly list: (project: string) => Effect.Effect<ReadonlyArray<MergeRequest>>;
+    readonly queue: (project: string) => Effect.Effect<Domain.MergeQueue>;
   }
 >()("calder/controller/Merges") {}
 
@@ -71,6 +73,12 @@ interface Stale {
   /** The pull request's head branch. */
   readonly branch: string;
 }
+
+/** What holds a base, by run id: `queue` reads the runs. */
+type Hold =
+  | { readonly _tag: "Making" }
+  | { readonly _tag: "Train"; readonly run: string; readonly prs: ReadonlyArray<number> }
+  | { readonly _tag: "Update"; readonly pr: number; readonly run: string | null };
 
 const toRequest = (row: Row): MergeRequest => ({
   project: row.project,
@@ -115,10 +123,12 @@ export const layer = Layer.effect(Merges)(
       );
 
     /**
-     * Moves one request forward. Returns the base branch it holds while its update's run is pending, so
-     * later requests for it wait, or the pull request when it is green but behind its base.
+     * Moves one request forward. Returns the base branch it holds while its update's run is pending, with
+     * that run, so later requests for it wait, or the pull request when it is green but behind its base.
      */
-    const advance = (row: Row): Effect.Effect<string | Stale | null> =>
+    const advance = (
+      row: Row,
+    ): Effect.Effect<{ readonly holds: string; readonly run: string | null } | Stale | null> =>
       Effect.gen(function* () {
         const project = projects.get(row.project);
 
@@ -212,7 +222,7 @@ export const layer = Layer.effect(Merges)(
 
         if (!(yield* contains(row.project, base, pull.sha))) {
           // Its own run goes first; once that passes, an update or a train brings it up to date.
-          if (pending) return row.status === "updating" ? holds : null;
+          if (pending) return row.status === "updating" ? { holds, run: run?.id ?? null } : null;
 
           return {
             row,
@@ -222,7 +232,7 @@ export const layer = Layer.effect(Merges)(
           } satisfies Stale;
         }
 
-        if (pending) return row.status === "updating" ? holds : null;
+        if (pending) return row.status === "updating" ? { holds, run: run?.id ?? null } : null;
 
         const merged = yield* gitea.mergePull(repo, row.pr, pull.sha).pipe(
           Effect.as(null),
@@ -416,14 +426,14 @@ export const layer = Layer.effect(Merges)(
 
     /**
      * Lands a train whose run passed, while the base and its pull requests' heads are as it merged them.
-     * Returns whether a train holds the base: one whose run is pending.
+     * Returns the train that holds the base, one whose run is pending, or null.
      */
     const stepTrain = (project: string, repo: string, base: string) =>
       Effect.gen(function* () {
         const train = yield* lastTrain(project, base);
 
         if (train === null || !["queued", "planning", "running", "passed"].includes(train.status))
-          return false;
+          return null;
 
         const current =
           (yield* gitea.head(repo, base)) === train.base &&
@@ -432,13 +442,13 @@ export const layer = Layer.effect(Merges)(
           );
 
         if (train.status !== "passed") {
-          if (current) return true;
+          if (current) return train;
           yield* runs.cancel(train.id, "the base or a pull request in the train moved");
 
-          return false;
+          return null;
         }
 
-        if (!current || refusing.has(`${project}/${base}`)) return false;
+        if (!current || refusing.has(`${project}/${base}`)) return null;
 
         // The push only moves the base forward, so it fails if the base moved since; then the next tick
         // builds a new train. Anything else, such as a protected branch, means no trains for this base.
@@ -455,7 +465,7 @@ export const layer = Layer.effect(Merges)(
           refusing.add(`${project}/${base}`);
         }
 
-        return false;
+        return null;
       });
 
     /** Puts green pull requests behind their base in a train, or updates one the way without a train. */
@@ -520,16 +530,21 @@ export const layer = Layer.effect(Merges)(
         }
       });
 
+    /**
+     * What held each `project/base` at the last tick, for `queue`, which reads their runs when it asks and
+     * `making` as it is then.
+     */
+    let holding = new Map<string, Hold>();
+
     const tick = Effect.gen(function* () {
       // Taken first: a base whose making ends while this tick runs stays held, since the rows below predate that.
       const busy = new Set(making);
+      // Requests are taken in order; one that holds its base branch makes later ones for it wait.
+      const holds = new Map<string, Hold>();
 
       const pending = yield* db(
         sql<Row>`select * from merges where status in ('waiting', 'updating') order by requested_at`,
       );
-
-      // Requests are taken in order; one that holds its base branch makes later ones for it wait.
-      const held = new Set<string>();
 
       for (const key of new Set(pending.map((row) => `${row.project}/${row.base}`))) {
         const row = pending.find((r) => `${r.project}/${r.base}` === key)!;
@@ -538,17 +553,18 @@ export const layer = Layer.effect(Merges)(
         if (repo === undefined) continue;
 
         if (busy.has(key)) {
-          held.add(key);
+          holds.set(key, { _tag: "Making" });
           continue;
         }
 
-        const holds = yield* stepTrain(row.project, repo, row.base).pipe(
+        const train = yield* stepTrain(row.project, repo, row.base).pipe(
           Effect.catchDefect((defect) =>
-            Effect.logWarning(`the merge train for ${key} failed`, defect).pipe(Effect.as(false)),
+            Effect.logWarning(`the merge train for ${key} failed`, defect).pipe(Effect.as(null)),
           ),
         );
 
-        if (holds) held.add(key);
+        if (train !== null)
+          holds.set(key, { _tag: "Train", run: train.id, prs: train.heads.map((h) => h.pr) });
       }
 
       const stale = new Map<string, Array<Stale>>();
@@ -556,7 +572,7 @@ export const layer = Layer.effect(Merges)(
       for (const row of pending) {
         const key = `${row.project}/${row.base}`;
 
-        if (held.has(key)) continue;
+        if (holds.has(key)) continue;
 
         const result = yield* advance(row).pipe(
           Effect.catchDefect((defect) =>
@@ -573,12 +589,17 @@ export const layer = Layer.effect(Merges)(
           ),
         );
 
-        if (typeof result === "string") held.add(result);
-        else if (result !== null) stale.set(key, [...(stale.get(key) ?? []), result]);
+        if (result === null) continue;
+
+        if ("holds" in result)
+          holds.set(result.holds, { _tag: "Update", pr: row.pr, run: result.run });
+        else stale.set(key, [...(stale.get(key) ?? []), result]);
       }
 
+      holding = holds;
+
       for (const [key, list] of stale) {
-        if (held.has(key)) continue;
+        if (holds.has(key)) continue;
         making.add(key);
         yield* startTrain(list[0]!.row.project, list[0]!.row.base, list).pipe(
           Effect.catchDefect((defect) =>
@@ -616,6 +637,66 @@ export const layer = Layer.effect(Merges)(
           );
 
           return toRequest(rows[0]!);
+        }),
+      queue: (project) =>
+        Effect.gen(function* () {
+          const rows = yield* db(sql<Row>`select * from merges
+          where project = ${project} and status in ('waiting', 'updating') order by requested_at`);
+
+          const read = (id: string) =>
+            Effect.gen(function* () {
+              const runs = yield* db(
+                sql<{ id: string; status: string }>`select id, status from runs where id = ${id}`,
+              );
+
+              if (runs[0] === undefined) return null;
+
+              // As `calder status` says it: the reason the journal holds, or the steps it waits for.
+              const steps = Rows.withReasons(
+                (yield* db(Rows.loadSteps(id))).map((s) => Rows.step(s)),
+              );
+
+              const first = steps.find(
+                (s) => !Rows.terminal(s.status) && (s.waiting ?? null) !== null,
+              );
+
+              return {
+                ...runs[0],
+                waiting: first === undefined ? null : { step: first.name, reason: first.waiting! },
+              } satisfies Domain.QueueRun;
+            });
+
+          const newest = (pr: number) =>
+            db(sql<{ id: string }>`select id from runs where project = ${project} and pr = ${pr}
+            order by created_at desc limit 1`).pipe(
+              Effect.flatMap((r) => (r[0] === undefined ? Effect.succeed(null) : read(r[0].id))),
+            );
+
+          return yield* Effect.forEach([...new Set(rows.map((r) => r.base))], (base) =>
+            Effect.gen(function* () {
+              const key = `${project}/${base}`;
+
+              const hold: Hold | undefined = making.has(key)
+                ? { _tag: "Making" }
+                : holding.get(key);
+
+              const requests = yield* Effect.forEach(
+                rows.filter((r) => r.base === base),
+                (r) => Effect.map(newest(r.pr), (run) => ({ ...toRequest(r), run })),
+              );
+
+              return {
+                base,
+                hold:
+                  hold === undefined
+                    ? null
+                    : hold._tag === "Making"
+                      ? hold
+                      : { ...hold, run: hold.run === null ? null : yield* read(hold.run) },
+                requests,
+              };
+            }),
+          );
         }),
       list: (project) =>
         Effect.map(

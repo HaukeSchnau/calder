@@ -22,7 +22,7 @@ import { Projects } from "#/controller/Projects.ts";
 import { Runs } from "#/controller/Workflow.ts";
 import { config } from "./config.ts";
 import { unused } from "./drive.ts";
-import { insertRun, layer as sqlite } from "./sqlite.ts";
+import { insertRun, insertStep, layer as sqlite } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -417,16 +417,23 @@ describe("the merge queue", () => {
       yield* sql`insert into merges (project, pr, base, status, message, requested_at)
         values ('app', 1, 'main', 'waiting', null, 1), ('app', 2, 'main', 'waiting', null, 2)`;
 
-      const requests = yield* Effect.gen(function* () {
+      const [held, requests] = yield* Effect.gen(function* () {
         const queue = yield* Merges;
         yield* TestClock.adjust("1 second");
+        yield* TestClock.adjust("30 seconds");
+        const held = (yield* queue.queue("app"))[0]?.hold;
         // The train's run passes.
         yield* sql`update runs set status = 'passed' where id = 'app-t1'`;
         yield* TestClock.adjust("30 seconds");
 
-        return yield* queue.list("app");
+        return [held, yield* queue.list("app")] as const;
       }).pipe(Effect.provide(layer));
 
+      expect(held).toEqual({
+        _tag: "Train",
+        run: { id: "app-t1", status: "running", waiting: null },
+        prs: [1, 2],
+      });
       expect(updated).toEqual([]);
       expect(pushed).toEqual(["train-1 refs/calder/check/train-main", "train-1 refs/heads/main"]);
       expect(merged).toEqual([]);
@@ -434,6 +441,59 @@ describe("the merge queue", () => {
       expect(comments).toEqual([
         "#1: Calder lands this in a train with #2: run app-t1.",
         "#2: Calder lands this in a train with #1: run app-t1.",
+      ]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("says which update holds the base, and what its run waits for", () =>
+    Effect.gen(function* () {
+      const { sql, layer } = yield* setup({ contained: false });
+      yield* insertRun("app-1", { at: 1, status: "running", sha: "sha-1" });
+      yield* insertRun("app-2", { at: 2, status: "passed", sha: "sha-2" });
+      yield* insertStep("app-1", "check", { status: "queued" });
+      // A planned task's spec, which says what the step waits for besides the journal's reason.
+      yield* sql`update steps set waiting = 'a task slot: 2 of 2 run app-9',
+        spec = '{"task":{},"build":null,"needs":[],"exits":[],"after":[]}' where run_id = 'app-1'`;
+      yield* sql`update runs set pr = substr(id, 5)`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at)
+        values ('app', 1, 'main', 'updating', null, 1), ('app', 2, 'main', 'waiting', null, 2)`;
+
+      const queue = yield* Effect.gen(function* () {
+        const merges = yield* Merges;
+        yield* TestClock.adjust("1 second");
+
+        return yield* merges.queue("app");
+      }).pipe(Effect.provide(layer));
+
+      const waits = {
+        id: "app-1",
+        status: "running",
+        waiting: { step: "check", reason: "a task slot: 2 of 2 run app-9" },
+      };
+
+      expect(queue).toEqual([
+        {
+          base: "main",
+          hold: { _tag: "Update", pr: 1, run: waits },
+          requests: [
+            {
+              project: "app",
+              pr: 1,
+              status: "updating",
+              message: null,
+              requestedAt: 1,
+              run: waits,
+            },
+            {
+              project: "app",
+              pr: 2,
+              status: "waiting",
+              message: null,
+              requestedAt: 2,
+              run: { id: "app-2", status: "passed", waiting: null },
+            },
+          ],
+        },
       ]);
     }).pipe(Effect.provide(sqlite)),
   );
