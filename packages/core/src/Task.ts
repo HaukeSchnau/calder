@@ -67,7 +67,8 @@ export interface Options<R, O extends { readonly [name: string]: string }, A = v
    * such as a task that writes to a directory only that host has. Tasks of another `platform` still
    * run on their platform's agents. `"always"`: it runs on an agent only, never on the controller's
    * host, and waits for one however long, such as a task that needs a toolchain only the agents' hosts
-   * provide.
+   * provide. Like any task of another `platform`, one that no agent of its platform takes dies, and so
+   * does a preview's, whose secrets stay on the controller's host.
    */
   readonly offload?: false | "always";
   /**

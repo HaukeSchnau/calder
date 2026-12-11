@@ -4299,6 +4299,18 @@ export const layerCore = Layer.effect(RunsCore)(
             });
           }
 
+          // Nor one that runs on agents only (Task `offload: "always"`).
+          if (preview && task.agentsOnly === true) {
+            return yield* settle(run, row, {
+              status: "died",
+              error: {
+                tag: "Died",
+                message: `a preview task gets secrets, which stay on ${config.system}, so it can't run on agents only`,
+                json: null,
+              },
+            });
+          }
+
           const turned = yield* refusal(run, name, task.platform);
 
           if (turned !== null) return yield* settle(run, row, turned);
@@ -4395,8 +4407,7 @@ export const layerCore = Layer.effect(RunsCore)(
                 {
                   here: task.offload === false || preview,
                   systems: task.systems ?? [],
-                  // A preview's secrets stay on this host, as its reach does (`reachOf`).
-                  agents: reach.length > 0 || (task.agentsOnly === true && !preview),
+                  agents: reach.length > 0 || task.agentsOnly === true,
                 },
               );
 
