@@ -168,6 +168,8 @@ export type Def =
       readonly reuse: "never" | undefined;
       readonly offload: false | undefined;
       readonly lease: true | string | undefined;
+      /** Hosts a pull request's task reaches on private addresses (Task `reach`). Older steps lack it. */
+      readonly reach?: ReadonlyArray<string>;
       readonly artifacts: { readonly [env: string]: Step.Any };
       readonly skipCode: number | undefined;
       readonly noRetryCode: number | undefined;

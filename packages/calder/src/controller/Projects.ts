@@ -20,6 +20,8 @@ export interface Project {
   readonly largeEvaluations?: boolean;
   /** False keeps Calder from rerunning the head's failed deploy (Config's `retryDeploys`). */
   readonly retryDeploys?: boolean;
+  /** Hosts its pull requests' tasks may reach on private addresses (Config's `reach`). */
+  readonly reach?: ReadonlyArray<string>;
 }
 
 /**
@@ -86,6 +88,7 @@ export const layer = Layer.effect(Projects)(
         defaultBranchSecrets: p.defaultBranchSecrets ?? {},
         largeEvaluations: p.largeEvaluations === true,
         retryDeploys: p.retryDeploys !== false,
+        reach: p.reach ?? [],
       });
     }
 

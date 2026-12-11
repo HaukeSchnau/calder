@@ -26,6 +26,7 @@ const connect = (
     evaluator = false,
     evaluates = false,
     portableOnly = false,
+    reachesHosts = false,
     pools,
     deploys = null,
     memory = null,
@@ -47,6 +48,7 @@ const connect = (
     evaluator?: boolean;
     evaluates?: boolean;
     portableOnly?: boolean;
+    reachesHosts?: boolean;
     pools?: ReadonlyArray<Pool>;
     running?: ReadonlyArray<string>;
     compatibility?: number;
@@ -70,6 +72,7 @@ const connect = (
           evaluator,
           evaluates,
           portableOnly,
+          reachesHosts,
           ...(pools === undefined ? {} : { pools }),
           deploys,
           memory,
@@ -177,6 +180,7 @@ describe("Agents", () => {
           evaluator: false,
           evaluates: false,
           portableOnly: false,
+          reachesHosts: false,
           pools: ["trusted"],
           deploys: null,
           memory: null,
@@ -1024,8 +1028,9 @@ describe("Agents", () => {
         const tower = yield* connect(agents, {
           name: "tower",
           platform: "x86_64-linux",
-          slots: 3,
+          slots: 4,
           pools: ["pr", "fork", "trusted"],
+          reachesHosts: true,
         });
 
         expect(agents.usage().find((a) => a.name === "tower")?.pools).toEqual([
@@ -1036,13 +1041,14 @@ describe("Agents", () => {
 
         const jobs = yield* Effect.forEach(
           [
-            ["pr", "pr"],
-            ["fork", "fork"],
-            ["push", "trusted"],
+            ["pr", "pr", []],
+            ["fork", "fork", []],
+            ["push", "trusted", []],
+            ["e2e", "pr", ["*.preview.example"]],
           ] as const,
-          ([id, pool]) =>
+          ([id, pool, reach]) =>
             Effect.forkChild(
-              agents.run({ id, token: `t${id}` }, "x86_64-linux", { wait: false, pool }),
+              agents.run({ id, token: `t${id}` }, "x86_64-linux", { wait: false, pool, reach }),
             ),
         );
 
@@ -1050,17 +1056,55 @@ describe("Agents", () => {
         expect(tower.orders).toEqual([
           { _tag: "Start", job: "pr", token: "tpr", pool: "pr", egress },
           { _tag: "Start", job: "fork", token: "tfork", pool: "fork", egress },
+          // A task that reaches hosts gets them beside the controller's allowlist.
+          {
+            _tag: "Start",
+            job: "e2e",
+            token: "te2e",
+            pool: "pr",
+            egress: { ...egress, reach: ["*.preview.example"] },
+          },
         ]);
         // A trusted job may go to either.
         expect(plain.orders).toEqual([
           { _tag: "Start", job: "push", token: "tpush", pool: "trusted" },
         ]);
 
-        for (const id of ["pr", "fork"]) yield* agents.exited({ ...auth, name: "tower" }, id, 0);
+        for (const id of ["pr", "fork", "e2e"])
+          yield* agents.exited({ ...auth, name: "tower" }, id, 0);
         yield* agents.exited({ ...auth, name: "m1-linux" }, "push", 0);
 
         for (const job of jobs) expect(yield* Fiber.join(job)).toBe(0);
       }),
+  );
+
+  it.effect("a job that reaches hosts goes only to an agent whose egress proxies admit them", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1, [], { allow: [], allowPrivate: [] });
+      // An agent from before `reach` would drop it from the job's policy.
+      const old = yield* connect(agents, { name: "old", platform: "x86_64-linux", pools: ["pr"] });
+
+      const reach = { wait: false, pool: "pr", reach: ["*.preview.example"] } as const;
+      expect(yield* agents.run({ id: "e2e", token: "t" }, "x86_64-linux", reach)).toBe(-2);
+      expect(old.orders).toEqual([]);
+
+      const current = yield* connect(agents, {
+        name: "current",
+        platform: "x86_64-linux",
+        pools: ["pr"],
+        reachesHosts: true,
+      });
+
+      const job = yield* Effect.forkChild(
+        agents.run({ id: "e2e", token: "t" }, "x86_64-linux", reach),
+      );
+
+      yield* ticks;
+      expect(current.orders.map((o) => o._tag === "Start" && o.job)).toEqual(["e2e"]);
+      expect(old.orders).toEqual([]);
+      yield* agents.exited({ ...auth, name: "current" }, "e2e", 0);
+      expect(yield* Fiber.join(job)).toBe(0);
+    }),
   );
 
   it.effect("agents need the secret", () =>

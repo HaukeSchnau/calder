@@ -733,6 +733,7 @@ export const run = (options: Options) =>
           evaluator: options.evaluator !== null,
           evaluates: options.evaluationStore !== null,
           portableOnly: options.portableOnly,
+          reachesHosts: true,
           pools,
           deploys: options.deploys?.host ?? null,
           memory: options.memory,

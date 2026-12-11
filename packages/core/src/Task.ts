@@ -85,6 +85,14 @@ export interface Options<R, O extends { readonly [name: string]: string }, A = v
    */
   readonly lease?: true | string;
   /**
+   * Hosts a pull request's task may reach over HTTPS on private addresses, such as its preview on a private
+   * network: exact names, or `*.example.org` for subdomains. The project's `reach` in the controller's
+   * config must cover each. Only a preview rule's task may name them, so a fork's pull request never
+   * gets them, and they give no secrets: the task stays in the pull request's sandbox and runs on an agent.
+   * Trusted runs reach the network anyway.
+   */
+  readonly reach?: ReadonlyArray<string>;
+  /**
    * An exit code that means the task didn't do its work and that's no failure, such as a deploy to a
    * host that is offline. The step ends as skipped, with the last line the command printed as the reason.
    */
@@ -143,6 +151,7 @@ export const make = <R = never, const O extends { readonly [name: string]: strin
     reuse: options.reuse,
     offload: options.offload,
     lease: options.lease,
+    reach: options.reach ?? [],
     artifacts: options.artifacts ?? {},
     skipCode: options.skipCode,
     noRetryCode: options.noRetryCode,

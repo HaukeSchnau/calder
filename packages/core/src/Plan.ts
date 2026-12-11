@@ -98,7 +98,13 @@ const hasGrants = (step: Step.Any) =>
     (taskSecrets(step.def).length > 0 || step.def.lease !== undefined)) ||
   step.def._tag === "Deploy";
 
-/** What a preview may hold: a task's secrets, and the pull request's own deploy lease. */
+/**
+ * Hosts a task reaches on private addresses (Task `reach`): a grant only previews give, but one that keeps
+ * the task in the pull request's sandbox, so it doesn't make it a trusted job (`preview`).
+ */
+const reaches = (step: Step.Any) => step.def._tag === "Task" && (step.def.reach?.length ?? 0) > 0;
+
+/** What a preview may hold: a task's secrets, the pull request's own deploy lease, and hosts to reach. */
 const previewable = (step: Step.Any) => step.def._tag === "Task";
 
 const sameBuild = (a: Step.Any, b: Step.Any) =>
@@ -212,7 +218,7 @@ export const plan = (
         return fail(`steps depend on each other in a cycle: ${[...path, step.name].join(" → ")}`);
       state.set(step.name, "visiting");
 
-      if (trust === "pr" && hasGrants(step) && !(preview && previewable(step))) {
+      if (trust === "pr" && (hasGrants(step) || reaches(step)) && !(preview && previewable(step))) {
         const secrets =
           step.def._tag === "Action"
             ? (step.def.grants.secrets ?? [])
@@ -221,9 +227,11 @@ export const plan = (
               : [];
 
         const named =
-          secrets.length === 0
-            ? ""
-            : `: the secret${secrets.length === 1 ? "" : "s"} ${secrets.map((n) => `"${n}"`).join(", ")}`;
+          secrets.length > 0
+            ? `: the secret${secrets.length === 1 ? "" : "s"} ${secrets.map((n) => `"${n}"`).join(", ")}`
+            : step.def._tag === "Task" && reaches(step)
+              ? `: it reaches ${step.def.reach!.join(", ")}`
+              : "";
 
         return fail(
           preview
@@ -239,6 +247,12 @@ export const plan = (
       if (def._tag === "Setup" && def.run.steps.length > 0) {
         return fail(
           `setup "${step.name}" interpolates other steps; its command can only depend on its inputs`,
+        );
+      }
+
+      if (def._tag === "Task" && def.each !== undefined && reaches(step)) {
+        return fail(
+          `"${step.name}" checks files one by one, and such a task can't reach hosts; give the files to one that runs them all`,
         );
       }
 
