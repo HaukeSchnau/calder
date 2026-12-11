@@ -333,6 +333,7 @@ const setup = (
       branches,
       cancelled,
       reran,
+      trains,
       generated,
       ran,
       link,
@@ -682,6 +683,60 @@ describe("the merge queue", () => {
           "#1: Calder took this out of the merge queue: merged into main alone, it fails train runs app-t1, app-t2, app-t3. A push to it, or `calder merge app 1`, queues it again.",
         ]);
       }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect(
+    "halves a failed train in a new train once its base moved, rather than running it whole again",
+    () =>
+      Effect.gen(function* () {
+        const { sql, comments, pushed, state, trains, layer } = yield* setup({ contained: false });
+
+        for (const pr of [1, 2, 3])
+          yield* insertRun(`app-${pr}`, { at: pr, status: "passed", sha: `sha-${pr}` });
+        yield* sql`update runs set pr = substr(id, 5)`;
+        yield* sql`insert into merges (project, pr, base, status, message, requested_at)
+        values ('app', 1, 'main', 'waiting', null, 1), ('app', 2, 'main', 'waiting', null, 2), ('app', 3, 'main', 'waiting', null, 3)`;
+        yield* Effect.gen(function* () {
+          yield* Merges;
+          yield* TestClock.adjust("1 second");
+          yield* failChecks("app-t1");
+          // Something else landed on main meanwhile.
+          state.base = "pushed-sha";
+          yield* TestClock.adjust("30 seconds");
+        }).pipe(Effect.provide(layer));
+        // #1 and #2 merged anew onto the moved base, without #3.
+        expect(pushed).toEqual([
+          "train-1 refs/calder/check/train-main",
+          "train-2 refs/calder/check/train-main",
+        ]);
+        expect(trains.get("train-2")).toMatchObject({
+          base: "pushed-sha",
+          heads: [{ pr: 1 }, { pr: 2 }],
+        });
+        expect(comments).toHaveLength(3);
+      }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("halves a train whose merged pipeline doesn't plan, without planning it again", () =>
+    Effect.gen(function* () {
+      const { sql, pushed, reran, layer } = yield* setup({ contained: false });
+      yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+      yield* insertRun("app-2", { at: 2, status: "passed", sha: "sha-2" });
+      yield* sql`update runs set pr = substr(id, 5)`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at)
+        values ('app', 1, 'main', 'waiting', null, 1), ('app', 2, 'main', 'waiting', null, 2)`;
+      yield* Effect.gen(function* () {
+        yield* Merges;
+        yield* TestClock.adjust("1 second");
+        yield* sql`update runs set status = 'errored', error_tag = 'PlanFailed' where id = 'app-t1'`;
+        yield* TestClock.adjust("30 seconds");
+      }).pipe(Effect.provide(layer));
+      expect(reran).toEqual([]);
+      expect(pushed).toEqual([
+        "train-1 refs/calder/check/train-main",
+        "train-1.1 refs/calder/check/train-main",
+      ]);
+    }).pipe(Effect.provide(sqlite)),
   );
 
   it.effect(

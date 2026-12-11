@@ -161,6 +161,11 @@ export const layer = Layer.effect(Merges)(
         }
 
         if (row.aside === pull.sha) return null;
+
+        if (row.aside !== null)
+          yield* db(
+            sql`update merges set aside = null where project = ${row.project} and pr = ${row.pr}`,
+          );
         const holds = `${row.project}/${pull.base}`;
 
         const fail = (message: string) =>
@@ -421,7 +426,8 @@ export const layer = Layer.effect(Merges)(
           status: string;
           sha: string;
           created_at: number;
-        }>`select id, status, sha, created_at from runs
+          error_tag: string | null;
+        }>`select id, status, sha, created_at, error_tag from runs
         where project = ${project} and branch = ${trainRef(base).slice("refs/".length)} and event like ${'{"_tag":"Check"%'}
           and (${options?.failed === true ? 1 : 0} = 0 or status in ('failed', 'errored'))
         order by created_at desc limit 1`);
@@ -438,34 +444,38 @@ export const layer = Layer.effect(Merges)(
 
     /**
      * How many of a train's members landed: 0 while the base is where the train started, i once the base
-     * is the merge of its i-th member. Null when the base moved elsewhere, all landed, or one still to land
-     * was pushed to, closed or retargeted.
+     * is the merge of its i-th member, null when the base is elsewhere.
      */
-    const landedOf = (repo: string, base: string, train: Train) =>
-      Effect.gen(function* () {
-        const head = yield* gitea.head(repo, base);
-        const landed = head === train.base ? 0 : train.heads.findIndex((h) => h.tip === head) + 1;
+    const landedOf = (train: Train, head: string) =>
+      head === train.base ? 0 : train.heads.findIndex((h) => h.tip === head) + 1 || null;
 
-        if (landed === 0 && head !== train.base) return null;
+    /**
+     * Whether a train is still what it merged: the base is where it started or at one of its merges, and its
+     * members still to land are open on the base at the heads it merged.
+     */
+    const current = (repo: string, base: string, train: Train) =>
+      Effect.gen(function* () {
+        const landed = landedOf(train, yield* gitea.head(repo, base));
+
+        if (landed === null) return false;
         const rest = train.heads.slice(landed);
 
-        const current =
+        return (
           rest.length > 0 &&
           (yield* Effect.forEach(rest, (h) => gitea.pull(repo, h.pr))).every(
             (pull, i) => pull.open && pull.base === base && pull.sha === rest[i]!.sha,
-          );
-
-        return current ? landed : null;
+          )
+        );
       });
 
     /**
-     * Whether a train's run failed for its hosts rather than its code: it couldn't be planned, or no step
-     * failed with a failure of its own other than `Calder.Infrastructure`, so steps that died, such as on an
+     * Whether a train's run failed for its hosts rather than its code: its planning died, or no step failed
+     * with a failure of its own other than `Calder.Infrastructure`, so steps that died, such as on an
      * evaluation killed or an agent gone, failed it.
      */
     const forHosts = (train: Train) =>
       train.status === "errored"
-        ? Effect.succeed(true)
+        ? Effect.succeed(train.error_tag === "Died")
         : db(sql`select 1 from steps where run_id = ${train.id} and status = 'failed'
           and coalesce(error_tag, '') <> 'Infrastructure' limit 1`).pipe(
             Effect.map((rows) => rows.length === 0),
@@ -488,21 +498,29 @@ export const layer = Layer.effect(Merges)(
         const train = yield* lastTrain(project, base);
 
         if (train === null || train.status === "cancelled") return null;
-        const current = (yield* landedOf(repo, base, train)) !== null;
+        const pending = ["queued", "planning", "running"].includes(train.status);
 
-        if (["queued", "planning", "running"].includes(train.status)) {
-          if (current) return train;
+        // One that failed for its checks is `bisecting`'s.
+        if (
+          !pending &&
+          train.status !== "passed" &&
+          (!(yield* forHosts(train)) || (yield* triesOf(project, train)) >= 3)
+        )
+          return null;
+
+        const still = yield* current(repo, base, train);
+
+        if (pending) {
+          if (still) return train;
           yield* runs.cancel(train.id, "the base or a pull request in the train moved");
 
           return null;
         }
 
-        if (!current) return null;
+        if (!still) return null;
 
         // The same merges run again, so a failure of the hosts doesn't single out a pull request.
         if (train.status !== "passed") {
-          if (!(yield* forHosts(train)) || (yield* triesOf(project, train)) >= 3) return null;
-
           const again = yield* runs
             .rerun(train.id, { reason: "the train failed for its hosts, not its checks" })
             .pipe(Effect.orDie);
@@ -568,9 +586,14 @@ export const layer = Layer.effect(Merges)(
         const ran: Array<string> = [];
 
         for (const run of all) {
-          const of = yield* mirror.trainOf(stale.row.project, run.sha).pipe(Effect.orDie);
+          // A train commit the mirror lost since is left out of the list.
+          const of = yield* mirror.trainOf(stale.row.project, run.sha).pipe(Effect.option);
 
-          if (of.base === failed.base && of.heads.some((h) => h.pr === pr && h.sha === sha))
+          if (
+            of._tag === "Some" &&
+            of.value.base === failed.base &&
+            of.value.heads.some((h) => h.pr === pr && h.sha === sha)
+          )
             ran.push(run.id);
         }
 
@@ -596,22 +619,23 @@ export const layer = Layer.effect(Merges)(
 
     /**
      * A train that failed for its checks never runs again as it was. While its members that didn't land still
-     * wait as it merged them, requested before it ran, Calder halves them: the train of their first half,
-     * which is a merge of the train already, runs, and lands if it passes. Each run halves what may break it,
-     * until one member is left: it broke the train on top of what landed. Returns that train, how many of its
-     * members landed and those that didn't, or null when there is none.
+     * wait as it merged them, requested before it ran, Calder halves them: the train of their first half
+     * runs, and lands if it passes. While the base is where the train started or at one of its merges, that
+     * half is a merge of the train already; once the base moved elsewhere, it is a new train on it. Each run
+     * halves what may break it, until one member is left, which broke the train on top of what landed.
+     * Returns that train, how many of its members landed on its own chain, null when the base moved
+     * elsewhere, and those that wait, or null when there is no such train.
      */
     const bisecting = (project: string, repo: string, base: string, stale: ReadonlyArray<Stale>) =>
       Effect.gen(function* () {
         const failed = yield* lastTrain(project, base, { failed: true });
 
         if (failed === null) return null;
-        const landed = yield* landedOf(repo, base, failed);
-
-        if (landed === null) return null;
+        const head = yield* gitea.head(repo, base);
+        const landed = landedOf(failed, head);
         const rest: Array<{ readonly member: TrainMember; readonly stale: Stale }> = [];
 
-        for (const member of failed.heads.slice(landed)) {
+        for (const member of failed.heads.slice(landed ?? 0)) {
           const waiting = stale.find(
             (s) =>
               s.head.pr === member.pr &&
@@ -619,42 +643,27 @@ export const layer = Layer.effect(Merges)(
               s.row.requested_at < failed.created_at,
           );
 
-          if (waiting === undefined) return null;
-          rest.push({ member, stale: waiting });
+          if (waiting !== undefined) rest.push({ member, stale: waiting });
+          // Off its chain, a member that doesn't wait must have landed another way.
+          else if (landed !== null || !(yield* contains(project, member.sha, head))) return null;
         }
 
-        return { failed, landed, rest };
+        return rest.length === 0 ? null : { failed, landed, rest };
       });
 
-    /** Puts green pull requests behind their base in a train, or updates one the way without a train. */
-    const startTrain = (
+    /**
+     * Merges green pull requests behind their base into a train and runs it. Each one left out says why,
+     * once, and again only when that changes. A train that halves a failed one announces nothing: its members
+     * heard of that one.
+     */
+    const formTrain = (
       project: string,
       base: string,
       stale: ReadonlyArray<Stale>,
-    ): Effect.Effect<void> =>
+      announce: boolean,
+    ) =>
       Effect.gen(function* () {
         const { repo } = stale[0]!;
-
-        if (refusing.has(`${project}/${base}`)) return yield* update(stale[0]!);
-        const suspect = yield* bisecting(project, repo, base, stale);
-
-        if (suspect !== null) {
-          const { failed, landed, rest } = suspect;
-
-          if (rest.length > 1) {
-            yield* runTrain(project, base, rest[Math.ceil(rest.length / 2) - 1]!.member.tip);
-
-            return;
-          }
-
-          const culprit = rest[0]!.stale;
-          yield* setAside(culprit, failed, landed);
-          const others = stale.filter((s) => s !== culprit);
-
-          return others.length === 0 ? undefined : yield* startTrain(project, base, others);
-        }
-
-        if (stale.length === 1) return yield* update(stale[0]!);
         const last = yield* lastTrain(project, base);
         const baseSha = yield* gitea.head(repo, base);
 
@@ -676,7 +685,7 @@ export const layer = Layer.effect(Merges)(
         // Those the train before had at the same head heard of it then, as when that one's base moved.
         const told = new Set(last?.heads.map((h) => `${h.pr} ${h.sha}`) ?? []);
 
-        for (const s of members) {
+        for (const s of announce ? members : []) {
           if (told.has(`${s.head.pr} ${s.head.sha}`)) continue;
           const others = members.filter((o) => o !== s).map((o) => `#${o.head.pr}`);
           yield* gitea.comment(
@@ -687,7 +696,6 @@ export const layer = Layer.effect(Merges)(
           );
         }
 
-        // Each one left out says why once, and again only when that changes.
         for (const { pr, reason } of built.conflicts) {
           const s = stale.find((o) => o.head.pr === pr)!;
 
@@ -707,6 +715,48 @@ export const layer = Layer.effect(Merges)(
           where project = ${project} and pr = ${pr} and status in ('waiting', 'updating')`);
           yield* gitea.comment(repo, pr, `Calder left this out of train ${run.id}: ${why}.`, null);
         }
+      });
+
+    /** Puts green pull requests behind their base in a train, or updates one the way without a train. */
+    const startTrain = (
+      project: string,
+      base: string,
+      stale: ReadonlyArray<Stale>,
+    ): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        const { repo } = stale[0]!;
+
+        if (refusing.has(`${project}/${base}`)) return yield* update(stale[0]!);
+        const suspect = yield* bisecting(project, repo, base, stale);
+
+        if (suspect !== null) {
+          const { failed, landed, rest } = suspect;
+          const half = rest.slice(0, Math.ceil(rest.length / 2));
+
+          if (landed === null)
+            return yield* formTrain(
+              project,
+              base,
+              half.map((r) => r.stale),
+              false,
+            );
+
+          if (rest.length > 1) {
+            yield* runTrain(project, base, half.at(-1)!.member.tip);
+
+            return;
+          }
+
+          const culprit = rest[0]!.stale;
+          yield* setAside(culprit, failed, landed);
+          const others = stale.filter((s) => s !== culprit);
+
+          return others.length === 0 ? undefined : yield* startTrain(project, base, others);
+        }
+
+        if (stale.length === 1) return yield* update(stale[0]!);
+
+        return yield* formTrain(project, base, stale, true);
       });
 
     /**
