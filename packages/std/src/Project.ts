@@ -9,6 +9,7 @@ import {
   On,
   type Step,
 } from "@calder-ci/core";
+import { strict } from "@calder-ci/core/Options";
 import * as Alchemy from "./Alchemy.ts";
 import * as Environments from "./Environments.ts";
 import * as Release from "./Release.ts";
@@ -66,12 +67,27 @@ export interface StandardOptions {
   readonly nightly?: string;
 }
 
+const checkStandard = strict<StandardOptions>("Project.standard", {
+  flake: true,
+  checks: true,
+  vp: true,
+  readiness: true,
+  releaseSystems: true,
+  placement: true,
+  planDeploys: true,
+  afterDeploy: true,
+  defaultBranch: true,
+  shared: true,
+  nightly: true,
+});
+
 /**
  * The pipeline every project of the fleet runs: each flake check is a step, plus `checks`; pull
  * requests run them and build the release; the default branch reuses identical results (also from
  * same-repo pull requests) and promotes the release once every check passed.
  */
 export const standard = (options: StandardOptions): Calder.Project => {
+  checkStandard(options);
   const checks = checksOf(options);
   const branch = options.defaultBranch ?? "main";
   const shared = options.shared === undefined ? {} : { shared: options.shared };
@@ -155,6 +171,24 @@ export interface AlchemyOptions<A = void> {
   readonly planDeploys?: boolean;
 }
 
+const checkAlchemy = strict<AlchemyOptions<any>>("Project.alchemy", {
+  flake: true,
+  stack: true,
+  checks: true,
+  vp: true,
+  production: true,
+  previews: true,
+  defaultBranch: true,
+  shared: true,
+  nightly: true,
+  planDeploys: true,
+});
+
+const checkAlchemyPreviews = strict<NonNullable<AlchemyOptions<any>["previews"]>>(
+  "Project.alchemy previews",
+  { url: true },
+);
+
 /**
  * The pipeline of a project its Alchemy stack deploys: pull requests and pushes run the checks, and
  * the default branch deploys the production stage once they passed. With `previews`, a same-repo pull
@@ -162,6 +196,9 @@ export interface AlchemyOptions<A = void> {
  * `Environments.project`, which composes environments, previews before checks and readiness.
  */
 export const alchemy = <A = void>(options: AlchemyOptions<A>): Calder.Project => {
+  checkAlchemy(options);
+
+  if (options.previews !== undefined) checkAlchemyPreviews(options.previews);
   const checks = checksOf(options);
   const branch = options.defaultBranch ?? "main";
 
@@ -176,7 +213,12 @@ export const alchemy = <A = void>(options: AlchemyOptions<A>): Calder.Project =>
     // Previews wait for every check in its usual turn, unlike `previews.after`, which gates them.
     ...(options.previews === undefined
       ? {}
-      : { rules: Environments.preview(options, { url: options.previews.url, after: checks }) }),
+      : {
+          rules: Environments.preview(
+            { stack: options.stack },
+            { url: options.previews.url, after: checks },
+          ),
+        }),
   });
 };
 

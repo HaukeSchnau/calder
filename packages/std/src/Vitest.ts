@@ -1,4 +1,5 @@
 import { cmd, Files, type Flake, Report, type Setup, Task } from "@calder-ci/core";
+import { strict } from "@calder-ci/core/Options";
 
 export interface FilesOptions {
   /** The step's name, `test` by default. */
@@ -62,11 +63,39 @@ export interface SuiteOptions extends Omit<
   "tests" | "allowEmpty" | "inputs" | "aliases" | "shards"
 > {}
 
+const checkSuite = strict<SuiteOptions>("Vitest.suite", {
+  name: true,
+  shell: true,
+  setup: true,
+  dir: true,
+  args: true,
+  vitest: true,
+  before: true,
+  env: true,
+});
+
+const checkFiles = strict<FilesOptions>("Vitest.files", {
+  name: true,
+  shell: true,
+  setup: true,
+  dir: true,
+  tests: true,
+  allowEmpty: true,
+  inputs: true,
+  aliases: true,
+  shards: true,
+  args: true,
+  vitest: true,
+  before: true,
+  env: true,
+});
+
 /**
  * A package's whole vitest suite as one task, keyed by the whole repository, for a suite whose config
  * decides what runs: the files its `test.include` names and the `setupFiles` they run with.
  */
 export const suite = (options: SuiteOptions) => {
+  checkSuite(options, options.name);
   const dir = options.dir ?? ".";
   const report = dir === "." ? ".vitest-report.json" : `${dir}/.vitest-report.json`;
 
@@ -84,6 +113,7 @@ export const suite = (options: SuiteOptions) => {
  * imports or `inputs` changed. Vitest runs in `dir` and gets the files relative to it.
  */
 export const files = (options: FilesOptions) => {
+  checkFiles(options, options.name);
   const dir = options.dir ?? ".";
   const inDir = (path: string) => (dir === "." ? path : `${dir}/${path}`);
 

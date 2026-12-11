@@ -247,10 +247,16 @@ export default defineConfig({
         rules: { "node/no-process-env": "off" },
       },
       {
-        // `cmd` and Alchemy's options fail where a ci.ts defines its steps, outside any Effect, and
-        // the tests narrow a step's definition by throwing. 6 findings and 15 in tests.
+        // `cmd`, Alchemy's options and options a Calder doesn't know (Options.ts) fail where a ci.ts
+        // defines its steps, outside any Effect, and the tests narrow a step's definition by throwing.
+        // 7 findings and 15 in tests.
         // https://github.com/HaukeSchnau/nix-infra-modules/blob/main/packages/oxlint/src/rules/no-throwing-errors.ts
-        files: ["packages/core/src/Cmd.ts", "packages/std/src/Alchemy.ts", tests],
+        files: [
+          "packages/core/src/Cmd.ts",
+          "packages/core/src/Options.ts",
+          "packages/std/src/Alchemy.ts",
+          tests,
+        ],
         rules: { "schnau/no-throwing-errors": "off" },
       },
       {

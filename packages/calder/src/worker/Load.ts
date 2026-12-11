@@ -2,6 +2,7 @@ import { Calder, type Step } from "@calder-ci/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { join } from "node:path";
+import * as Build from "#/Build.ts";
 
 export class LoadFailed extends Schema.TaggedError<LoadFailed>("calder/LoadFailed")("LoadFailed", {
   message: Schema.String,
@@ -13,7 +14,7 @@ export const project = (pipelineDir: string) =>
     try: () => import(join(pipelineDir, "ci.ts")) as Promise<{ readonly default?: unknown }>,
     catch: (error) =>
       LoadFailed.make({
-        message: `.calder/ci.ts failed to load: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
+        message: `.calder/ci.ts failed to load with Calder build ${Build.id}: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
       }),
   }).pipe(
     Effect.flatMap((module) =>

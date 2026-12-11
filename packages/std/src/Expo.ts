@@ -1,4 +1,5 @@
 import { cmd, Files, type Flake, Secret, type Setup, type Step, Task } from "@calder-ci/core";
+import { strict } from "@calder-ci/core/Options";
 import * as Schema from "effect/Schema";
 
 /**
@@ -59,6 +60,13 @@ export interface AppOptions extends Host {
    * The same for every step of the app, since each of them evaluates the app config.
    */
   readonly env?: { readonly [name: string]: string };
+  /**
+   * The app's directory has a lockfile of its own, apart from the repository root's workspace, as
+   * `Pnpm.install({ dir })` installs it, so the store builds, which install themselves, install there.
+   * By default they install at the root, whose workspace an app in `dir` shares. Other steps install
+   * through their `setup`.
+   */
+  readonly ownLockfile?: boolean;
 }
 
 export interface InstalledOptions extends AppOptions {
@@ -124,12 +132,26 @@ version=$(runtime "$2")
 echo "$2 runtime version $version"
 node -e 'console.log(JSON.stringify(process.argv[1]))' "$version" >"$value"`;
 
+const installed = {
+  platform: true,
+  shell: true,
+  dir: true,
+  name: true,
+  after: true,
+  env: true,
+  ownLockfile: true,
+  setup: true,
+} as const;
+
+const checkRuntime = strict<InstalledOptions>("Expo.runtimeVersion", installed);
+
 /**
  * The app's runtime version on `platform`, named `runtime-<platform>`: Expo's fingerprint of the native
  * code. Its value changes only when the native app does, so steps that interpolate it, such as the
  * store builds, are reused until then.
  */
 export const runtimeVersion = (platform: "ios" | "android", options: InstalledOptions) => {
+  checkRuntime(options, options.name);
   const dir = options.dir ?? ".";
 
   return Task.make(options.name ?? `runtime-${platform}`, {
@@ -157,6 +179,8 @@ rm -rf "$2"
 expo export --platform ios --platform android --output-dir "$2" --dump-assetmap --source-maps
 find "$2" -name '*.map' -delete`;
 
+const checkExport = strict<InstalledOptions>("Expo.exportUpdate", installed);
+
 /**
  * This commit's JavaScript and assets for both platforms, as `eas update` would export them, named
  * `ota-export`. Its output `update` goes to the Nix store, where `publishUpdate` takes it from. The
@@ -165,6 +189,7 @@ find "$2" -name '*.map' -delete`;
  * a tree it exported before, such as after a revert.
  */
 export const exportUpdate = (options: InstalledOptions) => {
+  checkExport(options, options.name);
   const dir = options.dir ?? ".";
 
   return Task.make(options.name ?? "ota-export", {
@@ -200,6 +225,14 @@ export interface PublishOptions extends InstalledOptions {
   /** The runtime versions the store builds were keyed by. The step fails when eas would publish to others. */
   readonly runtimes: { readonly ios: Runtime; readonly android: Runtime };
 }
+
+const checkPublish = strict<PublishOptions>("Expo.publishUpdate", {
+  ...installed,
+  update: true,
+  channel: true,
+  token: true,
+  runtimes: true,
+});
 
 const updatesFile = ".calder-expo-updates.json";
 
@@ -265,6 +298,7 @@ mv "$published" "$value"`;
  * of each platform.
  */
 export const publishUpdate = (options: PublishOptions) => {
+  checkPublish(options, options.name);
   const dir = options.dir ?? ".";
 
   return Task.make(options.name ?? `ota-${options.channel}`, {
@@ -289,12 +323,6 @@ export interface StoreBuildOptions extends AppOptions {
    * None by default, so the build runs again only when the runtime version or the command changes.
    */
   readonly inputs?: Files.Files;
-  /**
-   * The app's directory has a lockfile of its own, apart from the repository root's workspace, as
-   * `Pnpm.install({ dir })` installs it, so the build installs there. By default it installs at the
-   * root, whose workspace an app in `dir` shares.
-   */
-  readonly ownLockfile?: boolean;
 }
 
 /**
@@ -334,6 +362,21 @@ export interface TestflightOptions extends Omit<StoreBuildOptions, "platform"> {
   /** An API key that may sign and upload, for xcodebuild and `asc`. Only this step receives it. */
   readonly appStoreConnect: AppStoreConnectKey;
 }
+
+// A platform from options the app's steps share stays unused: TestFlight builds run on a Mac.
+const checkTestflight = strict<TestflightOptions & Pick<Host, "platform">>("Expo.testflight", {
+  platform: true,
+  shell: true,
+  dir: true,
+  name: true,
+  after: true,
+  env: true,
+  inputs: true,
+  ownLockfile: true,
+  runtime: true,
+  appId: true,
+  appStoreConnect: true,
+});
 
 /**
  * How many compile jobs a store build runs at once: m1, which builds both, has 8 cores, and its
@@ -434,8 +477,10 @@ asc builds wait --app "$app" --version "$version" --build-number "$IOS_BUILD_NUM
  * there already holds the builder's admission for the job. Only this step receives the App Store
  * Connect key, as `ASC_PRIVATE_KEY_PATH` with `ASC_KEY_ID` and `ASC_ISSUER_ID`, which `asc` reads too.
  */
-export const testflight = (options: TestflightOptions) =>
-  Task.make(options.name ?? "testflight", {
+export const testflight = (options: TestflightOptions) => {
+  checkTestflight(options, options.name);
+
+  return Task.make(options.name ?? "testflight", {
     ...storeBuild(options),
     platform: "aarch64-darwin",
     lease: "testflight",
@@ -451,6 +496,7 @@ export const testflight = (options: TestflightOptions) =>
     secrets: { ASC_PRIVATE_KEY_PATH: Secret.file(options.appStoreConnect.key) },
     run: cmd`bash -c ${testflightScript(installLine(options))} calder-expo ${options.dir ?? "."} ${options.runtime} ${options.appId}`,
   });
+};
 
 export interface PlayOptions extends StoreBuildOptions {
   /** The Android runtime version: `runtimeVersion("android", ...)`. */
@@ -545,6 +591,23 @@ embedded=$(unzip -p "$aab" base/assets/fingerprint)
 same_runtime "the build" "$embedded" "$expected"
 ${asks ? "calder-pass\n" : ""}gplay release --package "$package" --track internal --bundle "$aab" ${changesNotSentForReview ? "--changes-not-sent-for-review" : "--wait"}`;
 
+const checkPlay = strict<PlayOptions>("Expo.playInternal", {
+  platform: true,
+  shell: true,
+  dir: true,
+  name: true,
+  after: true,
+  env: true,
+  inputs: true,
+  ownLockfile: true,
+  runtime: true,
+  keystore: true,
+  password: true,
+  serviceAccount: true,
+  changesNotSentForReview: true,
+  finishesWhenSuperseded: true,
+});
+
 /**
  * Builds a release bundle with a fresh versionCode, signed with the Play upload key, and releases it to
  * Google Play's internal testing track once Play processed it. Named `play`. The host provides the
@@ -554,8 +617,10 @@ ${asks ? "calder-pass\n" : ""}gplay release --package "$package" --track interna
  * `GPLAY_SERVICE_ACCOUNT_JSON`. When Play refuses the commit because `changesNotSentForReview` doesn't
  * fit the app's state in the Console, the step fails saying so, and Calder doesn't retry it.
  */
-export const playInternal = (options: PlayOptions) =>
-  Task.make(options.name ?? "play", {
+export const playInternal = (options: PlayOptions) => {
+  checkPlay(options, options.name);
+
+  return Task.make(options.name ?? "play", {
     platform: "x86_64-linux",
     ...storeBuild(options),
     lease: "play",
@@ -572,3 +637,4 @@ export const playInternal = (options: PlayOptions) =>
     // a rejected change without `changesNotSentForReview`, or the flag with none. A person decides.
     noRetryCode: 6,
   });
+};
