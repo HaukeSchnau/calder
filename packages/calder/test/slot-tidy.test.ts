@@ -77,6 +77,7 @@ const job = (
   slot: string,
   script: string,
   failingLog = false,
+  remote = false,
 ) =>
   Effect.gen(function* () {
     const logs: Array<string> = [];
@@ -88,7 +89,7 @@ const job = (
           ? Effect.die(new Error("the log is gone"))
           : Effect.sync(() => void logs.push(line)),
       redact: (text: string) => text,
-      remote: null,
+      remote: remote ? { url: "http://127.0.0.1:9", workspaces: tmpdir() } : null,
     } as unknown as Job["Service"];
 
     const spec = {
@@ -143,6 +144,23 @@ describe("a slot between jobs", { timeout: 30_000 }, () => {
         const second = yield* job(repo, slot, "test -f deps/installed");
         expect(second.result._tag).toBe("Passed");
       }),
+  );
+
+  it.live("fetches the next job's revision in a slot where a killed git left its locks", () =>
+    Effect.gen(function* () {
+      const repo = repository(true);
+      const slot = join(mkdtempSync(join(tmpdir(), "calder-tidy-slot-")), "slot-0");
+      // An agent's worker, which fetches each revision shallowly into the slot.
+      expect((yield* job(repo, slot, "true", false, true)).result._tag).toBe("Passed");
+
+      // What a fetch and a checkout the OOM killer stopped leave behind.
+      for (const lock of ["shallow.lock", "index.lock"])
+        writeFileSync(join(slot, "src/.git", lock), "");
+      const next = yield* job({ ...repo, revision: repo.repaired }, slot, "true", false, true);
+
+      expect(next.result._tag).toBe("Passed");
+      expect(next.logs.find((line) => line.startsWith("removed"))).toContain("shallow.lock");
+    }),
   );
 
   it.live("still removes TMPDIR when git can't clean the checkout, and says so", () =>
