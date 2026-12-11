@@ -717,6 +717,31 @@ describe("the merge queue", () => {
       }).pipe(Effect.provide(sqlite)),
   );
 
+  it.effect(
+    "doesn't halve a train that failed for its hosts once its base moved, but trains its members anew",
+    () =>
+      Effect.gen(function* () {
+        const { sql, pushed, state, trains, layer } = yield* setup({ contained: false });
+        yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+        yield* insertRun("app-2", { at: 2, status: "passed", sha: "sha-2" });
+        yield* sql`update runs set pr = substr(id, 5)`;
+        yield* sql`insert into merges (project, pr, base, status, message, requested_at)
+        values ('app', 1, 'main', 'waiting', null, 1), ('app', 2, 'main', 'waiting', null, 2)`;
+        yield* Effect.gen(function* () {
+          yield* Merges;
+          yield* TestClock.adjust("1 second");
+          yield* sql`update runs set status = 'errored', error_tag = 'Died' where id = 'app-t1'`;
+          state.base = "pushed-sha";
+          yield* TestClock.adjust("30 seconds");
+        }).pipe(Effect.provide(layer));
+        expect(pushed).toEqual([
+          "train-1 refs/calder/check/train-main",
+          "train-2 refs/calder/check/train-main",
+        ]);
+        expect(trains.get("train-2")?.heads.map((h) => h.pr)).toEqual([1, 2]);
+      }).pipe(Effect.provide(sqlite)),
+  );
+
   it.effect("halves a train whose merged pipeline doesn't plan, without planning it again", () =>
     Effect.gen(function* () {
       const { sql, pushed, reran, layer } = yield* setup({ contained: false });

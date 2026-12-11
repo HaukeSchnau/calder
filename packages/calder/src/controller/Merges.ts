@@ -435,9 +435,15 @@ export const layer = Layer.effect(Merges)(
         const run = rows[0];
 
         if (run === undefined) return null;
-        const of = yield* mirror.trainOf(project, run.sha).pipe(Effect.orDie);
 
-        return { ...run, ...of };
+        // Only the newest train's commit has a ref, so a mirror made since may lack a failed one's: then
+        // there is none to halve, rather than a base stuck on it.
+        const of =
+          options?.failed === true
+            ? yield* mirror.trainOf(project, run.sha).pipe(Effect.option)
+            : Option.some(yield* mirror.trainOf(project, run.sha).pipe(Effect.orDie));
+
+        return Option.isNone(of) ? null : { ...run, ...of.value };
       });
 
     type Train = NonNullable<Effect.Success<ReturnType<typeof lastTrain>>>;
@@ -630,7 +636,9 @@ export const layer = Layer.effect(Merges)(
       Effect.gen(function* () {
         const failed = yield* lastTrain(project, base, { failed: true });
 
-        if (failed === null) return null;
+        // One that failed for its hosts runs again whole (`stepTrain`) until its tries are up.
+        if (failed === null || ((yield* forHosts(failed)) && (yield* triesOf(project, failed)) < 3))
+          return null;
         const head = yield* gitea.head(repo, base);
         const landed = landedOf(failed, head);
         const rest: Array<{ readonly member: TrainMember; readonly stale: Stale }> = [];
