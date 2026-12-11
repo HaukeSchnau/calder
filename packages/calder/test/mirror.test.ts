@@ -315,15 +315,22 @@ describe("Mirror", () => {
           ),
         );
 
-        expect(built.conflicts).toEqual([2]);
+        expect(built.conflicts).toEqual([{ pr: 2, reason: "it conflicts in b" }]);
+        const first = git("--git-dir", remote, "rev-parse", `${built.sha}^1`);
         expect(of).toEqual({
           base,
           heads: [
-            { pr: 1, sha: one },
-            { pr: 3, sha: two },
+            { pr: 1, sha: one, tip: first },
+            { pr: 3, sha: two, tip: built.sha },
           ],
         });
-        expect(next).toEqual({ base: built.sha, heads: [{ pr: 4, sha: three }] });
+        // The merge of a member is the train of the members up to it.
+        expect(git("--git-dir", remote, "show", `${first}:b`)).toBe("one");
+        expect(() => git("--git-dir", remote, "show", `${first}:c`)).toThrow();
+        expect(next).toEqual({
+          base: built.sha,
+          heads: [{ pr: 4, sha: three, tip: next.heads[0]!.tip }],
+        });
         expect(git("--git-dir", remote, "rev-parse", "refs/heads/main")).toBe(built.sha);
         expect(git("--git-dir", remote, "show", "main:b")).toBe("one");
         expect(git("--git-dir", remote, "show", "main:c")).toBe("two");
@@ -542,7 +549,7 @@ describe("Mirror", () => {
           git("--git-dir", mirrorDir, "show", `${rev}:${file}`);
 
         const { train, of } = results;
-        expect(train.conflicts).toEqual([5]);
+        expect(train.conflicts.map((c) => c.pr)).toEqual([5]);
         expect(of.heads.map((h) => h.pr)).toEqual([1, 2, 3, 4]);
         expect(show(train.sha!, "gen/count")).toBe("6");
         expect(show(train.sha!, "gen/list")).toBe(["a", "b", "c", "m", "y", "z"].join("\n"));

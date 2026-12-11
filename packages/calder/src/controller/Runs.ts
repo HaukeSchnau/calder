@@ -3669,19 +3669,28 @@ export const layerCore = Layer.effect(RunsCore)(
               build = evaluated.build ?? build;
 
               if (build.drv === null) {
-                const [tag, message] =
-                  alone.result._tag !== "Evaluated"
-                    ? ["EvaluationFailed", `${build.attr} did not evaluate: ${why(alone.result)}`]
-                    : alone.result.tooLarge[name] !== undefined
-                      ? ["TooLarge", alone.result.tooLarge[name]]
-                      : [
-                          "EvaluationFailed",
-                          `${build.attr} did not evaluate: ${alone.result.errors?.[name] ?? "it threw"}`,
-                        ];
+                const message = `${build.attr} did not evaluate`;
+
+                // An evaluation that ended without an answer, such as one killed, failed for its host, not
+                // for the code: the merge queue runs a train again for that rather than halving it.
+                if (alone.result._tag !== "Evaluated")
+                  return yield* settle(run, now, {
+                    status: "died",
+                    error: { tag: "Died", message: `${message}: ${why(alone.result)}`, json: null },
+                  });
+
+                const large = alone.result.tooLarge[name];
 
                 return yield* settle(run, now, {
                   status: "failed",
-                  error: { tag, message, json: null },
+                  error:
+                    large === undefined
+                      ? {
+                          tag: "EvaluationFailed",
+                          message: `${message}: ${alone.result.errors?.[name] ?? "it threw"}`,
+                          json: null,
+                        }
+                      : { tag: "TooLarge", message: large, json: null },
                 });
               }
             }

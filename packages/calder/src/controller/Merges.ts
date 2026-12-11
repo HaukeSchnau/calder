@@ -11,7 +11,7 @@ import * as Exec from "#/Exec.ts";
 import { Gitea } from "./Gitea.ts";
 import { Config } from "./Config.ts";
 import { Jobs } from "./Jobs.ts";
-import { type Build, Mirror, type TrainHead } from "./Mirror.ts";
+import { type Build, Mirror, type TrainHead, type TrainMember } from "./Mirror.ts";
 import { Projects } from "./Projects.ts";
 import * as Rows from "./Rows.ts";
 import { Runs } from "./Workflow.ts";
@@ -30,13 +30,15 @@ export interface MergeRequest {
  * Pull requests to merge once they are green, in the order they turn green. A pull request whose run on
  * its current head passed is merged, pinned to that head, when it contains its base. Green ones behind
  * their base go in a train: the base with each of their heads merged in, which gets one run, and the base
- * moves forward to it once that run passes. A single stale pull request, or the first of a failed train
- * whose heads still wait, gets its own update instead: the base merged into its branch, which starts a
- * run that only repeats what the update can affect. Calder makes each merge itself; when the base's
- * pipeline names `generated` outputs, each merge takes the generated files from those outputs built for it
- * (Mirror `merge`), so two pull requests that each regenerated them don't leave them stale or conflicting
- * when they merge together. While a train's or an update's run is pending,
- * requests for the same base wait, so that none of them merges in between and makes it stale. A failed
+ * moves forward to it once that run passes. A train whose run failed for its hosts runs again as it is; one
+ * whose checks failed is halved, by the trains of its first members, which are merges of it already, until
+ * the one member that breaks it on top of those that landed is set aside, with one comment, until it moves
+ * or is requested again. A single stale pull request gets its own update instead: the base merged into its
+ * branch, which starts a run that only repeats what the update can affect. Calder makes each merge itself;
+ * when the base's pipeline names `generated` outputs, each merge takes the generated files from those
+ * outputs built for it (Mirror `merge`), so two pull requests that each regenerated them don't leave them
+ * stale or conflicting when they merge together. While a train's or an update's run is pending, requests
+ * for the same base wait, so that none of them merges in between and makes it stale. A failed
  * run keeps the request, with one comment on the pull request, until a rerun of it or the run of a new
  * push passes. A conflict or a refused merge ends the request with a comment. Any other error, such as a
  * branch or repository that is gone, ends only that request, and the queue goes on.
@@ -63,6 +65,8 @@ interface Row {
   readonly status: MergeStatus;
   readonly message: string | null;
   readonly requested_at: number;
+  /** The head a failed train singled out, which waits until the pull request moves or is requested again. */
+  readonly aside: string | null;
 }
 
 /** A request whose pull request is green but behind its base. */
@@ -156,6 +160,7 @@ export const layer = Layer.effect(Merges)(
           return null;
         }
 
+        if (row.aside === pull.sha) return null;
         const holds = `${row.project}/${pull.base}`;
 
         const fail = (message: string) =>
@@ -405,15 +410,20 @@ export const layer = Layer.effect(Merges)(
     /** Bases whose branch refused a train's push, until the controller restarts. */
     const refusing = new Set<string>();
 
-    /** The newest train run of a base, with the base it started from and the heads it merged. */
-    const lastTrain = (project: string, base: string) =>
+    /**
+     * The newest train run of a base, or its newest that ended without passing, with the base it started from
+     * and the heads it merged.
+     */
+    const lastTrain = (project: string, base: string, options?: { readonly failed?: boolean }) =>
       Effect.gen(function* () {
         const rows = yield* db(sql<{
           id: string;
           status: string;
           sha: string;
-        }>`select id, status, sha from runs
+          created_at: number;
+        }>`select id, status, sha, created_at from runs
         where project = ${project} and branch = ${trainRef(base).slice("refs/".length)} and event like ${'{"_tag":"Check"%'}
+          and (${options?.failed === true ? 1 : 0} = 0 or status in ('failed', 'errored'))
         order by created_at desc limit 1`);
 
         const run = rows[0];
@@ -424,31 +434,83 @@ export const layer = Layer.effect(Merges)(
         return { ...run, ...of };
       });
 
+    type Train = NonNullable<Effect.Success<ReturnType<typeof lastTrain>>>;
+
     /**
-     * Lands a train whose run passed, while the base and its pull requests' heads are as it merged them.
-     * Returns the train that holds the base, one whose run is pending, or null.
+     * How many of a train's members landed: 0 while the base is where the train started, i once the base
+     * is the merge of its i-th member. Null when the base moved elsewhere, all landed, or one still to land
+     * was pushed to, closed or retargeted.
+     */
+    const landedOf = (repo: string, base: string, train: Train) =>
+      Effect.gen(function* () {
+        const head = yield* gitea.head(repo, base);
+        const landed = head === train.base ? 0 : train.heads.findIndex((h) => h.tip === head) + 1;
+
+        if (landed === 0 && head !== train.base) return null;
+        const rest = train.heads.slice(landed);
+
+        const current =
+          rest.length > 0 &&
+          (yield* Effect.forEach(rest, (h) => gitea.pull(repo, h.pr))).every(
+            (pull, i) => pull.open && pull.base === base && pull.sha === rest[i]!.sha,
+          );
+
+        return current ? landed : null;
+      });
+
+    /**
+     * Whether a train's run failed for its hosts rather than its code: it couldn't be planned, or no step
+     * failed with a failure of its own other than `Calder.Infrastructure`, so steps that died, such as on an
+     * evaluation killed or an agent gone, failed it.
+     */
+    const forHosts = (train: Train) =>
+      train.status === "errored"
+        ? Effect.succeed(true)
+        : db(sql`select 1 from steps where run_id = ${train.id} and status = 'failed'
+          and coalesce(error_tag, '') <> 'Infrastructure' limit 1`).pipe(
+            Effect.map((rows) => rows.length === 0),
+          );
+
+    /** Its runs of the same merges, each rerun in place counting as one more. */
+    const triesOf = (project: string, train: Train) =>
+      db(sql<{ tries: number }>`select count(*) + coalesce(sum(retries), 0) as tries from runs
+      where project = ${project} and sha = ${train.sha} and event like ${'{"_tag":"Check"%'}`).pipe(
+        Effect.map((rows) => rows[0]?.tries ?? 0),
+      );
+
+    /**
+     * Lands a train whose run passed, while the base and its pull requests' heads are as it merged them, and
+     * reruns one that failed for its hosts. Returns the train that holds the base, one whose run is pending,
+     * or null.
      */
     const stepTrain = (project: string, repo: string, base: string) =>
       Effect.gen(function* () {
         const train = yield* lastTrain(project, base);
 
-        if (train === null || !["queued", "planning", "running", "passed"].includes(train.status))
-          return null;
+        if (train === null || train.status === "cancelled") return null;
+        const current = (yield* landedOf(repo, base, train)) !== null;
 
-        const current =
-          (yield* gitea.head(repo, base)) === train.base &&
-          (yield* Effect.forEach(train.heads, (h) => gitea.pull(repo, h.pr))).every(
-            (pull, i) => pull.open && pull.base === base && pull.sha === train.heads[i]!.sha,
-          );
-
-        if (train.status !== "passed") {
+        if (["queued", "planning", "running"].includes(train.status)) {
           if (current) return train;
           yield* runs.cancel(train.id, "the base or a pull request in the train moved");
 
           return null;
         }
 
-        if (!current || refusing.has(`${project}/${base}`)) return null;
+        if (!current) return null;
+
+        // The same merges run again, so a failure of the hosts doesn't single out a pull request.
+        if (train.status !== "passed") {
+          if (!(yield* forHosts(train)) || (yield* triesOf(project, train)) >= 3) return null;
+
+          const again = yield* runs
+            .rerun(train.id, { reason: "the train failed for its hosts, not its checks" })
+            .pipe(Effect.orDie);
+
+          return { ...train, id: again.id };
+        }
+
+        if (refusing.has(`${project}/${base}`)) return null;
 
         // The push only moves the base forward, so it fails if the base moved since; then the next tick
         // builds a new train. Anything else, such as a protected branch, means no trains for this base.
@@ -468,28 +530,132 @@ export const layer = Layer.effect(Merges)(
         return null;
       });
 
+    const runTrain = (project: string, base: string, sha: string) =>
+      Effect.gen(function* () {
+        yield* mirror.push(project, sha, trainRef(base), { force: true });
+
+        const event: Domain.Event = {
+          _tag: "Check",
+          ref: trainRef(base).slice("refs/".length),
+          base,
+        };
+
+        return yield* runs.create({ project, event, sha });
+      }).pipe(Effect.orDie);
+
+    const list = (prs: ReadonlyArray<number>) =>
+      prs.length < 2
+        ? prs.map((pr) => `#${pr}`).join("")
+        : `${prs
+            .slice(0, -1)
+            .map((pr) => `#${pr}`)
+            .join(", ")} and #${prs.at(-1)}`;
+
+    /**
+     * Takes the member of a failed train that breaks it out of the queue, with one comment: the train's
+     * members before it landed without it, and it failed on top of them.
+     */
+    const setAside = (stale: Stale, failed: Train, landed: number) =>
+      Effect.gen(function* () {
+        const { pr, sha } = stale.head;
+
+        const all = yield* db(sql<{ id: string; sha: string }>`select id, sha from runs
+        where project = ${stale.row.project} and branch = ${trainRef(stale.row.base).slice("refs/".length)}
+          and event like ${'{"_tag":"Check"%'} and status in ('failed', 'errored')
+        order by created_at desc limit 20`);
+
+        // The runs of this bisection that had it, each a train of its members up to some point.
+        const ran: Array<string> = [];
+
+        for (const run of all) {
+          const of = yield* mirror.trainOf(stale.row.project, run.sha).pipe(Effect.orDie);
+
+          if (of.base === failed.base && of.heads.some((h) => h.pr === pr && h.sha === sha))
+            ran.push(run.id);
+        }
+
+        const before = failed.heads.slice(0, landed).map((h) => h.pr);
+
+        const merged =
+          before.length === 0
+            ? `into ${stale.row.base} alone`
+            : `after ${list(before)}, which landed without it`;
+
+        const runsSaid = `train run${ran.length === 1 ? "" : "s"} ${ran.toReversed().join(", ")}`;
+        const again = `\`calder merge ${stale.row.project} ${pr}\``;
+        yield* db(sql`update merges set aside = ${sha},
+          message = ${`set aside: merged ${merged}, it fails ${runsSaid}; a push or ${again} queues it again`}
+        where project = ${stale.row.project} and pr = ${pr} and status in ('waiting', 'updating')`);
+        yield* gitea.comment(
+          stale.repo,
+          pr,
+          `Calder took this out of the merge queue: merged ${merged}, it fails ${runsSaid}. A push to it, or ${again}, queues it again.`,
+          null,
+        );
+      });
+
+    /**
+     * A train that failed for its checks never runs again as it was. While its members that didn't land still
+     * wait as it merged them, requested before it ran, Calder halves them: the train of their first half,
+     * which is a merge of the train already, runs, and lands if it passes. Each run halves what may break it,
+     * until one member is left: it broke the train on top of what landed. Returns that train, how many of its
+     * members landed and those that didn't, or null when there is none.
+     */
+    const bisecting = (project: string, repo: string, base: string, stale: ReadonlyArray<Stale>) =>
+      Effect.gen(function* () {
+        const failed = yield* lastTrain(project, base, { failed: true });
+
+        if (failed === null) return null;
+        const landed = yield* landedOf(repo, base, failed);
+
+        if (landed === null) return null;
+        const rest: Array<{ readonly member: TrainMember; readonly stale: Stale }> = [];
+
+        for (const member of failed.heads.slice(landed)) {
+          const waiting = stale.find(
+            (s) =>
+              s.head.pr === member.pr &&
+              s.head.sha === member.sha &&
+              s.row.requested_at < failed.created_at,
+          );
+
+          if (waiting === undefined) return null;
+          rest.push({ member, stale: waiting });
+        }
+
+        return { failed, landed, rest };
+      });
+
     /** Puts green pull requests behind their base in a train, or updates one the way without a train. */
-    const startTrain = (project: string, base: string, stale: ReadonlyArray<Stale>) =>
+    const startTrain = (
+      project: string,
+      base: string,
+      stale: ReadonlyArray<Stale>,
+    ): Effect.Effect<void> =>
       Effect.gen(function* () {
         const { repo } = stale[0]!;
 
-        if (stale.length === 1 || refusing.has(`${project}/${base}`))
-          return yield* update(stale[0]!);
-        // A train failed and its heads still wait: its first goes alone, and the rest get a train after it.
-        const last = yield* lastTrain(project, base);
+        if (refusing.has(`${project}/${base}`)) return yield* update(stale[0]!);
+        const suspect = yield* bisecting(project, repo, base, stale);
 
-        const waiting = (h: TrainHead) =>
-          stale.find((s) => s.head.pr === h.pr && s.head.sha === h.sha);
+        if (suspect !== null) {
+          const { failed, landed, rest } = suspect;
 
-        if (
-          last !== null &&
-          ["failed", "errored"].includes(last.status) &&
-          last.heads.length > 0 &&
-          last.heads.every(waiting)
-        ) {
-          return yield* update(waiting(last.heads[0]!)!);
+          if (rest.length > 1) {
+            yield* runTrain(project, base, rest[Math.ceil(rest.length / 2) - 1]!.member.tip);
+
+            return;
+          }
+
+          const culprit = rest[0]!.stale;
+          yield* setAside(culprit, failed, landed);
+          const others = stale.filter((s) => s !== culprit);
+
+          return others.length === 0 ? undefined : yield* startTrain(project, base, others);
         }
 
+        if (stale.length === 1) return yield* update(stale[0]!);
+        const last = yield* lastTrain(project, base);
         const baseSha = yield* gitea.head(repo, base);
 
         const generated = yield* generatedOf(project, base);
@@ -505,16 +671,8 @@ export const layer = Layer.effect(Merges)(
           .pipe(Effect.orDie);
 
         if (built.sha === null) return yield* update(stale[0]!);
-        yield* mirror.push(project, built.sha, trainRef(base), { force: true }).pipe(Effect.orDie);
-
-        const event: Domain.Event = {
-          _tag: "Check",
-          ref: trainRef(base).slice("refs/".length),
-          base,
-        };
-
-        const run = yield* runs.create({ project, event, sha: built.sha }).pipe(Effect.orDie);
-        const members = stale.filter((s) => !built.conflicts.includes(s.head.pr));
+        const run = yield* runTrain(project, base, built.sha);
+        const members = stale.filter((s) => !built.conflicts.some((c) => c.pr === s.head.pr));
         // Those the train before had at the same head heard of it then, as when that one's base moved.
         const told = new Set(last?.heads.map((h) => `${h.pr} ${h.sha}`) ?? []);
 
@@ -527,6 +685,27 @@ export const layer = Layer.effect(Merges)(
             `Calder lands this in a train${others.length === 0 ? "" : ` with ${others.join(", ")}`}: run ${run.id}.`,
             null,
           );
+        }
+
+        // Each one left out says why once, and again only when that changes.
+        for (const { pr, reason } of built.conflicts) {
+          const s = stale.find((o) => o.head.pr === pr)!;
+
+          const before = members
+            .filter((o) => o.row.requested_at < s.row.requested_at)
+            .map((o) => o.head.pr);
+
+          const why =
+            before.length === 0
+              ? `${reason} with ${base}`
+              : `${reason} after ${list(before)}; it goes again once those landed`;
+
+          const message = `a train left it out: ${why}`;
+
+          if (s.row.message === message) continue;
+          yield* db(sql`update merges set message = ${message}
+          where project = ${project} and pr = ${pr} and status in ('waiting', 'updating')`);
+          yield* gitea.comment(repo, pr, `Calder left this out of train ${run.id}: ${why}.`, null);
         }
       });
 
@@ -628,9 +807,10 @@ export const layer = Layer.effect(Merges)(
             });
           yield* db(sql`insert into merges (project, pr, base, status, message, requested_at)
           values (${project}, ${pr}, ${pull.base}, 'waiting', null, ${Date.now()})
-          on conflict (project, pr) do update set base = excluded.base, message = null,
+          on conflict (project, pr) do update set base = excluded.base, message = null, aside = null,
             status = case when merges.status = 'updating' then 'updating' else 'waiting' end,
-            requested_at = case when merges.status in ('waiting', 'updating') then merges.requested_at else excluded.requested_at end`);
+            requested_at = case when merges.status in ('waiting', 'updating') and merges.aside is null
+              then merges.requested_at else excluded.requested_at end`);
 
           const rows = yield* db(
             sql<Row>`select * from merges where project = ${project} and pr = ${pr}`,

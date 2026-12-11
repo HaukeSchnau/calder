@@ -444,6 +444,11 @@ export const migrations = {
     // controller that adopts it reserves again.
     yield* sql`alter table jobs add column reserved integer`;
   }),
+  "0039_merges_aside": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // The head of a pull request a failed train singled out, which the merge queue skips until it moves.
+    yield* sql`alter table merges add column aside text`;
+  }),
 };
 
 /**

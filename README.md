@@ -994,6 +994,18 @@ is pending, it holds its base, and the base's other requests wait for it. `calde
 base, as the queue's last tick found it, with the first step of that run that waits and what for, and each
 request's newest run.
 
+Green pull requests behind their base merge together in a train: the base with each head merged in, in the
+order they were requested, which gets one run. A head that doesn't merge into what merged before it stays out
+of that train, and its request says so, naming the files, as does one comment on its pull request. A train
+whose run failed for its hosts rather than its checks, because it couldn't be planned or only steps that died
+failed it, such as an evaluation killed or an agent gone, runs again as it is, up to three tries. A train whose
+checks failed never runs again as it was. Each merge of a train is the train of its members up to there, so
+Calder halves it without merging anything again: the train of the first half of its members runs, and lands
+if it passes; either way the half that holds what breaks it is halved next. Once one member is left, it is
+the pull request that breaks the train on top of those that landed. Calder sets it aside, with one comment
+naming the train runs it failed and the pull requests that landed without it, and trains the others without
+it. A push to it, or `calder merge` again, puts it back in the queue.
+
 A repository that commits files it generates, such as a model's JSON, names in
 `Calder.project({ generated, rules })` the flake outputs that hold them at their paths in the repository
 (`generated: [flake.packages.generated]`). Calder then makes its merges itself, a train's and the base's into
