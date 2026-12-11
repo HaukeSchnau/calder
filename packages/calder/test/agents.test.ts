@@ -1809,6 +1809,63 @@ describe("an agent with memory", () => {
     }),
   );
 
+  it.effect.each([false, true])(
+    "a job larger than every agent keeps no room where a hold waits for an evaluation (live: %s)",
+    (live) =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+
+        const tower = yield* connect(agents, {
+          name: "tower",
+          platform: "x86_64-linux",
+          slots: 3,
+          memory: 5.5 * GiB,
+          evaluates: true,
+          host: "tower",
+          ...(live
+            ? { headroom: 4 * GiB, reach: 5.5 * GiB, room: { free: 5.5 * GiB, pressure: 0 } }
+            : {}),
+        });
+
+        const begin = (id: string, options: { memory: number; evaluation?: boolean }) =>
+          Effect.forkChild(agents.run({ id, token: id }, "x86_64-linux", options));
+
+        yield* begin("busy", { memory: 2 * GiB });
+        yield* ticks;
+        const big = yield* begin("big", { memory: 6 * GiB });
+        yield* ticks;
+        yield* begin("eval", { memory: 4 * GiB, evaluation: true });
+        yield* ticks;
+        const release = yield* Deferred.make<void>();
+        const granted: Array<string> = [];
+
+        yield* Effect.forkChild(
+          Effect.scoped(
+            agents
+              .hold("tower", GiB)
+              .pipe(
+                Effect.andThen(Effect.sync(() => granted.push("hold"))),
+                Effect.andThen(Deferred.await(release)),
+              ),
+          ),
+        );
+        yield* ticks;
+        const started = () => tower.orders.flatMap((o) => (o._tag === "Start" ? [o.job] : []));
+
+        // The hold waits for the evaluation, which the drain for `big` would keep off the agent.
+        yield* agents.exited({ ...auth, name: "tower" }, "busy", 0);
+        yield* ticks;
+        expect(started()).toEqual(["busy", "eval"]);
+        yield* agents.exited({ ...auth, name: "tower" }, "eval", 0);
+        yield* ticks;
+        expect(granted).toEqual(["hold"]);
+        yield* Deferred.succeed(release, undefined);
+        yield* ticks;
+        expect(started()).toEqual(["busy", "eval", "big"]);
+        yield* Fiber.interrupt(big);
+      }),
+  );
+
   it.effect("a waiting job keeps room on one agent that holds it, not on every one", () =>
     Effect.gen(function* () {
       const agents = Agents.make("secret", 1);

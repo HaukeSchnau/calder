@@ -920,7 +920,10 @@ export const make = (
             w,
           )
         : roomiest(
-            ofKind(w, false).flatMap((name) => connections.get(name) ?? []),
+            // Not where a hold waits: it may wait for an evaluation the drain would keep off the agent.
+            ofKind(w, false)
+              .filter((name) => awaited(name) === 0)
+              .flatMap((name) => connections.get(name) ?? []),
             w,
           );
 
