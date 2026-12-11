@@ -131,6 +131,42 @@ describe("a superseded run's running build", () => {
   );
 });
 
+describe("a superseded run's deploy", () => {
+  it.live("knows whether a run of the project that is still active may want its result", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* insert("app-2", { status: "running", builds: [[task("testflight"), "running"]] });
+      const app2 = (yield* Rows.loadRun("app-2"))!;
+      const wants = Rows.wantsResult(app2, "testflight", "k1");
+
+      const key = (run: string, k: string | null) =>
+        sql`update steps set key = ${k} where run_id = ${run}`.pipe(Effect.orDie);
+
+      // Another project's runs, and the project's that ended or have no such step, don't want it.
+      yield* insert("other-3", { status: "planning" });
+      yield* insert("app-1", { status: "cancelled", builds: [[task("testflight")]] });
+      yield* insert("app-3", { status: "running", builds: [[task("lint")]] });
+      expect(yield* wants).toBe(false);
+
+      // One that hasn't planned may.
+      yield* insert("app-4", { status: "planning" });
+      expect(yield* wants).toBe(true);
+      yield* sql`delete from runs where id = 'app-4'`;
+
+      // One whose step has the same key or none yet does, until the step ends; one with another key doesn't.
+      yield* insert("app-4", { status: "running", builds: [[task("testflight")]] });
+      expect(yield* wants).toBe(true);
+      yield* key("app-4", "k1");
+      expect(yield* wants).toBe(true);
+      yield* key("app-4", "k2");
+      expect(yield* wants).toBe(false);
+      yield* key("app-4", null);
+      yield* sql`update steps set status = 'cancelled' where run_id = 'app-4'`;
+      expect(yield* wants).toBe(false);
+    }).pipe(Effect.provide(sqlite)),
+  );
+});
+
 describe("a superseded run's running job", () => {
   type Last = Effect.Effect<void, never, SqlClient.SqlClient>;
 
@@ -406,6 +442,7 @@ describe("a superseded run's running job", () => {
   /** A store build, which may stop until it starts its upload. */
   const storeBuild: PlannedStep = {
     ...task("testflight"),
+    neverReuse: false,
     task: { ...task("testflight").task!, lease: "testflight" },
   };
 
@@ -419,6 +456,70 @@ describe("a superseded run's running job", () => {
       expect(stoppedAfter).toBeLessThan(1000);
       // Its worker asks only now, such as one whose agent was away: it must not upload.
       expect(gate.pass()).toBe(false);
+    }),
+  );
+
+  /**
+   * Run 3, which replaced run 2, with its store build of `keyBase`, or of run 2's key, started beside the
+   * run. Returns once that build knows its key, and what checks that it ends `ends`.
+   */
+  const newer = (ends: Domain.StepStatus, keyBase = "testflight") =>
+    Effect.gen(function* () {
+      yield* insert("app-3", {
+        status: "running",
+        sha: "newer",
+        at: 3,
+        builds: [[{ ...storeBuild, task: { ...storeBuild.task!, keyBase } }]],
+      });
+      yield* (yield* RunsCore).step("app-3", "testflight").pipe(Effect.forkChild);
+      yield* until(
+        Effect.map(Rows.loadStep("app-3", "testflight"), (row) => row?.key ?? null),
+        (key) => key !== null,
+      );
+
+      return Effect.gen(function* () {
+        yield* later("app-3", "testflight");
+        expect(yield* statusOf("app-3", "testflight")).toBe(ends);
+      });
+    });
+
+  it.live(
+    "stops a deploy before its point of no return once the newer run builds another key, which then takes its lease",
+    () =>
+      Effect.gen(function* () {
+        const { steps, stoppedAfter, jobs } = yield* superseded(storeBuild, {
+          worker: (gate) => gate.stoppable(),
+          before: newer("passed", "another"),
+        });
+
+        expect(steps.get("testflight")?.status).toBe("cancelled");
+        expect(stoppedAfter).toBeLessThan(1000);
+        expect(jobs).toEqual(["testflight", "testflight"]);
+      }),
+  );
+
+  it.live(
+    "lets a deploy finish while the newer run builds the same key, which takes its result",
+    () =>
+      Effect.gen(function* () {
+        const { steps, jobs } = yield* superseded(storeBuild, {
+          worker: (gate) => gate.stoppable(),
+          before: newer("reused"),
+        });
+
+        expect(steps.get("testflight")?.status).toBe("passed");
+        expect(jobs).toEqual(["testflight"]);
+      }),
+  );
+
+  it.live("lets a deploy run on while the newer run still plans", () =>
+    Effect.gen(function* () {
+      const { steps } = yield* superseded(storeBuild, {
+        worker: (gate) => gate.stoppable(),
+        before: insert("app-3", { status: "planning", sha: "newer", at: 3 }),
+      });
+
+      expect(steps.get("testflight")?.status).toBe("passed");
     }),
   );
 

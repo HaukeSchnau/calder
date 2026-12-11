@@ -110,8 +110,9 @@ export interface Options<R, O extends { readonly [name: string]: string }, A = v
   /**
    * For a deploy, such as a task with a `lease`: its command runs `calder-pass` just before stopping it
    * stops being harmless, such as before an upload. A superseded run's started deploy finishes, but one
-   * with this stops like any other task until `calder-pass` asks to go on. From then on it finishes;
-   * `calder-pass` fails once the run was superseded, and the command must then not go on.
+   * with this stops until `calder-pass` asks to go on, once no active run may still want its result.
+   * From then on it finishes; `calder-pass` fails once the deploy stopped, and the command must then
+   * not go on.
    */
   readonly pointOfNoReturn?: boolean;
 }

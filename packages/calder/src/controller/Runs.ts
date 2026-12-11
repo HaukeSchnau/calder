@@ -2277,8 +2277,9 @@ export const layerCore = Layer.effect(RunsCore)(
         /** Completing it takes the job out of the queue if it hasn't started; a started job runs on. */
         readonly withdraw?: Deferred.Deferred<void>;
         /**
-         * Whether a started build of a superseded run should stop now, asked when the run is superseded and
-         * every 30 s after. Other started jobs stop at once, freeing their slots, except deploys.
+         * Whether a started build or deploy of a superseded run should stop now, asked when the run is
+         * superseded and every 30 s after. Other started jobs stop at once, freeing their slots, and a deploy
+         * then stops only before its point of no return.
          */
         readonly stops?: Effect.Effect<boolean>;
         /** Marks the key, such as the derivation a build builds, as in flight while the job runs, once it started. */
@@ -2558,11 +2559,11 @@ export const layerCore = Layer.effect(RunsCore)(
             Effect.gen(function* () {
               if (startedAt === null) return withdrawn;
 
-              if (deploys) yield* gate?.withdraw ?? Effect.never;
-
               if (options.stops !== undefined) {
                 while (!(yield* options.stops)) yield* Effect.sleep(neededEvery);
               }
+
+              if (deploys) yield* gate?.withdraw ?? Effect.never;
 
               yield* logTo(
                 run,
@@ -4385,8 +4386,17 @@ export const layerCore = Layer.effect(RunsCore)(
                       what: p.remote ? "an agent's slot" : "a task slot",
                       expected: perShard,
                       ...(preview ? { pool: "trusted" as const } : {}),
-                      // A deploy, as an action's (Rows `deploys`).
-                      ...(Rows.leased(task) ? { deploy: true } : {}),
+                      // A deploy, as an action's (Rows `deploys`), such as a store build, which stops for
+                      // a supersede only once no run that may go on wants its result instead of building it.
+                      ...(Rows.leased(task)
+                        ? {
+                            deploy: true,
+                            stops: Effect.map(
+                              db(Rows.wantsResult(run, name, key)),
+                              (wanted) => !wanted,
+                            ),
+                          }
+                        : {}),
                       ...(reach.length === 0 ? {} : { reach }),
                       action: false,
                       shard: sharded ? index : null,

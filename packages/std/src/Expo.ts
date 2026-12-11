@@ -35,8 +35,9 @@ import * as Schema from "effect/Schema";
  * and `#play`: each runs one at a time, a newer run's replaces an older one's that still waits, and a
  * run whose branch moved on skips it, so an older commit never ships last. None of them waits for the
  * project's environment deploys or holds them up, although a store build holds its lease for as long
- * as it builds. A superseded run's store build stops until it starts its upload, so the newer run's
- * takes the lease at once; once uploading it finishes, so Calder records what reached the store.
+ * as it builds. A superseded run's store build stops until it starts its upload, once the newer run
+ * builds another key, and its lease goes to that run's build; one of the same key finishes, and the
+ * newer run takes its result. Once uploading it finishes, so Calder records what reached the store.
  */
 
 /** Where a step runs: an agent of `platform`, the controller's by default, in the dev shell `shell`. */
@@ -465,6 +466,12 @@ export interface PlayOptions extends StoreBuildOptions {
    * the commit, since a release held back from review may never show on the track that `--wait` polls.
    */
   readonly changesNotSentForReview?: boolean;
+  /**
+   * A superseded run's build uploads instead of stopping before its upload, and the newest run that
+   * waits for the lease builds next. For a build that takes longer than the branch stays still, which
+   * would otherwise upload only once pushes stop.
+   */
+  readonly finishesWhenSuperseded?: boolean;
 }
 
 /**
@@ -485,9 +492,13 @@ const sdkInit = `allprojects {
  * `$1` is the app's directory and `$2` the runtime version CI computed. The package comes from the
  * Expo config's `android.package`. Gradle takes the upload key from `android.injected.signing.*`
  * properties, which go into the generated gradle.properties rather than onto a command line. The
- * script is the step's cache key, so its text without the review flag stays what it was.
+ * script is the step's cache key, so its text without either option stays what it was.
  */
-const playScript = (install: string, changesNotSentForReview: boolean) => `set -euo pipefail
+const playScript = (
+  install: string,
+  changesNotSentForReview: boolean,
+  asks: boolean,
+) => `set -euo pipefail
 expected=$2
 ${install}
 ${enter}
@@ -530,8 +541,7 @@ aab=android/app/build/outputs/bundle/release/app-release.aab
 # Updates for this commit go to the runtime version CI computed, so the build must report the same one.
 embedded=$(unzip -p "$aab" base/assets/fingerprint)
 same_runtime "the build" "$embedded" "$expected"
-calder-pass
-gplay release --package "$package" --track internal --bundle "$aab" ${changesNotSentForReview ? "--changes-not-sent-for-review" : "--wait"}`;
+${asks ? "calder-pass\n" : ""}gplay release --package "$package" --track internal --bundle "$aab" ${changesNotSentForReview ? "--changes-not-sent-for-review" : "--wait"}`;
 
 /**
  * Builds a release bundle with a fresh versionCode, signed with the Play upload key, and releases it to
@@ -548,14 +558,14 @@ export const playInternal = (options: PlayOptions) =>
     ...storeBuild(options),
     lease: "play",
     offload: "always",
-    pointOfNoReturn: true,
+    pointOfNoReturn: options.finishesWhenSuperseded !== true,
     env: { LANG: "en_US.UTF-8", ...options.env },
     secrets: {
       UPLOAD_KEYSTORE: Secret.file(options.keystore),
       UPLOAD_KEYSTORE_PASSWORD: Secret.file(options.password),
       GPLAY_SERVICE_ACCOUNT_JSON: Secret.file(options.serviceAccount),
     },
-    run: cmd`bash -c ${playScript(installLine(options), options.changesNotSentForReview === true)} calder-expo ${options.dir ?? "."} ${options.runtime}`,
+    run: cmd`bash -c ${playScript(installLine(options), options.changesNotSentForReview === true, options.finishesWhenSuperseded !== true)} calder-expo ${options.dir ?? "."} ${options.runtime}`,
     // infra's gplay exits with 6 when Play refuses the commit for the app's review state in the Console:
     // a rejected change without `changesNotSentForReview`, or the flag with none. A person decides.
     noRetryCode: 6,

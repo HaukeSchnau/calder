@@ -723,6 +723,25 @@ export const liveBuilds = (project: string) =>
   }).pipe(Effect.orDie);
 
 /**
+ * Whether an active run of `run`'s project besides it may still want the result of its step `name` with
+ * `key`: one that hasn't planned yet, or whose step `name` hasn't ended and has that key or none yet.
+ */
+export const wantsResult = (run: RunRow, name: string, key: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    const rows = yield* sql`
+      select 1 from runs r
+      left join steps s on s.run_id = r.id and s.name = ${name}
+      where r.project = ${run.project} and r.id != ${run.id} and r.status in ('queued', 'planning', 'running')
+        and (r.status != 'running'
+          or (s.status in ('pending', 'queued', 'running') and (s.key is null or s.key = ${key})))
+      limit 1`;
+
+    return rows.length > 0;
+  }).pipe(Effect.orDie);
+
+/**
  * The active runs a new run of `sha` replaces, since a newer revision makes them pointless: runs of older
  * revisions of the same pull request, or of the same branch for a push or a check. A push also replaces
  * scheduled runs of older revisions of its branch. Their deploys would skip anyway once the branch moved on,
