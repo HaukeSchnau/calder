@@ -678,26 +678,49 @@ const rerun = Command.make(
   ),
 );
 
-/** `calder merge <project> <pr>`: Calder merges the pull request once it is green and up to date with its base. */
+/**
+ * `calder merge <project> <pr>`: Calder merges the pull request once it is green and up to date with its
+ * base, and says where it waits. Without a pull request, the project's merge queue.
+ */
 const merge = Command.make(
   "merge",
   {
     project: Argument.String("project").pipe(
       Argument.withDescription("The project, as calder projects lists it"),
     ),
-    pr: Argument.Int("pr").pipe(Argument.withDescription("The pull request number")),
+    pr: Argument.Int("pr").pipe(
+      Argument.withDescription("The pull request number; without it, the queue is listed"),
+      Argument.optional,
+    ),
     url,
   },
   ({ project, pr, url }) =>
     Effect.gen(function* () {
       const client = yield* Remote.client;
-      const request = yield* client.merge({ project, pr });
+
+      if (Option.isNone(pr)) {
+        for (const line of Cli.mergeQueue(yield* client.mergeQueue({ project })))
+          yield* Console.log(line);
+
+        return;
+      }
+
+      const request = yield* client.merge({ project, pr: pr.value });
+
+      // The request stands even when the controller can't say where it waits, such as one that predates the queue's RPC.
+      const position = yield* client.mergeQueue({ project }).pipe(
+        Effect.map((queue) => Cli.position(queue, pr.value)),
+        Effect.catchCause(() => Effect.undefined),
+      );
+
       yield* Console.log(
-        `${project} #${request.pr}: ${request.status}; Calder merges it once it is green and up to date`,
+        `${project} ${position ?? `#${request.pr} ${request.status}`}; Calder merges it once it is green and up to date${position === undefined ? " (the controller didn't say where it waits)" : ""}`,
       );
     }).pipe(Effect.scoped, Effect.provide(Remote.layer(url))),
 ).pipe(
-  Command.withDescription("Merge a pull request once it is green and up to date with its base"),
+  Command.withDescription(
+    "Merge a pull request once it is green and up to date with its base, and say where it waits; without one, list the merge queue",
+  ),
 );
 
 /** `calder status <run>`: the run and each step's status, with why it failed. */

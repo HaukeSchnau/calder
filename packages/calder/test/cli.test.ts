@@ -178,6 +178,51 @@ describe("calder status", () => {
   });
 });
 
+describe("calder merge", () => {
+  const run = (id: string, status: string, waiting: Domain.QueueRun["waiting"] = null) => ({
+    id,
+    status,
+    waiting,
+  });
+
+  const request = (pr: number, status: "waiting" | "updating", r: Domain.QueueRun) => ({
+    project: "studienbuch",
+    pr,
+    status,
+    message: null,
+    requestedAt: pr,
+    run: r,
+  });
+
+  const slot = run("studienbuch-2028", "running", { step: "check", reason: "a task slot" });
+
+  const queue: Domain.MergeQueue = [
+    {
+      base: "main",
+      hold: { _tag: "Update", pr: 200, run: slot },
+      requests: [
+        request(200, "updating", slot),
+        request(198, "waiting", run("studienbuch-2020", "passed")),
+      ],
+    },
+  ];
+
+  it("says what a pull request waits behind, and lists the queue", () => {
+    expect(Cli.position(queue, 198)).toBe(
+      "#198 waiting, 2 of 2 for main, behind #200 (updating: run studienbuch-2028 running, check waits for a task slot); its run studienbuch-2020 passed",
+    );
+    expect(Cli.position(queue, 200)).toBe(
+      "#200 updating, 1 of 2 for main, it holds main while its update runs; its run studienbuch-2028 running, check waits for a task slot",
+    );
+    expect(Cli.position(queue, 7)).toBeNull();
+    expect(Cli.mergeQueue(queue)).toEqual([
+      "main: waits for #200 (updating: run studienbuch-2028 running, check waits for a task slot)",
+      "  1  #200  updating  run studienbuch-2028 running, check waits for a task slot",
+      "  2  #198  waiting   run studienbuch-2020 passed",
+    ]);
+  });
+});
+
 describe("calder rerun", () => {
   const main = new URL("../src/main.ts", import.meta.url).pathname;
   it.skipIf(spawnSync("bun", ["--version"]).status !== 0)("takes a run without --force", () => {

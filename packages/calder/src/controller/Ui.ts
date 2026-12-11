@@ -629,6 +629,7 @@ export const handlers = UiRpcs.toLayer(
           .request(project, pr)
           .pipe(Effect.mapError((e) => Refused.make({ reason: e.reason }))),
       merges: ({ project }) => merges.list(project),
+      mergeQueue: ({ project }) => merges.queue(project),
       cancel: ({ runId }) =>
         Effect.gen(function* () {
           const row = yield* db(Rows.loadRun(runId));
