@@ -850,17 +850,23 @@ export const layer = Layer.effect(Jobs)(
 
         const onStart = options.onStart ?? Effect.void;
 
-        const forget = Effect.gen(function* () {
-          jobs.delete(id);
+        /** Out of the jobs and the journal; `withResult` also drops a result its worker reported. */
+        const forgetting = (withResult: boolean) =>
+          Effect.gen(function* () {
+            jobs.delete(id);
 
-          if (existsSync(tokenFile)) rmSync(tokenFile);
+            if (existsSync(tokenFile)) rmSync(tokenFile);
 
-          // One that reported its result keeps its row until its step's outcome commits (Rows `forgetJobs`).
-          if (persisted) yield* db(sql`delete from jobs where id = ${id} and result is null`);
-        });
+            // One that reported its result keeps its row until its step's outcome commits (Rows `forgetJobs`).
+            if (persisted && withResult) yield* db(sql`delete from jobs where id = ${id}`);
+            else if (persisted)
+              yield* db(sql`delete from jobs where id = ${id} and result is null`);
+          });
 
-        // A supersede that withdraws it forgets it at once, whatever its worker does meanwhile.
-        options.gate?.forgets(forget);
+        const forget = forgetting(false);
+        // A supersede that withdraws it forgets it at once, whatever its worker does meanwhile, and what it
+        // reported no longer counts, so no restart replays it.
+        options.gate?.forgets(forgetting(true));
 
         // A worker the next controller adopts keeps what its job's scope holds, such as the deploy lease.
         // Otherwise the job is forgotten before that goes: a worker that asks to pass its point of no return

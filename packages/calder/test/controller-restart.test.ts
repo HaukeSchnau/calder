@@ -644,6 +644,28 @@ describe("a controller restart under an agent's worker", () => {
     }).pipe(Effect.provide(sqlite), Effect.scoped),
   );
 
+  // Such as a failure before its upload, which the supersede that withdrew it made moot.
+  it.effect("drops the result of a deploy a supersede withdrew, which no restart replays", () =>
+    Effect.gen(function* () {
+      const gate = Gate.make();
+
+      const { after } = yield* restartOnM1(
+        (client, auth) =>
+          Effect.gen(function* () {
+            yield* client.stoppable(auth);
+            yield* client.finish({
+              ...auth,
+              result: { _tag: "Failed", error: null, tag: "TaskFailed", message: "", key: null },
+            });
+            yield* gate.withdraw;
+          }),
+        gate,
+      );
+
+      expect(after.jobs.adopted()).toEqual([]);
+    }).pipe(Effect.provide(sqlite), Effect.scoped),
+  );
+
   it.effect(
     "takes the result its worker reported before the restart, though the worker exited since",
     () =>
