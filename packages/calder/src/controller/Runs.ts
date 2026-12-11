@@ -2415,14 +2415,15 @@ export const layerCore = Layer.effect(RunsCore)(
               ? (yield* workspace(pool, run.project, options.remote === true)).path
               : null;
 
-            // Once it has its slot, so a build that waits for one holds none of the agent's room meanwhile,
-            // and with its slot set aside, so other builds take it while this one waits for the room.
-            if (options.reserve !== undefined)
-              yield* options.slots.aside(
-                claim,
-                agents.hold(options.reserve.agent, options.reserve.memory, {
+            // Once it has its slot, so a build that waits for one holds none of the agent's room meanwhile.
+            // While it waits for the room, other builds take its slot (`aside`).
+            const reserve = options.reserve;
+
+            if (reserve !== undefined)
+              yield* options.slots.aside(claim, (park) =>
+                agents.hold(reserve.agent, reserve.memory, {
                   label: `${run.id} ${row.name}`,
-                  onWaiting: (reason) => waiting(run.id, row.name, reason),
+                  onWaiting: (reason) => Effect.andThen(park, waiting(run.id, row.name, reason)),
                 }),
               );
             let agent: string | undefined;

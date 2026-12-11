@@ -76,7 +76,7 @@ interface Holder {
   readonly critical: boolean;
   /** Bytes of the host's memory it holds a place for, in a pool with `memory`. */
   readonly reserves: number;
-  /** While its job waits for something other than this pool, such as an agent's memory, it holds no slot (`aside`). */
+  /** While its job waits for something other than this pool, such as an agent's memory, it holds no slot nor any of the host's memory (`aside`). */
   aside: boolean;
 }
 
@@ -612,21 +612,37 @@ export const make = (options: {
     reserve: (project: string, label?: string, memory?: number | null) =>
       release(take({ project, label: label ?? `${project} (adopted)`, memory: memory ?? null })),
     /**
-     * Runs `effect`, part of the job `with` runs for `claim`, while the claim holds no slot: other claims
-     * take it meanwhile. Afterwards the claim holds its slot again at once, even past capacity, and the
-     * claims that wait go only once the pool is under it again. For what the job waits for elsewhere, such
-     * as a build's reserve on an agent: four rebuild drills that took turns on one agent's memory held
-     * all of fleet's x86_64-linux build slots for hours while they waited (F76).
+     * Runs `effect`, part of the job `with` runs for `claim`, which calls `park` once it has to wait, such
+     * as for a build's reserve on an agent. From then until `effect` ends the claim holds no slot nor any
+     * of the host's memory (`memory`): other claims take them meanwhile. Afterwards it holds them again at
+     * once, even past capacity, and the claims that wait go only once the pool is under it again. Four
+     * rebuild drills that took turns on one agent's memory held all of fleet's x86_64-linux build slots
+     * for hours while they waited (F76).
      */
-    aside: <A, E, R>(claim: Claim, effect: Effect.Effect<A, E, R>) =>
+    aside: <A, E, R>(claim: Claim, effect: (park: Effect.Effect<void>) => Effect.Effect<A, E, R>) =>
       Effect.suspend(() => {
         const holder = held.get(claim);
 
-        if (holder === undefined) return effect;
-        holder.aside = true;
-        grant();
+        const count = (sign: 1 | -1) => {
+          if (holder === undefined || gate === undefined) return;
+          gate.admitted += sign;
+          gate.reserved += sign * holder.reserves;
+        };
 
-        return effect.pipe(Effect.ensuring(Effect.sync(() => (holder.aside = false))));
+        const park = Effect.sync(() => {
+          if (holder === undefined || holder.aside) return;
+          holder.aside = true;
+          count(-1);
+          grant();
+        });
+
+        const back = Effect.sync(() => {
+          if (holder === undefined || !holder.aside) return;
+          holder.aside = false;
+          count(1);
+        });
+
+        return effect(park).pipe(Effect.ensuring(back));
       }),
     usage: () => ({
       running: counted().length,

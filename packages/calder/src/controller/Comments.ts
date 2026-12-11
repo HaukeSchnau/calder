@@ -2,6 +2,7 @@ import { Domain } from "@calder-ci/api";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import { took } from "#/Cli.ts";
 import { Config } from "./Config.ts";
@@ -158,6 +159,19 @@ export const layer = Layer.effect(Comments)(
     /** What the comment last said, per pull request: an edit goes to Gitea only when it changed. */
     const shown = new Map<string, string>();
 
+    /**
+     * One update at a time per pull request, so an older body that Gitea took long to accept can't
+     * overwrite a newer one, such as a run's final table.
+     */
+    const locks = new Map<string, Semaphore.Semaphore>();
+
+    const one = (key: string) => {
+      const lock = locks.get(key) ?? Semaphore.makeUnsafe(1);
+      locks.set(key, lock);
+
+      return lock.withPermits(1);
+    };
+
     const update = (project: string, pr: number) =>
       Effect.gen(function* () {
         const newest = yield* newestOf(project, pr);
@@ -219,7 +233,7 @@ export const layer = Layer.effect(Comments)(
 
         return Effect.sleep("3 seconds").pipe(
           Effect.andThen(Effect.sync(() => pending.delete(key))),
-          Effect.andThen(update(project, pr)),
+          Effect.andThen(one(key)(update(project, pr))),
           Effect.forkDetach,
           Effect.asVoid,
         );
