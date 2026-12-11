@@ -403,6 +403,10 @@ export const handlers = WorkerRpcs.toLayer(
           if (event._tag !== "PullRequest") return yield* refuse("not a pull-request run");
           yield* comments.note(run.id, active.spec.step, markdown);
         }),
+      stoppable: ({ job, token }) =>
+        Effect.map(jobs.authorize(job, token), (active) => active.gate?.stoppable()),
+      pass: ({ job, token }) =>
+        Effect.map(jobs.authorize(job, token), (active) => active.gate?.pass() ?? true),
       fleetAcquire: ({ job, token, project }) =>
         Effect.gen(function* () {
           const active = yield* deployer(job, token);

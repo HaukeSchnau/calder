@@ -806,8 +806,9 @@ describe("evaluating within the job's memory", () => {
     writeFileSync(join(unit, "memory.high"), String(3.5 * GiB));
     writeFileSync(join(unit, "memory.max"), String(4 * GiB));
     const self = join(root, "self");
+    // "" names no budget: left out, the job's own CALDER_JOB_MEMORY would, where the test runs in a job.
     writeFileSync(self, "0::/calder.slice/calder-jobs.slice/calder-job-pr@1.service\n");
-    const { budget } = jobMemory(root, self);
+    const { budget } = jobMemory(root, self, "");
     // 80% of 3.5 GiB, less what this process holds.
     expect(budget).toBeLessThan(0.8 * 3.5 * GiB);
     expect(budget).toBeGreaterThan(0.8 * (3.5 * GiB - process.memoryUsage().rss - GiB / 4));
@@ -817,14 +818,14 @@ describe("evaluating within the job's memory", () => {
     const slice = join(root, "calder.slice", "calder-jobs.slice");
     writeFileSync(join(slice, "memory.current"), String(7.5 * GiB));
     writeFileSync(join(unit, "memory.current"), String(5 * GiB));
-    expect(jobMemory(root, self).room?.()).toBe(Math.floor(0.8 * 8 * GiB));
+    expect(jobMemory(root, self, "").room?.()).toBe(Math.floor(0.8 * 8 * GiB));
     mkdirSync(join(slice, "calder-job-trusted@2.service"));
     writeFileSync(join(slice, "calder-job-trusted@2.service", "memory.current"), String(2 * GiB));
-    expect(jobMemory(root, self).room?.()).toBe(Math.floor(0.8 * 6 * GiB));
+    expect(jobMemory(root, self, "").room?.()).toBe(Math.floor(0.8 * 6 * GiB));
 
     writeFileSync(self, "0::/\n");
-    expect(jobMemory(root, self, undefined).budget).toBeNull();
-    expect(jobMemory(root, join(root, "missing"), undefined).budget).toBeNull();
+    expect(jobMemory(root, self, "").budget).toBeNull();
+    expect(jobMemory(root, join(root, "missing"), "").budget).toBeNull();
     // An uncapped unit names what its evaluator may grow to.
     const named = jobMemory(root, self, String(7 * GiB)).budget!;
     expect(named).toBeLessThan(0.8 * 7 * GiB);

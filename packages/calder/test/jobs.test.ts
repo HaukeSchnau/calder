@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
@@ -361,6 +362,32 @@ describe("a job on an agent", () => {
       });
       yield* later("1 hour");
       expect(tower.orders.map((o) => o._tag)).toEqual(["Start"]);
+    }).pipe(Effect.scoped),
+  );
+
+  // Its worker, away meanwhile, asks to pass its point of no return only once a newer run holds the lease.
+  it.effect("takes no more calls once it lets go of what it holds, such as its deploy lease", () =>
+    Effect.gen(function* () {
+      const { jobs, connect } = yield* controller();
+      const tower = yield* connect();
+
+      const job = yield* Effect.forkChild(
+        jobs.run(testServer, { pool: "trusted", agent: true, onEvent: () => Effect.void }),
+      );
+
+      yield* ticks;
+      const start = tower.orders[0] as Extract<AgentOrder, { _tag: "Start" }>;
+      let authorized: boolean | undefined;
+
+      yield* Scope.addFinalizer(
+        jobs.get(start.job)!.scope,
+        Effect.exit(Effect.suspend(() => jobs.authorize(start.job, start.token))).pipe(
+          Effect.map((exit) => void (authorized = Exit.isSuccess(exit))),
+        ),
+      );
+
+      yield* Fiber.interrupt(job);
+      expect(authorized).toBe(false);
     }).pipe(Effect.scoped),
   );
 });

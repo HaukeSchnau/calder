@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Asks Calder whether this deploy may pass its point of no return (Task `pointOfNoReturn`), such as
+# start an upload, and waits for the answer. Exits 0 to go on, and 1 when it must not: a newer run
+# superseded this one, or the controller no longer knows the job. The worker answers on a loopback
+# port (worker/Pass.ts `serve`); a worker whose controller doesn't stop deploys sets none.
+set -euo pipefail
+
+if [ -z "${CALDER_PASS:-}" ]; then exit 0; fi
+read -r port token <<<"$CALDER_PASS"
+exec 3<>"/dev/tcp/127.0.0.1/$port"
+printf '%s\n' "$token" >&3
+answer=
+IFS= read -r answer <&3 || true
+
+if [ "$answer" = yes ]; then exit 0; fi
+echo "calder-pass: Calder stopped this deploy before its point of no return" >&2
+exit 1

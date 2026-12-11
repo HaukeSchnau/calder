@@ -33,6 +33,7 @@ import { compatibility, sandboxed, Unauthorized } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
 import { Agents, type Placement } from "./Agents.ts";
 import type * as Slots from "./Slots.ts";
+import type { Gate } from "./Gate.ts";
 import { Config } from "./Config.ts";
 
 export type { Pool } from "#/Protocol.ts";
@@ -93,6 +94,8 @@ export interface ActiveJob {
   readonly keepsResult?: boolean;
   /** Lets one batch of the worker's events in at a time (WorkerServer `events`). */
   readonly delivering: Semaphore.Semaphore;
+  /** A deploy's point of no return (`run`'s `gate`). Without one, as an adopted job's, it may always pass. */
+  readonly gate?: Gate;
 }
 
 export interface Usage {
@@ -258,6 +261,8 @@ export class Jobs extends Context.Service<
          * stopped and the job timed out, by the controller's clock, from when its worker started.
          */
         readonly timeout?: number;
+        /** A deploy's point of no return, which its worker's calls reach (WorkerServer `stoppable` and `pass`). */
+        readonly gate?: Gate;
       },
     ) => Effect.Effect<{ readonly result: JobResult; readonly usage: Usage; readonly id: string }>;
     /** The workers adopted at startup that no step has reattached yet. */
@@ -623,13 +628,14 @@ export const layer = Layer.effect(Jobs)(
     const forget = (id: string) =>
       Effect.gen(function* () {
         const job = jobs.get(id);
-
-        if (job !== undefined) yield* Scope.close(job.scope, Exit.void);
+        // Forgotten before what it holds goes, as in `run`'s cleanup.
         jobs.delete(id);
         adoptable.delete(id);
         sinks.delete(id);
         // One that reported its result keeps its row until its step's outcome commits (Rows `forgetJobs`).
         yield* db(sql`delete from jobs where id = ${id} and result is null`);
+
+        if (job !== undefined) yield* Scope.close(job.scope, Exit.void);
         const settled = settledOf.get(id);
 
         if (settled !== undefined) yield* Deferred.succeed(settled, undefined);
@@ -820,6 +826,7 @@ export const layer = Layer.effect(Jobs)(
           scope: yield* Scope.make(),
           lease: undefined,
           delivering: Semaphore.makeUnsafe(1),
+          ...(options.gate === undefined ? {} : { gate: options.gate }),
           keepsResult: persisted && options.keepsResult === true,
         };
 
@@ -843,16 +850,31 @@ export const layer = Layer.effect(Jobs)(
 
         const onStart = options.onStart ?? Effect.void;
 
+        /** Out of the jobs and the journal; `withResult` also drops a result its worker reported. */
+        const forgetting = (withResult: boolean) =>
+          Effect.gen(function* () {
+            jobs.delete(id);
+
+            if (existsSync(tokenFile)) rmSync(tokenFile);
+
+            // One that reported its result keeps its row until its step's outcome commits (Rows `forgetJobs`).
+            if (persisted && withResult) yield* db(sql`delete from jobs where id = ${id}`);
+            else if (persisted)
+              yield* db(sql`delete from jobs where id = ${id} and result is null`);
+          });
+
+        const forget = forgetting(false);
+        // A supersede that withdraws it forgets it at once, whatever its worker does meanwhile, and what it
+        // reported no longer counts, so no restart replays it.
+        options.gate?.forgets(forgetting(true));
+
         // A worker the next controller adopts keeps what its job's scope holds, such as the deploy lease.
+        // Otherwise the job is forgotten before that goes: a worker that asks to pass its point of no return
+        // once a newer run holds the lease is refused, and no restart adopts it (WorkerServer `pass`).
         const cleanup = Effect.gen(function* () {
           if (stopping && persisted) return;
+          yield* forget;
           yield* Scope.close(job.scope, Exit.void);
-          jobs.delete(id);
-
-          if (existsSync(tokenFile)) rmSync(tokenFile);
-
-          // One that reported its result keeps its row until its step's outcome commits (Rows `forgetJobs`).
-          if (persisted) yield* db(sql`delete from jobs where id = ${id} and result is null`);
         });
 
         // A stopping controller leaves its local workers, and the agents' it journaled, to the next one, which

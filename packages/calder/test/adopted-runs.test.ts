@@ -6,6 +6,7 @@ import * as Schedule from "effect/Schedule";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import type { AgentUsage } from "#/controller/Agents.ts";
+import type { Gate } from "#/controller/Gate.ts";
 import { notStarted } from "#/controller/Jobs.ts";
 import * as Rows from "#/controller/Rows.ts";
 import { RunsCore } from "#/controller/Runs.ts";
@@ -404,6 +405,98 @@ describe("a run whose workers ran on while the controller restarted", () => {
       expect(status).toBe("cancelled");
       expect(jobs).toEqual(["lint", "deploy (adopted on m1)"]);
       expect(steps.get("deploy")?.status).toBe("passed");
+    }),
+  );
+
+  // Whether it passed its point of no return before the restart is unknown, so it finishes.
+  it.live("lets an adopted store build finish when its run is superseded after the restart", () =>
+    Effect.gen(function* () {
+      const deploy = task("testflight", "aarch64-darwin");
+      const reattached = yield* Deferred.make<Gate | undefined>();
+
+      const { steps } = yield* drive({
+        steps: [{ ...deploy, neverReuse: true, task: { ...deploy.task!, lease: "testflight" } }],
+        agents: () => [m1],
+        adoptedSteps: [{ step: "testflight", agent: "m1", keeps: true }],
+        work: (_, __, gate) =>
+          Deferred.succeed(reattached, gate).pipe(Effect.andThen(Effect.sleep("1 second"))),
+        result: () => passed,
+        meanwhile: Effect.gen(function* () {
+          yield* Rows.loadStep("app-2", "testflight").pipe(
+            Effect.repeat({
+              until: (row) => row?.status === "running",
+              schedule: Schedule.spaced("5 millis"),
+            }),
+          );
+          expect(yield* Deferred.await(reattached)).toBeUndefined();
+          yield* RunsCore.use((core) => core.supersede("app-2", "superseded by #3"));
+          yield* finished;
+        }).pipe(Effect.orDie),
+      });
+
+      expect(steps.get("testflight")?.status).toBe("passed");
+    }),
+  );
+
+  // A new job runs it because the adopted worker never started it, so it is no further than that job.
+  it.live(
+    "stops a store build that runs anew after the restart before its point of no return",
+    () =>
+      Effect.gen(function* () {
+        const deploy = task("testflight", "aarch64-darwin");
+        let starts = 0;
+
+        const { steps, jobs } = yield* drive({
+          steps: [{ ...deploy, neverReuse: true, task: { ...deploy.task!, lease: "testflight" } }],
+          agents: () => [m1],
+          adoptedSteps: [{ step: "testflight", agent: "m1" }],
+          work: (_, __, gate) =>
+            Effect.gen(function* () {
+              starts += 1;
+              gate?.stoppable();
+              yield* Effect.sleep("1 second");
+            }),
+          result: () => (starts > 1 ? passed : notStarted),
+          meanwhile: Effect.gen(function* () {
+            yield* Effect.sync(() => starts).pipe(
+              Effect.repeat({ until: (n) => n > 1, schedule: Schedule.spaced("5 millis") }),
+            );
+            yield* RunsCore.use((core) => core.supersede("app-2", "superseded by #3"));
+            yield* finished;
+          }).pipe(Effect.orDie),
+        });
+
+        expect(jobs).toEqual(["testflight (adopted on m1)", "testflight"]);
+        expect(steps.get("testflight")?.status).toBe("cancelled");
+      }),
+  );
+
+  it.live("withdraws an adopted deploy superseded before its worker said it never started it", () =>
+    Effect.gen(function* () {
+      const deploy = task("testflight", "aarch64-darwin");
+      const superseded = yield* Deferred.make<void>();
+
+      const { steps, jobs } = yield* drive({
+        steps: [{ ...deploy, neverReuse: true, task: { ...deploy.task!, lease: "testflight" } }],
+        agents: () => [m1],
+        adoptedSteps: [{ step: "testflight", agent: "m1" }],
+        work: () => Deferred.await(superseded),
+        result: () => notStarted,
+        meanwhile: Effect.gen(function* () {
+          yield* Rows.loadStep("app-2", "testflight").pipe(
+            Effect.repeat({
+              until: (row) => row?.status === "running",
+              schedule: Schedule.spaced("5 millis"),
+            }),
+          );
+          yield* RunsCore.use((core) => core.supersede("app-2", "superseded by #3"));
+          yield* Deferred.succeed(superseded, undefined);
+          yield* finished;
+        }).pipe(Effect.orDie),
+      });
+
+      expect(jobs).toEqual(["testflight (adopted on m1)"]);
+      expect(steps.get("testflight")?.status).toBe("cancelled");
     }),
   );
 

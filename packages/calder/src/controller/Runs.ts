@@ -45,6 +45,7 @@ import { Comments } from "./Comments.ts";
 import { Config } from "./Config.ts";
 import * as Each from "./Each.ts";
 import * as Estimates from "./Estimates.ts";
+import * as Gate from "./Gate.ts";
 import * as InFlight from "./InFlight.ts";
 import { Gitea, type StatusState } from "./Gitea.ts";
 import { type Pool, Jobs, notStarted, type Usage } from "./Jobs.ts";
@@ -2307,6 +2308,10 @@ export const layerCore = Layer.effect(RunsCore)(
     ) =>
       Effect.gen(function* () {
         const onEvent = heard(run, row, options.shard, collect);
+        const deploys = Rows.deploys(Rows.spec(row));
+        // The point of no return of a deploy's latest new job. An adopted job has none: its worker may have
+        // passed it before the restart, so it finishes.
+        let gate: Gate.Gate | undefined;
 
         // Marked once however often the step starts, as when an adopted worker never started its job.
         let landed: Effect.Effect<void> | null = null;
@@ -2388,6 +2393,10 @@ export const layerCore = Layer.effect(RunsCore)(
                 if (done.result === notStarted) {
                   startedAt = null;
 
+                  // Superseded meanwhile, when the race below took it for a started deploy that finishes.
+                  if (!options.action && Deferred.isDoneUnsafe(supersedeSignal(run.id)))
+                    return withdrawn;
+
                   return yield* fresh;
                 }
 
@@ -2432,9 +2441,12 @@ export const layerCore = Layer.effect(RunsCore)(
             // what they reported counts no more.
             yield* db(Rows.forgetJobs(run.id, { step: row.name, shard: options.shard }));
 
+            gate = deploys ? Gate.make() : undefined;
+
             const done = yield* jobs.run(job(ws), {
               pool,
               onEvent,
+              ...(gate === undefined ? {} : { gate }),
               reserved: options.slots.reservation(claim),
               // A job that waits for an agent, or that none takes, stays queued.
               onStart: Effect.suspend(() => {
@@ -2505,6 +2517,11 @@ export const layerCore = Layer.effect(RunsCore)(
               Effect.suspend(() => landed ?? Effect.void),
             ),
           ),
+          // Its worker, refused at its point of no return, may report before the supersede below has.
+          Effect.filterOrElse(
+            () => gate?.withdrawn() !== true,
+            () => Effect.never,
+          ),
         );
 
         if (options.action) return yield* work;
@@ -2533,15 +2550,14 @@ export const layerCore = Layer.effect(RunsCore)(
         // A superseded run's job stops, also once it started, so its slot goes to the runs that go on:
         // infra-891's builds, superseded, held both of the Macs' slots for 25 minutes while the rerun of
         // another pull request waited for one. A deploy finishes, like an action: stopping one mid-switch
-        // would leave its host half switched.
-        const deploys = Rows.deploys(Rows.spec(row));
-
+        // would leave its host half switched. One whose worker asks before its point of no return stops
+        // until it asks (Gate), such as a store build before its upload.
         const superseded = Deferred.await(supersedeSignal(run.id)).pipe(
           Effect.flatMap((reason) =>
             Effect.gen(function* () {
               if (startedAt === null) return withdrawn;
 
-              if (deploys) return yield* Effect.never;
+              if (deploys) yield* gate?.withdraw ?? Effect.never;
 
               if (options.stops !== undefined) {
                 while (!(yield* options.stops)) yield* Effect.sleep(neededEvery);

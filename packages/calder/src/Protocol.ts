@@ -507,6 +507,17 @@ export class WorkerRpcs extends RpcGroup.make(
     },
     error: Unauthorized,
   }),
+  /**
+   * A task with a `pointOfNoReturn` says, as it starts, that it asks before passing it (`pass`): until
+   * then a superseded run's deploy stops like any task. Older controllers don't know it, and their
+   * deploys finish.
+   */
+  Rpc.make("stoppable", { payload: auth, error: Unauthorized }),
+  /**
+   * Whether the task may pass its point of no return, such as start an upload: no once a supersede withdrew
+   * it, and from a yes on a supersede waits for it. A job the controller no longer knows is refused.
+   */
+  Rpc.make("pass", { payload: auth, success: Schema.Boolean, error: Unauthorized }),
   Rpc.make("gitHead", {
     payload: { ...auth, branch: Schema.String },
     success: Schema.String,

@@ -48,6 +48,7 @@ import * as Values from "#/Values.ts";
 import { fetching, gitEnv, Job, reconnecting } from "./Client.ts";
 import * as BuildFailure from "./BuildFailure.ts";
 import * as NixLog from "./NixLog.ts";
+import * as Pass from "./Pass.ts";
 import * as Policies from "./Policies.ts";
 import * as Repo from "./Repo.ts";
 import * as Resolve from "./Resolve.ts";
@@ -1228,6 +1229,8 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
     if (def._tag !== "Task") return yield* Effect.die(new Error(`${step.name} is not a task`));
     const self = yield* Job;
     const { emit, log, redact, remote } = self;
+    // Said first, so a superseded run's deploy may stop from its start until it asks to pass.
+    const asks = def.pointOfNoReturn && (yield* Pass.announce(self));
     const setup = def.setup?.def._tag === "Setup" ? def.setup.def : undefined;
     const prepared = yield* prepare(job, step.name, setup, def.shell);
 
@@ -1286,6 +1289,13 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
       profile,
     );
 
+    const passing = def.pointOfNoReturn
+      ? {
+          CALDER_PATH: [Pass.bin, extraEnv.CALDER_PATH].filter((dir) => dir !== "").join(":"),
+          ...(asks ? yield* Pass.serve(self) : {}),
+        }
+      : {};
+
     const taskEnv = env(job.run, step.name, {
       ...goMemLimit(),
       ...extraEnv,
@@ -1295,6 +1305,7 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
       ...(leased === undefined ? {} : { FLEET_FENCE: String(leased.fence) }),
       ...def.env,
       ...secretEnv,
+      ...passing,
     });
 
     let attempt = 0;
