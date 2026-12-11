@@ -114,8 +114,8 @@ export const clock = (at: number, now: number) => {
 
 /**
  * A run's status for people, with the steps that failed (`failedSteps`), and for a run that only waits for
- * deploys of hosts whose agents are away, which ones since when:
- * `running: waits for mbp (offline since 21:30); everything else passed`.
+ * deploys of hosts whose agents are away, which hosts since when, and whether anything else failed:
+ * `running: waits for mbp (offline since 21:30); nothing else failed`. Steps after those deploys wait too.
  */
 export const runStatus = (run: Domain.Run, failed: ReadonlyArray<string>, now: number) => {
   const away = run.away ?? [];
@@ -123,11 +123,11 @@ export const runStatus = (run: Domain.Run, failed: ReadonlyArray<string>, now: n
   if (away.length === 0)
     return failed.length > 0 ? `${run.status}: ${failed.join(", ")}` : run.status;
 
-  const hosts = away
+  const hosts = [...new Map(away.map((a) => [a.host, a])).values()]
     .map((a) => `${a.host} (offline since ${a.left ? "" : "at least "}${clock(a.since, now)})`)
     .join(", ");
 
-  return `${run.status}: waits for ${hosts}; ${failed.length === 0 ? "everything else passed" : `${failed.join(", ")} failed`}`;
+  return `${run.status}: waits for ${hosts}; ${failed.length === 0 ? "nothing else failed" : `${failed.join(", ")} failed`}`;
 };
 
 /** Where a project's deploys stand, for people: `deployed`, or how far behind and when Calder retries. */

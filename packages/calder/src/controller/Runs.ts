@@ -676,7 +676,8 @@ export const layerCore = Layer.effect(RunsCore)(
         const row = yield* db(Rows.loadRun(runId));
 
         if (row === undefined) return;
-        const [run] = yield* db(Rows.runsWithCounts([row]));
+        // A host that comes back starts its deploy, whose step change publishes the run again.
+        const [run] = yield* db(Rows.runsWithAway([row], agents.awaySince));
         yield* live.publish({ _tag: "RunChanged", run: run! });
       });
 

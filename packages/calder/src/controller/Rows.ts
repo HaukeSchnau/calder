@@ -841,6 +841,17 @@ export const awayOnly = (
     return away.length === 0 ? null : away;
   }).pipe(Effect.orDie);
 
+/** `runsWithCounts`, each running run with the deploys it only waits for while their hosts are away (`awayOnly`). */
+export const runsWithAway = (
+  rows: ReadonlyArray<RunRow>,
+  awaySince: (host: string) => Effect.Effect<Away | null>,
+) =>
+  Effect.flatMap(runsWithCounts(rows), (runs) =>
+    Effect.forEach(runs, (run) =>
+      Effect.map(awayOnly(run, awaySince), (away) => (away === null ? run : { ...run, away })),
+    ),
+  );
+
 export interface TestRow {
   readonly run_id: string;
   readonly step: string;

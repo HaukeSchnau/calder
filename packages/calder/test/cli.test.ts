@@ -457,8 +457,16 @@ describe("a run's status for people", () => {
     };
 
     expect(Cli.runStatus(away, [], now)).toBe(
-      "running: waits for mbp (offline since 21:30); everything else passed",
+      "running: waits for mbp (offline since 21:30); nothing else failed",
     );
+    // One host's two deploys name it once.
+    expect(
+      Cli.runStatus(
+        { ...away, away: [...away.away!, { ...away.away![0]!, step: "deploy-mbp-home" }] },
+        [],
+        now,
+      ),
+    ).toBe("running: waits for mbp (offline since 21:30); nothing else failed");
     expect(Cli.runStatus(away, ["publish-kit"], now)).toBe(
       "running: waits for mbp (offline since 21:30); publish-kit failed",
     );
@@ -472,6 +480,6 @@ describe("a run's status for people", () => {
         [],
         now,
       ),
-    ).toBe("running: waits for mbp (offline since at least 10 Dec 21:30); everything else passed");
+    ).toBe("running: waits for mbp (offline since at least 10 Dec 21:30); nothing else failed");
   });
 });

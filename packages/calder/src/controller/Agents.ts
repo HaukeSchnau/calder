@@ -674,6 +674,7 @@ export const make = (
       return (
         takesEvaluation(c, pool) &&
         c.compatibility === version &&
+        c.refusing === null &&
         !jobs.some((p) => p.stopping) &&
         (jobs.some((p) => now - p.at < Duration.toMillis(evaluationCap)) ||
           holdsBack(c.name, Number.POSITIVE_INFINITY).some((h) => {

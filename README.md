@@ -258,9 +258,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   an agent of another name that says it deploys the host gets nothing), in no slot of the agent's, and
   while the agent is away the step waits without waking its host, so a laptop or a sleeping desktop
   deploys once it is up. Such a run holds nothing else: a newer push supersedes it, schedules run beside
-  it, and merge trains, leases and statuses don't wait for it. While such deploys are all it waits for,
-  `calder runs` and `calder status` say so: `running: waits for mbp (offline since 21:30); everything
-  else passed`. A deploy outlasts 30 minutes of its agent's absence, a switch that cuts the host
+  it, merge trains don't wait for it, and the host's deploy lease is taken only once the deploy starts.
+  While such deploys, and the steps after them, are all it waits for, `calder runs`, `calder status` and
+  the UI say so: `running: waits for mbp (offline since 21:30); nothing else failed`. A deploy outlasts 30 minutes of its agent's absence, a switch that cuts the host
   off for a while among them; other jobs count as lost after 5.
   The agent's worker runs as the agent's user, runs no `.calder/` code and gets everything with its job.
   It takes the host's deploy lease, `host:<host>`, which every project's deploys of the host share, so one

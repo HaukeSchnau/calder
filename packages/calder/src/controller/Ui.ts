@@ -86,17 +86,8 @@ export const handlers = UiRpcs.toLayer(
     const db = <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
       effect.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
 
-    /** Runs, each running one with the deploys it only waits for while their hosts' agents are away. */
-    const withAway = (runs: ReadonlyArray<Domain.Run>) =>
-      Effect.forEach(runs, (run) =>
-        Effect.map(db(Rows.awayOnly(run, agents.awaySince)), (away) =>
-          away === null ? run : { ...run, away },
-        ),
-      );
-
-    /** `Rows.runsWithCounts` with `withAway`. */
     const listed = (rows: ReadonlyArray<Rows.RunRow>) =>
-      Effect.flatMap(db(Rows.runsWithCounts(rows)), withAway);
+      db(Rows.runsWithAway(rows, agents.awaySince));
 
     const statusCache = new Map<string, { at: number; value: Fleet.Status | null }>();
 

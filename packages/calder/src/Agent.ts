@@ -47,7 +47,7 @@ const blocked = Schema.decodeUnknownOption(
 
 /**
  * Why the host admits no job now: the `blocked_reasons` that the admission command's `status` prints as
- * JSON, as builder-control's does, or null. A status that fails or prints something else admits, and
+ * JSON, as builder-control's does, or null. A status that fails, hangs or prints something else admits, and
  * `lease` still holds each job back. On 28 Nov m1 sat below builder-control's disk floor for hours while
  * its agent took jobs that then waited in `lease` without a line, and a merge train with them.
  */
@@ -62,6 +62,8 @@ export const refusal = (command: string) =>
         ? null
         : reasons.value.blocked_reasons.join("; ");
     }),
+    // One that hangs admits too, so the agent goes on asking rather than keep an old answer.
+    Effect.timeoutOrElse({ duration: "30 seconds", orElse: () => Effect.succeed(null) }),
     Effect.orElseSucceed(() => null),
   );
 
@@ -767,10 +769,13 @@ export const run = (options: Options) =>
           : `, building ${options.builds} at once and publishing with ${options.publish}`),
     );
 
-    return yield* Effect.suspend(() => {
+    return yield* Effect.gen(function* () {
+      // Asked before it connects, since a refusal that reaches the controller only by `offer` comes after
+      // the backlog that waited for the agent has landed on it.
+      if (options.admission !== null) refusing = yield* refusal(options.admission);
       offering = offerNow();
 
-      return client
+      return yield* client
         .work({
           ...auth,
           platform: options.platform,
