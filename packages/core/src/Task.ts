@@ -103,6 +103,12 @@ export interface Options<R, O extends { readonly [name: string]: string }, A = v
    * rerun of the deploy; a rerun that another failed step starts, or `calder rerun`, runs it again.
    */
   readonly noRetryCode?: number;
+  /**
+   * For a deploy, such as a task with a `lease`: a line the command prints on stdout once stopping it
+   * stops being harmless, such as just before an upload. A superseded run's started deploy finishes, but
+   * one that names this line stops like any other task until the controller has heard the line.
+   */
+  readonly pointOfNoReturn?: string;
 }
 
 /** What a task with `each` shares by default: the root manifest and lockfiles. */
@@ -155,4 +161,5 @@ export const make = <R = never, const O extends { readonly [name: string]: strin
     artifacts: options.artifacts ?? {},
     skipCode: options.skipCode,
     noRetryCode: options.noRetryCode,
+    pointOfNoReturn: options.pointOfNoReturn,
   }) as Step<A, TaskFailed, R, O>;

@@ -121,6 +121,8 @@ export const PlannedStep = Schema.Struct({
       reach: Schema.optional(Schema.Array(Schema.String)),
       /** The task's `noRetryCode`, which the controller compares with a failure's exit code. Older plans lack it. */
       noRetryCode: Schema.optional(Schema.Number),
+      /** The task's `pointOfNoReturn`, the stdout line after which a superseded run's deploy finishes. Older plans lack it. */
+      pointOfNoReturn: Schema.optional(Schema.String),
     }),
   ),
   action: Schema.NullOr(

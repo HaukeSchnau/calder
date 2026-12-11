@@ -407,6 +407,39 @@ describe("a run whose workers ran on while the controller restarted", () => {
     }),
   );
 
+  // Whether it printed its point of no return before the restart is unknown, so it finishes.
+  it.live("lets an adopted store build finish when its run is superseded after the restart", () =>
+    Effect.gen(function* () {
+      const deploy = task("testflight", "aarch64-darwin");
+
+      const { steps } = yield* drive({
+        steps: [
+          {
+            ...deploy,
+            neverReuse: true,
+            task: { ...deploy.task!, lease: "testflight", pointOfNoReturn: "uploading" },
+          },
+        ],
+        agents: () => [m1],
+        adoptedSteps: [{ step: "testflight", agent: "m1", keeps: true }],
+        work: () => Effect.sleep("1 second"),
+        result: () => passed,
+        meanwhile: Effect.gen(function* () {
+          yield* Rows.loadStep("app-2", "testflight").pipe(
+            Effect.repeat({
+              until: (row) => row?.status === "running",
+              schedule: Schedule.spaced("5 millis"),
+            }),
+          );
+          yield* RunsCore.use((core) => core.supersede("app-2", "superseded by #3"));
+          yield* finished;
+        }).pipe(Effect.orDie),
+      });
+
+      expect(steps.get("testflight")?.status).toBe("passed");
+    }),
+  );
+
   // The deploy's step reattaches its worker only once its setup ended, after the supersede.
   it.live(
     "takes the result of a deploy whose run a newer push superseded while its setup ran",

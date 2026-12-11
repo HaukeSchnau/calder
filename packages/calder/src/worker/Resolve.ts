@@ -2617,6 +2617,9 @@ export const resolve = (
                   lease: def.lease ?? false,
                   ...((def.reach?.length ?? 0) === 0 ? {} : { reach: def.reach! }),
                   ...(def.noRetryCode === undefined ? {} : { noRetryCode: def.noRetryCode }),
+                  ...(def.pointOfNoReturn === undefined
+                    ? {}
+                    : { pointOfNoReturn: def.pointOfNoReturn }),
                 },
               };
             }
