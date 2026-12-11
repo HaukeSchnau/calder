@@ -178,7 +178,8 @@ describe("an evaluator agent's mirror", { timeout: 30_000 }, () => {
         const mirror = join(workspaces, ".mirrors", "app.git");
         yield* evaluated(dir, parent.trim(), workspaces);
 
-        // The dead worker's process id, which in this job's PID namespace can be a live process.
+        // A dead worker's process id, which in this job's PID namespace can be a live process, in the lock
+        // file of a worker from before flock.
         writeFileSync(`${mirror}.lock`, String(process.pid));
         writeFileSync(join(mirror, "refs", "calder", "last.lock"), "");
         const run = yield* evaluated(dir, sha, workspaces);
@@ -199,7 +200,7 @@ describe("an evaluator agent's mirror", { timeout: 30_000 }, () => {
 
         const holder = spawn(
           "bun",
-          [join(import.meta.dirname, "bun", "lock-holder.ts"), `${mirror}.lock`],
+          [join(import.meta.dirname, "bun", "lock-holder.ts"), `${mirror}.flock`],
           {
             stdio: ["ignore", "pipe", "inherit"],
           },

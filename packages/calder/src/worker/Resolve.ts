@@ -13,6 +13,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Cmd, Event, Files, Flake, Calder, Step } from "@calder-ci/core";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -2080,9 +2081,25 @@ const missedBy = (records: Records, fresh: Records | undefined, attr: string) =>
  */
 export const lock = (path: string) =>
   Effect.gen(function* () {
-    const holder = yield* Effect.acquireRelease(
-      Effect.sync(() => spawn("flock", [path, "cat"], { stdio: ["pipe", "pipe", "inherit"] })),
-      (holder) =>
+    const { held } = yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        const holder = spawn("flock", [path, "cat"], { stdio: ["pipe", "pipe", "inherit"] });
+        const held = Deferred.makeUnsafe<void>();
+        // `cat` starts once the lock is held, and echoes the line written to it.
+        holder.stdout.once("data", () => Deferred.doneUnsafe(held, Effect.void));
+        holder.once("error", (error) => Deferred.doneUnsafe(held, Effect.die(error)));
+
+        holder.once("exit", (code) =>
+          Deferred.doneUnsafe(held, Effect.die(new Error(`flock exited with ${code}`))),
+        );
+
+        // A flock that failed at once closed its end, and its exit already ends the wait.
+        holder.stdin.on("error", () => undefined);
+        holder.stdin.write("\n");
+
+        return { holder, held };
+      }),
+      ({ holder }) =>
         Effect.callback<void>((resume) => {
           if (holder.pid === undefined || holder.exitCode !== null || holder.signalCode !== null)
             return resume(Effect.void);
@@ -2093,13 +2110,7 @@ export const lock = (path: string) =>
         }),
     );
 
-    // `cat` starts once the lock is held, and echoes the line written to it.
-    yield* Effect.callback<void>((resume) => {
-      holder.stdout.once("data", () => resume(Effect.void));
-      holder.once("error", (error) => resume(Effect.die(error)));
-      holder.once("exit", (code) => resume(Effect.die(new Error(`flock exited with ${code}`))));
-      holder.stdin.write("\n");
-    });
+    yield* Deferred.await(held);
   });
 
 const describeCmd = (
