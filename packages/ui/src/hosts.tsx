@@ -58,6 +58,19 @@ export function HostSlots({
           );
         }
 
+        if (a.connected && a.refusing !== null) {
+          return (
+            <span
+              key={a.name}
+              className="hsl gone"
+              data-tip={`${a.name}'s host admits no jobs: ${a.refusing}`}
+            >
+              <b>{a.name}</b>
+              <span className={awaited.length ? "bad" : "dim"}>admits no jobs</span>
+            </span>
+          );
+        }
+
         return a.connected ? (
           <span
             key={a.name}

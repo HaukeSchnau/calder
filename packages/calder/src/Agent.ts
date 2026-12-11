@@ -4,6 +4,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
@@ -36,6 +37,33 @@ import { type AgentOrder, AgentRpcs, compatibility, type Pool, sandboxed } from 
  * starts within this of the room coming free, and one large job's growth shows within it.
  */
 const reportEvery = "5 seconds";
+
+/** How often an agent with an admission command asks whether its host admits jobs (`refusal`). */
+const admissionEvery = "30 seconds";
+
+const blocked = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ blocked_reasons: Schema.Array(Schema.String) })),
+);
+
+/**
+ * Why the host admits no job now: the `blocked_reasons` that the admission command's `status` prints as
+ * JSON, as builder-control's does, or null. A status that fails or prints something else admits, and
+ * `lease` still holds each job back. On 28 Nov m1 sat below builder-control's disk floor for hours while
+ * its agent took jobs that then waited in `lease` without a line, and a merge train with them.
+ */
+export const refusal = (command: string) =>
+  Exec.exec([command, "status"]).pipe(
+    Effect.map(({ stdout, exitCode }) => {
+      const reasons = exitCode === 0 ? blocked(stdout) : undefined;
+
+      return reasons === undefined ||
+        reasons._tag === "None" ||
+        reasons.value.blocked_reasons.length === 0
+        ? null
+        : reasons.value.blocked_reasons.join("; ");
+    }),
+    Effect.orElseSucceed(() => null),
+  );
 
 export interface Options {
   /** The controller's URL. */
@@ -491,7 +519,10 @@ export const run = (options: Options) =>
       }
     };
 
-    let offering = offered();
+    // Why the host admits no job, while it doesn't: the agent then offers no slots (`refusal`).
+    let refusing: string | null = null;
+    const offerNow = () => (refusing === null ? offered() : 0);
+    let offering = offerNow();
 
     // Whether it admits by its host's memory, as the controller decides it too.
     const headroom = HostMemory.headroomOf(options.headroom);
@@ -695,16 +726,33 @@ export const run = (options: Options) =>
 
     if (options.slotsFile !== null || headroom !== null) {
       yield* Effect.gen(function* () {
-        const slots = offered();
+        const slots = offerNow();
 
         if (slots === offering && headroom === null) return;
-        yield* client.offer({ ...auth, slots, room: room() });
+        yield* client.offer({ ...auth, slots, room: room(), refusing });
         offering = slots;
       }).pipe(
         Effect.ignore,
         Effect.repeat(Schedule.spaced(headroom === null ? "10 seconds" : reportEvery)),
         Effect.forkScoped,
       );
+    }
+
+    // Every round, not only on a change: an offer before the controller took the connection is lost.
+    if (options.admission !== null) {
+      const command = options.admission;
+
+      yield* Effect.gen(function* () {
+        const now = yield* refusal(command);
+
+        if (now !== refusing)
+          yield* now === null
+            ? Effect.logInfo("the host admits jobs again")
+            : Effect.logWarning(`the host admits no jobs: ${now}`);
+        refusing = now;
+        offering = offerNow();
+        yield* client.offer({ ...auth, slots: offering, room: room(), refusing });
+      }).pipe(Effect.ignore, Effect.repeat(Schedule.spaced(admissionEvery)), Effect.forkScoped);
     }
 
     yield* Effect.logInfo(
@@ -720,7 +768,7 @@ export const run = (options: Options) =>
     );
 
     return yield* Effect.suspend(() => {
-      offering = offered();
+      offering = offerNow();
 
       return client
         .work({
@@ -743,6 +791,7 @@ export const run = (options: Options) =>
           reach: options.reach,
           room: room(),
           builds: options.publish === null ? 0 : options.builds,
+          refusing,
         })
         .pipe(Stream.runForEach(obey));
     }).pipe(

@@ -257,7 +257,10 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   The controller hands the step only to that agent (`calder agent --deploys <host> --switch <command>`;
   an agent of another name that says it deploys the host gets nothing), in no slot of the agent's, and
   while the agent is away the step waits without waking its host, so a laptop or a sleeping desktop
-  deploys once it is up. A deploy outlasts 30 minutes of its agent's absence, a switch that cuts the host
+  deploys once it is up. Such a run holds nothing else: a newer push supersedes it, schedules run beside
+  it, and merge trains, leases and statuses don't wait for it. While such deploys are all it waits for,
+  `calder runs` and `calder status` say so: `running: waits for mbp (offline since 21:30); everything
+  else passed`. A deploy outlasts 30 minutes of its agent's absence, a switch that cuts the host
   off for a while among them; other jobs count as lost after 5.
   The agent's worker runs as the agent's user, runs no `.calder/` code and gets everything with its job.
   It takes the host's deploy lease, `host:<host>`, which every project's deploys of the host share, so one
@@ -730,7 +733,8 @@ calder plan [dir] --event push:main    # what push[:branch], pr[:n], check[:ref]
 calder check [dir]                     # runs the working copy (jj or git) like a pull request, before pushing
 calder trigger <project> [--branch b]  # runs a branch head on the controller, follows it, and exits 1 unless
   [--inputs '{"release":"ios"}']     # it passes; with --inputs a manual run of the On.manual rules they match
-calder runs [project] [--limit n]      # recent runs with their status (and failed steps), event, commit and age
+calder runs [project] [--limit n]      # recent runs with their status (and failed steps, also of running runs,
+                                     # and the away hosts a run only waits for), event, commit and age
 calder projects                        # the projects, the latest run of each default branch, and how far a
                                      # deploying one's deploy is behind it
 calder status <run>                    # a run's steps, how long each waited for a slot and ran, what waiting
@@ -811,6 +815,18 @@ misses the build, which runs under nix-daemon), or else `jobs.memory` over the t
 after a restart reserves the same again. An idle live agent takes its first job whatever its size, and its
 room otherwise is what its host's memory has free beside all its work reserved. An agent's `--headroom` is bytes above 0 and needs `--reach` or `--memory`, and `--reach` needs
 `--headroom`.
+
+An agent with `--admission <cmd>` takes each job, deploys aside, only once `<cmd> lease` prints `ready`,
+and holds that admission until it closes the command's stdin, as a Mac's `builder-control` admits its
+heavy jobs. Every 30 seconds it also runs `<cmd> status`, which prints JSON whose `blocked_reasons` say
+why the host admits no new job, such as m1 below builder-control's disk floor or on battery. While there
+are any, the agent offers no slots and the controller gives it nothing but its deploys: its jobs go to
+another agent, an evaluation to another agent that evaluates or to the controller, and what waits for
+its platform says why, such as `an agent of aarch64-darwin that builds to take it; m1's host admits no
+jobs: 12.0 GiB free, below the 30 GiB floor`. A status that fails or prints something else admits. On
+28 Nov m1 sat below its disk floor for hours while its agent took jobs that waited in `lease` without a
+line, and two merge trains with them. A Mac that stands in for another (builder-standby) takes over once
+the other offers no slots.
 
 An agent with `--evaluation-store <store>` takes the controller's build evaluations too, the job the first
 build a plan left unevaluated starts, and an evaluator agent (`--evaluator <store>`) only those: no task or

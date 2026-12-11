@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -36,8 +37,10 @@ const connect = (
     reach = null,
     room = null,
     builds,
+    refusing = null,
   }: {
     builds?: number;
+    refusing?: string | null;
     memory?: number | null;
     each?: number | null;
     host?: string | null;
@@ -82,6 +85,7 @@ const connect = (
           reach,
           room,
           ...(builds === undefined ? {} : { builds }),
+          refusing,
         },
       )
       .pipe(
@@ -192,6 +196,8 @@ describe("Agents", () => {
           room: null,
           first: false,
           stale: false,
+          refusing: null,
+          leftAt: null,
           live: false,
         },
       ]);
@@ -1524,16 +1530,17 @@ describe("host deploys", () => {
 
 describe("a host's deploys", () => {
   it.effect(
-    "wait for an away agent once it stayed away past its grace, or the controller's start",
+    "wait for an away agent once it stayed away past its grace, since it left or the controller's start",
     () =>
       Effect.gen(function* () {
         const agents = Agents.make("secret", 1, [], null, { tower: "tower" });
+        const start = yield* Clock.currentTimeMillis;
         yield* agents.started;
 
         // Agents connect only after the controller started.
-        expect(yield* agents.hostAway("tower")).toBe(false);
+        expect(yield* agents.awaySince("tower")).toBeNull();
         yield* later("5 minutes");
-        expect(yield* agents.hostAway("tower")).toBe(true);
+        expect(yield* agents.awaySince("tower")).toEqual({ since: start, left: false });
 
         const tower = yield* connect(agents, {
           name: "tower",
@@ -1541,12 +1548,115 @@ describe("a host's deploys", () => {
           deploys: "tower",
         });
 
-        expect(yield* agents.hostAway("tower")).toBe(false);
+        expect(yield* agents.awaySince("tower")).toBeNull();
+        const left = yield* Clock.currentTimeMillis;
         yield* Fiber.interrupt(tower.fiber);
         yield* later("4 minutes");
-        expect(yield* agents.hostAway("tower")).toBe(false);
+        expect(yield* agents.awaySince("tower")).toBeNull();
         yield* later("1 minute");
-        expect(yield* agents.hostAway("tower")).toBe(true);
+        expect(yield* agents.awaySince("tower")).toEqual({ since: left, left: true });
+        expect(agents.usage().find((a) => a.name === "tower")?.leftAt).toBe(left);
+      }),
+  );
+});
+
+describe("an agent whose host admits no jobs", () => {
+  const floor = "1.0 GiB free, below the 30 GiB floor";
+
+  it.effect(
+    "takes only its deploys, its platform's jobs go to another agent or say why they wait, and it takes them again once its host admits",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1, [], null, { m1: "m1" });
+
+        const m1 = yield* connect(agents, {
+          name: "m1",
+          slots: 2,
+          builds: 2,
+          deploys: "m1",
+          refusing: floor,
+        });
+
+        const job = yield* waitFor(agents, "job", "aarch64-darwin");
+
+        const build = yield* Effect.forkChild(
+          agents.run({ id: "build", token: "tb" }, "aarch64-darwin", { build: "/nix/store/x.drv" }),
+        );
+
+        const deploy = yield* Effect.forkChild(
+          agents.run({ id: "deploy", token: "td" }, "aarch64-darwin", { host: "m1" }),
+        );
+
+        yield* ticks;
+        expect(m1.orders).toEqual([
+          { _tag: "Start", job: "deploy", token: "td", pool: "trusted", deploy: true },
+        ]);
+        expect(job.reasons.at(-1)).toBe(
+          `an agent of aarch64-darwin to take it; m1's host admits no jobs: ${floor}`,
+        );
+        expect(agents.usage().find((a) => a.name === "m1")).toMatchObject({
+          refusing: floor,
+          free: 0,
+          freeBuilds: 0,
+        });
+
+        // Another Mac takes the job, as mbp does once m1 offers no slots.
+        const mbp = yield* connect(agents, { name: "mbp", slots: 1 });
+        expect(mbp.orders).toEqual([{ _tag: "Start", job: "job", token: "tjob", pool: "trusted" }]);
+
+        // A host that admits jobs again takes the build, and those that wait say so in their logs.
+        const next = yield* waitFor(agents, "next", "aarch64-darwin");
+        yield* agents.offer({ ...auth, name: "m1" }, 2, null, null);
+        yield* ticks;
+        expect(m1.orders.slice(1)).toEqual([
+          { _tag: "Start", job: "build", token: "tb", pool: "trusted", build: "/nix/store/x.drv" },
+          { _tag: "Start", job: "next", token: "tnext", pool: "trusted" },
+        ]);
+        expect(next.log).toContain("m1's host admits jobs again");
+
+        yield* agents.exited({ ...auth, name: "m1" }, "deploy", 0);
+        yield* agents.exited({ ...auth, name: "m1" }, "build", 0);
+        expect(yield* Fiber.join(deploy)).toBe(0);
+        expect(yield* Fiber.join(build)).toBe(0);
+      }),
+  );
+
+  it.effect(
+    "evaluates nothing: another agent that evaluates takes the evaluation, or the controller does",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+
+        const m1 = yield* connect(agents, {
+          name: "m1",
+          slots: 2,
+          evaluates: true,
+          refusing: floor,
+        });
+
+        // No agent that evaluates and admits is around, so the controller evaluates it at once.
+        expect(
+          yield* agents.run({ id: "alone", token: "ta" }, "x86_64-linux", { evaluation: true }),
+        ).toBe(-2);
+
+        const dev = yield* connect(agents, {
+          name: "dev-hauke",
+          platform: "x86_64-linux",
+          slots: 1,
+          evaluates: true,
+        });
+
+        const evaluation = yield* Effect.forkChild(
+          agents.run({ id: "eval", token: "te" }, "x86_64-linux", { evaluation: true }),
+        );
+
+        yield* ticks;
+        expect(m1.orders).toEqual([]);
+        expect(dev.orders).toEqual([
+          { _tag: "Start", job: "eval", token: "te", pool: "trusted", evaluation: true },
+        ]);
+        yield* agents.exited({ ...auth, name: "dev-hauke" }, "eval", 0);
+        expect(yield* Fiber.join(evaluation)).toBe(0);
       }),
   );
 });

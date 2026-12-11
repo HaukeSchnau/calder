@@ -86,6 +86,8 @@ const m1: AgentUsage = {
   live: false,
   first: false,
   stale: false,
+  refusing: null,
+  leftAt: null,
 };
 
 /** `app-2` was cancelled before the restart, with its step `running` still running. */

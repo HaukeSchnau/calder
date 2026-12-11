@@ -7,6 +7,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { Agents } from "./Agents.ts";
 import { Gitea } from "./Gitea.ts";
 import { type Project, Projects } from "./Projects.ts";
+import * as Rows from "./Rows.ts";
 import { Runs } from "./Workflow.ts";
 
 interface Schedule {
@@ -22,7 +23,7 @@ interface Schedule {
  * commit hasn't ended, such as the push run of the commit, waits until none is left, checked every minute,
  * and a tick whose commit a run of the same schedule still runs is dropped: on 27 Nov fleet's hourly
  * schedule started two runs on a commit whose push run still evaluated, and both took evaluation slots
- * from every run behind them. A run that only waits for hosts whose agents are away (`waitsForAway`) holds
+ * from every run behind them. A run that only waits for hosts whose agents are away (Rows `awayOnly`) holds
  * up no other schedule: on 8 Dec fleet's push run waited 4.5 hours for mbp, and its hourly and daily
  * schedules with it.
  */
@@ -72,27 +73,6 @@ export const make = Effect.gen(function* () {
     return one;
   };
 
-  /**
-   * Whether a run only waits for hosts whose agents are away, such as a deploy of a laptop that sleeps for
-   * days: it runs, and each of its queued and running steps is a deploy of such a host. Its pending steps
-   * wait for those, or as setups for the tasks that would ask for them. One whose upstream just ended is
-   * queued within a few statements.
-   */
-  const waitsForAway = (run: { readonly id: string; readonly status: string }) =>
-    Effect.gen(function* () {
-      if (run.status !== "running") return false;
-
-      const steps = yield* sql<{
-        host: string | null;
-      }>`select json_extract(spec, '$.deploy.host') as host
-        from steps where run_id = ${run.id} and status in ('queued', 'running')`;
-
-      for (const { host } of steps)
-        if (host === null || !(yield* agents.hostAway(host))) return false;
-
-      return steps.length > 0;
-    });
-
   const start = (schedule: Schedule) =>
     Effect.gen(function* () {
       const { project } = schedule;
@@ -114,7 +94,12 @@ export const make = Effect.gen(function* () {
       }
 
       const busy = yield* Effect.findFirst(unfinished, (run) =>
-        Effect.map(waitsForAway(run), (away) => !away),
+        Effect.map(
+          Rows.awayOnly(run, agents.awaySince).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+          ),
+          (away) => away === null,
+        ),
       );
 
       if (Option.isSome(busy)) {

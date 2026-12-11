@@ -90,4 +90,34 @@ describe("Agent", () => {
     Agent.recordPid(dir, "fedcba9876543210", 43);
     expect(readFileSync(join(dir, "fedcba9876543210"), "utf8")).toBe("43");
   });
+
+  it.live(
+    "reads why the host admits no job from its admission command's status, and admits on anything else",
+    () =>
+      Effect.gen(function* () {
+        const dir = mkdtempSync(join(tmpdir(), "calder-admission-"));
+
+        const admission = (body: string) => {
+          const path = join(dir, `admission-${readdirSync(dir).length}`);
+          writeFileSync(path, `#!/bin/sh\n[ "$1" = status ] || exit 2\n${body}\n`, { mode: 0o755 });
+
+          return path;
+        };
+
+        expect(
+          yield* Agent.refusal(
+            admission(
+              `echo '{"free_bytes": 1, "blocked_reasons": ["AC power unavailable", "1.0 GiB free, below the 30 GiB floor"]}'`,
+            ),
+          ),
+        ).toBe("AC power unavailable; 1.0 GiB free, below the 30 GiB floor");
+        expect(yield* Agent.refusal(admission(`echo '{"blocked_reasons": []}'`))).toBeNull();
+        expect(yield* Agent.refusal(admission("echo not json"))).toBeNull();
+        expect(
+          yield* Agent.refusal(admission(`echo '{"blocked_reasons": ["paused"]}'; exit 1`)),
+        ).toBeNull();
+        expect(yield* Agent.refusal(join(dir, "missing"))).toBeNull();
+        rmSync(dir, { recursive: true, force: true });
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
 });

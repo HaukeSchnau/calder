@@ -102,6 +102,34 @@ export const span = (ms: number) => {
 
 export const ago = (ms: number) => `${span(ms)} ago`;
 
+/** A time of day for people, in the local zone, with its date unless it is today: `21:30`, `11 Dec 21:30`. */
+export const clock = (at: number, now: number) => {
+  const date = new Date(at);
+  const time = date.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+
+  return date.toDateString() === new Date(now).toDateString()
+    ? time
+    : `${date.toLocaleDateString("en-GB", { day: "numeric", month: "short" })} ${time}`;
+};
+
+/**
+ * A run's status for people, with the steps that failed (`failedSteps`), and for a run that only waits for
+ * deploys of hosts whose agents are away, which ones since when:
+ * `running: waits for mbp (offline since 21:30); everything else passed`.
+ */
+export const runStatus = (run: Domain.Run, failed: ReadonlyArray<string>, now: number) => {
+  const away = run.away ?? [];
+
+  if (away.length === 0)
+    return failed.length > 0 ? `${run.status}: ${failed.join(", ")}` : run.status;
+
+  const hosts = away
+    .map((a) => `${a.host} (offline since ${a.left ? "" : "at least "}${clock(a.since, now)})`)
+    .join(", ");
+
+  return `${run.status}: waits for ${hosts}; ${failed.length === 0 ? "everything else passed" : `${failed.join(", ")} failed`}`;
+};
+
 /** Where a project's deploys stand, for people: `deployed`, or how far behind and when Calder retries. */
 export const delivery = (d: Domain.Delivery | null | undefined, now: number) => {
   if (d === null || d === undefined) return "";

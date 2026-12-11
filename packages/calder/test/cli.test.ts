@@ -437,3 +437,41 @@ describe("a follow whose connection drops", () => {
     }).pipe(Effect.provide([TestConsole.layer, layer]));
   });
 });
+
+describe("a run's status for people", () => {
+  const at = (hour: number, minute: number) => new Date(2026, 11, 11, hour, minute).getTime();
+  const running: Domain.Run = { ...queued, status: "running" };
+  const now = at(23, 10);
+
+  it("names the steps that failed", () => {
+    expect(Cli.runStatus({ ...queued, status: "failed" }, ["publish-kit"], now)).toBe(
+      "failed: publish-kit",
+    );
+    expect(Cli.runStatus(running, [], now)).toBe("running");
+  });
+
+  it("says which away hosts a run only waits for, since when, and how the rest went", () => {
+    const away: Domain.Run = {
+      ...running,
+      away: [{ step: "deploy-mbp", host: "mbp", since: at(21, 30), left: true }],
+    };
+
+    expect(Cli.runStatus(away, [], now)).toBe(
+      "running: waits for mbp (offline since 21:30); everything else passed",
+    );
+    expect(Cli.runStatus(away, ["publish-kit"], now)).toBe(
+      "running: waits for mbp (offline since 21:30); publish-kit failed",
+    );
+    // Not seen since the controller started the day before.
+    expect(
+      Cli.runStatus(
+        {
+          ...running,
+          away: [{ step: "deploy-mbp", host: "mbp", since: at(21, 30) - 86_400_000, left: false }],
+        },
+        [],
+        now,
+      ),
+    ).toBe("running: waits for mbp (offline since at least 10 Dec 21:30); everything else passed");
+  });
+});

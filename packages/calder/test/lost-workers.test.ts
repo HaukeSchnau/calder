@@ -135,6 +135,8 @@ const tower: AgentUsage = {
   room: null,
   first: false,
   stale: false,
+  refusing: null,
+  leftAt: null,
   builds: 0,
   freeBuilds: 0,
 };

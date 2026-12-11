@@ -144,6 +144,8 @@ const tasksAgent = (host: string): AgentUsage => ({
   room: 0,
   first: false,
   stale: false,
+  refusing: null,
+  leftAt: null,
   builds: 0,
   freeBuilds: 0,
 });
@@ -267,6 +269,8 @@ describe("this host's jobs, which share its memory", () => {
           room: 2 * GiB,
           first: true,
           stale: false,
+          refusing: null,
+          leftAt: null,
           builds: 0,
           freeBuilds: 0,
         };

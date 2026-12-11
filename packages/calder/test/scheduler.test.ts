@@ -59,7 +59,8 @@ const scheduler = (
         Layer.succeed(SqlClient.SqlClient)(sql),
         Layer.succeed(Agents.Agents)({
           ...Agents.make(null),
-          hostAway: (host) => Effect.succeed(options.away?.includes(host) === true),
+          awaySince: (host) =>
+            Effect.succeed(options.away?.includes(host) === true ? { since: 0, left: true } : null),
         }),
         Layer.succeed(Projects)({
           get: () => project,

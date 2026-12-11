@@ -231,6 +231,8 @@ const mac: AgentUsage = {
   room: null,
   first: false,
   stale: false,
+  refusing: null,
+  leftAt: null,
   live: false,
   host: null,
   pools: ["pr", "default-branch"],

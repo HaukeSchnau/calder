@@ -86,6 +86,18 @@ export const handlers = UiRpcs.toLayer(
     const db = <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
       effect.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
 
+    /** Runs, each running one with the deploys it only waits for while their hosts' agents are away. */
+    const withAway = (runs: ReadonlyArray<Domain.Run>) =>
+      Effect.forEach(runs, (run) =>
+        Effect.map(db(Rows.awayOnly(run, agents.awaySince)), (away) =>
+          away === null ? run : { ...run, away },
+        ),
+      );
+
+    /** `Rows.runsWithCounts` with `withAway`. */
+    const listed = (rows: ReadonlyArray<Rows.RunRow>) =>
+      Effect.flatMap(db(Rows.runsWithCounts(rows)), withAway);
+
     const statusCache = new Map<string, { at: number; value: Fleet.Status | null }>();
 
     /**
@@ -241,7 +253,7 @@ export const handlers = UiRpcs.toLayer(
 
         if (row === undefined) return yield* unknownRun(id);
         const seq = live.seq();
-        const [run] = yield* db(Rows.runsWithCounts([row]));
+        const [run] = yield* listed([row]);
         const expected = yield* estimates.steps(row.project);
 
         const workers = workersOf(
@@ -350,10 +362,7 @@ export const handlers = UiRpcs.toLayer(
                   yield* db(sql<Rows.RunRow>`select * from runs where project = ${name} and branch = ${project.defaultBranch}
               and pr is null order by created_at desc limit 20`);
 
-                const main =
-                  history[0] === undefined
-                    ? null
-                    : (yield* db(Rows.runsWithCounts([history[0]])))[0]!;
+                const main = history[0] === undefined ? null : (yield* listed([history[0]]))[0]!;
 
                 return {
                   name,
@@ -409,8 +418,8 @@ export const handlers = UiRpcs.toLayer(
             seq,
             host: config.host,
             projects,
-            active: yield* db(Rows.runsWithCounts(active)),
-            recent: yield* db(Rows.runsWithCounts(recent)),
+            active: yield* listed(active),
+            recent: yield* listed(recent),
             slots: {
               tasks: running.filter(
                 (j) => !j.remote && j.spec._tag === "Step" && j.spec.workspace !== null,
@@ -432,7 +441,7 @@ export const handlers = UiRpcs.toLayer(
           ${before === undefined ? sql`` : sql`and created_at < ${before}`}
           order by created_at desc limit ${Math.min(limit ?? 50, 200)}`);
 
-          return { seq: live.seq(), runs: yield* db(Rows.runsWithCounts(rows)) };
+          return { seq: live.seq(), runs: yield* listed(rows) };
         }),
       run: ({ id }) => detail(id),
       logs: ({ runId, step, follow, limit, before }) =>
