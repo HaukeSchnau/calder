@@ -1,7 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import { cmd, Flake, Nix, Task } from "@calder-ci/core";
 import * as Effect from "effect/Effect";
-import type { Job as JobSpec } from "#/Protocol.ts";
+import { type Job as JobSpec, stopsUntil } from "#/Protocol.ts";
 import type { Job } from "#/worker/Client.ts";
 import { deploying } from "#/worker/Steps.ts";
 
@@ -16,7 +16,8 @@ const deploy = Task.make("deploy-beta", {
   lease: true,
 });
 
-const def = deploy.def._tag === "Task" ? deploy.def : undefined!;
+const defOf = (step: typeof deploy) => (step.def._tag === "Task" ? step.def : undefined!);
+const def = defOf(deploy);
 const path = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-bundle";
 const revision = "a".repeat(40);
 
@@ -32,8 +33,10 @@ const harness = (options: {
   readonly publish?: Effect.Effect<void>;
   /** How the controller answers a head request instead, such as with a defect when Gitea is down. */
   readonly head?: Effect.Effect<string>;
+  readonly def?: typeof def;
 }) => {
   const calls: Array<string> = [];
+  const logs: Array<string> = [];
   const heads = [...(options.heads ?? [revision])];
 
   const client = {
@@ -58,7 +61,7 @@ const harness = (options: {
     remote: null,
     client,
     emit: () => Effect.void,
-    log: () => Effect.void,
+    log: (_stream: string, text: string) => Effect.sync(() => void logs.push(text)),
     flush: Effect.void,
   } as unknown as Job["Service"];
 
@@ -68,8 +71,9 @@ const harness = (options: {
 
   return {
     calls,
+    logs,
     run: Effect.scoped(
-      deploying(self, job, "deploy-beta", def, {
+      deploying(self, job, "deploy-beta", options.def ?? def, {
         bundle: path,
         tool: "/nix/store/1123456789abcdfghijklmnpqrsvwxyz-nixos-system",
       }),
@@ -78,6 +82,25 @@ const harness = (options: {
 };
 
 describe("a task that holds the deploy lease", () => {
+  // The controller stops a superseded run's deploy before its point of no return only once it heard this.
+  it.effect("says it may stop until its point of no return, once it holds the lease", () =>
+    Effect.gen(function* () {
+      const store = Task.make("testflight", {
+        run: cmd`${tool}/bin/upload`,
+        lease: "testflight",
+        pointOfNoReturn: "uploading",
+      });
+
+      const gated = harness({ lease: { _tag: "Held", fence: 7 }, def: defOf(store) });
+      expect(yield* gated.run).toEqual({ _tag: "Held", fence: 7 });
+      expect(gated.logs.at(-1)).toBe(stopsUntil("uploading"));
+
+      const plain = harness({ lease: { _tag: "Held", fence: 7 } });
+      yield* plain.run;
+      expect(plain.logs).not.toContain(stopsUntil("uploading"));
+    }),
+  );
+
   it.effect(
     "publishes only the artifacts it declares, by name, and hands the command the lease's fence",
     () =>

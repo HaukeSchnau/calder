@@ -31,7 +31,7 @@ import type {
   Records,
   RunInfo,
 } from "#/Protocol.ts";
-import { sandboxed } from "#/Protocol.ts";
+import { sandboxed, stopsUntil } from "#/Protocol.ts";
 import {
   Agents,
   type AgentUsage,
@@ -2308,13 +2308,18 @@ export const layerCore = Layer.effect(RunsCore)(
       Effect.gen(function* () {
         const hear = heard(run, row, options.shard, collect);
         const noReturn = Rows.spec(row).task?.pointOfNoReturn;
-        // Whether the job printed its task's `pointOfNoReturn`, past which a superseded run's deploy finishes.
-        let committed = false;
+        // A deploy that names a point of no return may stop while its worker said so (`stopsUntil`) and
+        // the job hasn't printed that line yet. An adopted job's worker said so before the restart, unheard.
+        let stoppable = false;
 
         const onEvent = (event: JobEvent) =>
           Effect.suspend(() => {
-            if (event._tag === "Log" && event.stream === "stdout" && event.text === noReturn)
-              committed = true;
+            if (noReturn !== undefined && event._tag === "Log") {
+              if (event.stream === "calder" && event.text === stopsUntil(noReturn))
+                stoppable = true;
+
+              if (event.stream === "stdout" && event.text === noReturn) stoppable = false;
+            }
 
             return hear(event);
           });
@@ -2391,8 +2396,6 @@ export const layerCore = Layer.effect(RunsCore)(
             ? undefined
             : Effect.gen(function* () {
                 startedAt = adopted.startedAt;
-                // The line may have come before the restart, when no one heard it.
-                committed = true;
                 yield* started;
 
                 const done = yield* jobs.reattach(adopted.id, onEvent, timeout, options.action);
@@ -2400,7 +2403,10 @@ export const layerCore = Layer.effect(RunsCore)(
                 // Its worker never started the job, so a new one runs it.
                 if (done.result === notStarted) {
                   startedAt = null;
-                  committed = false;
+
+                  // Superseded meanwhile, when the race below took it for a started deploy that finishes.
+                  if (!options.action && Deferred.isDoneUnsafe(supersedeSignal(run.id)))
+                    return withdrawn;
 
                   return yield* fresh;
                 }
@@ -2556,7 +2562,7 @@ export const layerCore = Layer.effect(RunsCore)(
             Effect.gen(function* () {
               if (startedAt === null) return withdrawn;
 
-              if (deploys && (noReturn === undefined || committed)) return yield* Effect.never;
+              if (deploys && !stoppable) return yield* Effect.never;
 
               if (options.stops !== undefined) {
                 while (!(yield* options.stops)) yield* Effect.sleep(neededEvery);
