@@ -91,7 +91,7 @@ export class Mirror extends Context.Service<
     ) => Effect.Effect<{ readonly sha: string } | { readonly refused: string }, Exec.ExecError>;
     /**
      * A merge train: `base` with each pull request's head merged in, in order, as `merge` merges. A head that
-     * doesn't merge into what is merged before it is left out. `sha` is null when no head merged.
+     * doesn't merge into what is merged before it is left out, with why. `sha` is null when no head merged.
      */
     readonly train: (
       project: string,
@@ -102,16 +102,19 @@ export class Mirror extends Context.Service<
     ) => Effect.Effect<
       {
         readonly sha: string | null;
-        readonly conflicts: ReadonlyArray<number>;
+        readonly conflicts: ReadonlyArray<{ readonly pr: number; readonly reason: string }>;
       },
       Exec.ExecError
     >;
-    /** The base a train (`train`) started from and the heads it merged. */
+    /**
+     * The base a train (`train`) started from and the heads it merged, each with the merge that added it: the
+     * train of its heads up to there.
+     */
     readonly trainOf: (
       project: string,
       sha: string,
     ) => Effect.Effect<
-      { readonly base: string; readonly heads: ReadonlyArray<TrainHead> },
+      { readonly base: string; readonly heads: ReadonlyArray<TrainMember> },
       Exec.ExecError
     >;
     /**
@@ -137,6 +140,11 @@ export type Build = (sha: string, attr: string, link: string) => Effect.Effect<v
 export interface TrainHead {
   readonly pr: number;
   readonly sha: string;
+}
+
+/** A head a train merged, with `tip`, its merge commit. */
+export interface TrainMember extends TrainHead {
+  readonly tip: string;
 }
 
 const trainMerge = /^Merge #(\d+) \(([0-9a-f]{40})\) in a train on ([0-9a-f]{40})$/;
@@ -701,13 +709,13 @@ export const layer = Layer.effect(Mirror)(
       train: (project, base, heads, generated, build) =>
         Effect.gen(function* () {
           let tip = base;
-          const conflicts: Array<number> = [];
+          const conflicts: Array<{ pr: number; reason: string }> = [];
 
           for (const head of heads) {
             const subject = `Merge #${head.pr} (${head.sha}) in a train on ${base}`;
             const merged = yield* merge(project, tip, head.sha, subject, generated, build);
 
-            if ("refused" in merged) conflicts.push(head.pr);
+            if ("refused" in merged) conflicts.push({ pr: head.pr, reason: merged.refused });
             else tip = merged.sha;
           }
 
@@ -717,7 +725,7 @@ export const layer = Layer.effect(Mirror)(
         Effect.gen(function* () {
           // A train's merges each name the base it started from, which may itself be a landed train's merge.
           const log = yield* git(project, ["log", "--first-parent", "--format=%H %P%x09%s", sha]);
-          const heads: Array<TrainHead> = [];
+          const heads: Array<TrainMember> = [];
           let base: string | null = null;
 
           for (const line of log.split("\n")) {
@@ -729,7 +737,7 @@ export const layer = Layer.effect(Mirror)(
 
             if (m === null || second !== m[2] || (base !== null && m[3] !== base)) break;
             base = m[3]!;
-            heads.push({ pr: Number(m[1]), sha: m[2]! });
+            heads.push({ pr: Number(m[1]), sha: m[2]!, tip: commit });
           }
 
           return { base: base ?? sha, heads: heads.toReversed() };

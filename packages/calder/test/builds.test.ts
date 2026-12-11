@@ -351,6 +351,32 @@ describe("builds", () => {
       }),
   );
 
+  it.live("ends a build whose evaluation alone dies too as died, not as failed", () =>
+    Effect.gen(function* () {
+      const { status, steps } = yield* drive({
+        steps: [
+          {
+            ...build("a", "x86_64-linux"),
+            build: { attr: "a", drv: null, out: null, system: null },
+          },
+        ],
+        result: (_step, job) =>
+          job.evaluate === undefined
+            ? undefined
+            : { _tag: "Died", message: "the worker ran out of memory and was killed" },
+      });
+
+      expect(status).toBe("failed");
+      expect(steps.get("a")).toMatchObject({
+        status: "died",
+        error: {
+          tag: "Died",
+          message: "a did not evaluate: the worker ran out of memory and was killed",
+        },
+      });
+    }),
+  );
+
   it.live(
     "evaluates a pull request's builds in the larger unit where the project's flake needs it, and builds them in the usual one",
     () =>

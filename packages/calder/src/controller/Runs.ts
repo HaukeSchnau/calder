@@ -786,11 +786,18 @@ export const layerCore = Layer.effect(RunsCore)(
       message: `planning took longer than ${Duration.toMinutes(planTimeout)} minutes, so it was stopped`,
     };
 
-    /** Ends a run that could not be planned, unless a cancel came in first. */
-    const unplanned = (run: Rows.RunRow, message: string) =>
+    /**
+     * Ends a run that could not be planned, unless a cancel came in first: `Died` when planning ended without
+     * an answer, such as its worker killed, `PlanFailed` when the revision's pipeline didn't plan.
+     */
+    const unplanned = (
+      run: Rows.RunRow,
+      message: string,
+      tag: "PlanFailed" | "Died" = "PlanFailed",
+    ) =>
       Effect.gen(function* () {
         const ended =
-          yield* db(sql`update runs set status = 'errored', error = ${message}, finished_at = ${Date.now()}
+          yield* db(sql`update runs set status = 'errored', error = ${message}, error_tag = ${tag}, finished_at = ${Date.now()}
         where id = ${run.id} and status in ('queued', 'planning') returning id`);
 
         if (ended.length === 0) return null;
@@ -939,21 +946,26 @@ export const layerCore = Layer.effect(RunsCore)(
         // What a fresh plan job reads from the forge, which an adopted one's worker already has.
         const pipelineDir =
           taken !== undefined
-            ? { dir: "", error: null }
+            ? { dir: "", error: null, tag: null }
             : yield* mirror.fetch(run.project).pipe(
                 Effect.andThen(mirror.pipelineDir(run.project, run.sha)),
-                Effect.map((dir) => ({ dir, error: null })),
+                Effect.map((dir) => ({ dir, error: null, tag: null })),
                 Effect.catch((e) =>
                   Effect.succeed({
                     dir: null,
                     error:
                       e._tag === "NoPipeline" ? "no .calder/ci.ts at this revision" : e.message,
+                    tag: e._tag === "NoPipeline" ? ("PlanFailed" as const) : ("Died" as const),
                   }),
                 ),
               );
 
         if (pipelineDir.dir === null)
-          return yield* unplanned(run, pipelineDir.error ?? "could not read the revision");
+          return yield* unplanned(
+            run,
+            pipelineDir.error ?? "could not read the revision",
+            pipelineDir.tag ?? "Died",
+          );
 
         // A push to another branch than the default, such as one with a pull request open, which has its own
         // run, mostly matches no rule. Which branches the push rules name comes from an earlier plan of the
@@ -1111,6 +1123,7 @@ export const layerCore = Layer.effect(RunsCore)(
               : result._tag === "Died"
                 ? result.message
                 : "planning failed",
+            result._tag === "PlanFailed" ? "PlanFailed" : "Died",
           );
         }
 
@@ -1286,6 +1299,7 @@ export const layerCore = Layer.effect(RunsCore)(
             return yield* unplanned(
               run,
               `Calder could not plan the run: ${defect instanceof Error ? defect.message : String(defect)}`,
+              "Died",
             );
           }),
         ),
@@ -3669,19 +3683,30 @@ export const layerCore = Layer.effect(RunsCore)(
               build = evaluated.build ?? build;
 
               if (build.drv === null) {
-                const [tag, message] =
+                const message = `${build.attr} did not evaluate`;
+
+                // An evaluation that ended without an answer, such as one killed, failed for its host, not
+                // for the code: the merge queue runs a train again for that rather than halving it.
+                if (alone.result._tag === "Died" || alone.result._tag === "Lost")
+                  return yield* settle(run, now, {
+                    status: "died",
+                    error: { tag: "Died", message: `${message}: ${why(alone.result)}`, json: null },
+                  });
+
+                const large =
+                  alone.result._tag === "Evaluated" ? alone.result.tooLarge[name] : undefined;
+
+                const error =
                   alone.result._tag !== "Evaluated"
-                    ? ["EvaluationFailed", `${build.attr} did not evaluate: ${why(alone.result)}`]
-                    : alone.result.tooLarge[name] !== undefined
-                      ? ["TooLarge", alone.result.tooLarge[name]]
-                      : [
-                          "EvaluationFailed",
-                          `${build.attr} did not evaluate: ${alone.result.errors?.[name] ?? "it threw"}`,
-                        ];
+                    ? why(alone.result)
+                    : (alone.result.errors?.[name] ?? "it threw");
 
                 return yield* settle(run, now, {
                   status: "failed",
-                  error: { tag, message, json: null },
+                  error:
+                    large === undefined
+                      ? { tag: "EvaluationFailed", message: `${message}: ${error}`, json: null }
+                      : { tag: "TooLarge", message: large, json: null },
                 });
               }
             }
