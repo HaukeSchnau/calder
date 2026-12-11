@@ -90,7 +90,7 @@ const later = Effect.sleep("3500 millis");
 
 describe("Calder's comment on a pull request", () => {
   it.live(
-    "takes notes only from the pull request's newest run, a few seconds later, and edits only when its state changed",
+    "takes notes only from the pull request's newest run, a few seconds later, and edits only when its text changed",
     () =>
       Effect.gen(function* () {
         const { sql, service, posted } = yield* setup;
@@ -108,7 +108,13 @@ describe("Calder's comment on a pull request", () => {
         yield* later;
         expect(posted).toHaveLength(1);
 
+        // A step's progress changes nothing the comment says until the run ends.
         yield* sql`update steps set status = 'passed', finished_at = 9 where run_id = 'app-2' and name = 'lint'`;
+        yield* service.touch("app-2");
+        yield* later;
+        expect(posted).toHaveLength(1);
+
+        yield* sql`update runs set status = 'passed', finished_at = 9 where id = 'app-2'`;
         yield* service.touch("app-2");
         yield* later;
         expect(posted).toHaveLength(2);

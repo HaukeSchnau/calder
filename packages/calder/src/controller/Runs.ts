@@ -2415,12 +2415,16 @@ export const layerCore = Layer.effect(RunsCore)(
               ? (yield* workspace(pool, run.project, options.remote === true)).path
               : null;
 
-            // Once it has its slot, so a build that waits for one holds none of the agent's room meanwhile.
+            // Once it has its slot, so a build that waits for one holds none of the agent's room meanwhile,
+            // and with its slot set aside, so other builds take it while this one waits for the room.
             if (options.reserve !== undefined)
-              yield* agents.hold(options.reserve.agent, options.reserve.memory, {
-                label: `${run.id} ${row.name}`,
-                onWaiting: (reason) => waiting(run.id, row.name, reason),
-              });
+              yield* options.slots.aside(
+                claim,
+                agents.hold(options.reserve.agent, options.reserve.memory, {
+                  label: `${run.id} ${row.name}`,
+                  onWaiting: (reason) => waiting(run.id, row.name, reason),
+                }),
+              );
             let agent: string | undefined;
 
             // A new job of the step's shard takes the place of the ones before, such as one an agent lost:
