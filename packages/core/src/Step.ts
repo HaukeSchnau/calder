@@ -166,7 +166,7 @@ export type Def =
       readonly env: { readonly [env: string]: string };
       readonly platform: Platform | undefined;
       readonly reuse: "never" | undefined;
-      readonly offload: false | undefined;
+      readonly offload: false | "always" | undefined;
       readonly lease: true | string | undefined;
       /** Hosts a pull request's task reaches on private addresses (Task `reach`). Older steps lack it. */
       readonly reach?: ReadonlyArray<string>;

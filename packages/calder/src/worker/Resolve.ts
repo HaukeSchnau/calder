@@ -2612,6 +2612,7 @@ export const resolve = (
                   secrets: [...Step.taskSecrets(def)],
                   platform: def.platform ?? null,
                   offload: def.offload !== false,
+                  ...(def.offload === "always" ? { agentsOnly: true } : {}),
                   ...(systemsOf(p) === undefined ? {} : { systems: systemsOf(p)! }),
                   preview: p.preview,
                   lease: def.lease ?? false,

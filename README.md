@@ -148,7 +148,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   the store, so it may hold secrets the schema leaves out. A task with another `platform`
   than the controller's runs on an agent of that platform (`calder agent`, trusted runs only). An agent of
   the controller's platform with a free slot also takes trusted tasks off the controller, unless the
-  task says `offload: false` because it needs the controller's host. A task that may run on other systems
+  task says `offload: false` because it needs the controller's host. One that says `offload: "always"`, such as
+  `Expo.playInternal`, whose Android SDK only an agent's host has, runs on such an agent only and waits for one
+  however long. A task that may run on other systems
   (`systems`) gets no controller slot while an agent of them on another host offers slots and holds its
   expected peak: it waits for that agent, so the controller's slots stay for what only the controller
   runs. It takes one once no such agent is left or after 20 minutes. Critical work, such as a step a

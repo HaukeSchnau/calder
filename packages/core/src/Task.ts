@@ -65,9 +65,11 @@ export interface Options<R, O extends { readonly [name: string]: string }, A = v
   /**
    * `false`: the task runs on the controller's host, never on an agent that only takes load off it,
    * such as a task that writes to a directory only that host has. Tasks of another `platform` still
-   * run on their platform's agents.
+   * run on their platform's agents. `"always"`: it runs on an agent only, never on the controller's
+   * host, and waits for one however long, such as a task that needs a toolchain only the agents' hosts
+   * provide.
    */
-  readonly offload?: false;
+  readonly offload?: false | "always";
   /**
    * Store paths the task deploys, by the environment variable that gets each path, such as
    * `{ CALDER_BUNDLE: bundle }`. The task waits for those steps; holding the lease, it publishes each path

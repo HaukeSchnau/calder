@@ -104,6 +104,8 @@ export const PlannedStep = Schema.Struct({
       platform: Schema.NullOr(Schema.String),
       /** False when the task must run on the controller's host; plans from before it was added lack it. */
       offload: Schema.optional(Schema.Boolean),
+      /** True when the task runs on agents only (Task `offload: "always"`). Older plans lack it. */
+      agentsOnly: Schema.optional(Schema.Boolean),
       /**
        * Other systems whose agents may run the task when it offloads: the Linux systems whose dev shells of
        * the task and its setup evaluated. Its result counts under its key, as if it ran on the run's system.
