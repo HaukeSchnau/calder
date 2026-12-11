@@ -52,13 +52,14 @@ describe("builds", () => {
   );
 
   it.live(
-    "a build with a reserve waits for room on its agent once it has a slot, says so, and frees it when it ends",
+    "a build with a reserve waits for room on its agent once it has a slot, which another build takes meanwhile, says so, and frees it when it ends",
     () =>
       Effect.gen(function* () {
         const GiB = 1024 ** 3;
         const drill = build("rebuild-drill", "x86_64-linux");
         const room = yield* Deferred.make<void>();
         const told = yield* Deferred.make<void>();
+        const plainRan = yield* Deferred.make<void>();
         const asked: Array<unknown> = [];
         const waits: Array<unknown> = [];
         let held = 0;
@@ -70,6 +71,7 @@ describe("builds", () => {
               ...drill,
               build: { ...drill.build!, reserve: { agent: "dev-hauke-tasks", memory: 5.5 * GiB } },
             },
+            build("plain", "x86_64-linux"),
           ],
           hold: (agent, bytes, options) =>
             Effect.acquireRelease(
@@ -82,9 +84,14 @@ describe("builds", () => {
               }),
               () => Effect.sync(() => held--),
             ),
-          work: () => Effect.sync(() => void (heldWhileBuilding = held)),
+          // The test config has one build slot: the plain build runs while the drill waits for its room.
+          work: (name) =>
+            name === "plain"
+              ? Deferred.succeed(plainRan, undefined)
+              : Effect.sync(() => void (heldWhileBuilding = held)),
           meanwhile: Effect.gen(function* () {
             yield* Deferred.await(told);
+            yield* Deferred.await(plainRan);
             const sql = yield* SqlClient.SqlClient;
             waits.push(
               ...(yield* sql`select status, waiting from steps where run_id = 'app-2' and name = 'rebuild-drill'`),

@@ -76,6 +76,8 @@ interface Holder {
   readonly critical: boolean;
   /** Bytes of the host's memory it holds a place for, in a pool with `memory`. */
   readonly reserves: number;
+  /** While its job waits for something other than this pool, such as an agent's memory, it holds no slot (`aside`). */
+  aside: boolean;
 }
 
 /** A pool's side of a host gate: the waiting claim it would grant next, and granting it. */
@@ -278,16 +280,21 @@ export const make = (options: {
   const lane = options.lane ?? 0;
   const waiters: Array<Waiter> = [];
   const holders: Array<Holder> = [];
-  const byProject = new Map<string, number>();
+  /** The holder of each claim that `with` runs, for `aside`. */
+  const held = new Map<Claim, Holder>();
   /** The slot each granted waiter holds, until its fiber picks it up. */
   const holding = new Map<Deferred.Deferred<void>, Holder>();
   let seq = 0;
 
+  /** The holders that hold a slot, not those set `aside`. */
+  const counted = () => holders.filter((h) => !h.aside);
+  const ofProject = (project: string) => counted().filter((h) => h.project === project).length;
+
   const fits = (project: string) =>
-    options.perProject === undefined || (byProject.get(project) ?? 0) < options.perProject;
+    options.perProject === undefined || ofProject(project) < options.perProject;
 
   const under = (project: string) =>
-    options.maxPerProject === undefined || (byProject.get(project) ?? 0) < options.maxPerProject;
+    options.maxPerProject === undefined || ofProject(project) < options.maxPerProject;
 
   const gate = options.memory;
 
@@ -314,6 +321,7 @@ export const make = (options: {
       label: claim.label ?? claim.project,
       critical: claim.critical === true,
       reserves: reservation(claim),
+      aside: false,
     };
 
     if (gate !== undefined) {
@@ -322,7 +330,6 @@ export const make = (options: {
     }
 
     holders.push(holder);
-    byProject.set(claim.project, (byProject.get(claim.project) ?? 0) + 1);
 
     return holder;
   };
@@ -343,10 +350,14 @@ export const make = (options: {
    */
   const free = (w: Claim) => {
     if (!under(w.project)) return false;
-    const running = holders.length;
-    const regular = running - Math.min(lane, holders.filter((h) => h.critical).length);
+    const running = counted();
+    const regular = running.length - Math.min(lane, running.filter((h) => h.critical).length);
 
-    if (w.critical === true) return running < options.capacity + lane;
+    // Work back from `aside` may run past capacity, which leaves the lane to critical work all the same.
+    if (w.critical === true)
+      return (
+        running.length < options.capacity + lane || running.filter((h) => h.critical).length < lane
+      );
 
     if (yields(w))
       return regular < options.capacity - 1 && !waiters.some((o) => !yields(o) && !away(o));
@@ -401,7 +412,6 @@ export const make = (options: {
 
       if (index < 0) return;
       holders.splice(index, 1);
-      byProject.set(holder.project, (byProject.get(holder.project) ?? 1) - 1);
 
       if (gate !== undefined) {
         gate.admitted--;
@@ -516,16 +526,17 @@ export const make = (options: {
             .filter((w) => ahead(w, self)).length);
 
     // A check doesn't count the critical work in the lane, since the lane is beyond the capacity.
-    const inLane = Math.min(lane, holders.filter((h) => h.critical).length);
+    const running = counted();
+    const inLane = Math.min(lane, running.filter((h) => h.critical).length);
 
     const busy =
       claim.critical === true
-        ? `${holders.length} of ${options.capacity}${lane > 0 ? ` (+${lane} for deploys)` : ""} busy`
-        : `${holders.length - inLane} of ${options.capacity} busy${inLane > 0 ? ` (+${inLane} ${inLane === 1 ? "deploy or preview" : "deploys or previews"})` : ""}`;
+        ? `${running.length} of ${options.capacity}${lane > 0 ? ` (+${lane} for deploys)` : ""} busy`
+        : `${running.length - inLane} of ${options.capacity} busy${inLane > 0 ? ` (+${inLane} ${inLane === 1 ? "deploy or preview" : "deploys or previews"})` : ""}`;
 
     // Reasons reach pull requests' comments, so other projects' steps stay nameless.
-    const others = holders.filter((h) => h.project !== claim.project).length;
-    const own = holders.filter((h) => h.project === claim.project).map((h) => h.label);
+    const others = running.filter((h) => h.project !== claim.project).length;
+    const own = running.filter((h) => h.project === claim.project).map((h) => h.label);
 
     const who = [
       ...own.slice(0, 4),
@@ -587,7 +598,14 @@ export const make = (options: {
     ) =>
       Effect.uninterruptibleMask((restore) =>
         restore(onWaiting === undefined ? acquire(claim) : reporting(claim, onWaiting)).pipe(
-          Effect.flatMap((holder) => restore(effect).pipe(Effect.ensuring(release(holder)))),
+          Effect.flatMap((holder) => {
+            held.set(claim, holder);
+
+            return restore(effect).pipe(
+              Effect.ensuring(Effect.sync(() => held.delete(claim))),
+              Effect.ensuring(release(holder)),
+            );
+          }),
         ),
       ),
     /**
@@ -597,7 +615,50 @@ export const make = (options: {
      */
     reserve: (project: string, label?: string, memory?: number | null) =>
       release(take({ project, label: label ?? `${project} (adopted)`, memory: memory ?? null })),
-    usage: () => ({ running: holders.length, waiting: waiters.length, capacity: options.capacity }),
+    /**
+     * Runs `effect`, part of the job `with` runs for `claim`, which calls `park` once it has to wait, such
+     * as for a build's reserve on an agent. From then until `effect` ends the claim holds no slot: other
+     * claims take it meanwhile. Afterwards it holds its slot again at once, even past capacity, and the
+     * claims that wait go only once the pool is under it again. Four rebuild drills that took turns on
+     * one agent's memory held all of fleet's x86_64-linux build slots for hours while they waited (F76).
+     * What it reserved of this host's memory (`memory`) stays reserved: an agent on this host waits for
+     * that room, and its hold doesn't see what the pool's other jobs reserved. One that reserved none, whose
+     * agent runs elsewhere, doesn't count as the host's job meanwhile, so the host's first job still starts
+     * whatever its memory (`hostGate`).
+     */
+    aside: <A, E, R>(claim: Claim, effect: (park: Effect.Effect<void>) => Effect.Effect<A, E, R>) =>
+      Effect.suspend(() => {
+        const holder = held.get(claim);
+        // Whoever calls `park` may do so late, such as Agents' `grantHolds` for a hold it read before the
+        // hold ended: once `effect` ended, it parks nothing.
+        let ended = false;
+
+        const elsewhere = holder !== undefined && gate !== undefined && holder.reserves === 0;
+
+        const park = Effect.sync(() => {
+          if (holder === undefined || holder.aside || ended) return;
+          holder.aside = true;
+
+          if (elsewhere) gate.admitted--;
+          grant();
+        });
+
+        const back = Effect.sync(() => {
+          ended = true;
+
+          if (holder === undefined || !holder.aside) return;
+          holder.aside = false;
+
+          if (elsewhere) gate.admitted++;
+        });
+
+        return effect(park).pipe(Effect.ensuring(back));
+      }),
+    usage: () => ({
+      running: counted().length,
+      waiting: waiters.length,
+      capacity: options.capacity,
+    }),
     /** Bytes of this host's memory a claim reserves here, or null in a pool without `memory`. */
     reservation: (claim: Claim) => (gate === undefined ? null : reservation(claim)),
 

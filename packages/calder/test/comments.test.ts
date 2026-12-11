@@ -32,8 +32,7 @@ const step = (name: string, fields: Partial<Domain.StepRun>): Domain.StepRun =>
 describe("Calder's comment on a pull request", () => {
   it("links the preview with how long after the push it was ready, next to the checks and their times", () => {
     const body = render({
-      run,
-      now: at + 100_000,
+      run: { ...run, status: "failed", finishedAt: at + 100_000 },
       link: "https://calder.example/app/#/run/studienbuch-21",
       notes: [
         {
@@ -74,13 +73,13 @@ describe("Calder's comment on a pull request", () => {
         "Preview: https://pr-5.example",
         "<sub>1m 31s after the push</sub>",
         "",
-        "**Run 21** running, 1m 40s so far · `abcdef123456` · planned in 3 s · [steps](https://calder.example/app/#/run/studienbuch-21)",
+        "**Run 21** failed in 1m 40s · `abcdef123456` · planned in 3 s · [steps](https://calder.example/app/#/run/studienbuch-21)",
         "",
         "| Step | Status | Waited | Took |",
         "| --- | --- | ---: | ---: |",
         "| bundle · | passed | 2 s | 58 s |",
         "| preview-url · | passed | 0 s | 12 s |",
-        "| lint | running | 4 s | 1m 33s so far |",
+        "| lint | running | 4 s | 1m 33s |",
         "| test-web | waiting for a task slot: 3 of 3 busy: t3code-452 test-server |  |  |",
         "| e2e-web | waiting for lint to pass |  |  |",
         "",
@@ -90,10 +89,34 @@ describe("Calder's comment on a pull request", () => {
     );
   });
 
-  it("says a task whose each matched no file had none, instead of counting it as reused", () => {
+  it("shows a run that hasn't ended only by its link, so its steps' progress edits nothing", () => {
     const body = render({
       run,
-      now: at,
+      link: "l",
+      notes: [
+        {
+          step: "preview-url",
+          run: { id: "studienbuch-21", number: 21 },
+          markdown: "Preview: u",
+          at: at + 91_000,
+        },
+      ],
+      steps: [step("lint", { status: "running", queuedAt: at, startedAt: at + 3_000 })],
+    });
+
+    expect(body).toBe(
+      [
+        "Preview: u",
+        "<sub>1m 31s after the push</sub>",
+        "",
+        "**Run 21** in progress · `abcdef123456` · [steps](l)",
+      ].join("\n"),
+    );
+  });
+
+  it("says a task whose each matched no file had none, instead of counting it as reused", () => {
+    const body = render({
+      run: { ...run, status: "passed", finishedAt: at },
       link: "l",
       notes: [],
       steps: [step("test-ui", { status: "reused", files: { total: 0, ran: 0, flaky: 0 } })],
@@ -109,7 +132,6 @@ describe("Calder's comment on a pull request", () => {
   it("keeps an earlier run's preview until the newest run says otherwise", () => {
     const body = render({
       run,
-      now: at,
       link: "l",
       notes: [
         {
