@@ -284,6 +284,31 @@ describe("Slots", () => {
     }),
   );
 
+  it.effect("parks nothing once the wait ended, however late `park` comes", () =>
+    Effect.gen(function* () {
+      const slots = Slots.make({ capacity: 1 });
+      const { order, hold, job } = yield* harness(slots);
+      const drillClaim = { project: "fleet", expected: minutes(5), run: 0 };
+      let late = Effect.void;
+
+      yield* Effect.forkChild(
+        slots.with(
+          drillClaim,
+          slots
+            .aside(drillClaim, (park) => Effect.sync(() => void (late = park)))
+            .pipe(Effect.andThen(Deferred.await(hold))),
+        ),
+      );
+
+      yield* Effect.yieldNow;
+      yield* late;
+      yield* job("plain", { project: "fleet", expected: minutes(5), run: 1 });
+      yield* Effect.yieldNow;
+      expect(order).toEqual([]);
+      yield* Deferred.succeed(hold, undefined);
+    }),
+  );
+
   it.effect("starts background work that waited only for claims withdrawn or given up", () =>
     Effect.gen(function* () {
       const slots = Slots.make({ capacity: 3, maxPerProject: 1 });

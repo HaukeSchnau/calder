@@ -216,6 +216,9 @@ export const layer = Layer.effect(Comments)(
         on conflict (project, pr, step) do update set comment_id = ${id}`);
         shown.set(key, body);
       }).pipe(
+        // Gitea's requests have no timeout of their own, and a hung one would hold the pull request's
+        // later updates (`one`).
+        Effect.timeout("1 minute"),
         Effect.catchCause((cause) =>
           Effect.logWarning(`updating the comment on ${project} #${pr} failed`, cause),
         ),

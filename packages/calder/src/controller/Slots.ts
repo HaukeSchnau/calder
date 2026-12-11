@@ -629,14 +629,20 @@ export const make = (options: {
           gate.reserved += sign * holder.reserves;
         };
 
+        // Whoever calls `park` may do so late, such as Agents' `grantHolds` for a hold it read before the
+        // hold ended: once `effect` ended, it parks nothing.
+        let ended = false;
+
         const park = Effect.sync(() => {
-          if (holder === undefined || holder.aside) return;
+          if (holder === undefined || holder.aside || ended) return;
           holder.aside = true;
           count(-1);
           grant();
         });
 
         const back = Effect.sync(() => {
+          ended = true;
+
           if (holder === undefined || !holder.aside) return;
           holder.aside = false;
           count(1);
