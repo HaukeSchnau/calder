@@ -309,6 +309,34 @@ describe("Slots", () => {
     }),
   );
 
+  it.effect("leaves the lane to critical work while claims back from aside run past capacity", () =>
+    Effect.gen(function* () {
+      const slots = Slots.make({ capacity: 1, lane: 1 });
+      const { order, hold, job } = yield* harness(slots);
+      const room = yield* Deferred.make<void>();
+      const drillClaim = { project: "fleet", expected: minutes(5), run: 0 };
+
+      yield* Effect.forkChild(
+        slots.with(
+          drillClaim,
+          slots
+            .aside(drillClaim, (park) => Effect.andThen(park, Deferred.await(room)))
+            .pipe(Effect.andThen(Deferred.await(hold))),
+        ),
+      );
+
+      yield* Effect.yieldNow;
+      yield* job("plain", { project: "fleet", expected: minutes(5), run: 1 });
+      yield* Effect.yieldNow;
+      yield* Deferred.succeed(room, undefined);
+      yield* Effect.yieldNow;
+      yield* job("preview", { project: "fleet", expected: minutes(1), run: 2, critical: true });
+      yield* Effect.yieldNow;
+      expect(order).toEqual(["plain", "preview"]);
+      yield* Deferred.succeed(hold, undefined);
+    }),
+  );
+
   it.effect("starts background work that waited only for claims withdrawn or given up", () =>
     Effect.gen(function* () {
       const slots = Slots.make({ capacity: 3, maxPerProject: 1 });
@@ -658,31 +686,35 @@ describe("pools that share this host's memory", () => {
     };
   };
 
-  it.effect("give the memory of a claim parked aside to another pool's job", () =>
-    Effect.gen(function* () {
-      const { plans, tasks } = pools(1, { free: 12 * GiB, pressure: 0 });
-      const task = yield* harness(tasks);
-      const room = yield* Deferred.make<void>();
-      const drill = { project: "fleet", expected: minutes(5), run: 0, memory: 5 * GiB };
-      const parked = { ...drill, run: 1 };
+  it.effect(
+    "keep the memory a claim parked aside reserved, for the agent on this host it waits for",
+    () =>
+      Effect.gen(function* () {
+        const { plans, tasks } = pools(1, { free: 8 * GiB, pressure: 0 });
+        const task = yield* harness(tasks);
+        const room = yield* Deferred.make<void>();
+        const drill = { project: "fleet", expected: minutes(5), run: 0, memory: 5 * GiB };
 
-      // Two builds that wait for their room elsewhere: the second took the first's slot.
-      for (const claim of [drill, parked])
         yield* Effect.forkChild(
           plans.with(
-            claim,
-            plans.aside(claim, (park) => Effect.andThen(park, Deferred.await(room))),
+            drill,
+            plans.aside(drill, (park) => Effect.andThen(park, Deferred.await(room))),
           ),
         );
 
-      yield* Effect.yieldNow;
-      yield* task.job("test", { project: "t3code", expected: minutes(5), run: 0, memory: 3 * GiB });
-      yield* Effect.yieldNow;
-      // Neither holds its 5 GiB while it waits: the 3 GiB job fits into 12 free.
-      expect(task.order).toEqual(["test"]);
-      yield* Deferred.succeed(room, undefined);
-      yield* Deferred.succeed(task.hold, undefined);
-    }),
+        yield* Effect.yieldNow;
+        yield* task.job("test", {
+          project: "t3code",
+          expected: minutes(5),
+          run: 0,
+          memory: 4 * GiB,
+        });
+        yield* Effect.yieldNow;
+        // The drill's VMs will need its 5 GiB once its agent grants it: 4 more don't fit into 8.
+        expect(task.order).toEqual([]);
+        yield* Deferred.succeed(room, undefined);
+        yield* Deferred.succeed(task.hold, undefined);
+      }),
   );
 
   it.effect("start the first job of all of them however full the host, and no other", () =>

@@ -76,7 +76,7 @@ interface Holder {
   readonly critical: boolean;
   /** Bytes of the host's memory it holds a place for, in a pool with `memory`. */
   readonly reserves: number;
-  /** While its job waits for something other than this pool, such as an agent's memory, it holds no slot nor any of the host's memory (`aside`). */
+  /** While its job waits for something other than this pool, such as an agent's memory, it holds no slot (`aside`). */
   aside: boolean;
 }
 
@@ -353,7 +353,11 @@ export const make = (options: {
     const running = counted();
     const regular = running.length - Math.min(lane, running.filter((h) => h.critical).length);
 
-    if (w.critical === true) return running.length < options.capacity + lane;
+    // Work back from `aside` may run past capacity, which leaves the lane to critical work all the same.
+    if (w.critical === true)
+      return (
+        running.length < options.capacity + lane || running.filter((h) => h.critical).length < lane
+      );
 
     if (yields(w))
       return regular < options.capacity - 1 && !waiters.some((o) => !yields(o) && !away(o));
@@ -613,22 +617,16 @@ export const make = (options: {
       release(take({ project, label: label ?? `${project} (adopted)`, memory: memory ?? null })),
     /**
      * Runs `effect`, part of the job `with` runs for `claim`, which calls `park` once it has to wait, such
-     * as for a build's reserve on an agent. From then until `effect` ends the claim holds no slot nor any
-     * of the host's memory (`memory`): other claims take them meanwhile. Afterwards it holds them again at
-     * once, even past capacity, and the claims that wait go only once the pool is under it again. Four
-     * rebuild drills that took turns on one agent's memory held all of fleet's x86_64-linux build slots
-     * for hours while they waited (F76).
+     * as for a build's reserve on an agent. From then until `effect` ends the claim holds no slot: other
+     * claims take it meanwhile. Afterwards it holds its slot again at once, even past capacity, and the
+     * claims that wait go only once the pool is under it again. Four rebuild drills that took turns on
+     * one agent's memory held all of fleet's x86_64-linux build slots for hours while they waited (F76).
+     * What it reserved of this host's memory (`memory`) stays reserved: an agent on this host waits for
+     * that room, and its hold doesn't see what the pool's other jobs reserved.
      */
     aside: <A, E, R>(claim: Claim, effect: (park: Effect.Effect<void>) => Effect.Effect<A, E, R>) =>
       Effect.suspend(() => {
         const holder = held.get(claim);
-
-        const count = (sign: 1 | -1) => {
-          if (holder === undefined || gate === undefined) return;
-          gate.admitted += sign;
-          gate.reserved += sign * holder.reserves;
-        };
-
         // Whoever calls `park` may do so late, such as Agents' `grantHolds` for a hold it read before the
         // hold ended: once `effect` ended, it parks nothing.
         let ended = false;
@@ -636,16 +634,13 @@ export const make = (options: {
         const park = Effect.sync(() => {
           if (holder === undefined || holder.aside || ended) return;
           holder.aside = true;
-          count(-1);
           grant();
         });
 
         const back = Effect.sync(() => {
           ended = true;
 
-          if (holder === undefined || !holder.aside) return;
-          holder.aside = false;
-          count(1);
+          if (holder !== undefined) holder.aside = false;
         });
 
         return effect(park).pipe(Effect.ensuring(back));
