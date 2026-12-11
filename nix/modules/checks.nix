@@ -80,9 +80,10 @@ lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
   };
 
   # A job's unit reads its own token and no other job's of its pool, whose user may read them all,
-  # neither in the jobs' directory nor through the other job's processes.
-  calder-job-tokens = pkgs.testers.runNixOSTest {
-    name = "calder-job-tokens";
+  # neither in the jobs' directory nor through the other job's processes. A pull request's unit has a
+  # link that is up beside loopback, so a browser in it reports online, and still no route out.
+  calder-job-sandbox = pkgs.testers.runNixOSTest {
+    name = "calder-job-sandbox";
     nodes.machine = {
       imports = [ controller ];
       services.calder.controller = {
@@ -95,6 +96,9 @@ lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
           pkgs.writeShellScriptBin "calder" ''
             [[ $2 == other ]] && exec sleep infinity
             {
+              ${pkgs.iproute2}/bin/ip -o link show up | sed 's/^/up /'
+              ${pkgs.iproute2}/bin/ip route get 1.1.1.1 || echo "no route to 1.1.1.1"
+              ${pkgs.iproute2}/bin/ip route get 2606:4700::1111 || echo "no route to 2606:4700::1111"
               echo "own $(cat "$CALDER_TOKEN_FILE")"
               echo "listed" /run/calder/jobs/*
               cat /run/calder/jobs/other.token
@@ -152,6 +156,10 @@ lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
       assert "own token-own" in probe, "the job didn't read its own token"
       assert "listed /run/calder/jobs/own.token\n" in probe, "the job sees other jobs' tokens"
       assert "token-other" not in probe, "the job read another job's token"
+      up = [l for l in probe.splitlines() if l.startswith("up ") and ": lo:" not in l and "LOWER_UP" in l]
+      assert up, "no link but loopback is up in a pull request's job, so a browser there reports offline"
+      for address in ["1.1.1.1", "2606:4700::1111"]:
+          assert f"no route to {address}" in probe, f"a pull request's job has a route to {address}"
     '';
   };
 }

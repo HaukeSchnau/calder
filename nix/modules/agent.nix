@@ -119,7 +119,7 @@ let
     unitConfig.CollectMode = "inactive-or-failed";
     serviceConfig =
       import ./worker-sandbox.nix {
-        inherit pool;
+        inherit pkgs pool;
         inherit (cfg) memory;
         limits = !uncapped;
         slice = "${jobsSlice}.slice";

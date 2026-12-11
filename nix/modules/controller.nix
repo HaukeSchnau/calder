@@ -168,7 +168,7 @@ let
     // lib.optionalAttrs (sandboxed pool) { CALDER_EGRESS = "${runtimeDir}/egress.sock"; };
     serviceConfig =
       import ./worker-sandbox.nix {
-        inherit pool;
+        inherit pkgs pool;
         limits = !uncapped;
         slice = "${jobsSlice}.slice";
         writable = [

@@ -101,5 +101,5 @@ job. On a Mac the agent's plist names a fixed start script, so a switch leaves i
 
 `checks.<system>.calder-agent-retention`, `calder-agent-slots`, `calder-linux-vm` and `calder-workspace-retention` run the
 helpers' unit tests. `checks.x86_64-linux.calder-switch` boots a VM whose agent user switches through
-`calder-switch` and back, and `calder-job-tokens` one whose job reads its own token and no other job's
-of its pool; both need KVM.
+`calder-switch` and back, and `calder-job-sandbox` one whose job reads its own token and no other job's
+of its pool, and whose pull request's job has a link up beside loopback but no route out; both need KVM.
