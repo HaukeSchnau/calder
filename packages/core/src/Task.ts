@@ -59,9 +59,12 @@ export interface Options<R, O extends { readonly [name: string]: string }, A = v
    * `"never"`: the task runs every time, also where its rule reuses results, such as a task that checks
    * the machine rather than the code. The rule's `reuse` still applies to its other steps. A rerun
    * (`calder rerun`) takes its result from the run it repeats where it passed there with the same key and
-   * secrets, unless `--force`.
+   * secrets, unless `--force`. `"key"`: the task takes an earlier result with its key also when it runs
+   * after an action, which otherwise rules that out: `after` only orders it, and its key covers what it
+   * reads, such as a store build that waits for a deploy so its upload never meets an older server.
+   * Steps after it still count the action. A task with a `lease` takes only its step's latest result.
    */
-  readonly reuse?: "never";
+  readonly reuse?: "never" | "key";
   /**
    * `false`: the task runs on the controller's host, never on an agent that only takes load off it,
    * such as a task that writes to a directory only that host has. Tasks of another `platform` still
@@ -110,8 +113,10 @@ export interface Options<R, O extends { readonly [name: string]: string }, A = v
   /**
    * For a deploy, such as a task with a `lease`: its command runs `calder-pass` just before stopping it
    * stops being harmless, such as before an upload. A superseded run's started deploy finishes, but one
-   * with this stops like any other task until `calder-pass` asks to go on. From then on it finishes;
-   * `calder-pass` fails once the run was superseded, and the command must then not go on.
+   * with this stops until `calder-pass` asks to go on, once an active run builds its step with another
+   * key and none may take its result.
+   * From then on it finishes; `calder-pass` fails once the deploy stopped, and the command must then
+   * not go on.
    */
   readonly pointOfNoReturn?: boolean;
 }

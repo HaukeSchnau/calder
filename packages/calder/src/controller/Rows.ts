@@ -723,6 +723,31 @@ export const liveBuilds = (project: string) =>
   }).pipe(Effect.orDie);
 
 /**
+ * Whether a superseded run's deploy of step `name` with `key` should stop: another active run of its
+ * branch or pull request builds that step with another key, and no active run of the project has a step
+ * that hasn't ended, may take an earlier result (`reusable`) and has this key. A newer run that fails before it knows its key, or still plans,
+ * stops nothing.
+ */
+export const builtInstead = (run: RunRow, name: string, key: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    const rows = yield* sql<{ readonly other: number; readonly same: number }>`
+      select
+        exists (select 1 from runs r join steps s on s.run_id = r.id
+          where r.project = ${run.project} and r.id != ${run.id} and r.status in ('queued', 'planning', 'running')
+            and r.branch is ${run.branch} and r.pr is ${run.pr} and s.name = ${name} and s.status in ('pending', 'queued', 'running') and s.key != ${key}) as other,
+        exists (select 1 from runs r join steps s on s.run_id = r.id
+          where r.project = ${run.project} and r.id != ${run.id} and r.status in ('queued', 'planning', 'running')
+            and s.key = ${key} and s.status in ('pending', 'queued', 'running')
+            and json_extract(s.spec, '$.neverReuse') = 0
+            and (r.reuse = 'all'
+              or (r.reuse = 'builds' and json_array_length(s.spec, '$.task.outputs') > 0))) as same`;
+
+    return rows[0]?.other === 1 && rows[0]?.same === 0;
+  }).pipe(Effect.orDie);
+
+/**
  * The active runs a new run of `sha` replaces, since a newer revision makes them pointless: runs of older
  * revisions of the same pull request, or of the same branch for a push or a check. A push also replaces
  * scheduled runs of older revisions of its branch. Their deploys would skip anyway once the branch moved on,

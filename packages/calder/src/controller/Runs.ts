@@ -2277,8 +2277,9 @@ export const layerCore = Layer.effect(RunsCore)(
         /** Completing it takes the job out of the queue if it hasn't started; a started job runs on. */
         readonly withdraw?: Deferred.Deferred<void>;
         /**
-         * Whether a started build of a superseded run should stop now, asked when the run is superseded and
-         * every 30 s after. Other started jobs stop at once, freeing their slots, except deploys.
+         * Whether a started build or deploy of a superseded run should stop now, asked when the run is
+         * superseded and every 30 s after. Other started jobs stop at once, freeing their slots, and a deploy
+         * then stops only before its point of no return.
          */
         readonly stops?: Effect.Effect<boolean>;
         /** Marks the key, such as the derivation a build builds, as in flight while the job runs, once it started. */
@@ -2558,11 +2559,11 @@ export const layerCore = Layer.effect(RunsCore)(
             Effect.gen(function* () {
               if (startedAt === null) return withdrawn;
 
-              if (deploys) yield* gate?.withdraw ?? Effect.never;
-
               if (options.stops !== undefined) {
                 while (!(yield* options.stops)) yield* Effect.sleep(neededEvery);
               }
+
+              if (deploys) yield* gate?.withdraw ?? Effect.never;
 
               yield* logTo(
                 run,
@@ -4213,13 +4214,23 @@ export const layerCore = Layer.effect(RunsCore)(
         const reusable = Rows.reusable(spec, reuse);
         const takes = Trust.reusable(poolOf(run), "result", reuse);
 
+        // A deploy takes only its step's latest result, and none while a build of another key runs or records
+        // its outcome: after A, B and back to A, A's earlier result isn't what its target has, or will have.
+        const latest = (k: string) =>
+          Rows.leased(task) && count === 1
+            ? sql`and created_at = (select max(l.created_at) from results l join runs on runs.id = l.run_id
+              where runs.project = ${run.project} and l.step = ${name} and l.status = 'passed')
+              and not exists (select 1 from steps o join runs on runs.id = o.run_id
+              where runs.project = ${run.project} and o.name = ${name} and o.status in ('queued', 'running') and o.started_at is not null and o.key != ${k})`
+            : sql``;
+
         const lookup = (k: string) =>
           db(sql<{
             run_id: string;
             value: string | null;
             outputs: string | null;
           }>`select run_id, value, outputs from results
-          where key = ${k} and status = 'passed' and ${sql.in("provenance", takes)}
+          where key = ${k} and status = 'passed' and ${sql.in("provenance", takes)} ${latest(k)}
           order by created_at desc limit 1`).pipe(
             // A result whose outputs left the store, such as one from before Calder kept them, is no use.
             Effect.map((rows) =>
@@ -4385,8 +4396,11 @@ export const layerCore = Layer.effect(RunsCore)(
                       what: p.remote ? "an agent's slot" : "a task slot",
                       expected: perShard,
                       ...(preview ? { pool: "trusted" as const } : {}),
-                      // A deploy, as an action's (Rows `deploys`).
-                      ...(Rows.leased(task) ? { deploy: true } : {}),
+                      // A deploy, as an action's (Rows `deploys`), such as a store build, which stops for
+                      // a supersede only once a run that goes on builds another key in its place.
+                      ...(Rows.leased(task)
+                        ? { deploy: true, stops: db(Rows.builtInstead(run, name, key)) }
+                        : {}),
                       ...(reach.length === 0 ? {} : { reach }),
                       action: false,
                       shard: sharded ? index : null,

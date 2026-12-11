@@ -193,6 +193,8 @@ export const plan = (
     });
 
     const planned = new Map<string, PlannedStep>();
+    /** Actions and the steps after them, which an earlier result can't stand in for. */
+    const ofActions = new Set<string>();
     const order: Array<string> = [];
 
     const names = (keep: (rule: Rule<any, any>) => boolean) =>
@@ -332,6 +334,17 @@ export const plan = (
       }
 
       const upstream = [...needs, ...exits, ...after, ...implicit].map((n) => planned.get(n)!);
+
+      if (step.kind === "action" || upstream.some((p) => ofActions.has(p.name)))
+        ofActions.add(step.name);
+
+      // Whether an earlier result still holds: not after an action, unless only `after` orders the step after
+      // one and it opts in (Task `reuse: "key"`). Steps after it still count the action.
+      const reads =
+        def._tag === "Task" && def.reuse === "key"
+          ? [...needs, ...exits, ...implicit].map((n) => planned.get(n)!)
+          : upstream;
+
       planned.set(step.name, {
         step,
         name: step.name,
@@ -343,7 +356,7 @@ export const plan = (
         gates: def._tag === "Task" ? unique(def.gate.map((s) => canonical(s).name)) : [],
         target: targets.has(step.name),
         neverReuse:
-          step.kind === "action" || upstream.some((p) => p.kind === "action" || p.neverReuse),
+          step.kind === "action" || reads.some((p) => ofActions.has(p.name) || p.neverReuse),
         preview: trust === "pr" && preview && (hasGrants(step) || step.kind === "action"),
       });
       state.set(step.name, "done");
