@@ -28,6 +28,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { createHash } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -744,19 +745,25 @@ const tidy = (
   log: Job["Service"]["log"],
 ) =>
   Effect.gen(function* () {
-    const cleaned = Exit.isSuccess(keep)
-      ? yield* Effect.exit(
-          Exec.run([
-            "git",
-            "-C",
-            src,
-            "clean",
-            "-q",
-            "-ffdx",
-            ...keep.value.flatMap((p) => ["-e", p]),
-          ]),
-        )
-      : keep;
+    // A job may have left a link as its checkout, which `git -C` would follow; the slot's next open
+    // replaces it.
+    const own = lstatSync(src, { throwIfNoEntry: false })?.isDirectory() === true;
+
+    const cleaned = !own
+      ? Exit.void
+      : Exit.isSuccess(keep)
+        ? yield* Effect.exit(
+            Exec.run([
+              "git",
+              "-C",
+              src,
+              "clean",
+              "-q",
+              "-ffdx",
+              ...keep.value.flatMap((p) => ["-e", p]),
+            ]),
+          )
+        : keep;
 
     const removed = yield* Effect.exit(
       Effect.try(() => rmSync(tmp, { recursive: true, force: true })),

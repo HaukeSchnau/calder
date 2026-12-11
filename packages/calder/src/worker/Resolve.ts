@@ -8,10 +8,12 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { spawn } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Cmd, Event, Files, Flake, Calder, Step } from "@calder-ci/core";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -830,29 +832,30 @@ const cached = <A, E, R>(
       `derivations-${sha256(run.flake.replace(/[?&]rev=[^&]*/, ""))}.json`,
     );
 
-    // Per revision: a second job of the revision waits and takes the first one's derivations, and one of
-    // another revision, such as a push's plan beside an older run's evaluation, doesn't wait for minutes.
-    return yield* Effect.acquireUseRelease(
-      lock(`${file}.${sha256(run.flake).slice(0, 16)}.lock`),
-      () =>
-        Effect.gen(function* () {
-          const stored = existsSync(file)
-            ? (JSON.parse(readFileSync(file, "utf8")) as Cached)
-            : undefined;
+    // By revision: a second job of the revision waits and takes the first one's derivations, and one of
+    // another revision, such as a push's plan beside an older run's evaluation, mostly doesn't wait for
+    // minutes. Lock files stay, so revisions share 256 of them.
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* lock(`${file}.${sha256(run.flake).slice(0, 2)}.lock`);
 
-          const entry = stored?.flake === run.flake ? stored : undefined;
-          const { result, entry: added } = yield* use(entry);
+        const stored = existsSync(file)
+          ? (JSON.parse(readFileSync(file, "utf8")) as Cached)
+          : undefined;
 
-          if (Object.keys(added).length > 0) {
-            const next: Cached = { ...(entry ?? { derivations: {} }), ...added, flake: run.flake };
-            const tmp = `${file}.${process.pid}.tmp`;
-            writeFileSync(tmp, JSON.stringify(next));
-            renameSync(tmp, file);
-          }
+        const entry = stored?.flake === run.flake ? stored : undefined;
+        const { result, entry: added } = yield* use(entry);
 
-          return result;
-        }),
-      (path) => Effect.sync(() => rmSync(path, { force: true })),
+        if (Object.keys(added).length > 0) {
+          const next: Cached = { ...(entry ?? { derivations: {} }), ...added, flake: run.flake };
+          // Not the process id, which jobs of other revisions writing the same file share.
+          const tmp = `${file}.${randomBytes(8).toString("hex")}.tmp`;
+          writeFileSync(tmp, JSON.stringify(next));
+          renameSync(tmp, file);
+        }
+
+        return result;
+      }),
     );
   });
 
@@ -2070,34 +2073,44 @@ const missedBy = (records: Records, fresh: Records | undefined, attr: string) =>
     : Footprint.missed(entries(records), entries(fresh)).slice(0, 50);
 };
 
-const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-};
-
-/** Creates `path` holding this process's id, waiting while a live process holds it. A dead holder's lock is taken over. */
+/**
+ * Holds an exclusive lock on `path` for the scope, waiting while another process holds it. A `flock`
+ * child holds it until its stdin closes, so the kernel lets go when this process ends however it ends,
+ * killed too: each job runs in its own PID namespace, where a process id it recorded means nothing to
+ * the next. The file stays, as a waiter may have it open already.
+ */
 export const lock = (path: string) =>
   Effect.gen(function* () {
-    while (true) {
-      try {
-        writeFileSync(path, String(process.pid), { flag: "wx" });
+    const { held } = yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        const holder = spawn("flock", [path, "cat"], { stdio: ["pipe", "pipe", "inherit"] });
+        const held = Deferred.makeUnsafe<void>();
+        // `cat` starts once the lock is held, and echoes the line written to it.
+        holder.stdout.once("data", () => Deferred.doneUnsafe(held, Effect.void));
+        holder.once("error", (error) => Deferred.doneUnsafe(held, Effect.die(error)));
 
-        return path;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") return yield* Effect.die(error);
-      }
+        holder.once("exit", (code) =>
+          Deferred.doneUnsafe(held, Effect.die(new Error(`flock exited with ${code}`))),
+        );
 
-      // The holder can release between our create and this read.
-      const holder = existsSync(path) ? Number(readFileSync(path, "utf8")) : 0;
+        // A flock that failed at once closed its end, and its exit already ends the wait.
+        holder.stdin.on("error", () => undefined);
+        holder.stdin.write("\n");
 
-      if (holder > 0 && !alive(holder)) rmSync(path, { force: true });
-      else if (holder > 0) yield* Effect.sleep("2 seconds");
-    }
+        return { holder, held };
+      }),
+      ({ holder }) =>
+        Effect.callback<void>((resume) => {
+          if (holder.pid === undefined || holder.exitCode !== null || holder.signalCode !== null)
+            return resume(Effect.void);
+          holder.once("exit", () => resume(Effect.void));
+          holder.stdin.end();
+          // When it still waits; once it holds the lock, `cat` ends with its stdin.
+          holder.kill();
+        }),
+    );
+
+    yield* Deferred.await(held);
   });
 
 const describeCmd = (

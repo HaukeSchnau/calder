@@ -4,12 +4,13 @@ import * as BunPath from "@effect/platform-bun/BunPath";
 import { Event } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -144,6 +145,77 @@ describe("an evaluation job", () => {
             { encoding: "utf8" },
           ).trim(),
         ).toBe(`refs/calder/last ${sha}`);
+      }),
+  );
+});
+
+const hasBun = spawnSync("bun", ["--version"]).status === 0;
+
+describe("an evaluator agent's mirror", { timeout: 30_000 }, () => {
+  const remoteIn = (workspaces: string) => ({
+    url: "http://controller",
+    workspaces,
+    store: "ssh-ng://controller",
+  });
+
+  const evaluated = (dir: string, sha: string, workspaces: string) =>
+    Main.evaluatedRun(evaluation(dir, sha, "")).pipe(
+      Effect.provideService(Job, self(remoteIn(workspaces))),
+      Effect.provide(processes),
+    );
+
+  it.live(
+    "fetches past what a worker killed in another job left: its lock file and git's own locks",
+    () =>
+      Effect.gen(function* () {
+        const { dir, sha } = repository(2);
+
+        const parent = execFileSync("git", ["-C", dir, "rev-parse", "HEAD~1"], {
+          encoding: "utf8",
+        });
+
+        const workspaces = mkdtempSync(join(tmpdir(), "calder-evaluator-ws-"));
+        const mirror = join(workspaces, ".mirrors", "app.git");
+        yield* evaluated(dir, parent.trim(), workspaces);
+
+        // A dead worker's process id, which in this job's PID namespace can be a live process, in the lock
+        // file of a worker from before flock.
+        writeFileSync(`${mirror}.lock`, String(process.pid));
+        writeFileSync(join(mirror, "refs", "calder", "last.lock"), "");
+        const run = yield* evaluated(dir, sha, workspaces);
+
+        expect(run.flake).toBe(`git+file://${mirror}?rev=${sha}`);
+        expect(logged.some((line) => line.includes("refs/calder/last.lock"))).toBe(true);
+      }),
+  );
+
+  it.live.skipIf(!hasBun)(
+    "waits while a worker holds it, and goes on once that worker is killed",
+    () =>
+      Effect.gen(function* () {
+        const { dir, sha } = repository(1);
+        const workspaces = mkdtempSync(join(tmpdir(), "calder-evaluator-ws-"));
+        const mirror = join(workspaces, ".mirrors", "app.git");
+        mkdirSync(join(workspaces, ".mirrors"));
+
+        const holder = spawn(
+          "bun",
+          [join(import.meta.dirname, "bun", "lock-holder.ts"), `${mirror}.flock`],
+          {
+            stdio: ["ignore", "pipe", "inherit"],
+          },
+        );
+
+        yield* Effect.callback<void>((resume) => {
+          holder.stdout.once("data", () => resume(Effect.void));
+        });
+        const waiting = yield* Effect.forkChild(evaluated(dir, sha, workspaces));
+        yield* Effect.sleep("2 seconds");
+        expect(existsSync(join(mirror, "HEAD"))).toBe(false);
+
+        holder.kill("SIGKILL");
+        const run = yield* Fiber.join(waiting);
+        expect(run.flake).toBe(`git+file://${mirror}?rev=${sha}`);
       }),
   );
 });

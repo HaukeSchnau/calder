@@ -191,10 +191,14 @@ export const evaluatedRun = (spec: Extract<JobSpec, { readonly _tag: "Step" }>) 
     const git = (args: ReadonlyArray<string>) =>
       Exec.run(["git", "--git-dir", mirror, ...args], { env: Client.gitEnv(job) });
 
-    // Jobs of one project share the mirror; a fetch holds it.
-    yield* Effect.acquireRelease(lockFile(`${mirror}.lock`), (path) =>
-      Effect.sync(() => rmSync(path, { force: true })),
-    );
+    // Jobs of one project share the mirror; a fetch holds it. A fetch killed with its worker left git's
+    // own locks, which every later fetch would fail on. Not `.lock`, which a worker from before flock
+    // reads as a process id, and would spin on, or remove under a holder.
+    yield* lockFile(`${mirror}.flock`);
+    const removed = yield* Repo.unlock(mirror);
+
+    if (removed.length > 0)
+      yield* job.log("calder", `removed ${removed.join(", ")}, which a killed git left`);
 
     if (!existsSync(join(mirror, "HEAD"))) {
       yield* git(["init", "-q", "--bare"]);
