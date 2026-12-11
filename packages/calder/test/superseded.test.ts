@@ -1,5 +1,6 @@
 import type { Domain } from "@calder-ci/api";
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -148,20 +149,37 @@ describe("a superseded run's running job", () => {
       readonly onDone?: () => void;
       /** Steps of run 2 besides `first`, which wait for its slot. */
       readonly extra?: ReadonlyArray<PlannedStep>;
+      /** A line `first`'s job prints on stdout as it starts, before it is superseded. */
+      readonly prints?: string;
     } = {},
   ) =>
     Effect.gen(function* () {
       let stoppedAfter = Number.POSITIVE_INFINITY;
+      const printed = yield* Deferred.make<void>();
 
       const driven = yield* drive({
         steps: [first, ...(options.extra ?? [])],
         ...(options.cache === undefined ? {} : { cache: options.cache }),
-        work: (name) =>
+        work: (name, emit) =>
           name === first.name
-            ? Effect.sleep("2 seconds").pipe(Effect.andThen(Effect.sync(() => options.onDone?.())))
+            ? Effect.gen(function* () {
+                if (options.prints !== undefined) {
+                  yield* emit({
+                    _tag: "Log",
+                    stream: "stdout",
+                    text: options.prints,
+                    timestamp: Date.now(),
+                  });
+                }
+
+                yield* Deferred.succeed(printed, undefined);
+                yield* Effect.sleep("2 seconds");
+                options.onDone?.();
+              })
             : Effect.void,
         meanwhile: Effect.gen(function* () {
           yield* until(statusOf("app-2", first.name), (s) => s === "running");
+          yield* Deferred.await(printed);
 
           for (const e of options.extra ?? []) {
             yield* until(
@@ -389,6 +407,27 @@ describe("a superseded run's running job", () => {
       );
 
       expect(steps.get("deploy-srv-1")?.status).toBe("passed");
+    }),
+  );
+
+  /** A store build, which may stop until it starts its upload. */
+  const storeBuild: PlannedStep = {
+    ...task("testflight"),
+    task: { ...task("testflight").task!, lease: "testflight", pointOfNoReturn: "uploading" },
+  };
+
+  it.live("stops a deploy that hasn't reached its point of no return", () =>
+    Effect.gen(function* () {
+      const { steps, stoppedAfter } = yield* superseded(storeBuild, { prints: "archived" });
+      expect(steps.get("testflight")?.status).toBe("cancelled");
+      expect(stoppedAfter).toBeLessThan(1000);
+    }),
+  );
+
+  it.live("lets a deploy finish once it printed its point of no return", () =>
+    Effect.gen(function* () {
+      const { steps } = yield* superseded(storeBuild, { prints: "uploading" });
+      expect(steps.get("testflight")?.status).toBe("passed");
     }),
   );
 });

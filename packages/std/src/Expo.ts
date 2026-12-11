@@ -35,7 +35,8 @@ import * as Schema from "effect/Schema";
  * and `#play`: each runs one at a time, a newer run's replaces an older one's that still waits, and a
  * run whose branch moved on skips it, so an older commit never ships last. None of them waits for the
  * project's environment deploys or holds them up, although a store build holds its lease for as long
- * as it builds.
+ * as it builds. A superseded run's store build stops until it starts its upload, so the newer run's
+ * takes the lease at once; once uploading it finishes, so Calder records what reached the store.
  */
 
 /** Where a step runs: an agent of `platform`, the controller's by default, in the dev shell `shell`. */
@@ -332,6 +333,17 @@ export interface TestflightOptions extends Omit<StoreBuildOptions, "platform"> {
 }
 
 /**
+ * How many compile jobs a store build runs at once: m1, which builds both, has 8 cores, and its
+ * builder admits two heavy jobs. At the host's full width two builds beside simulators drove its load
+ * into the hundreds (10 Dec). The Android Gradle plugin starts each native library's ninja itself and
+ * passes no width, so ninja still compiles at the host's.
+ */
+const width = 4;
+
+/** The line a store build prints as it starts its upload: its point of no return (Task `pointOfNoReturn`). */
+const uploading = "uploading to the store";
+
+/**
  * `$1` is the app's directory, `$2` the runtime version CI computed and `$3` the app's Apple ID. The
  * team comes from the Expo config's `ios.appleTeamId`, the workspace and scheme from what prebuild
  * generates.
@@ -381,7 +393,7 @@ auth=(
   -authenticationKeyID "$ASC_KEY_ID"
   -authenticationKeyIssuerID "$ASC_ISSUER_ID"
 )
-xcodebuild archive -quiet -workspace "\${workspaces[0]}" -scheme "$scheme" -configuration Release \\
+xcodebuild archive -quiet -jobs ${width} -workspace "\${workspaces[0]}" -scheme "$scheme" -configuration Release \\
   -destination generic/platform=iOS -archivePath "$archive" DEVELOPMENT_TEAM="$team" CODE_SIGN_STYLE=Automatic "\${auth[@]}"
 
 # Updates for this commit go to the runtime version CI computed, so the build must report the same one.
@@ -411,6 +423,7 @@ cat >"$options" <<PLIST
 </dict>
 </plist>
 PLIST
+echo "${uploading}"
 xcodebuild -exportArchive -quiet -archivePath "$archive" -exportPath ios/build/upload -exportOptionsPlist "$options" "\${auth[@]}"
 asc builds wait --app "$app" --version "$version" --build-number "$IOS_BUILD_NUMBER" --platform IOS --timeout 45m --fail-on-invalid`;
 
@@ -426,6 +439,7 @@ export const testflight = (options: TestflightOptions) =>
     ...storeBuild(options),
     platform: "aarch64-darwin",
     lease: "testflight",
+    pointOfNoReturn: uploading,
     env: {
       // CocoaPods fails without a UTF-8 locale, and launchd starts agents without one.
       LANG: "en_US.UTF-8",
@@ -510,7 +524,7 @@ GRADLE
 
 # --no-daemon: builders are shared, so no Gradle daemon should linger for hours. Metro bundles in a Gradle
 # run of its own: beside the compile's JVMs under a builder's job memory it thrashed for half an hour.
-gradle() { (cd android && ./gradlew --no-daemon --console=plain --quiet --init-script "$key/sdk.gradle" "$@"); }
+gradle() { (cd android && ./gradlew --no-daemon --max-workers=${width} --console=plain --quiet --init-script "$key/sdk.gradle" "$@"); }
 gradle :app:createBundleReleaseJsAndAssets
 gradle :app:bundleRelease
 aab=android/app/build/outputs/bundle/release/app-release.aab
@@ -519,6 +533,7 @@ aab=android/app/build/outputs/bundle/release/app-release.aab
 # Updates for this commit go to the runtime version CI computed, so the build must report the same one.
 embedded=$(unzip -p "$aab" base/assets/fingerprint)
 same_runtime "the build" "$embedded" "$expected"
+echo "${uploading}"
 gplay release --package "$package" --track internal --bundle "$aab" ${changesNotSentForReview ? "--changes-not-sent-for-review" : "--wait"}`;
 
 /**
@@ -534,6 +549,7 @@ export const playInternal = (options: PlayOptions) =>
     platform: "x86_64-linux",
     ...storeBuild(options),
     lease: "play",
+    pointOfNoReturn: uploading,
     env: { LANG: "en_US.UTF-8", ...options.env },
     secrets: {
       UPLOAD_KEYSTORE: Secret.file(options.keystore),

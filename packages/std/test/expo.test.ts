@@ -394,6 +394,8 @@ describe("Expo.testflight", scripts, () => {
     expect(ran.calls.at(-1)).toBe(
       `asc / builds wait --app 123 --version 1.2.0 --build-number ${build} --platform IOS --timeout 45m --fail-on-invalid`,
     );
+    // A superseded run's build stops until the controller hears this line.
+    expect(ran.stdout.split("\n")).toContain(task(step).pointOfNoReturn);
   });
 
   it("installs in an app's directory that has its own lockfile", () => {
@@ -442,6 +444,7 @@ describe("Expo.testflight", scripts, () => {
       "the build has the runtime version rv-stale, but CI computed rv-ios",
     );
     expect(ran.calls.some((call) => call.includes("-exportArchive"))).toBe(false);
+    expect(ran.stdout).not.toContain(task(step).pointOfNoReturn);
   });
 
   it("runs on the Mac with its own lease, keyed by the runtime version alone, and is the only step with the key", () => {
@@ -484,6 +487,7 @@ describe("Expo.playInternal", scripts, () => {
       "gplay / release --package dev.example.hop --track internal --bundle android/app/build/outputs/bundle/release/app-release.aab --wait",
     );
     expect(ran.read(".fake/gplay-account")).toBe(`${ran.repo}/.fake/secret-play`);
+    expect(ran.stdout.split("\n")).toContain(task(step).pointOfNoReturn);
   });
 
   it("installs in an app's directory that has its own lockfile", () => {
@@ -537,6 +541,7 @@ describe("Expo.playInternal", scripts, () => {
       "the build has the runtime version rv-stale, but CI computed rv-android",
     );
     expect(ran.calls.some((call) => call.startsWith("gplay"))).toBe(false);
+    expect(ran.stdout).not.toContain(task(step).pointOfNoReturn);
   });
 
   it("runs on the tower unless told otherwise, keyed by the runtime version alone", () => {

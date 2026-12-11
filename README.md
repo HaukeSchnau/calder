@@ -324,7 +324,9 @@ running jobs stop at once, plans, evaluations, tasks and setups alike, so their 
 go on, and their logs say `stopped: superseded by #<n>`. infra-891's builds, superseded, once held both of
 the Macs' build slots for 25 minutes while the rerun of another pull request waited. Deploys finish, as
 actions do: a task with a lease or a preview's task, such as infra's host deploys, would otherwise stop
-mid-switch. A running build stops once no run that goes on builds its derivation and either another
+mid-switch. A deploy whose task names a `pointOfNoReturn`, a line its command prints, stops like any task
+until the controller has heard that line, and finishes after it: Expo's store builds print it just before
+they upload, so a superseded run's build gives its lease to the newer run's at once. A running build stops once no run that goes on builds its derivation and either another
 step waits for its slots or no run of the project still plans or has builds left to evaluate, which it
 asks every 30 s. A run that replaces it supersedes it before planning, so while nobody waits for the
 slot, the build runs on until that run knows what it builds. A build of a derivation another run's build

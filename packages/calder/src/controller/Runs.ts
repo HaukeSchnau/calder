@@ -2306,7 +2306,18 @@ export const layerCore = Layer.effect(RunsCore)(
       },
     ) =>
       Effect.gen(function* () {
-        const onEvent = heard(run, row, options.shard, collect);
+        const hear = heard(run, row, options.shard, collect);
+        const noReturn = Rows.spec(row).task?.pointOfNoReturn;
+        // Whether the job printed its task's `pointOfNoReturn`, past which a superseded run's deploy finishes.
+        let committed = false;
+
+        const onEvent = (event: JobEvent) =>
+          Effect.suspend(() => {
+            if (event._tag === "Log" && event.stream === "stdout" && event.text === noReturn)
+              committed = true;
+
+            return hear(event);
+          });
 
         // Marked once however often the step starts, as when an adopted worker never started its job.
         let landed: Effect.Effect<void> | null = null;
@@ -2380,6 +2391,8 @@ export const layerCore = Layer.effect(RunsCore)(
             ? undefined
             : Effect.gen(function* () {
                 startedAt = adopted.startedAt;
+                // The line may have come before the restart, when no one heard it.
+                committed = true;
                 yield* started;
 
                 const done = yield* jobs.reattach(adopted.id, onEvent, timeout, options.action);
@@ -2533,7 +2546,8 @@ export const layerCore = Layer.effect(RunsCore)(
         // A superseded run's job stops, also once it started, so its slot goes to the runs that go on:
         // infra-891's builds, superseded, held both of the Macs' slots for 25 minutes while the rerun of
         // another pull request waited for one. A deploy finishes, like an action: stopping one mid-switch
-        // would leave its host half switched.
+        // would leave its host half switched. One whose task names a point of no return stops until it
+        // printed it, such as a store build before its upload.
         const deploys = Rows.deploys(Rows.spec(row));
 
         const superseded = Deferred.await(supersedeSignal(run.id)).pipe(
@@ -2541,7 +2555,7 @@ export const layerCore = Layer.effect(RunsCore)(
             Effect.gen(function* () {
               if (startedAt === null) return withdrawn;
 
-              if (deploys) return yield* Effect.never;
+              if (deploys && (noReturn === undefined || committed)) return yield* Effect.never;
 
               if (options.stops !== undefined) {
                 while (!(yield* options.stops)) yield* Effect.sleep(neededEvery);
