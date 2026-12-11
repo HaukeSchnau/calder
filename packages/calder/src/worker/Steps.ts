@@ -661,6 +661,18 @@ const checkout = (job: StepJob, src: string, keep: Exit.Exit<ReadonlyArray<strin
       Exec.run(["git", "-C", src, ...args], { env: { ...process.env, ...gitEnv(self) } });
 
     if (!existsSync(join(src, ".git"))) yield* git(["init", "-q"]);
+
+    // The locks a git killed in an earlier job on this slot left, such as by the OOM killer. The slot is
+    // this job's alone, and an earlier job's processes ended with its unit (KillMode=control-group).
+    const unlock = Repo.unlock(join(src, ".git")).pipe(
+      Effect.flatMap((removed) =>
+        removed.length === 0
+          ? Effect.void
+          : log("calder", `removed ${removed.join(", ")}, which a killed git left`),
+      ),
+    );
+
+    yield* unlock;
     const started = Date.now();
     yield* git(["remote", "add", "origin", job.run.mirror]).pipe(
       Effect.catch(() => git(["remote", "set-url", "origin", job.run.mirror])),
@@ -683,7 +695,12 @@ const checkout = (job: StepJob, src: string, keep: Exit.Exit<ReadonlyArray<strin
       );
 
       if (!has)
-        yield* fetching(git(["fetch", "-q", "--no-tags", "--depth=1", "origin", job.run.revision]));
+        // A fetch that was killed left its locks, which the next attempt would fail on.
+        yield* fetching(
+          git(["fetch", "-q", "--no-tags", "--depth=1", "origin", job.run.revision]).pipe(
+            Effect.tapError(() => unlock),
+          ),
+        );
     }
 
     yield* git([

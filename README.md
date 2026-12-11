@@ -117,7 +117,8 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   so `nix develop` doesn't fetch and evaluate the flake again. Bash still comes from the flake's own
   `nixpkgs` input, as it does for a flake. An agent's store lacks that derivation, so an agent evaluates
   the flake. Before each task the workspace is checked out and cleaned with `git clean -ffdx`, except what its
-  setup keeps, and its slot's directory gets the time as its modification time, by which the host's
+  setup keeps, after removing the git lock files a git killed in an earlier job left (the job's unit ended its
+  processes), and a fetch that fails removes those it left before it tries again. Its slot's directory gets the time as its modification time, by which the host's
   retention removes slots unused for a week on the controller and for three days on an agent. A task is reused
   when its key matches: git tree ids of its inputs (`inputs: Files.workspace(...)`, the whole
   repository by default), its setup's key, the dev shell, the command and the values it interpolates.
@@ -728,7 +729,8 @@ calder rerun <run> [--force]           # runs the run's failed steps again in th
                                      # starts a new run that isn't a rerun, so deploys run again, while other
                                      # steps are reused by their key as in any new run of its event
 calder merge <project> <pr>            # merges the pull request once its run on its head passes and the head
-                                     # contains its base
+                                     # contains its base, and says where it waits and behind what
+calder merge <project>                 # lists the merge queue: each base, what holds it, its requests in order
 calder cancel <run>                    # run ids look like studienbuch-12
 calder audit <project>                 # checks the footprint records the default branch head's plan would take
                                      # against a fresh evaluation and drops the wrong ones
@@ -970,7 +972,10 @@ steps are reused by their key as in any new run of its event.
 and its head contains its base; a pull request behind its base gets the base merged in first. A run that
 fails keeps the request: Calder says so once on the pull request and merges it once a rerun of that run
 passes, or the run of a new push does. Meanwhile the request doesn't hold its base, so other requests merge.
-A conflict or a merge Gitea refuses ends the request with a comment.
+A conflict or a merge Gitea refuses ends the request with a comment. While a train's run or an update's run
+is pending, it holds its base, and the base's other requests wait for it. `calder merge` says what holds each
+base, as the queue's last tick found it, with the first step of that run that waits and what for, and each
+request's newest run.
 
 A repository that commits files it generates, such as a model's JSON, names in
 `Calder.project({ generated, rules })` the flake outputs that hold them at their paths in the repository

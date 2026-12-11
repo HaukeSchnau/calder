@@ -6,6 +6,7 @@ import {
   Change,
   DeploymentRecord,
   LogEntry,
+  MergeQueue,
   MergeRequest,
   Metrics,
   Overview,
@@ -150,6 +151,8 @@ export class UiRpcs extends RpcGroup.make(
     error: Refused,
   }),
   Rpc.make("merges", { payload: { project: Schema.String }, success: Schema.Array(MergeRequest) }),
+  /** The open merge requests, what each base waits for, and each request's newest run. */
+  Rpc.make("mergeQueue", { payload: { project: Schema.String }, success: MergeQueue }),
   /** Runs the same revision and event again. */
   /** Runs a run's revision and event again, taking the steps that passed in it unless `force`. */
   Rpc.make("rerun", {
