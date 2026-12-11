@@ -1,4 +1,5 @@
 import { Calder, type Files, On, type Step } from "@calder-ci/core";
+import { strict } from "@calder-ci/core/Options";
 import type * as Schema from "effect/Schema";
 import * as Alchemy from "./Alchemy.ts";
 
@@ -36,25 +37,7 @@ export interface Options<A> {
    * doesn't wait for the checks unless `after` says so. Calder's comment on the pull request links it at
    * `url` and reports the checks next to it. Closing the pull request destroys the stage.
    */
-  readonly previews?: {
-    readonly url: (pr: number, outputs: A) => string;
-    /**
-     * Steps the preview waits for, on its critical path: they take the latency lane with it, so keep
-     * them few and quick, such as a smoke test of what it deploys.
-     */
-    readonly after?: ReadonlyArray<Step.Any>;
-    /**
-     * An exit code with which the stack deploys no preview and that's no failure, such as when the host
-     * has no room for another or the pull request changes nothing that deploys. The preview, its link
-     * and `then` end as skipped, with the last line the stack printed as the reason, and the run can
-     * still pass.
-     */
-    readonly skipCode?: number;
-    /** Steps such as E2E tests against the preview. Like the rest of a pull request's, they may not have grants. */
-    readonly then?: (
-      deployed: Step.Step<A, any, any, any, any>,
-    ) => ReadonlyArray<Step.Step<any, any, any, any>>;
-  };
+  readonly previews?: Previews<A>;
   /** Each environment by its stage name, which is what the stack sees as its stage. */
   readonly environments: { readonly [stage: string]: Environment<A> };
   readonly defaultBranch?: string;
@@ -70,12 +53,47 @@ export interface Options<A> {
   readonly rules?: ReadonlyArray<On.Rule<"pr" | "trusted", any>>;
 }
 
+export interface Previews<A> {
+  readonly url: (pr: number, outputs: A) => string;
+  /**
+   * Steps the preview waits for, on its critical path: they take the latency lane with it, so keep
+   * them few and quick, such as a smoke test of what it deploys.
+   */
+  readonly after?: ReadonlyArray<Step.Any>;
+  /**
+   * An exit code with which the stack deploys no preview and that's no failure, such as when the host
+   * has no room for another or the pull request changes nothing that deploys. The preview, its link
+   * and `then` end as skipped, with the last line the stack printed as the reason, and the run can
+   * still pass.
+   */
+  readonly skipCode?: number;
+  /** Steps such as E2E tests against the preview. Like the rest of a pull request's, they may not have grants. */
+  readonly then?: (
+    deployed: Step.Step<A, any, any, any, any>,
+  ) => ReadonlyArray<Step.Step<any, any, any, any>>;
+}
+
+/** What `deploy` and `preview` take of `project`'s options. */
+export type Deploys<A> = Pick<Options<A>, "stack" | "artifacts" | "readiness">;
+
+const checkDeploys = (fn: string) =>
+  strict<Deploys<any>>(fn, { stack: true, artifacts: true, readiness: true });
+
+const checkDeployOptions = checkDeploys("Environments.deploy");
+
+const checkDeployEnvironment = strict<Pick<Environment<any>, "after">>("Environments.deploy", {
+  after: true,
+});
+
 /** The steps that deploy one environment: `deploy-<stage>`, then `ready-<stage>` when there is a readiness URL. */
 export const deploy = <A>(
-  options: Pick<Options<A>, "stack" | "artifacts" | "readiness">,
+  options: Deploys<A>,
   stage: string,
   environment: Pick<Environment<A>, "after"> = {},
 ) => {
+  checkDeployOptions(options, stage);
+  checkDeployEnvironment(environment, stage);
+
   const deployed = Alchemy.deploy(options.stack, {
     stage,
     ...(environment.after === undefined ? {} : { after: environment.after }),
@@ -90,18 +108,30 @@ export const deploy = <A>(
   return { deployed, ready, last: (ready ?? deployed) as Step.Step<A, any, any, any, any> };
 };
 
+export interface PreviewOptions<A> extends Pick<Previews<A>, "url" | "then" | "skipCode"> {
+  readonly gate?: ReadonlyArray<Step.Any>;
+  readonly after?: ReadonlyArray<Step.Any>;
+}
+
+const checkPreviewOptions = checkDeploys("Environments.preview");
+
+const checkPreview = strict<PreviewOptions<any>>("Environments.preview", {
+  url: true,
+  then: true,
+  skipCode: true,
+  gate: true,
+  after: true,
+});
+
 /**
  * The rules of the previews: a same-repo pull request deploys stage `pr-<number>` on each update and
  * Calder's comment links it, then closing the pull request destroys the stage. The deploy waits for
  * `gate` on its critical path and for `after` in their usual turn.
  */
-export const preview = <A>(
-  options: Pick<Options<A>, "stack" | "artifacts" | "readiness">,
-  preview: Pick<NonNullable<Options<A>["previews"]>, "url" | "then" | "skipCode"> & {
-    readonly gate?: ReadonlyArray<Step.Any>;
-    readonly after?: ReadonlyArray<Step.Any>;
-  },
-) => {
+export const preview = <A>(options: Deploys<A>, preview: PreviewOptions<A>) => {
+  checkPreviewOptions(options);
+  checkPreview(preview);
+
   const [deployed, link] = Alchemy.preview(options.stack, {
     url: preview.url,
     ...(preview.gate === undefined ? {} : { gate: preview.gate }),
@@ -126,6 +156,33 @@ const ruleOf = (trigger: Trigger, targets: ReadonlyArray<Step.Any>) =>
     ? On.push(trigger.push, targets)
     : On.manual({ inputs: trigger.manual }, targets);
 
+const checkProject = strict<Options<any>>("Environments.project", {
+  stack: true,
+  checks: true,
+  artifacts: true,
+  readiness: true,
+  previews: true,
+  environments: true,
+  defaultBranch: true,
+  shared: true,
+  nightly: true,
+  planDeploys: true,
+  rules: true,
+});
+
+const checkPreviews = strict<Previews<any>>("Environments.project previews", {
+  url: true,
+  after: true,
+  skipCode: true,
+  then: true,
+});
+
+const checkEnvironment = strict<Environment<any>>("Environments.project environment", {
+  on: true,
+  after: true,
+  then: true,
+});
+
 /**
  * The pipeline of a project whose Alchemy stack deploys its environments: pull requests run the checks
  * and build the artifacts, same-repo pull requests deploy a preview of their own, and each environment
@@ -134,14 +191,27 @@ const ruleOf = (trigger: Trigger, targets: ReadonlyArray<Step.Any>) =>
  * fencing token, and waits for readiness before the steps after it run.
  */
 export const project = <A = void>(options: Options<A>): Calder.Project => {
+  checkProject(options);
+
+  if (options.previews !== undefined) checkPreviews(options.previews);
+
+  for (const [stage, environment] of Object.entries(options.environments))
+    checkEnvironment(environment, stage);
+
   const checks = options.checks ?? [];
   const artifacts = Object.values(options.artifacts ?? {});
   const branch = options.defaultBranch ?? "main";
 
+  const deploys: Deploys<A> = {
+    stack: options.stack,
+    ...(options.artifacts === undefined ? {} : { artifacts: options.artifacts }),
+    ...(options.readiness === undefined ? {} : { readiness: options.readiness }),
+  };
+
   const previews =
     options.previews === undefined
       ? []
-      : preview(options, {
+      : preview(deploys, {
           url: options.previews.url,
           ...(options.previews.after === undefined ? {} : { gate: options.previews.after }),
           ...(options.previews.then === undefined ? {} : { then: options.previews.then }),
@@ -152,7 +222,12 @@ export const project = <A = void>(options: Options<A>): Calder.Project => {
 
   const environments = Object.entries(options.environments).map(([name, environment]) => {
     const stage = Alchemy.stageName(name);
-    const { deployed, ready, last } = deploy(options, stage, environment);
+
+    const { deployed, ready, last } = deploy(
+      deploys,
+      stage,
+      environment.after === undefined ? {} : { after: environment.after },
+    );
 
     return ruleOf(environment.on, [
       deployed,

@@ -2,6 +2,7 @@ import type { Cmd } from "./Cmd.ts";
 import type * as Files from "./Files.ts";
 import type { FlakeRef } from "./Flake.ts";
 import type { TaskFailed } from "./Calder.ts";
+import { strict } from "./Options.ts";
 import { make as makeStep, type Platform, type Step } from "./Step.ts";
 
 /** A step that prepares a workspace for tasks. */
@@ -28,13 +29,25 @@ export interface Options {
   readonly platform?: Platform;
 }
 
+const check = strict<Options>("Setup.make", {
+  shell: true,
+  inputs: true,
+  run: true,
+  keep: true,
+  path: true,
+  env: true,
+  platform: true,
+});
+
 /**
  * Prepares a workspace once per key, which comes from the inputs, the toolchain and the command. Tasks
  * that name it wait for it, start from a copy of the prepared workspace and include its key in theirs,
  * and a run whose key was prepared before skips it. It runs only once one of those tasks runs.
  */
-export const make = (name: string, options: Options): Setup =>
-  makeStep("setup", name, {
+export const make = (name: string, options: Options): Setup => {
+  check(options, name);
+
+  return makeStep("setup", name, {
     _tag: "Setup",
     shell: options.shell,
     run: options.run,
@@ -44,3 +57,4 @@ export const make = (name: string, options: Options): Setup =>
     env: options.env ?? {},
     platform: options.platform,
   }) as Setup;
+};

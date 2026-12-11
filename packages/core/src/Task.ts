@@ -6,6 +6,7 @@ import type { TaskFailed } from "./Calder.ts";
 import type { ReportSpec } from "./Report.ts";
 import type { SecretRef } from "./Secret.ts";
 import type { Setup } from "./Setup.ts";
+import { strict } from "./Options.ts";
 import { make as makeStep, type Platform, type Shard, type Step } from "./Step.ts";
 
 export interface Options<R, O extends { readonly [name: string]: string }, A = void> {
@@ -135,6 +136,32 @@ const dependencyFiles = Files.optional(
   ),
 );
 
+const check = strict<Options<any, any, any>>("Task.make", {
+  shell: true,
+  setup: true,
+  run: true,
+  inputs: true,
+  each: true,
+  after: true,
+  afterEnded: true,
+  gate: true,
+  report: true,
+  shards: true,
+  outputs: true,
+  value: true,
+  secrets: true,
+  env: true,
+  platform: true,
+  reuse: true,
+  offload: true,
+  artifacts: true,
+  lease: true,
+  reach: true,
+  skipCode: true,
+  noRetryCode: true,
+  pointOfNoReturn: true,
+});
+
 /**
  * A command in a pinned toolchain, run in a persistent workspace of the repository. It is keyed by the
  * git tree ids of its inputs, its setup's key, the toolchain, the command and the values it interpolates.
@@ -142,8 +169,10 @@ const dependencyFiles = Files.optional(
 export const make = <R = never, const O extends { readonly [name: string]: string } = {}, A = void>(
   name: string,
   options: Options<R, O, A>,
-): Step<A, TaskFailed, R, O> =>
-  makeStep("task", name, {
+): Step<A, TaskFailed, R, O> => {
+  check(options, name);
+
+  return makeStep("task", name, {
     _tag: "Task",
     shell: options.shell,
     setup: options.setup,
@@ -173,3 +202,4 @@ export const make = <R = never, const O extends { readonly [name: string]: strin
     noRetryCode: options.noRetryCode,
     pointOfNoReturn: options.pointOfNoReturn === true,
   }) as Step<A, TaskFailed, R, O>;
+};
