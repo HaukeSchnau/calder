@@ -192,6 +192,29 @@ describe("Calder.plan", () => {
     }),
   );
 
+  it.effect("only a preview's task reaches hosts, and it stays in the pull request's sandbox", () =>
+    Effect.gen(function* () {
+      const e2e = Task.make("e2e", { reach: ["*.preview.example"], run: cmd`e2e` });
+
+      const preview = yield* Calder.plan(
+        Calder.project({ rules: [On.preview([e2e])] }),
+        Event.pullRequest({ number: 5 }),
+      );
+
+      expect(preview.runs(e2e)).toBe(true);
+      expect(preview.get(e2e)?.preview).toBe(false);
+
+      const plain = yield* Effect.exit(
+        Calder.plan(
+          Calder.project({ rules: [On.pullRequest([e2e])] }),
+          Event.pullRequest({ number: 5 }),
+        ),
+      );
+
+      expect(String(plain)).toContain(`but "e2e" has them: it reaches *.preview.example`);
+    }),
+  );
+
   it.effect("a closed pull request runs its own rules as a trusted run", () =>
     Effect.gen(function* () {
       const destroy = Task.make("destroy-preview", {

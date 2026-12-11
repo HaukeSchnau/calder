@@ -112,6 +112,8 @@ interface Waiter extends Slots.Queued {
   readonly host: string | null;
   /** A build's derivation: only an agent of its platform that builds takes it, in a build slot. */
   readonly build: string | null;
+  /** Hosts a sandboxed job reaches beside the controller's allowlist (EgressPolicy `reach`). */
+  readonly reach: ReadonlyArray<string>;
   /** Bytes it is expected to hold at most, or null when its step has no recorded peak. */
   readonly memory: number | null;
   /** Agents that go first among those that may take it. */
@@ -378,6 +380,8 @@ export class Agents extends Context.Service<
         readonly rank?: Slots.Rank;
         /** A build of this derivation: only an agent of `platform` that builds takes it, in a build slot. */
         readonly build?: string;
+        /** Hosts a sandboxed job reaches beside the controller's allowlist (EgressPolicy `reach`). */
+        readonly reach?: ReadonlyArray<string>;
         /**
          * Records where the job goes before its agent hears of it (Jobs' journal), so a controller that dies
          * once the worker runs knows it and takes it over (`adopt`).
@@ -1282,7 +1286,14 @@ export const make = (
         job: waiter.job.id,
         token: waiter.job.token,
         pool: waiter.pool,
-        ...(sandboxed(waiter.pool) ? { egress: egress ?? { allow: [], allowPrivate: [] } } : {}),
+        ...(sandboxed(waiter.pool)
+          ? {
+              egress: {
+                ...(egress ?? { allow: [], allowPrivate: [] }),
+                ...(waiter.reach.length === 0 ? {} : { reach: waiter.reach }),
+              },
+            }
+          : {}),
         ...(waiter.host === null ? {} : { deploy: true }),
         ...(waiter.evaluation ? { evaluation: true } : {}),
         ...(waiter.build === null ? {} : { build: waiter.build }),
@@ -1471,6 +1482,7 @@ export const make = (
           background: options?.evaluation === true && options.background === true,
           host: options?.host ?? null,
           build: options?.build ?? null,
+          reach: options?.reach ?? [],
           memory: options?.memory ?? null,
           prefer: options?.prefer ?? [],
           placed: Deferred.makeUnsafe<Placed>(),

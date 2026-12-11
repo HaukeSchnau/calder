@@ -1024,7 +1024,7 @@ describe("Agents", () => {
         const tower = yield* connect(agents, {
           name: "tower",
           platform: "x86_64-linux",
-          slots: 3,
+          slots: 4,
           pools: ["pr", "fork", "trusted"],
         });
 
@@ -1036,13 +1036,14 @@ describe("Agents", () => {
 
         const jobs = yield* Effect.forEach(
           [
-            ["pr", "pr"],
-            ["fork", "fork"],
-            ["push", "trusted"],
+            ["pr", "pr", []],
+            ["fork", "fork", []],
+            ["push", "trusted", []],
+            ["e2e", "pr", ["*.preview.example"]],
           ] as const,
-          ([id, pool]) =>
+          ([id, pool, reach]) =>
             Effect.forkChild(
-              agents.run({ id, token: `t${id}` }, "x86_64-linux", { wait: false, pool }),
+              agents.run({ id, token: `t${id}` }, "x86_64-linux", { wait: false, pool, reach }),
             ),
         );
 
@@ -1050,13 +1051,22 @@ describe("Agents", () => {
         expect(tower.orders).toEqual([
           { _tag: "Start", job: "pr", token: "tpr", pool: "pr", egress },
           { _tag: "Start", job: "fork", token: "tfork", pool: "fork", egress },
+          // A task that reaches hosts gets them beside the controller's allowlist.
+          {
+            _tag: "Start",
+            job: "e2e",
+            token: "te2e",
+            pool: "pr",
+            egress: { ...egress, reach: ["*.preview.example"] },
+          },
         ]);
         // A trusted job may go to either.
         expect(plain.orders).toEqual([
           { _tag: "Start", job: "push", token: "tpush", pool: "trusted" },
         ]);
 
-        for (const id of ["pr", "fork"]) yield* agents.exited({ ...auth, name: "tower" }, id, 0);
+        for (const id of ["pr", "fork", "e2e"])
+          yield* agents.exited({ ...auth, name: "tower" }, id, 0);
         yield* agents.exited({ ...auth, name: "m1-linux" }, "push", 0);
 
         for (const job of jobs) expect(yield* Fiber.join(job)).toBe(0);

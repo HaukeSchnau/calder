@@ -117,6 +117,8 @@ export const PlannedStep = Schema.Struct({
        * Older plans lack it.
        */
       lease: Schema.optional(Schema.Union([Schema.Boolean, Schema.String])),
+      /** Hosts a pull request's task reaches on private addresses (Task `reach`). Older plans lack it. */
+      reach: Schema.optional(Schema.Array(Schema.String)),
       /** The task's `noRetryCode`, which the controller compares with a failure's exit code. Older plans lack it. */
       noRetryCode: Schema.optional(Schema.Number),
     }),
@@ -591,6 +593,11 @@ export const sandboxed = (pool: Pool) => pool === "pr" || pool === "fork";
 export const EgressPolicy = Schema.Struct({
   allow: Schema.Array(Schema.String),
   allowPrivate: Schema.Array(Schema.String),
+  /**
+   * Hosts the job's task reaches on any address, on port 443 only, and only for a TLS connection that asks
+   * for that name (Task `reach`). Controllers from before it send none.
+   */
+  reach: Schema.optional(Schema.Array(Schema.String)),
 });
 
 export type EgressPolicy = typeof EgressPolicy.Type;

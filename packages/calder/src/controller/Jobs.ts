@@ -224,6 +224,11 @@ export class Jobs extends Context.Service<
          * build slots; with `offload`, only if one is free right now.
          */
         readonly build?: string;
+        /**
+         * Hosts a sandboxed job reaches on private addresses (Task `reach`), which only an agent's egress
+         * proxy admits, one per job: it runs on an agent.
+         */
+        readonly reach?: ReadonlyArray<string>;
         /** Hears what a job that waits for an agent waits for, whenever that changes. */
         readonly onWaiting?: (reason: string) => Effect.Effect<void>;
         /** Bytes the job is expected to hold at most on an agent, which reserves it there (Agents `memory`). */
@@ -790,6 +795,7 @@ export const layer = Layer.effect(Jobs)(
           options.evaluation === true ||
           options.host !== undefined ||
           options.build !== undefined ||
+          (options.reach?.length ?? 0) > 0 ||
           platform !== config.system;
 
         // An agent's worker outlives the controller wherever workers run here.
@@ -1001,6 +1007,7 @@ export const layer = Layer.effect(Jobs)(
               background: options.background === true,
               ...(options.host === undefined ? {} : { host: options.host }),
               ...(options.build === undefined ? {} : { build: options.build }),
+              ...((options.reach?.length ?? 0) === 0 ? {} : { reach: options.reach }),
               memory: options.memory ?? null,
               prefer: options.prefer ?? [],
               ...(options.rank === undefined ? {} : { rank: options.rank }),

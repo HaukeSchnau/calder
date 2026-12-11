@@ -2610,6 +2610,7 @@ export const resolve = (
                   ...(systemsOf(p) === undefined ? {} : { systems: systemsOf(p)! }),
                   preview: p.preview,
                   lease: def.lease ?? false,
+                  ...((def.reach?.length ?? 0) === 0 ? {} : { reach: def.reach! }),
                   ...(def.noRetryCode === undefined ? {} : { noRetryCode: def.noRetryCode }),
                 },
               };

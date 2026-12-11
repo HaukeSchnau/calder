@@ -22,7 +22,8 @@ The controller holds every secret and runs no user code. Planning, tasks and act
 runs) or `calder-default-branch` in template units, and polkit lets `calder` start and stop those
 units only. Pull-request workers run with `PrivateNetwork=yes` and reach the network only through
 the controller's egress proxy, which allows `egress.allow` on public addresses and
-`egress.allowPrivate` on any.
+`egress.allowPrivate` on any. A project's `reach` names the hosts its pull requests' preview tasks may
+reach on any address over HTTPS, through an agent's proxy only (Task `reach`).
 
 ```nix
 {

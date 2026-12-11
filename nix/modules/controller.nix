@@ -118,6 +118,7 @@ let
               lib.mapAttrs (_: secret: "${credentials}/${credentialName secret}") p.defaultBranchSecrets;
           largeEvaluations = if p.largeEvaluations then true else null;
           retryDeploys = if p.retryDeploys then null else false;
+          reach = if p.reach == [ ] then null else p.reach;
         }
       ) cfg.projects;
     }
@@ -227,6 +228,12 @@ let
         type = lib.types.bool;
         default = true;
         description = "Calder reruns the default branch head's run that failed on a deploy's critical path, with backoff, until the head is deployed.";
+      };
+      reach = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "*.myapp.example.org" ];
+        description = "Hosts a preview rule's task of a same-repository pull request may reach over HTTPS on private addresses, such as the project's previews: exact names, or `*.example.org` for subdomains. The task names those it needs (Task `reach`), which these must cover. The egress proxy checks that each TLS connection asks for the name it connected to, but the server behind it routes by the Host header inside TLS, so every site that server's port 443 serves to the proxy's host is in reach.";
       };
     };
   };

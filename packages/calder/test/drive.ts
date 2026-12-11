@@ -495,6 +495,8 @@ export const drive = ({
         readonly build?: string;
         /** The run the worker got, with what the agent's worker fetches instead of reading it here. */
         readonly run?: Extract<Job, { _tag: "Step" }>["run"];
+        /** Hosts the job reaches through its agent's egress proxy. */
+        readonly reach?: ReadonlyArray<string>;
       }
     >();
 
@@ -797,6 +799,7 @@ export const drive = ({
                 systems: options.systems ?? [],
                 ...(options.host === undefined ? {} : { host: options.host, deploy: job.deploy }),
                 ...(options.build === undefined ? {} : { build: options.build, run: job.run }),
+                ...(options.reach === undefined ? {} : { reach: options.reach }),
               });
               prefers.set(job.step, options.prefer ?? []);
               timeouts.set(job.step, options.timeout);

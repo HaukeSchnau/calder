@@ -25,6 +25,12 @@ export const ProjectConfig = Schema.Struct({
   largeEvaluations: Schema.optional(Schema.Boolean),
   /** False keeps Calder from rerunning the default branch head's failed deploy (Delivery.ts). */
   retryDeploys: Schema.optional(Schema.Boolean),
+  /**
+   * Hosts the project's pull-request tasks may reach on private addresses, such as its previews: exact
+   * names, or `*.example.org` for subdomains. A task names those it needs (Task `reach`), which these
+   * must cover.
+   */
+  reach: Schema.optional(Schema.Array(Schema.String)),
 }).check(
   Schema.makeFilter(
     (p) =>
