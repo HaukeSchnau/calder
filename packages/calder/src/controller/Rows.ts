@@ -724,7 +724,8 @@ export const liveBuilds = (project: string) =>
 
 /**
  * Whether an active run of `run`'s project besides it may still want the result of its step `name` with
- * `key`: one that hasn't planned yet, or whose step `name` hasn't ended and has that key or none yet.
+ * `key`: one that hasn't planned yet, or one with a step that hasn't ended, may take an earlier result
+ * (`reusable`) and has that key, or is named `name` and has no key yet.
  */
 export const wantsResult = (run: RunRow, name: string, key: string) =>
   Effect.gen(function* () {
@@ -732,10 +733,13 @@ export const wantsResult = (run: RunRow, name: string, key: string) =>
 
     const rows = yield* sql`
       select 1 from runs r
-      left join steps s on s.run_id = r.id and s.name = ${name}
+      left join steps s on s.run_id = r.id and s.status in ('pending', 'queued', 'running')
+        and (s.key = ${key} or (s.key is null and s.name = ${name}))
+        and json_extract(s.spec, '$.neverReuse') = 0
+        and (r.reuse = 'all'
+          or (r.reuse = 'builds' and json_array_length(s.spec, '$.task.outputs') > 0))
       where r.project = ${run.project} and r.id != ${run.id} and r.status in ('queued', 'planning', 'running')
-        and (r.status != 'running'
-          or (s.status in ('pending', 'queued', 'running') and (s.key is null or s.key = ${key})))
+        and (r.status != 'running' or s.run_id is not null)
       limit 1`;
 
     return rows.length > 0;

@@ -75,6 +75,32 @@ describe("Calder.plan", () => {
     }),
   );
 
+  it.effect("a task reused by key may run after an action, but not read one", () =>
+    Effect.gen(function* () {
+      const deployed = Action.make("deployed", {}, function* () {
+        return "https://example.org";
+      });
+
+      const after = (reuse?: "key") =>
+        Task.make(`after-${reuse ?? "default"}`, {
+          run: cmd`./upload`,
+          after: [deployed],
+          ...(reuse === undefined ? {} : { reuse }),
+        });
+
+      const reads = Task.make("reads", { run: cmd`./smoke ${deployed}`, reuse: "key" });
+
+      const plan = yield* Calder.plan(
+        Calder.project({ rules: [On.push("main", [after("key"), after(), reads])] }),
+        Event.push("main"),
+      );
+
+      expect(plan.get(after("key"))?.neverReuse).toBe(false);
+      expect(plan.get(after())?.neverReuse).toBe(true);
+      expect(plan.get(reads)?.neverReuse).toBe(true);
+    }),
+  );
+
   it.effect("tasks downstream of an action are never reused", () =>
     Effect.gen(function* () {
       const plan = yield* Calder.plan(project, Event.pullRequest({ number: 1 }));

@@ -467,6 +467,7 @@ describe("Expo.testflight", scripts, () => {
       task(Expo.testflight({ ...elsewhere, runtime: ios, appId: "123", appStoreConnect })).platform,
     ).toBe("aarch64-darwin");
     expect(def.lease).toBe("testflight");
+    expect(def.reuse).toBe("key");
     expect(def.setup).toBeUndefined();
     expect(def.inputs).toEqual(Files.of());
     expect(def.secrets).toEqual({ ASC_PRIVATE_KEY_PATH: Secret.file("asc-key") });
@@ -574,6 +575,8 @@ describe("Expo.playInternal", scripts, () => {
 
   it("runs on the tower unless told otherwise, keyed by the runtime version alone", () => {
     const def = task(step);
+    // A newer run of the same key takes the result, although the build waits for a deploy.
+    expect(def.reuse).toBe("key");
     expect(def.platform).toBe("x86_64-linux");
     // Never in the controller's own slots, whose host has no Android SDK.
     expect(def.offload).toBe("always");

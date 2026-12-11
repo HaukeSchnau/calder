@@ -36,6 +36,7 @@ const insert = (
     readonly event?: Domain.Event;
     readonly sha?: string;
     readonly at?: number;
+    readonly reuse?: "all" | "none";
     readonly builds?: ReadonlyArray<readonly [PlannedStep, Domain.StepStatus?]>;
   },
 ) =>
@@ -56,9 +57,9 @@ const insert = (
     };
 
     yield* sql`insert into runs (id, project, number, event, sha, branch, commit_title, author, commit_time, trust, status, created_at,
-        trace_id, span_id)
+        trace_id, span_id, reuse)
       values (${id}, ${project}, ${number}, ${JSON.stringify(event)}, ${options.sha ?? id}, 'main', 'title', 'hauke', 1, 'trusted',
-        ${options.status}, ${options.at ?? number}, 't', 's')`;
+        ${options.status}, ${options.at ?? number}, 't', 's', ${options.reuse ?? "all"})`;
 
     if (options.status !== "queued" && options.status !== "planning")
       yield* sql`insert into run_plans (run_id, plan) values (${id}, ${JSON.stringify(plan)})`;
@@ -135,7 +136,8 @@ describe("a superseded run's deploy", () => {
   it.live("knows whether a run of the project that is still active may want its result", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      yield* insert("app-2", { status: "running", builds: [[task("testflight"), "running"]] });
+      const store = (name: string): PlannedStep => ({ ...task(name), neverReuse: false });
+      yield* insert("app-2", { status: "running", builds: [[store("testflight"), "running"]] });
       const app2 = (yield* Rows.loadRun("app-2"))!;
       const wants = Rows.wantsResult(app2, "testflight", "k1");
 
@@ -144,8 +146,8 @@ describe("a superseded run's deploy", () => {
 
       // Another project's runs, and the project's that ended or have no such step, don't want it.
       yield* insert("other-3", { status: "planning" });
-      yield* insert("app-1", { status: "cancelled", builds: [[task("testflight")]] });
-      yield* insert("app-3", { status: "running", builds: [[task("lint")]] });
+      yield* insert("app-1", { status: "cancelled", builds: [[store("testflight")]] });
+      yield* insert("app-3", { status: "running", builds: [[store("lint")]] });
       expect(yield* wants).toBe(false);
 
       // One that hasn't planned may.
@@ -154,7 +156,7 @@ describe("a superseded run's deploy", () => {
       yield* sql`delete from runs where id = 'app-4'`;
 
       // One whose step has the same key or none yet does, until the step ends; one with another key doesn't.
-      yield* insert("app-4", { status: "running", builds: [[task("testflight")]] });
+      yield* insert("app-4", { status: "running", builds: [[store("testflight")]] });
       expect(yield* wants).toBe(true);
       yield* key("app-4", "k1");
       expect(yield* wants).toBe(true);
@@ -162,6 +164,16 @@ describe("a superseded run's deploy", () => {
       expect(yield* wants).toBe(false);
       yield* key("app-4", null);
       yield* sql`update steps set status = 'cancelled' where run_id = 'app-4'`;
+      expect(yield* wants).toBe(false);
+
+      // A step of another name wants it by its key alone, such as a renamed store build.
+      yield* key("app-3", "k1");
+      expect(yield* wants).toBe(true);
+      yield* key("app-3", null);
+
+      // One that would build it again anyway doesn't.
+      yield* insert("app-5", { status: "running", builds: [[task("testflight")]] });
+      yield* insert("app-6", { status: "running", reuse: "none", builds: [[store("testflight")]] });
       expect(yield* wants).toBe(false);
     }).pipe(Effect.provide(sqlite)),
   );

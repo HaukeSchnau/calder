@@ -313,6 +313,8 @@ const installLine = (options: StoreBuildOptions) =>
 const storeBuild = (options: StoreBuildOptions) => ({
   ...hostOf(options),
   after: options.after ?? [],
+  // A newer run of the same key takes the result instead of uploading the same build again.
+  reuse: "key" as const,
   inputs: options.inputs ?? Files.of(),
 });
 

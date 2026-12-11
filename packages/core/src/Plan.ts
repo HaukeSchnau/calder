@@ -332,6 +332,13 @@ export const plan = (
       }
 
       const upstream = [...needs, ...exits, ...after, ...implicit].map((n) => planned.get(n)!);
+
+      // What the step reads, and so whether an earlier result still holds: not `after` for Task `reuse: "key"`.
+      const reads =
+        def._tag === "Task" && def.reuse === "key"
+          ? [...needs, ...exits, ...implicit].map((n) => planned.get(n)!)
+          : upstream;
+
       planned.set(step.name, {
         step,
         name: step.name,
@@ -343,7 +350,7 @@ export const plan = (
         gates: def._tag === "Task" ? unique(def.gate.map((s) => canonical(s).name)) : [],
         target: targets.has(step.name),
         neverReuse:
-          step.kind === "action" || upstream.some((p) => p.kind === "action" || p.neverReuse),
+          step.kind === "action" || reads.some((p) => p.kind === "action" || p.neverReuse),
         preview: trust === "pr" && preview && (hasGrants(step) || step.kind === "action"),
       });
       state.set(step.name, "done");

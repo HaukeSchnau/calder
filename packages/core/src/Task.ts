@@ -59,9 +59,11 @@ export interface Options<R, O extends { readonly [name: string]: string }, A = v
    * `"never"`: the task runs every time, also where its rule reuses results, such as a task that checks
    * the machine rather than the code. The rule's `reuse` still applies to its other steps. A rerun
    * (`calder rerun`) takes its result from the run it repeats where it passed there with the same key and
-   * secrets, unless `--force`.
+   * secrets, unless `--force`. `"key"`: the task takes an earlier result with its key also when it runs
+   * after an action, which otherwise rules that out: `after` only orders it, and its key covers what it
+   * reads, such as a store build that waits for a deploy so its upload never meets an older server.
    */
-  readonly reuse?: "never";
+  readonly reuse?: "never" | "key";
   /**
    * `false`: the task runs on the controller's host, never on an agent that only takes load off it,
    * such as a task that writes to a directory only that host has. Tasks of another `platform` still
