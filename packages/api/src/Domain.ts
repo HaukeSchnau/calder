@@ -99,6 +99,38 @@ export const MergeRequest = Schema.Struct({
 
 export type MergeRequest = typeof MergeRequest.Type;
 
+/** A run as the merge queue names it, with its first step that waits and what for, while it is pending. */
+export const QueueRun = Schema.Struct({
+  id: Schema.String,
+  status: Schema.String,
+  waiting: Schema.NullOr(Schema.Struct({ step: Schema.String, reason: Schema.String })),
+});
+
+export type QueueRun = typeof QueueRun.Type;
+
+/**
+ * What keeps a base's other merge requests waiting at the queue's last tick: Calder making a train or an
+ * update, a train whose run is pending, or a request whose update's run is pending.
+ */
+export const MergeHold = Schema.Union([
+  Schema.TaggedStruct("Making", {}),
+  Schema.TaggedStruct("Train", { run: Schema.NullOr(QueueRun), prs: Schema.Array(Schema.Number) }),
+  Schema.TaggedStruct("Update", { pr: Schema.Number, run: Schema.NullOr(QueueRun) }),
+]);
+
+export type MergeHold = typeof MergeHold.Type;
+
+/** A project's open merge requests by base, each base's in the order Calder takes them. */
+export const MergeQueue = Schema.Array(
+  Schema.Struct({
+    base: Schema.String,
+    hold: Schema.NullOr(MergeHold),
+    requests: Schema.Array(Schema.Struct({ ...MergeRequest.fields, run: Schema.NullOr(QueueRun) })),
+  }),
+);
+
+export type MergeQueue = typeof MergeQueue.Type;
+
 export const Run = Schema.Struct({
   id: Schema.String,
   project: Schema.String,

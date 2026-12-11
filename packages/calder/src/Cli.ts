@@ -355,3 +355,67 @@ export const follow = <E>(
 
     return last;
   });
+
+/** A run of the merge queue for people: `run fleet-2838 running, check waits for a task slot`. */
+export const queueRun = (run: Domain.QueueRun) =>
+  `run ${run.id} ${run.status}${run.waiting === null ? "" : `, ${run.waiting.step} waits for ${run.waiting.reason}`}`;
+
+/** What keeps a base's other requests waiting, for people. */
+export const hold = (h: Domain.MergeHold) =>
+  h._tag === "Making"
+    ? "Calder making a train or an update"
+    : h._tag === "Train"
+      ? `the train of ${h.prs.map((pr) => `#${pr}`).join(", ")} (${h.run === null ? "its run is gone" : queueRun(h.run)})`
+      : `#${h.pr} (updating: ${h.run === null ? "no run yet" : queueRun(h.run)})`;
+
+/** A project's merge queue as lines: each base, what holds it, and its requests in order. */
+export const mergeQueue = (queue: Domain.MergeQueue) =>
+  queue.length === 0
+    ? ["no pull request waits to merge"]
+    : queue.flatMap((b) => [
+        `${b.base}${b.hold === null ? "" : `: waits for ${hold(b.hold)}`}`,
+        ...table(
+          b.requests.map((r, i) => [
+            `  ${i + 1}`,
+            `#${r.pr}`,
+            r.status,
+            [r.run === null ? "no run yet" : queueRun(r.run), r.message]
+              .filter((part) => part !== null)
+              .join("; "),
+          ]),
+        ),
+      ]);
+
+/**
+ * Where one pull request stands in the merge queue, such as `#198 waiting, 2 of 3 for main, behind #200
+ * (updating: run studienbuch-2028 running, check waits for a task slot); its run studienbuch-2020 passed`.
+ * Null when it doesn't wait.
+ */
+export const position = (queue: Domain.MergeQueue, pr: number) => {
+  const base = queue.find((b) => b.requests.some((r) => r.pr === pr));
+
+  if (base === undefined) return null;
+  const at = base.requests.findIndex((r) => r.pr === pr);
+  const request = base.requests[at]!;
+  const h = base.hold;
+  const holds = h?._tag === "Update" && h.pr === pr;
+  // A holder's own run is its update's, which the newest run of the pull request only becomes once it starts.
+  const run = holds ? h.run : request.run;
+
+  const where =
+    h === null
+      ? null
+      : h._tag === "Train" && h.prs.includes(pr)
+        ? `in ${hold(h)}`
+        : holds
+          ? `it holds ${base.base} while its update runs`
+          : `behind ${hold(h)}`;
+
+  return [
+    `#${pr} ${request.status}, ${at + 1} of ${base.requests.length} for ${base.base}${where === null ? "" : `, ${where}`}`,
+    run === null ? "no run yet" : `its ${queueRun(run)}`,
+    request.message,
+  ]
+    .filter((part) => part !== null)
+    .join("; ");
+};
