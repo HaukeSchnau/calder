@@ -13,6 +13,7 @@
 # 1 GiB, so a runaway job meets the OOM killer, which kills jobs first (OOMScoreAdjust below), instead of
 # pushing the host into swap: tower has 32 GiB of it on disk.
 {
+  pkgs,
   pool,
   writable,
   slice ? "calder-jobs.slice",
@@ -87,4 +88,14 @@ memoryLimits
   ProtectHome = true;
   ProtectSystem = "strict";
   ReadWritePaths = writable;
+}
+// pkgs.lib.optionalAttrs sandboxed {
+  # With only loopback, Chromium reports `navigator.onLine` false, though the egress proxy reaches the
+  # web, and an offline-first app under test never syncs. A dummy link that is up makes it report
+  # online; it has only its own link-local address and no route out. `!` runs it as root inside the
+  # unit's network namespace.
+  ExecStartPre = [
+    "!${pkgs.iproute2}/bin/ip link add sandbox0 type dummy"
+    "!${pkgs.iproute2}/bin/ip link set sandbox0 up"
+  ];
 }

@@ -9,7 +9,7 @@ const shell = flake.devShells.default;
  * builds to a builder that has it. Only x86_64-linux has them, so they stay out of the controller's
  * system's checks, where a `calder gen` on x86_64-linux would list them.
  */
-const vmTests = ["calder-switch", "calder-job-tokens"];
+const vmTests = ["calder-switch", "calder-job-sandbox"];
 const checks = Object.fromEntries(
   Object.entries(flake.checks).filter(([name]) => !vmTests.includes(name)),
 );
