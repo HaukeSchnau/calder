@@ -1,4 +1,5 @@
 import { cmd, Files, type Flake, type Setup, Task } from "@calder-ci/core";
+import { strict } from "@calder-ci/core/Options";
 import * as Vitest from "./Vitest.ts";
 
 export interface CheckOptions {
@@ -8,17 +9,22 @@ export interface CheckOptions {
   readonly setup: Setup.Setup;
 }
 
+const checkCheck = strict<CheckOptions>("Vp.check", { shell: true, setup: true });
+
 /**
  * `vp check` as the task `check`: oxfmt, oxlint and, with `lint.options.typeAware` and `typeCheck` in
  * `vite.config.ts`, the type check. Its key is the whole repository, since oxfmt reads nearly every text
  * file and the configs can name any file, such as a lint plugin's.
  */
-export const check = (options: CheckOptions) =>
-  Task.make("check", {
+export const check = (options: CheckOptions) => {
+  checkCheck(options);
+
+  return Task.make("check", {
     ...(options.shell === undefined ? {} : { shell: options.shell }),
     setup: options.setup,
     run: cmd`vp check`,
   });
+};
 
 /** The whole suite in one task, keyed by the whole repository, since only the config knows what runs. */
 export interface SuiteOptions
@@ -47,6 +53,31 @@ export interface FilesOptions
 
 export type TestOptions = SuiteOptions | FilesOptions;
 
+const checkSuite = strict<SuiteOptions>("Vp.test", {
+  name: true,
+  shell: true,
+  setup: true,
+  dir: true,
+  args: true,
+  before: true,
+  env: true,
+});
+
+const checkFiles = strict<FilesOptions>("Vp.test", {
+  name: true,
+  shell: true,
+  setup: true,
+  dir: true,
+  tests: true,
+  allowEmpty: true,
+  inputs: true,
+  aliases: true,
+  shards: true,
+  args: true,
+  before: true,
+  env: true,
+});
+
 /**
  * `vp test`. Without `tests`, the whole suite in one task. With them, file by file: a test file runs again
  * only when it, what it imports, the config or `inputs` changed, and a job whose files the config leaves
@@ -55,8 +86,13 @@ export type TestOptions = SuiteOptions | FilesOptions;
 export const test = (options: TestOptions) => {
   const args = ["--passWithNoTests", ...(options.args ?? [])];
 
-  if (options.tests === undefined)
+  if (options.tests === undefined) {
+    checkSuite(options, options.name);
+
     return Vitest.suite({ ...options, args, vitest: ["vp", "test"] });
+  }
+
+  checkFiles(options, options.name);
   const dir = options.dir ?? ".";
 
   return Vitest.files({
@@ -78,8 +114,12 @@ export interface TasksOptions extends CheckOptions {
   readonly test?: WithoutToolchain<TestOptions>;
 }
 
+const checkTasks = strict<TasksOptions>("Vp.tasks", { shell: true, setup: true, test: true });
+
 /** Both tasks of a Vite+ repository: `check` runs `vp check` and `test` runs `vp test`. */
 export const tasks = (options: TasksOptions) => {
+  checkTasks(options);
+
   const toolchain = {
     ...(options.shell === undefined ? {} : { shell: options.shell }),
     setup: options.setup,

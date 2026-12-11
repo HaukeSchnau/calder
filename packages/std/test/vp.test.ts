@@ -91,8 +91,10 @@ describe("Vp.test", () => {
   });
 
   it("takes the options that pick or key test files only with `tests`", () => {
-    // @ts-expect-error: without `tests`, the config decides what runs, so shards and inputs don't apply
-    Vp.test({ setup, shards: 2, inputs: Files.imports("test/setup.ts") });
+    expect(() =>
+      // @ts-expect-error: without `tests`, the config decides what runs, so shards and inputs don't apply
+      Vp.test({ setup, shards: 2, inputs: Files.imports("test/setup.ts") }),
+    ).toThrow(`Vp.test: this Calder doesn't know the options "shards", "inputs"`);
     expect(Vp.test({ setup, tests, shards: 2 })).toBeDefined();
   });
 

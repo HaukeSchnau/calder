@@ -1,4 +1,5 @@
 import type * as Schema from "effect/Schema";
+import { strict } from "./Options.ts";
 import type { Step } from "./Step.ts";
 
 export const TypeId = "~@calder-ci/core/Rule" as const;
@@ -11,6 +12,20 @@ export type Reuse =
   | "builds"
   /** Every task runs again. */
   | "none";
+
+export interface Options {
+  readonly reuse?: Reuse;
+}
+
+export interface ManualOptions<
+  I extends Schema.Struct.Fields = Schema.Struct.Fields,
+> extends Options {
+  readonly inputs?: I;
+}
+
+const checkPush = strict<Options>("On.push", { reuse: true });
+const checkSchedule = strict<Options>("On.schedule", { reuse: true });
+const checkManual = strict<ManualOptions>("On.manual", { inputs: true, reuse: true });
 
 export type Trigger =
   | { readonly _tag: "PullRequest" }
@@ -74,14 +89,16 @@ export const push: {
   ): Rule<"trusted", Step.Services<T[number]>>;
   <const T extends ReadonlyArray<Step.Any>>(
     branch: string,
-    options: { readonly reuse?: Reuse },
+    options: Options,
     targets: T,
   ): Rule<"trusted", Step.Services<T[number]>>;
 } = (branch: string, ...args: ReadonlyArray<unknown>) => {
   const [options, targets] = (args.length === 1 ? [{}, args[0]] : args) as [
-    { readonly reuse?: Reuse },
+    Options,
     ReadonlyArray<Step.Any>,
   ];
+
+  checkPush(options);
 
   return make("trusted", { _tag: "Push", branch }, options.reuse ?? "all", targets);
 };
@@ -94,14 +111,16 @@ export const schedule: {
   ): Rule<"trusted", Step.Services<T[number]>>;
   <const T extends ReadonlyArray<Step.Any>>(
     cron: string,
-    options: { readonly reuse?: Reuse },
+    options: Options,
     targets: T,
   ): Rule<"trusted", Step.Services<T[number]>>;
 } = (cron: string, ...args: ReadonlyArray<unknown>) => {
   const [options, targets] = (args.length === 1 ? [{}, args[0]] : args) as [
-    { readonly reuse?: Reuse },
+    Options,
     ReadonlyArray<Step.Any>,
   ];
+
+  checkSchedule(options);
 
   return make("trusted", { _tag: "Schedule", cron }, options.reuse ?? "builds", targets);
 };
@@ -113,14 +132,16 @@ export const schedule: {
 export const manual: {
   <const T extends ReadonlyArray<Step.Any>>(targets: T): Rule<"trusted", Step.Services<T[number]>>;
   <const I extends Schema.Struct.Fields, const T extends ReadonlyArray<Step.Any>>(
-    options: { readonly inputs?: I; readonly reuse?: Reuse },
+    options: ManualOptions<I>,
     targets: T,
   ): Rule<"trusted", Step.Services<T[number]>>;
 } = (...args: ReadonlyArray<unknown>) => {
   const [options, targets] = (args.length === 1 ? [{}, args[0]] : args) as [
-    { readonly inputs?: Schema.Struct.Fields; readonly reuse?: Reuse },
+    ManualOptions,
     ReadonlyArray<Step.Any>,
   ];
+
+  checkManual(options);
 
   return make(
     "trusted",

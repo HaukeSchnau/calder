@@ -1,6 +1,15 @@
 import type { FlakeRef } from "./Flake.ts";
 import type { BuildFailed, Infrastructure, StorePath } from "./Calder.ts";
+import { strict } from "./Options.ts";
 import { make, type Reserve, type Step } from "./Step.ts";
+
+export interface BuildOptions {
+  readonly name?: string;
+  readonly reserve?: Reserve;
+}
+
+const check = strict<BuildOptions>("Nix.build", { name: true, reserve: true });
+const checkReserve = strict<Reserve>("Nix.build reserve", { agent: true, memory: true });
 
 /**
  * A derivation of the repository's flake. Nix decides whether anything needs building, and the value
@@ -14,10 +23,16 @@ import { make, type Reserve, type Step } from "./Step.ts";
  */
 export const build = (
   ref: FlakeRef<"packages" | "checks" | "attr">,
-  options: { readonly name?: string; readonly reserve?: Reserve } = {},
-): Step<StorePath, BuildFailed | Infrastructure> =>
-  make("build", options.name ?? [ref.name, ...(ref.path ?? [])].join("."), {
+  options: BuildOptions = {},
+): Step<StorePath, BuildFailed | Infrastructure> => {
+  const name = options.name ?? [ref.name, ...(ref.path ?? [])].join(".");
+  check(options, name);
+
+  if (options.reserve !== undefined) checkReserve(options.reserve, name);
+
+  return make("build", name, {
     _tag: "Build",
     ref,
     ...(options.reserve === undefined ? {} : { reserve: options.reserve }),
   }) as Step<StorePath, BuildFailed | Infrastructure>;
+};

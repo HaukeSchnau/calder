@@ -4,6 +4,7 @@ import type * as Layer from "effect/Layer";
 import type { Files } from "./Files.ts";
 import type { FlakeRef } from "./Flake.ts";
 import type { Rule } from "./On.ts";
+import { strict } from "./Options.ts";
 import type { Base, PrBase } from "./Services.ts";
 
 export const StorePath = Schema.String.pipe(Schema.brand("@calder-ci/core/StorePath"));
@@ -152,11 +153,7 @@ export interface Project {
 export const isProject = (u: unknown): u is Project =>
   typeof u === "object" && u !== null && ProjectTypeId in u;
 
-/**
- * A project's pipeline. Pull-request rules get `PrBase`, trusted rules get `Base`, and both get what
- * `layer` provides. `NoInfer` keeps the rules from inventing services the layer doesn't provide.
- */
-export const project = <ROut = never, E = never>(options: {
+export interface ProjectOptions<ROut, E> {
   readonly shared?: Files;
   readonly layer?: Layer.Layer<ROut, E, Base>;
   readonly rules: ReadonlyArray<
@@ -170,12 +167,29 @@ export const project = <ROut = never, E = never>(options: {
    * newest push, schedule or manual run has them.
    */
   readonly generated?: ReadonlyArray<FlakeRef>;
-}): Project => ({
-  [ProjectTypeId]: ProjectTypeId,
-  shared: options.shared,
-  layer: options.layer,
-  rules: options.rules,
-  generated: options.generated ?? [],
+}
+
+const check = strict<ProjectOptions<any, any>>("Calder.project", {
+  shared: true,
+  layer: true,
+  rules: true,
+  generated: true,
 });
+
+/**
+ * A project's pipeline. Pull-request rules get `PrBase`, trusted rules get `Base`, and both get what
+ * `layer` provides. `NoInfer` keeps the rules from inventing services the layer doesn't provide.
+ */
+export const project = <ROut = never, E = never>(options: ProjectOptions<ROut, E>): Project => {
+  check(options);
+
+  return {
+    [ProjectTypeId]: ProjectTypeId,
+    shared: options.shared,
+    layer: options.layer,
+    rules: options.rules,
+    generated: options.generated ?? [],
+  };
+};
 
 export { plan, PlanError, type Plan, type PlannedStep, universe } from "./Plan.ts";

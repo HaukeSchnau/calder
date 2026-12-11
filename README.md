@@ -24,7 +24,10 @@ const qa = Task.make("qa", { shell, setup: install, run: cmd`just qa` }).pipe(
 export default Project.standard({ flake, checks: [qa] });
 ```
 
-Calder reads only the default export and finds the steps by following the rules, so steps need no `export`.
+Calder reads only the default export and finds the steps by following the rules, so steps need no `export`. A
+step or rule given an option this Calder doesn't know fails the plan with the option's name and the
+Calder build that planned, since the controller may run an older Calder than the one a `ci.ts` was written
+for and would otherwise run the step without it.
 
 Every flake check is a step, plus `checks`. Pull requests run them and build `packages.projectRelease`;
 the default branch reuses identical results (also from same-repo pull requests) and promotes the release
