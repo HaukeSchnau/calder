@@ -840,7 +840,10 @@ export const make = (
    * on no smaller agent. An evaluation runs on a smaller one too: its evaluators start over within the
    * agent's memory instead of swapping, slower but no worse for the jobs beside it (Resolve.ts `evaluate`).
    */
-  const holders = (w: Waiter) =>
+  const holders = (w: Waiter) => ofKind(w, true);
+
+  /** The agents `holders` names, also those that don't hold all of the waiter with `whole` false. */
+  const ofKind = (w: Waiter, whole: boolean) =>
     w.host !== null || w.evaluation || w.build !== null
       ? []
       : [...seen]
@@ -850,7 +853,7 @@ export const make = (
               a.compatibility === version &&
               a.slots > 0 &&
               runsKind(a, w) &&
-              holdsWhole(a, w.memory),
+              (!whole || holdsWhole(a, w.memory)),
           )
           .map(([name]) => name);
 
@@ -890,7 +893,10 @@ export const make = (
   /**
    * The room a job that no agent takes keeps on one of its `holders`, against the jobs that queued after
    * it: otherwise those, small enough for the leftover room, keep every holder from ever having room for
-   * all of it. Only the oldest such job keeps any (`assign`, `drained`), on one agent. An evaluation keeps
+   * all of it. A job no agent holds whole keeps it on the agent of its kind with the most room, where it
+   * runs alone once that agent's jobs end: otherwise it waits for a moment that agent runs nothing, which a
+   * busy one never has (a cold Play build of 5.7 GiB beside the tower's 5.5 GiB reach, 11 Dec). Only the
+   * oldest such job keeps any (`assign`, `drained`), on one agent. An evaluation keeps
    * it on an agent that evaluates and has memory, the one with the most room left of those it fits whole
    * first: tasks, which come and go all the time, would otherwise keep a fleet evaluation's 5 GiB from ever
    * coming free, and everything else in its run waits for it.
@@ -908,10 +914,15 @@ export const make = (
           ),
           w,
         )
-      : pick(
-          holders(w).flatMap((name) => connections.get(name) ?? []),
-          w,
-        );
+      : holders(w).length > 0
+        ? pick(
+            holders(w).flatMap((name) => connections.get(name) ?? []),
+            w,
+          )
+        : roomiest(
+            ofKind(w, false).flatMap((name) => connections.get(name) ?? []),
+            w,
+          );
 
     return agent === undefined ? null : { agent: agent.name, bytes: reserve(agent, w.memory) };
   };

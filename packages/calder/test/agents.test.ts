@@ -1781,6 +1781,34 @@ describe("an agent with memory", () => {
     }),
   );
 
+  it.effect("a job larger than every agent keeps room on one, and runs there alone", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      const only = yield* connect(agents, { name: "only", slots: 3, memory: 5.5 * GiB });
+      yield* Effect.forkChild(
+        agents.run({ id: "busy", token: "busy" }, "aarch64-darwin", { memory: 2 * GiB }),
+      );
+      yield* ticks;
+
+      const big = yield* Effect.forkChild(
+        agents.run({ id: "big", token: "big" }, "aarch64-darwin", { memory: 8 * GiB }),
+      );
+
+      // It would fit beside `busy`, but the agent keeps its room for `big`.
+      yield* Effect.forkChild(
+        agents.run({ id: "later", token: "later" }, "aarch64-darwin", { memory: 1 * GiB }),
+      );
+      yield* ticks;
+      const started = () => only.orders.map((o) => (o._tag === "Start" ? o.job : o._tag));
+      expect(started()).toEqual(["busy"]);
+
+      yield* agents.exited({ ...auth, name: "only" }, "busy", 0);
+      yield* ticks;
+      expect(started()).toEqual(["busy", "big"]);
+      yield* Fiber.interrupt(big);
+    }),
+  );
+
   it.effect("a waiting job keeps room on one agent that holds it, not on every one", () =>
     Effect.gen(function* () {
       const agents = Agents.make("secret", 1);
