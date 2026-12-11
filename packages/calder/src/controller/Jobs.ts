@@ -33,6 +33,7 @@ import { compatibility, sandboxed, Unauthorized } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
 import { Agents, type Placement } from "./Agents.ts";
 import type * as Slots from "./Slots.ts";
+import type { Gate } from "./Gate.ts";
 import { Config } from "./Config.ts";
 
 export type { Pool } from "#/Protocol.ts";
@@ -93,6 +94,8 @@ export interface ActiveJob {
   readonly keepsResult?: boolean;
   /** Lets one batch of the worker's events in at a time (WorkerServer `events`). */
   readonly delivering: Semaphore.Semaphore;
+  /** A deploy's point of no return (`run`'s `gate`). Without one, as an adopted job's, it may always pass. */
+  readonly gate?: Gate;
 }
 
 export interface Usage {
@@ -258,6 +261,8 @@ export class Jobs extends Context.Service<
          * stopped and the job timed out, by the controller's clock, from when its worker started.
          */
         readonly timeout?: number;
+        /** A deploy's point of no return, which its worker's calls reach (WorkerServer `stoppable` and `pass`). */
+        readonly gate?: Gate;
       },
     ) => Effect.Effect<{ readonly result: JobResult; readonly usage: Usage; readonly id: string }>;
     /** The workers adopted at startup that no step has reattached yet. */
@@ -820,6 +825,7 @@ export const layer = Layer.effect(Jobs)(
           scope: yield* Scope.make(),
           lease: undefined,
           delivering: Semaphore.makeUnsafe(1),
+          ...(options.gate === undefined ? {} : { gate: options.gate }),
           keepsResult: persisted && options.keepsResult === true,
         };
 

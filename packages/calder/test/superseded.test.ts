@@ -7,8 +7,9 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import * as Rows from "#/controller/Rows.ts";
 import type { Cache } from "#/controller/Cache.ts";
+import type { Gate } from "#/controller/Gate.ts";
 import { RunsCore } from "#/controller/Runs.ts";
-import { type PlannedStep, stopsUntil } from "#/Protocol.ts";
+import type { PlannedStep } from "#/Protocol.ts";
 import { drive, step } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";
 
@@ -149,31 +150,29 @@ describe("a superseded run's running job", () => {
       readonly onDone?: () => void;
       /** Steps of run 2 besides `first`, which wait for its slot. */
       readonly extra?: ReadonlyArray<PlannedStep>;
-      /** Lines `first`'s job logs as it starts, before it is superseded. */
-      readonly prints?: ReadonlyArray<readonly ["stdout" | "calder", string]>;
+      /** What `first`'s worker does with its job's point of no return as it starts, before the supersede. */
+      readonly worker?: (gate: Gate) => void;
     } = {},
   ) =>
     Effect.gen(function* () {
       let stoppedAfter = Number.POSITIVE_INFINITY;
-      const printed = yield* Deferred.make<void>();
+      const started = yield* Deferred.make<Gate>();
 
       const driven = yield* drive({
         steps: [first, ...(options.extra ?? [])],
         ...(options.cache === undefined ? {} : { cache: options.cache }),
-        work: (name, emit) =>
+        work: (name, _, gate) =>
           name === first.name
             ? Effect.gen(function* () {
-                for (const [stream, text] of options.prints ?? [])
-                  yield* emit({ _tag: "Log", stream, text, timestamp: Date.now() });
-
-                yield* Deferred.succeed(printed, undefined);
+                options.worker?.(gate!);
+                yield* Deferred.succeed(started, gate!);
                 yield* Effect.sleep("2 seconds");
                 options.onDone?.();
               })
             : Effect.void,
         meanwhile: Effect.gen(function* () {
           yield* until(statusOf("app-2", first.name), (s) => s === "running");
-          yield* Deferred.await(printed);
+          yield* Deferred.await(started);
 
           for (const e of options.extra ?? []) {
             yield* until(
@@ -193,7 +192,7 @@ describe("a superseded run's running job", () => {
         }),
       });
 
-      return { ...driven, stoppedAfter };
+      return { ...driven, stoppedAfter, gate: yield* Deferred.await(started) };
     });
 
   const later = (run: string, name: string) =>
@@ -407,36 +406,52 @@ describe("a superseded run's running job", () => {
   /** A store build, which may stop until it starts its upload. */
   const storeBuild: PlannedStep = {
     ...task("testflight"),
-    task: { ...task("testflight").task!, lease: "testflight", pointOfNoReturn: "uploading" },
+    task: { ...task("testflight").task!, lease: "testflight" },
   };
 
-  const announced = ["calder", stopsUntil("uploading")] as const;
-
-  it.live("stops a deploy that hasn't reached its point of no return", () =>
+  it.live("stops a deploy before its point of no return, which it then may not pass", () =>
     Effect.gen(function* () {
-      const { steps, stoppedAfter } = yield* superseded(storeBuild, {
-        prints: [announced, ["stdout", "archived"]],
+      const { steps, stoppedAfter, gate } = yield* superseded(storeBuild, {
+        worker: (gate) => gate.stoppable(),
       });
 
       expect(steps.get("testflight")?.status).toBe("cancelled");
       expect(stoppedAfter).toBeLessThan(1000);
+      // Its worker asks only now, such as one whose agent was away: it must not upload.
+      expect(gate.pass()).toBe(false);
     }),
   );
 
-  it.live("lets a deploy finish once it printed its point of no return", () =>
+  it.live("stops a deploy whose worker says it may stop only after the supersede", () =>
+    Effect.gen(function* () {
+      let gate: Gate | undefined;
+
+      const { steps } = yield* superseded(storeBuild, {
+        worker: (started) => void (gate = started),
+        after: Effect.sync(() => gate!.stoppable()),
+      });
+
+      expect(steps.get("testflight")?.status).toBe("cancelled");
+    }),
+  );
+
+  it.live("lets a deploy finish once it passed its point of no return", () =>
     Effect.gen(function* () {
       const { steps } = yield* superseded(storeBuild, {
-        prints: [announced, ["stdout", "uploading"]],
+        worker: (gate) => {
+          gate.stoppable();
+          expect(gate.pass()).toBe(true);
+        },
       });
 
       expect(steps.get("testflight")?.status).toBe("passed");
     }),
   );
 
-  // Its worker loaded an older SDK, whose script may never print the line.
+  // Its worker is older than the gate, and may upload without asking.
   it.live("lets a deploy finish whose worker didn't say it may stop", () =>
     Effect.gen(function* () {
-      const { steps } = yield* superseded(storeBuild, { prints: [["stdout", "archived"]] });
+      const { steps } = yield* superseded(storeBuild);
       expect(steps.get("testflight")?.status).toBe("passed");
     }),
   );

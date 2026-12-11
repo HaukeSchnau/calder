@@ -31,7 +31,7 @@ import type {
   Records,
   RunInfo,
 } from "#/Protocol.ts";
-import { sandboxed, stopsUntil } from "#/Protocol.ts";
+import { sandboxed } from "#/Protocol.ts";
 import {
   Agents,
   type AgentUsage,
@@ -45,6 +45,7 @@ import { Comments } from "./Comments.ts";
 import { Config } from "./Config.ts";
 import * as Each from "./Each.ts";
 import * as Estimates from "./Estimates.ts";
+import * as Gate from "./Gate.ts";
 import * as InFlight from "./InFlight.ts";
 import { Gitea, type StatusState } from "./Gitea.ts";
 import { type Pool, Jobs, notStarted, type Usage } from "./Jobs.ts";
@@ -2306,25 +2307,10 @@ export const layerCore = Layer.effect(RunsCore)(
       },
     ) =>
       Effect.gen(function* () {
-        const hear = heard(run, row, options.shard, collect);
-        const noReturn = Rows.spec(row).task?.pointOfNoReturn;
-        // A deploy that names a point of no return may stop while its worker said so (`stopsUntil`) and
-        // the job hasn't printed that line yet. Not an adopted job: its worker may send again what it said
-        // before the restart, after lines this controller never heard.
-        let stoppable = false;
-        let adoptedJob = false;
-
-        const onEvent = (event: JobEvent) =>
-          Effect.suspend(() => {
-            if (noReturn !== undefined && event._tag === "Log") {
-              if (!adoptedJob && event.stream === "calder" && event.text === stopsUntil(noReturn))
-                stoppable = true;
-
-              if (event.stream === "stdout" && event.text === noReturn) stoppable = false;
-            }
-
-            return hear(event);
-          });
+        const onEvent = heard(run, row, options.shard, collect);
+        // The point of no return of the step's latest new job. An adopted job has none: its worker may have
+        // passed it before the restart, so it finishes.
+        let gate: Gate.Gate | undefined;
 
         // Marked once however often the step starts, as when an adopted worker never started its job.
         let landed: Effect.Effect<void> | null = null;
@@ -2398,7 +2384,6 @@ export const layerCore = Layer.effect(RunsCore)(
             ? undefined
             : Effect.gen(function* () {
                 startedAt = adopted.startedAt;
-                adoptedJob = true;
                 yield* started;
 
                 const done = yield* jobs.reattach(adopted.id, onEvent, timeout, options.action);
@@ -2406,7 +2391,6 @@ export const layerCore = Layer.effect(RunsCore)(
                 // Its worker never started the job, so a new one runs it.
                 if (done.result === notStarted) {
                   startedAt = null;
-                  adoptedJob = false;
 
                   // Superseded meanwhile, when the race below took it for a started deploy that finishes.
                   if (!options.action && Deferred.isDoneUnsafe(supersedeSignal(run.id)))
@@ -2456,9 +2440,12 @@ export const layerCore = Layer.effect(RunsCore)(
             // what they reported counts no more.
             yield* db(Rows.forgetJobs(run.id, { step: row.name, shard: options.shard }));
 
+            gate = Gate.make();
+
             const done = yield* jobs.run(job(ws), {
               pool,
               onEvent,
+              gate,
               reserved: options.slots.reservation(claim),
               // A job that waits for an agent, or that none takes, stays queued.
               onStart: Effect.suspend(() => {
@@ -2529,6 +2516,11 @@ export const layerCore = Layer.effect(RunsCore)(
               Effect.suspend(() => landed ?? Effect.void),
             ),
           ),
+          // Its worker, refused at its point of no return, may report before the supersede below has.
+          Effect.filterOrElse(
+            () => gate?.withdrawn() !== true,
+            () => Effect.never,
+          ),
         );
 
         if (options.action) return yield* work;
@@ -2557,8 +2549,8 @@ export const layerCore = Layer.effect(RunsCore)(
         // A superseded run's job stops, also once it started, so its slot goes to the runs that go on:
         // infra-891's builds, superseded, held both of the Macs' slots for 25 minutes while the rerun of
         // another pull request waited for one. A deploy finishes, like an action: stopping one mid-switch
-        // would leave its host half switched. One whose task names a point of no return stops until it
-        // printed it, such as a store build before its upload.
+        // would leave its host half switched. One whose worker asks before its point of no return stops
+        // until it asks (Gate), such as a store build before its upload.
         const deploys = Rows.deploys(Rows.spec(row));
 
         const superseded = Deferred.await(supersedeSignal(run.id)).pipe(
@@ -2566,7 +2558,7 @@ export const layerCore = Layer.effect(RunsCore)(
             Effect.gen(function* () {
               if (startedAt === null) return withdrawn;
 
-              if (deploys && !stoppable) return yield* Effect.never;
+              if (deploys) yield* gate?.withdraw ?? Effect.never;
 
               if (options.stops !== undefined) {
                 while (!(yield* options.stops)) yield* Effect.sleep(neededEvery);

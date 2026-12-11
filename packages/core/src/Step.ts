@@ -173,7 +173,7 @@ export type Def =
       readonly artifacts: { readonly [env: string]: Step.Any };
       readonly skipCode: number | undefined;
       readonly noRetryCode: number | undefined;
-      readonly pointOfNoReturn: string | undefined;
+      readonly pointOfNoReturn: boolean;
     }
   | {
       readonly _tag: "Action";

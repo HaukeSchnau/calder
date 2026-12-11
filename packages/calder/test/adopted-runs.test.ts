@@ -6,11 +6,12 @@ import * as Schedule from "effect/Schedule";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import type { AgentUsage } from "#/controller/Agents.ts";
+import type { Gate } from "#/controller/Gate.ts";
 import { notStarted } from "#/controller/Jobs.ts";
 import * as Rows from "#/controller/Rows.ts";
 import { RunsCore } from "#/controller/Runs.ts";
 import { taskKey } from "#/Keys.ts";
-import { compatibility, type JobResult, type PlannedStep, stopsUntil } from "#/Protocol.ts";
+import { compatibility, type JobResult, type PlannedStep } from "#/Protocol.ts";
 import { drive, sha, step } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -407,33 +408,18 @@ describe("a run whose workers ran on while the controller restarted", () => {
     }),
   );
 
-  // Whether it printed its point of no return before the restart is unknown, so it finishes.
+  // Whether it passed its point of no return before the restart is unknown, so it finishes.
   it.live("lets an adopted store build finish when its run is superseded after the restart", () =>
     Effect.gen(function* () {
       const deploy = task("testflight", "aarch64-darwin");
-      const announced = yield* Deferred.make<void>();
+      const reattached = yield* Deferred.make<Gate | undefined>();
 
       const { steps } = yield* drive({
-        steps: [
-          {
-            ...deploy,
-            neverReuse: true,
-            task: { ...deploy.task!, lease: "testflight", pointOfNoReturn: "uploading" },
-          },
-        ],
+        steps: [{ ...deploy, neverReuse: true, task: { ...deploy.task!, lease: "testflight" } }],
         agents: () => [m1],
         adoptedSteps: [{ step: "testflight", agent: "m1", keeps: true }],
-        // It sends again what it said before the restart.
-        work: (_, emit) =>
-          emit({
-            _tag: "Log",
-            stream: "calder",
-            text: stopsUntil("uploading"),
-            timestamp: Date.now(),
-          }).pipe(
-            Effect.andThen(Deferred.succeed(announced, undefined)),
-            Effect.andThen(Effect.sleep("1 second")),
-          ),
+        work: (_, __, gate) =>
+          Deferred.succeed(reattached, gate).pipe(Effect.andThen(Effect.sleep("1 second"))),
         result: () => passed,
         meanwhile: Effect.gen(function* () {
           yield* Rows.loadStep("app-2", "testflight").pipe(
@@ -442,7 +428,7 @@ describe("a run whose workers ran on while the controller restarted", () => {
               schedule: Schedule.spaced("5 millis"),
             }),
           );
-          yield* Deferred.await(announced);
+          expect(yield* Deferred.await(reattached)).toBeUndefined();
           yield* RunsCore.use((core) => core.supersede("app-2", "superseded by #3"));
           yield* finished;
         }).pipe(Effect.orDie),
@@ -454,35 +440,20 @@ describe("a run whose workers ran on while the controller restarted", () => {
 
   // A new job runs it because the adopted worker never started it, so it is no further than that job.
   it.live(
-    "stops a store build that runs anew after the restart until it printed its point of no return",
+    "stops a store build that runs anew after the restart before its point of no return",
     () =>
       Effect.gen(function* () {
         const deploy = task("testflight", "aarch64-darwin");
         let starts = 0;
 
         const { steps, jobs } = yield* drive({
-          steps: [
-            {
-              ...deploy,
-              neverReuse: true,
-              task: { ...deploy.task!, lease: "testflight", pointOfNoReturn: "uploading" },
-            },
-          ],
+          steps: [{ ...deploy, neverReuse: true, task: { ...deploy.task!, lease: "testflight" } }],
           agents: () => [m1],
           adoptedSteps: [{ step: "testflight", agent: "m1" }],
-          work: (_, emit) =>
+          work: (_, __, gate) =>
             Effect.gen(function* () {
               starts += 1;
-
-              if (starts > 1) {
-                yield* emit({
-                  _tag: "Log",
-                  stream: "calder",
-                  text: stopsUntil("uploading"),
-                  timestamp: Date.now(),
-                });
-              }
-
+              gate?.stoppable();
               yield* Effect.sleep("1 second");
             }),
           result: () => (starts > 1 ? passed : notStarted),

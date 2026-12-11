@@ -121,8 +121,6 @@ export const PlannedStep = Schema.Struct({
       reach: Schema.optional(Schema.Array(Schema.String)),
       /** The task's `noRetryCode`, which the controller compares with a failure's exit code. Older plans lack it. */
       noRetryCode: Schema.optional(Schema.Number),
-      /** The task's `pointOfNoReturn`, the stdout line after which a superseded run's deploy finishes. Older plans lack it. */
-      pointOfNoReturn: Schema.optional(Schema.String),
     }),
   ),
   action: Schema.NullOr(
@@ -509,6 +507,17 @@ export class WorkerRpcs extends RpcGroup.make(
     },
     error: Unauthorized,
   }),
+  /**
+   * A task with a `pointOfNoReturn` says, as it starts, that it asks before passing it (`pass`): until
+   * then a superseded run's deploy stops like any task. Older controllers don't know it, and their
+   * deploys finish.
+   */
+  Rpc.make("stoppable", { payload: auth, error: Unauthorized }),
+  /**
+   * Whether the task may pass its point of no return, such as start an upload: no once a supersede withdrew
+   * it, and from a yes on a supersede waits for it. A job the controller no longer knows is refused.
+   */
+  Rpc.make("pass", { payload: auth, success: Schema.Boolean, error: Unauthorized }),
   Rpc.make("gitHead", {
     payload: { ...auth, branch: Schema.String },
     success: Schema.String,
@@ -578,14 +587,6 @@ export class WorkerRpcs extends RpcGroup.make(
  * newer SDK, need no bump: failed steps are not reused.
  */
 export const compatibility = 9;
-
-/**
- * What a worker logs as a deploy whose task names a `pointOfNoReturn` starts its command. A superseded
- * run's deploy stops before that line only once the controller heard this one, so a worker that loaded an
- * older SDK, whose script may never print the line, has its deploy finish.
- */
-export const stopsUntil = (line: string) =>
-  `a superseded run stops this deploy until it prints "${line}"`;
 
 /**
  * Who a job runs as. Forks' pull requests get a pool of their own, so nothing a fork's job leaves in its

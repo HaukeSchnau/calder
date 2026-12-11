@@ -35,6 +35,8 @@ interface World {
   };
   /** Whether the app has eas-cli installed. */
   readonly eas?: boolean;
+  /** How calder-pass exits, 0 unless given: 1 when Calder stopped the deploy before its point of no return. */
+  readonly pass?: number;
   /** How gplay exits, 0 unless given. */
   readonly gplay?: number;
 }
@@ -78,6 +80,7 @@ if [ "$1" = versions ]; then cat "$FAKE/versions.json"; fi`,
   gplay: `echo "$GPLAY_SERVICE_ACCOUNT_JSON" > "$FAKE/gplay-account"
 exit "$(cat "$FAKE/gplay-exit")"`,
   git: `echo "feat: a change"`,
+  "calder-pass": `exit "$(cat "$FAKE/pass-exit")"`,
   pnpm: "true",
   eas: `echo "$EXPO_TOKEN" > "$FAKE/expo-token"
 case "$1" in
@@ -152,6 +155,7 @@ const run = (
   writeFileSync(join(fake, "embedded-ios"), world.embedded?.ios ?? "rv-ios");
   writeFileSync(join(fake, "embedded-android"), world.embedded?.android ?? "rv-android");
   writeFileSync(join(fake, "gplay-exit"), String(world.gplay ?? 0));
+  writeFileSync(join(fake, "pass-exit"), String(world.pass ?? 0));
   writeFileSync(
     join(fake, "versions.json"),
     JSON.stringify({ data: (world.versions ?? []).map((attributes) => ({ attributes })) }),
@@ -394,8 +398,16 @@ describe("Expo.testflight", scripts, () => {
     expect(ran.calls.at(-1)).toBe(
       `asc / builds wait --app 123 --version 1.2.0 --build-number ${build} --platform IOS --timeout 45m --fail-on-invalid`,
     );
-    // A superseded run's build stops until the controller hears this line.
-    expect(ran.stdout.split("\n")).toContain(task(step).pointOfNoReturn);
+    // A superseded run's build stops until it asks to pass, just before the upload.
+    expect(task(step).pointOfNoReturn).toBe(true);
+    const pass = ran.calls.findIndex((call) => call.startsWith("calder-pass"));
+    expect(ran.calls[pass + 1]).toMatch(/^xcodebuild \/ -exportArchive /);
+  });
+
+  it("uploads nothing once Calder stopped it before its point of no return", () => {
+    const ran = run(step, { values, world: { pass: 1 } });
+    expect(ran.status).toBe(1);
+    expect(ran.calls.some((call) => call.includes("-exportArchive"))).toBe(false);
   });
 
   it("installs in an app's directory that has its own lockfile", () => {
@@ -444,7 +456,7 @@ describe("Expo.testflight", scripts, () => {
       "the build has the runtime version rv-stale, but CI computed rv-ios",
     );
     expect(ran.calls.some((call) => call.includes("-exportArchive"))).toBe(false);
-    expect(ran.stdout).not.toContain(task(step).pointOfNoReturn);
+    expect(ran.calls.some((call) => call.startsWith("calder-pass"))).toBe(false);
   });
 
   it("runs on the Mac with its own lease, keyed by the runtime version alone, and is the only step with the key", () => {
@@ -487,7 +499,14 @@ describe("Expo.playInternal", scripts, () => {
       "gplay / release --package dev.example.hop --track internal --bundle android/app/build/outputs/bundle/release/app-release.aab --wait",
     );
     expect(ran.read(".fake/gplay-account")).toBe(`${ran.repo}/.fake/secret-play`);
-    expect(ran.stdout.split("\n")).toContain(task(step).pointOfNoReturn);
+    expect(task(step).pointOfNoReturn).toBe(true);
+    expect(ran.calls.at(-2)).toBe("calder-pass / ");
+  });
+
+  it("releases nothing once Calder stopped it before its point of no return", () => {
+    const ran = run(step, { values, world: { pass: 1 } });
+    expect(ran.status).toBe(1);
+    expect(ran.calls.some((call) => call.startsWith("gplay"))).toBe(false);
   });
 
   it("installs in an app's directory that has its own lockfile", () => {
@@ -541,7 +560,7 @@ describe("Expo.playInternal", scripts, () => {
       "the build has the runtime version rv-stale, but CI computed rv-android",
     );
     expect(ran.calls.some((call) => call.startsWith("gplay"))).toBe(false);
-    expect(ran.stdout).not.toContain(task(step).pointOfNoReturn);
+    expect(ran.calls.some((call) => call.startsWith("calder-pass"))).toBe(false);
   });
 
   it("runs on the tower unless told otherwise, keyed by the runtime version alone", () => {

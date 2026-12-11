@@ -124,22 +124,19 @@ describe("resolve", () => {
   );
 
   it.effect(
-    "a task's noRetryCode and pointOfNoReturn reach the controller in its plan, without changing its key",
+    "a task's noRetryCode reaches the controller in its plan, without changing its key",
     () =>
       Effect.gen(function* () {
-        const play = (noRetryCode: number | undefined, pointOfNoReturn?: string) =>
+        const play = (noRetryCode: number | undefined) =>
           Task.make("play", {
             run: cmd`play`,
             ...(noRetryCode === undefined ? {} : { noRetryCode }),
-            ...(pointOfNoReturn === undefined ? {} : { pointOfNoReturn }),
           });
 
         const plain = task(yield* plan(app, [play(undefined)]), "play");
-        const refusing = task(yield* plan(app, [play(6, "uploading")]), "play");
+        const refusing = task(yield* plan(app, [play(6)]), "play");
         expect(plain).not.toHaveProperty("noRetryCode");
-        expect(plain).not.toHaveProperty("pointOfNoReturn");
         expect(refusing.noRetryCode).toBe(6);
-        expect(refusing.pointOfNoReturn).toBe("uploading");
         expect(refusing.keyBase).toBe(plain.keyBase);
       }),
   );

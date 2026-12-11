@@ -44,11 +44,11 @@ import { only } from "#/StorePaths.ts";
 import { nixSettings } from "#/NixSettings.ts";
 import { link, sdkPath } from "#/Gen.ts";
 import type { Job as JobSpec, JobResult, Outcome, Records, RunInfo } from "#/Protocol.ts";
-import { stopsUntil } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
 import { fetching, gitEnv, Job, reconnecting } from "./Client.ts";
 import * as BuildFailure from "./BuildFailure.ts";
 import * as NixLog from "./NixLog.ts";
+import * as Pass from "./Pass.ts";
 import * as Policies from "./Policies.ts";
 import * as Repo from "./Repo.ts";
 import * as Resolve from "./Resolve.ts";
@@ -1192,8 +1192,6 @@ export const deploying = (
         );
     }
 
-    if (def.pointOfNoReturn !== undefined) yield* log("calder", stopsUntil(def.pointOfNoReturn));
-
     return { _tag: "Held", fence: lease.fence } as const;
   });
 
@@ -1231,6 +1229,8 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
     if (def._tag !== "Task") return yield* Effect.die(new Error(`${step.name} is not a task`));
     const self = yield* Job;
     const { emit, log, redact, remote } = self;
+    // Said first, so a superseded run's deploy may stop from its start until it asks to pass.
+    const asks = def.pointOfNoReturn && (yield* Pass.announce(self));
     const setup = def.setup?.def._tag === "Setup" ? def.setup.def : undefined;
     const prepared = yield* prepare(job, step.name, setup, def.shell);
 
@@ -1289,9 +1289,17 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
       profile,
     );
 
+    const passing = def.pointOfNoReturn
+      ? {
+          CALDER_PATH: [Pass.bin, extraEnv.CALDER_PATH].filter((dir) => dir !== "").join(":"),
+          ...(asks ? yield* Pass.serve(self) : {}),
+        }
+      : {};
+
     const taskEnv = env(job.run, step.name, {
       ...goMemLimit(),
       ...extraEnv,
+      ...passing,
       CALDER_SHARD_INDEX: String(shard.index),
       CALDER_SHARD_COUNT: String(shard.count),
       ...Object.fromEntries(artifactPaths(def, values)),

@@ -341,13 +341,6 @@ export interface TestflightOptions extends Omit<StoreBuildOptions, "platform"> {
 const width = 4;
 
 /**
- * The line a store build prints as it starts its upload: its point of no return (Task `pointOfNoReturn`).
- * A stop in the seconds the controller takes to hear it leaves nothing behind: `xcodebuild -exportArchive`
- * signs and packages before it uploads, and gplay commits its edit only after the bundle's upload.
- */
-const uploading = "uploading to the store";
-
-/**
  * `$1` is the app's directory, `$2` the runtime version CI computed and `$3` the app's Apple ID. The
  * team comes from the Expo config's `ios.appleTeamId`, the workspace and scheme from what prebuild
  * generates.
@@ -427,7 +420,7 @@ cat >"$options" <<PLIST
 </dict>
 </plist>
 PLIST
-echo "${uploading}"
+calder-pass
 xcodebuild -exportArchive -quiet -archivePath "$archive" -exportPath ios/build/upload -exportOptionsPlist "$options" "\${auth[@]}"
 asc builds wait --app "$app" --version "$version" --build-number "$IOS_BUILD_NUMBER" --platform IOS --timeout 45m --fail-on-invalid`;
 
@@ -443,7 +436,7 @@ export const testflight = (options: TestflightOptions) =>
     ...storeBuild(options),
     platform: "aarch64-darwin",
     lease: "testflight",
-    pointOfNoReturn: uploading,
+    pointOfNoReturn: true,
     env: {
       // CocoaPods fails without a UTF-8 locale, and launchd starts agents without one.
       LANG: "en_US.UTF-8",
@@ -537,7 +530,7 @@ aab=android/app/build/outputs/bundle/release/app-release.aab
 # Updates for this commit go to the runtime version CI computed, so the build must report the same one.
 embedded=$(unzip -p "$aab" base/assets/fingerprint)
 same_runtime "the build" "$embedded" "$expected"
-echo "${uploading}"
+calder-pass
 gplay release --package "$package" --track internal --bundle "$aab" ${changesNotSentForReview ? "--changes-not-sent-for-review" : "--wait"}`;
 
 /**
@@ -553,7 +546,7 @@ export const playInternal = (options: PlayOptions) =>
     platform: "x86_64-linux",
     ...storeBuild(options),
     lease: "play",
-    pointOfNoReturn: uploading,
+    pointOfNoReturn: true,
     env: { LANG: "en_US.UTF-8", ...options.env },
     secrets: {
       UPLOAD_KEYSTORE: Secret.file(options.keystore),

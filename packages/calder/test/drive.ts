@@ -17,6 +17,7 @@ import { Cache } from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
 import type { Config } from "#/controller/Config.ts";
 import { Gitea } from "#/controller/Gitea.ts";
+import type { Gate } from "#/controller/Gate.ts";
 import { type Adopted, Jobs } from "#/controller/Jobs.ts";
 import * as Live from "#/controller/Live.ts";
 import { Mirror } from "#/controller/Mirror.ts";
@@ -75,10 +76,14 @@ export interface Drive {
   readonly cache?: Cache["Service"];
   /** The value a step's job passes with. */
   readonly value?: (step: string) => unknown;
-  /** What a step's job does once it started, before it passes, such as report Nix's activities. */
+  /**
+   * What a step's job does once it started, before it passes, such as report Nix's activities. `gate` is
+   * the point of no return its worker's calls reach, which an adopted job has none of (Jobs `gate`).
+   */
   readonly work?: (
     step: string,
     emit: (event: JobEvent) => Effect.Effect<void>,
+    gate: Gate | undefined,
   ) => Effect.Effect<void>;
   /** How a step's job ends instead of passing with its `value`. */
   readonly result?: (step: string, job: Extract<Job, { _tag: "Step" }>) => JobResult | undefined;
@@ -827,7 +832,7 @@ export const drive = ({
 
             if (job._tag !== "Step" || placed(job.step, job)) yield* options.onStart ?? Effect.void;
 
-            if (job._tag === "Step") yield* work(job.step, options.onEvent);
+            if (job._tag === "Step") yield* work(job.step, options.onEvent, options.gate);
 
             return {
               result: (job._tag === "Step" ? result(job.step, job) : undefined) ?? {
@@ -857,7 +862,7 @@ export const drive = ({
             jobs.push(
               `${spec.step}${spec.evaluate === undefined ? "" : " evaluates"} (adopted${job.placement === null ? "" : ` on ${job.placement.agent}`})`,
             );
-            yield* work(spec.step, onEvent);
+            yield* work(spec.step, onEvent, undefined);
 
             return {
               result: result(spec.step, spec) ?? { _tag: "Died", message: "no result" },

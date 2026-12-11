@@ -104,14 +104,12 @@ export interface Options<R, O extends { readonly [name: string]: string }, A = v
    */
   readonly noRetryCode?: number;
   /**
-   * For a deploy, such as a task with a `lease`: a line the command prints on stdout once stopping it
-   * stops being harmless, such as just before an upload. A superseded run's started deploy finishes, but
-   * one that names this line stops like any other task until the controller has heard the line, once
-   * its worker said it may (a worker with an older SDK doesn't, and its deploy finishes). Workers
-   * send their logs in batches, so the controller hears it a moment late: print it where a stop in the
-   * next seconds still leaves nothing behind.
+   * For a deploy, such as a task with a `lease`: its command runs `calder-pass` just before stopping it
+   * stops being harmless, such as before an upload. A superseded run's started deploy finishes, but one
+   * with this stops like any other task until `calder-pass` asks to go on. From then on it finishes;
+   * `calder-pass` fails once the run was superseded, and the command must then not go on.
    */
-  readonly pointOfNoReturn?: string;
+  readonly pointOfNoReturn?: boolean;
 }
 
 /** What a task with `each` shares by default: the root manifest and lockfiles. */
@@ -164,5 +162,5 @@ export const make = <R = never, const O extends { readonly [name: string]: strin
     artifacts: options.artifacts ?? {},
     skipCode: options.skipCode,
     noRetryCode: options.noRetryCode,
-    pointOfNoReturn: options.pointOfNoReturn,
+    pointOfNoReturn: options.pointOfNoReturn === true,
   }) as Step<A, TaskFailed, R, O>;
