@@ -14,8 +14,14 @@ export interface Gate {
    * the job. From a yes on, a supersede waits for the job, as for any deploy.
    */
   readonly pass: () => boolean;
-  /** Withdraws the job for a supersede once it may stop, at once or when its worker says so; never once it passed. */
+  /**
+   * Withdraws the job for a supersede once it may stop, at once or when its worker says so; never once it
+   * passed. Completes once the job is forgotten (`forgets`), before its run records anything, so no
+   * controller after a restart adopts it and answers its worker yes.
+   */
   readonly withdraw: Effect.Effect<void>;
+  /** How Jobs forgets the job: out of its jobs and its journal, so the worker's calls are refused. */
+  readonly forgets: (forget: Effect.Effect<void>) => void;
   /** Whether a supersede withdrew the job, so its worker's result no longer counts. */
   readonly withdrawn: () => boolean;
 }
@@ -23,6 +29,7 @@ export interface Gate {
 export const make = (): Gate => {
   let state: "finishes" | "stoppable" | "passed" | "withdrawn" = "finishes";
   let superseded = false;
+  let forget: Effect.Effect<void> = Effect.void;
   const stops = Deferred.makeUnsafe<void>();
 
   const settle = () => {
@@ -46,8 +53,11 @@ export const make = (): Gate => {
       superseded = true;
       settle();
 
-      return Deferred.await(stops);
+      return Deferred.await(stops).pipe(Effect.andThen(Effect.suspend(() => forget)));
     }),
+    forgets: (how) => {
+      forget = how;
+    },
     withdrawn: () => state === "withdrawn",
   };
 };

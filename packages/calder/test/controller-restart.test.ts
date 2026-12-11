@@ -25,6 +25,7 @@ import { Agents, make as makeAgents } from "#/controller/Agents.ts";
 import { Cache } from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
 import * as Fleet from "#/controller/Fleet.ts";
+import * as Gate from "#/controller/Gate.ts";
 import { Gitea } from "#/controller/Gitea.ts";
 import { Jobs, layer as jobs } from "#/controller/Jobs.ts";
 import * as Leases from "#/controller/Leases.ts";
@@ -550,6 +551,8 @@ const restartOnM1 = <E>(
     client: Effect.Success<ReturnType<typeof controllers>>["client"],
     auth: { readonly job: string; readonly token: string },
   ) => Effect.Effect<void, E>,
+  /** The deploy's point of no return (Jobs `gate`), if it has one. */
+  gate?: Gate.Gate,
 ) =>
   Effect.gen(function* () {
     const { start, client } = yield* controllers("process", () => makeAgents("secret"));
@@ -566,6 +569,7 @@ const restartOnM1 = <E>(
           // A deploy, which would repeat what it did if it ran again.
           keepsResult: true,
           onEvent: () => Effect.void,
+          ...(gate === undefined ? {} : { gate }),
         },
       )
       .pipe(Effect.forkIn(before.scope));
@@ -622,6 +626,21 @@ describe("a controller restart under an agent's worker", () => {
       });
       yield* Fiber.join(cancel);
       expect(mac.orders.map((o) => o._tag)).toEqual(["Start"]);
+    }).pipe(Effect.provide(sqlite), Effect.scoped),
+  );
+
+  // Its worker asks only after the restart, such as one whose agent was away meanwhile.
+  it.effect("refuses the worker of a deploy a supersede withdrew before the restart", () =>
+    Effect.gen(function* () {
+      const gate = Gate.make();
+
+      const { client, auth, after } = yield* restartOnM1(
+        (client, auth) => client.stoppable(auth).pipe(Effect.andThen(gate.withdraw)),
+        gate,
+      );
+
+      expect(after.jobs.adopted()).toEqual([]);
+      expect(Exit.isFailure(yield* Effect.exit(client.pass(auth)))).toBe(true);
     }).pipe(Effect.provide(sqlite), Effect.scoped),
   );
 

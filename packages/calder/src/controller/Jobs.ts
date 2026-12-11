@@ -850,17 +850,24 @@ export const layer = Layer.effect(Jobs)(
 
         const onStart = options.onStart ?? Effect.void;
 
-        // A worker the next controller adopts keeps what its job's scope holds, such as the deploy lease.
-        // Otherwise the job is forgotten before that goes: a worker that asks to pass its point of no return
-        // once a newer run holds the lease is refused, and no restart adopts it (WorkerServer `pass`).
-        const cleanup = Effect.gen(function* () {
-          if (stopping && persisted) return;
+        const forget = Effect.gen(function* () {
           jobs.delete(id);
 
           if (existsSync(tokenFile)) rmSync(tokenFile);
 
           // One that reported its result keeps its row until its step's outcome commits (Rows `forgetJobs`).
           if (persisted) yield* db(sql`delete from jobs where id = ${id} and result is null`);
+        });
+
+        // A supersede that withdraws it forgets it at once, whatever its worker does meanwhile.
+        options.gate?.forgets(forget);
+
+        // A worker the next controller adopts keeps what its job's scope holds, such as the deploy lease.
+        // Otherwise the job is forgotten before that goes: a worker that asks to pass its point of no return
+        // once a newer run holds the lease is refused, and no restart adopts it (WorkerServer `pass`).
+        const cleanup = Effect.gen(function* () {
+          if (stopping && persisted) return;
+          yield* forget;
           yield* Scope.close(job.scope, Exit.void);
         });
 
