@@ -655,6 +655,14 @@ const room = Schema.NullOr(Schema.Struct({ free: Schema.Number, pressure: Schema
   Schema.withDecodingDefaultKey(Effect.succeed(null)),
 );
 
+/**
+ * Why the agent's host admits no job now (`calder agent --admission`), or null; older agents send none. It
+ * then offers no slots, and the controller gives it only its deploys.
+ */
+const refusing = Schema.NullOr(Schema.String).pipe(
+  Schema.withDecodingDefaultKey(Effect.succeed<string | null>(null)),
+);
+
 /** A size in bytes an older agent doesn't send. */
 const newer = Schema.NullOr(Schema.Number).pipe(
   Schema.withDecodingDefaultKey(Effect.succeed<number | null>(null)),
@@ -743,6 +751,7 @@ export class AgentRpcs extends RpcGroup.make(
        * binary cache. Older agents send none and build nothing.
        */
       builds: Schema.Int.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
+      refusing,
     },
     success: AgentOrder,
     error: Unauthorized,
@@ -753,11 +762,11 @@ export class AgentRpcs extends RpcGroup.make(
     error: Unauthorized,
   }),
   /**
-   * How many jobs the agent takes from now on, and its host's memory now; workers already running go on.
-   * An older controller ignores `room`.
+   * How many jobs the agent takes from now on, its host's memory now, and why its host admits none, if it
+   * doesn't; workers already running go on. An older controller ignores `room` and `refusing`.
    */
   Rpc.make("offer", {
-    payload: { ...agentAuth, slots: Schema.Number, room },
+    payload: { ...agentAuth, slots: Schema.Number, room, refusing },
     error: Unauthorized,
   }),
 ) {}

@@ -131,6 +131,17 @@ export const MergeQueue = Schema.Array(
 
 export type MergeQueue = typeof MergeQueue.Type;
 
+/** A deploy whose host's agent is away, as a sleeping laptop's is: since when, and whether it was seen leaving. */
+export const AwayDeploy = Schema.Struct({
+  step: Schema.String,
+  host: Schema.String,
+  /** When the agent left, or with `left` false the controller's start, which it hasn't connected since. */
+  since: Schema.Number,
+  left: Schema.Boolean,
+});
+
+export type AwayDeploy = typeof AwayDeploy.Type;
+
 export const Run = Schema.Struct({
   id: Schema.String,
   project: Schema.String,
@@ -152,6 +163,12 @@ export const Run = Schema.Struct({
   traceId: Schema.NullOr(Schema.String),
   /** Counts by status, for lists, where a task whose `each` matched no file counts as `no-files`. */
   counts: Schema.Record(Schema.String, Schema.Number),
+  /**
+   * The deploys a running run waits for when they are all it waits for, and their hosts' agents are away.
+   * It holds nothing else, and runs them once the agents are back. Absent otherwise, and from older
+   * controllers.
+   */
+  away: Schema.optionalKey(Schema.Array(AwayDeploy)),
 });
 
 export type Run = typeof Run.Type;
@@ -477,6 +494,14 @@ export const Overview = Schema.Struct({
       evaluates: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
       /** Takes only other systems' tasks that may run on its own (`calder agent --portable-only`). */
       portableOnly: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
+      /** Why its host admits no job now (`calder agent --admission`), or null; it then takes only deploys. */
+      refusing: Schema.NullOr(Schema.String).pipe(
+        Schema.withDecodingDefaultKey(Effect.succeed(null)),
+      ),
+      /** When it disconnected, while it is away and the controller saw it leave. */
+      leftAt: Schema.NullOr(Schema.Number).pipe(
+        Schema.withDecodingDefaultKey(Effect.succeed(null)),
+      ),
     }),
   ),
 });

@@ -334,6 +334,8 @@ export const m1: AgentUsage = {
   live: false,
   first: false,
   stale: false,
+  refusing: null,
+  leftAt: null,
 };
 
 const terminalRun = new Set(["passed", "failed", "cancelled", "errored"]);

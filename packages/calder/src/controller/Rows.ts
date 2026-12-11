@@ -5,6 +5,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { Calder } from "@calder-ci/core";
 import { appAttr, type PlannedStep, type PlanSpec, type Pool, type Records } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
+import type { Away } from "./Agents.ts";
 import * as Trust from "./Trust.ts";
 
 /**
@@ -807,6 +808,49 @@ export const counts = (runIds: ReadonlyArray<string>) =>
 
 export const runsWithCounts = (rows: ReadonlyArray<RunRow>) =>
   Effect.map(counts(rows.map((r) => r.id)), (c) => rows.map((r) => run(r, c.get(r.id) ?? {})));
+
+/**
+ * The deploys `run` waits for when they are all it waits for and their hosts' agents are away, such as a
+ * deploy of a laptop that sleeps for days, or null: it runs, and each of its queued and running steps is a
+ * deploy of such a host. Its pending steps wait for those, or as setups for the tasks that would ask for
+ * them. One whose upstream just ended is queued within a few statements.
+ */
+export const awayOnly = (
+  run: { readonly id: string; readonly status: string },
+  awaySince: (host: string) => Effect.Effect<Away | null>,
+) =>
+  Effect.gen(function* () {
+    if (run.status !== "running") return null;
+    const sql = yield* SqlClient.SqlClient;
+
+    const steps = yield* sql<{
+      name: string;
+      host: string | null;
+    }>`select name, json_extract(spec, '$.deploy.host') as host
+      from steps where run_id = ${run.id} and status in ('queued', 'running') order by position`;
+
+    const away: Array<Domain.AwayDeploy> = [];
+
+    for (const { name, host } of steps) {
+      const since = host === null ? null : yield* awaySince(host);
+
+      if (host === null || since === null) return null;
+      away.push({ step: name, host, ...since });
+    }
+
+    return away.length === 0 ? null : away;
+  }).pipe(Effect.orDie);
+
+/** `runsWithCounts`, each running run with the deploys it only waits for while their hosts are away (`awayOnly`). */
+export const runsWithAway = (
+  rows: ReadonlyArray<RunRow>,
+  awaySince: (host: string) => Effect.Effect<Away | null>,
+) =>
+  Effect.flatMap(runsWithCounts(rows), (runs) =>
+    Effect.forEach(runs, (run) =>
+      Effect.map(awayOnly(run, awaySince), (away) => (away === null ? run : { ...run, away })),
+    ),
+  );
 
 export interface TestRow {
   readonly run_id: string;

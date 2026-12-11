@@ -582,6 +582,8 @@ export const drive = ({
                   room: null,
                   first: false,
                   stale: false,
+                  refusing: null,
+                  leftAt: null,
                   live: false,
                   host: null,
                 },

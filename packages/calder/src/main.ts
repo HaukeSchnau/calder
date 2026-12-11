@@ -592,10 +592,12 @@ const runs = Command.make(
         );
       }
 
+      // A running run's failed steps too, which would otherwise show only once it ends.
       const failed = yield* Effect.forEach(
         listed.runs,
         (r) =>
-          r.status === "failed"
+          r.status === "failed" ||
+          (r.status === "running" && (r.counts["failed"] ?? 0) + (r.counts["died"] ?? 0) > 0)
             ? client.run({ id: r.id }).pipe(
                 Effect.map((d) => Cli.failedSteps(d.steps)),
                 Effect.orElseSucceed(() => []),
@@ -609,7 +611,7 @@ const runs = Command.make(
       for (const line of Cli.table(
         listed.runs.map((r, i) => [
           r.id,
-          failed[i]!.length > 0 ? `${r.status}: ${failed[i]!.join(", ")}` : r.status,
+          Cli.runStatus(r, failed[i]!, now),
           Event.describe(r.event),
           r.commit.sha.slice(0, 12),
           Cli.ago(now - r.createdAt),
@@ -731,10 +733,10 @@ const status = Command.make("status", { run: runId, url }, ({ run, url }) =>
     const r = detail.run;
     const now = Date.now();
     const total = Cli.took((r.finishedAt ?? now) - r.createdAt);
-    yield* Console.log(
-      `${r.project} #${r.number} ${r.status}${r.error ? `: ${r.error}` : ""}  ${r.commit.sha.slice(0, 12)} ${r.commit.title}`,
-    );
     const steps = detail.steps;
+    yield* Console.log(
+      `${r.project} #${r.number} ${(r.away?.length ?? 0) > 0 ? Cli.runStatus(r, Cli.failedSteps(steps), now) : r.status}${r.error ? `: ${r.error}` : ""}  ${r.commit.sha.slice(0, 12)} ${r.commit.title}`,
+    );
 
     const critical = steps.filter(
       (s) => s.critical === true && s.queuedAt !== null && s.startedAt !== null,

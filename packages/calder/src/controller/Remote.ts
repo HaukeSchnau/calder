@@ -22,7 +22,8 @@ export const agentHandlers = AgentRpcs.toLayer(
     return {
       work: ({ token, name, ...agent }) => agents.connect({ token, name }, agent),
       exited: ({ token, name, job, code }) => agents.exited({ token, name }, job, code),
-      offer: ({ token, name, slots, room }) => agents.offer({ token, name }, slots, room),
+      offer: ({ token, name, slots, room, refusing }) =>
+        agents.offer({ token, name }, slots, room, refusing),
     };
   }),
 );
