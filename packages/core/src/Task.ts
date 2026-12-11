@@ -162,6 +162,11 @@ const check = strict<Options<any, any, any>>("Task.make", {
   pointOfNoReturn: true,
 });
 
+const checkShards = strict<NonNullable<Options<any, any, any>["shards"]>>("Task.make shards", {
+  count: true,
+  split: true,
+});
+
 /**
  * A command in a pinned toolchain, run in a persistent workspace of the repository. It is keyed by the
  * git tree ids of its inputs, its setup's key, the toolchain, the command and the values it interpolates.
@@ -171,6 +176,8 @@ export const make = <R = never, const O extends { readonly [name: string]: strin
   options: Options<R, O, A>,
 ): Step<A, TaskFailed, R, O> => {
   check(options, name);
+
+  if (options.shards !== undefined) checkShards(options.shards, name);
 
   return makeStep("task", name, {
     _tag: "Task",

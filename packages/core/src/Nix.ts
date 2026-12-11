@@ -9,6 +9,7 @@ export interface BuildOptions {
 }
 
 const check = strict<BuildOptions>("Nix.build", { name: true, reserve: true });
+const checkReserve = strict<Reserve>("Nix.build reserve", { agent: true, memory: true });
 
 /**
  * A derivation of the repository's flake. Nix decides whether anything needs building, and the value
@@ -26,6 +27,8 @@ export const build = (
 ): Step<StorePath, BuildFailed | Infrastructure> => {
   const name = options.name ?? [ref.name, ...(ref.path ?? [])].join(".");
   check(options, name);
+
+  if (options.reserve !== undefined) checkReserve(options.reserve, name);
 
   return make("build", name, {
     _tag: "Build",

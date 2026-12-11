@@ -1,0 +1,30 @@
+import { describe, expect, it } from "@effect/vitest";
+import { cmd, Deploy, Files, Flake, Nix, Task } from "#/index.ts";
+
+const flake = Flake.make({ packages: ["system"], checks: [], devShells: [] });
+
+describe("an option inside an option", () => {
+  it("fails where a ci.ts misspells it, naming it", () => {
+    const system = Nix.build(flake.packages.system);
+
+    expect(() =>
+      // @ts-expect-error: `url` is a misspelling of `urls`
+      Deploy.host({ host: "tower", system, probes: { url: ["https://tower"] } }),
+    ).toThrow(`Deploy.host probes("deploy-tower"): this Calder doesn't know the option "url"`);
+
+    expect(() =>
+      // @ts-expect-error: `splits` is a misspelling of `split`
+      Task.make("test", { run: cmd`true`, shards: { count: 2, splits: Files.all() } }),
+    ).toThrow(`Task.make shards("test"): this Calder doesn't know the option "splits"`);
+
+    expect(() =>
+      // @ts-expect-error: `mem` is a misspelling of `memory`
+      Nix.build(flake.packages.system, { reserve: { agent: "dev-hauke", mem: 1 } }),
+    ).toThrow(`Nix.build reserve("system"): this Calder doesn't know the option "mem"`);
+
+    expect(() =>
+      // @ts-expect-error: `typed` is a misspelling of `types`
+      Files.imports("src/**", { typed: true }),
+    ).toThrow(`Files.imports: this Calder doesn't know the option "typed"`);
+  });
+});

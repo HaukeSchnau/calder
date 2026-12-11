@@ -69,6 +69,12 @@ const check = strict<Options>("Deploy.host", {
   name: true,
 });
 
+const checkProbes = strict<NonNullable<Options["probes"]>>("Deploy.host probes", {
+  units: true,
+  urls: true,
+  within: true,
+});
+
 /**
  * Deploys a host from the default branch: the controller hands the step to the agent that deploys `host`,
  * and waits while that agent is away, such as on a host that sleeps, without waking it. The agent takes
@@ -80,6 +86,8 @@ const check = strict<Options>("Deploy.host", {
 export const host = (options: Options): Step<Deployed, DeployFailed> => {
   const name = options.name ?? `deploy-${options.host}`;
   check(options, name);
+
+  if (options.probes !== undefined) checkProbes(options.probes, name);
 
   return makeStep("deploy", name, {
     _tag: "Deploy",
