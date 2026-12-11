@@ -622,7 +622,9 @@ export const make = (options: {
      * claims that wait go only once the pool is under it again. Four rebuild drills that took turns on
      * one agent's memory held all of fleet's x86_64-linux build slots for hours while they waited (F76).
      * What it reserved of this host's memory (`memory`) stays reserved: an agent on this host waits for
-     * that room, and its hold doesn't see what the pool's other jobs reserved.
+     * that room, and its hold doesn't see what the pool's other jobs reserved. One that reserved none, whose
+     * agent runs elsewhere, doesn't count as the host's job meanwhile, so the host's first job still starts
+     * whatever its memory (`hostGate`).
      */
     aside: <A, E, R>(claim: Claim, effect: (park: Effect.Effect<void>) => Effect.Effect<A, E, R>) =>
       Effect.suspend(() => {
@@ -631,16 +633,23 @@ export const make = (options: {
         // hold ended: once `effect` ended, it parks nothing.
         let ended = false;
 
+        const elsewhere = holder !== undefined && gate !== undefined && holder.reserves === 0;
+
         const park = Effect.sync(() => {
           if (holder === undefined || holder.aside || ended) return;
           holder.aside = true;
+
+          if (elsewhere) gate.admitted--;
           grant();
         });
 
         const back = Effect.sync(() => {
           ended = true;
 
-          if (holder !== undefined) holder.aside = false;
+          if (holder === undefined || !holder.aside) return;
+          holder.aside = false;
+
+          if (elsewhere) gate.admitted++;
         });
 
         return effect(park).pipe(Effect.ensuring(back));

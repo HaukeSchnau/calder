@@ -331,7 +331,9 @@ describe("Slots", () => {
       yield* Deferred.succeed(room, undefined);
       yield* Effect.yieldNow;
       yield* job("preview", { project: "fleet", expected: minutes(1), run: 2, critical: true });
+      yield* job("deploy", { project: "fleet", expected: minutes(1), run: 3, critical: true });
       yield* Effect.yieldNow;
+      // The lane has one slot, which the preview took.
       expect(order).toEqual(["plain", "preview"]);
       yield* Deferred.succeed(hold, undefined);
     }),
@@ -715,6 +717,30 @@ describe("pools that share this host's memory", () => {
         yield* Deferred.succeed(room, undefined);
         yield* Deferred.succeed(task.hold, undefined);
       }),
+  );
+
+  it.effect("start the first job beside a claim parked aside that reserved none of the host", () =>
+    Effect.gen(function* () {
+      const { plans, tasks } = pools(1, { free: 2 * GiB, pressure: 50 });
+      const task = yield* harness(tasks);
+      const room = yield* Deferred.make<void>();
+      // Its reserve is on an agent elsewhere, so it reserves nothing here.
+      const drill = { project: "fleet", expected: minutes(5), run: 0, memory: 0 };
+
+      yield* Effect.forkChild(
+        plans.with(
+          drill,
+          plans.aside(drill, (park) => Effect.andThen(park, Deferred.await(room))),
+        ),
+      );
+
+      yield* Effect.yieldNow;
+      yield* task.job("test", { project: "t3code", expected: minutes(5), run: 0, memory: 4 * GiB });
+      yield* Effect.yieldNow;
+      expect(task.order).toEqual(["test"]);
+      yield* Deferred.succeed(room, undefined);
+      yield* Deferred.succeed(task.hold, undefined);
+    }),
   );
 
   it.effect("start the first job of all of them however full the host, and no other", () =>
