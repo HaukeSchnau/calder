@@ -2309,13 +2309,15 @@ export const layerCore = Layer.effect(RunsCore)(
         const hear = heard(run, row, options.shard, collect);
         const noReturn = Rows.spec(row).task?.pointOfNoReturn;
         // A deploy that names a point of no return may stop while its worker said so (`stopsUntil`) and
-        // the job hasn't printed that line yet. An adopted job's worker said so before the restart, unheard.
+        // the job hasn't printed that line yet. Not an adopted job: its worker may send again what it said
+        // before the restart, after lines this controller never heard.
         let stoppable = false;
+        let adoptedJob = false;
 
         const onEvent = (event: JobEvent) =>
           Effect.suspend(() => {
             if (noReturn !== undefined && event._tag === "Log") {
-              if (event.stream === "calder" && event.text === stopsUntil(noReturn))
+              if (!adoptedJob && event.stream === "calder" && event.text === stopsUntil(noReturn))
                 stoppable = true;
 
               if (event.stream === "stdout" && event.text === noReturn) stoppable = false;
@@ -2396,6 +2398,7 @@ export const layerCore = Layer.effect(RunsCore)(
             ? undefined
             : Effect.gen(function* () {
                 startedAt = adopted.startedAt;
+                adoptedJob = true;
                 yield* started;
 
                 const done = yield* jobs.reattach(adopted.id, onEvent, timeout, options.action);
@@ -2403,6 +2406,7 @@ export const layerCore = Layer.effect(RunsCore)(
                 // Its worker never started the job, so a new one runs it.
                 if (done.result === notStarted) {
                   startedAt = null;
+                  adoptedJob = false;
 
                   // Superseded meanwhile, when the race below took it for a started deploy that finishes.
                   if (!options.action && Deferred.isDoneUnsafe(supersedeSignal(run.id)))

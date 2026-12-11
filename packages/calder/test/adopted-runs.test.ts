@@ -411,6 +411,7 @@ describe("a run whose workers ran on while the controller restarted", () => {
   it.live("lets an adopted store build finish when its run is superseded after the restart", () =>
     Effect.gen(function* () {
       const deploy = task("testflight", "aarch64-darwin");
+      const announced = yield* Deferred.make<void>();
 
       const { steps } = yield* drive({
         steps: [
@@ -422,7 +423,17 @@ describe("a run whose workers ran on while the controller restarted", () => {
         ],
         agents: () => [m1],
         adoptedSteps: [{ step: "testflight", agent: "m1", keeps: true }],
-        work: () => Effect.sleep("1 second"),
+        // It sends again what it said before the restart.
+        work: (_, emit) =>
+          emit({
+            _tag: "Log",
+            stream: "calder",
+            text: stopsUntil("uploading"),
+            timestamp: Date.now(),
+          }).pipe(
+            Effect.andThen(Deferred.succeed(announced, undefined)),
+            Effect.andThen(Effect.sleep("1 second")),
+          ),
         result: () => passed,
         meanwhile: Effect.gen(function* () {
           yield* Rows.loadStep("app-2", "testflight").pipe(
@@ -431,6 +442,7 @@ describe("a run whose workers ran on while the controller restarted", () => {
               schedule: Schedule.spaced("5 millis"),
             }),
           );
+          yield* Deferred.await(announced);
           yield* RunsCore.use((core) => core.supersede("app-2", "superseded by #3"));
           yield* finished;
         }).pipe(Effect.orDie),
