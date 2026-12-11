@@ -50,6 +50,27 @@ const targets = (value: unknown): ReadonlyArray<string> =>
         ? Object.values(value).flatMap(targets)
         : [];
 
+/** Where a key of an `exports` or `imports` map points: its own entry, or else every `*` pattern it matches. */
+const mapped = (map: Record<string, unknown>, key: string): ReadonlyArray<string> =>
+  Object.hasOwn(map, key)
+    ? targets(map[key])
+    : Object.entries(map).flatMap(([k, v]) => {
+        const star = k.indexOf("*");
+
+        if (star < 0) return [];
+        const [prefix, suffix] = [k.slice(0, star), k.slice(star + 1)];
+
+        if (
+          !key.startsWith(prefix) ||
+          !key.endsWith(suffix) ||
+          key.length < prefix.length + suffix.length
+        )
+          return [];
+        const match = key.slice(prefix.length, key.length - suffix.length);
+
+        return targets(v).map((t) => t.replaceAll("*", match));
+      });
+
 const exported = (pkg: Package, subpath: string): ReadonlyArray<string> => {
   const { exports } = pkg;
 
@@ -59,29 +80,12 @@ const exported = (pkg: Package, subpath: string): ReadonlyArray<string> => {
 
   if (typeof exports === "string" || Array.isArray(exports))
     return subpath === "." ? targets(exports) : [];
-  const entries = Object.entries(exports as Record<string, unknown>);
+  const map = exports as Record<string, unknown>;
 
-  if (!entries.some(([k]) => k.startsWith("."))) return subpath === "." ? targets(exports) : [];
-  const exact = entries.find(([k]) => k === subpath);
+  if (!Object.keys(map).some((k) => k.startsWith(".")))
+    return subpath === "." ? targets(exports) : [];
 
-  if (exact !== undefined) return targets(exact[1]);
-
-  return entries.flatMap(([k, v]) => {
-    const star = k.indexOf("*");
-
-    if (star < 0) return [];
-    const [prefix, suffix] = [k.slice(0, star), k.slice(star + 1)];
-
-    if (
-      !subpath.startsWith(prefix) ||
-      !subpath.endsWith(suffix) ||
-      subpath.length < prefix.length + suffix.length
-    )
-      return [];
-    const match = subpath.slice(prefix.length, subpath.length - suffix.length);
-
-    return targets(v).map((t) => t.replaceAll("*", match));
-  });
+  return mapped(map, subpath);
 };
 
 /**
@@ -106,6 +110,8 @@ export const make = (repo: Repo, workspace: ReadonlyArray<string>) =>
 
     const texts = yield* repo.read(manifests);
     const packages: Array<Package> = [];
+    /** Every manifest's `imports`, named package or not: Node resolves `#` specifiers through the nearest one. */
+    const scopes: Array<{ readonly dir: string; readonly imports: unknown }> = [];
 
     for (const [path, text] of texts) {
       const json = (() => {
@@ -116,7 +122,10 @@ export const make = (repo: Repo, workspace: ReadonlyArray<string>) =>
         }
       })();
 
-      if (json === undefined || typeof json.name !== "string") continue;
+      if (json === undefined) continue;
+      scopes.push({ dir: posix.dirname(path), imports: json.imports });
+
+      if (typeof json.name !== "string") continue;
       packages.push({
         dir: posix.dirname(path),
         name: json.name,
@@ -178,7 +187,42 @@ export const make = (repo: Repo, workspace: ReadonlyArray<string>) =>
       return { name, subpath: spec === name ? "." : `./${spec.slice(name.length + 1)}` };
     };
 
+    /**
+     * A subpath import such as `#/worker/Steps.ts`, through the `imports` of the importing file's nearest
+     * manifest. One that map doesn't explain counts the manifest's whole directory, as a subpath a
+     * dependency's exports don't explain counts the whole dependency.
+     */
+    const subpathImport = (from: string, spec: string, aliases: Aliases): ReadonlyArray<string> => {
+      let scope: (typeof scopes)[number] | undefined;
+
+      for (const s of scopes) {
+        if (
+          (s.dir === "." || from.startsWith(`${s.dir}/`)) &&
+          (scope === undefined || s.dir.length > scope.dir.length)
+        )
+          scope = s;
+      }
+
+      if (scope === undefined) return ["."];
+      const { dir, imports } = scope;
+
+      const hits =
+        imports !== null && typeof imports === "object" && !Array.isArray(imports)
+          ? mapped(imports as Record<string, unknown>, spec).flatMap((t) =>
+              t.startsWith(".")
+                ? (file(posix.join(dir, t)) ?? [])
+                : t.startsWith("#")
+                  ? []
+                  : resolve(from, t, aliases),
+            )
+          : [];
+
+      return hits.length > 0 ? hits : [dir];
+    };
+
     const resolve = (from: string, spec: string, aliases: Aliases): ReadonlyArray<string> => {
+      // A subpath import starts with `#`, the character that starts a URL's fragment everywhere else.
+      if (spec.startsWith("#")) return subpathImport(from, spec.split("?")[0]!, aliases);
       const clean = spec.split(/[?#]/)[0]!;
 
       if (clean === "") return [];
