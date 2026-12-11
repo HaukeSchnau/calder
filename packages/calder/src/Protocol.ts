@@ -580,6 +580,14 @@ export class WorkerRpcs extends RpcGroup.make(
 export const compatibility = 9;
 
 /**
+ * What a worker logs as a deploy whose task names a `pointOfNoReturn` starts its command. A superseded
+ * run's deploy stops before that line only once the controller heard this one, so a worker that loaded an
+ * older SDK, whose script may never print the line, has its deploy finish.
+ */
+export const stopsUntil = (line: string) =>
+  `a superseded run stops this deploy until it prints "${line}"`;
+
+/**
  * Who a job runs as. Forks' pull requests get a pool of their own, so nothing a fork's job leaves in its
  * home or workspaces reaches a same-repo pull request's job, whose plan the default branch may take. Runs
  * of the default branch, the only ones that get its secrets (Config's `defaultBranchSecrets`), get one too,

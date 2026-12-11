@@ -8,7 +8,7 @@ import { vi } from "vite-plus/test";
 import * as Rows from "#/controller/Rows.ts";
 import type { Cache } from "#/controller/Cache.ts";
 import { RunsCore } from "#/controller/Runs.ts";
-import type { PlannedStep } from "#/Protocol.ts";
+import { type PlannedStep, stopsUntil } from "#/Protocol.ts";
 import { drive, step } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";
 
@@ -149,8 +149,8 @@ describe("a superseded run's running job", () => {
       readonly onDone?: () => void;
       /** Steps of run 2 besides `first`, which wait for its slot. */
       readonly extra?: ReadonlyArray<PlannedStep>;
-      /** A line `first`'s job prints on stdout as it starts, before it is superseded. */
-      readonly prints?: string;
+      /** Lines `first`'s job logs as it starts, before it is superseded. */
+      readonly prints?: ReadonlyArray<readonly ["stdout" | "calder", string]>;
     } = {},
   ) =>
     Effect.gen(function* () {
@@ -163,14 +163,8 @@ describe("a superseded run's running job", () => {
         work: (name, emit) =>
           name === first.name
             ? Effect.gen(function* () {
-                if (options.prints !== undefined) {
-                  yield* emit({
-                    _tag: "Log",
-                    stream: "stdout",
-                    text: options.prints,
-                    timestamp: Date.now(),
-                  });
-                }
+                for (const [stream, text] of options.prints ?? [])
+                  yield* emit({ _tag: "Log", stream, text, timestamp: Date.now() });
 
                 yield* Deferred.succeed(printed, undefined);
                 yield* Effect.sleep("2 seconds");
@@ -416,9 +410,14 @@ describe("a superseded run's running job", () => {
     task: { ...task("testflight").task!, lease: "testflight", pointOfNoReturn: "uploading" },
   };
 
+  const announced = ["calder", stopsUntil("uploading")] as const;
+
   it.live("stops a deploy that hasn't reached its point of no return", () =>
     Effect.gen(function* () {
-      const { steps, stoppedAfter } = yield* superseded(storeBuild, { prints: "archived" });
+      const { steps, stoppedAfter } = yield* superseded(storeBuild, {
+        prints: [announced, ["stdout", "archived"]],
+      });
+
       expect(steps.get("testflight")?.status).toBe("cancelled");
       expect(stoppedAfter).toBeLessThan(1000);
     }),
@@ -426,7 +425,18 @@ describe("a superseded run's running job", () => {
 
   it.live("lets a deploy finish once it printed its point of no return", () =>
     Effect.gen(function* () {
-      const { steps } = yield* superseded(storeBuild, { prints: "uploading" });
+      const { steps } = yield* superseded(storeBuild, {
+        prints: [announced, ["stdout", "uploading"]],
+      });
+
+      expect(steps.get("testflight")?.status).toBe("passed");
+    }),
+  );
+
+  // Its worker loaded an older SDK, whose script may never print the line.
+  it.live("lets a deploy finish whose worker didn't say it may stop", () =>
+    Effect.gen(function* () {
+      const { steps } = yield* superseded(storeBuild, { prints: [["stdout", "archived"]] });
       expect(steps.get("testflight")?.status).toBe("passed");
     }),
   );

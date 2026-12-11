@@ -10,7 +10,7 @@ import { notStarted } from "#/controller/Jobs.ts";
 import * as Rows from "#/controller/Rows.ts";
 import { RunsCore } from "#/controller/Runs.ts";
 import { taskKey } from "#/Keys.ts";
-import { compatibility, type JobResult, type PlannedStep } from "#/Protocol.ts";
+import { compatibility, type JobResult, type PlannedStep, stopsUntil } from "#/Protocol.ts";
 import { drive, sha, step } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -458,8 +458,21 @@ describe("a run whose workers ran on while the controller restarted", () => {
           ],
           agents: () => [m1],
           adoptedSteps: [{ step: "testflight", agent: "m1" }],
-          work: () =>
-            Effect.sync(() => void (starts += 1)).pipe(Effect.andThen(Effect.sleep("1 second"))),
+          work: (_, emit) =>
+            Effect.gen(function* () {
+              starts += 1;
+
+              if (starts > 1) {
+                yield* emit({
+                  _tag: "Log",
+                  stream: "calder",
+                  text: stopsUntil("uploading"),
+                  timestamp: Date.now(),
+                });
+              }
+
+              yield* Effect.sleep("1 second");
+            }),
           result: () => (starts > 1 ? passed : notStarted),
           meanwhile: Effect.gen(function* () {
             yield* Effect.sync(() => starts).pipe(
@@ -473,6 +486,35 @@ describe("a run whose workers ran on while the controller restarted", () => {
         expect(jobs).toEqual(["testflight (adopted on m1)", "testflight"]);
         expect(steps.get("testflight")?.status).toBe("cancelled");
       }),
+  );
+
+  it.live("withdraws an adopted deploy superseded before its worker said it never started it", () =>
+    Effect.gen(function* () {
+      const deploy = task("testflight", "aarch64-darwin");
+      const superseded = yield* Deferred.make<void>();
+
+      const { steps, jobs } = yield* drive({
+        steps: [{ ...deploy, neverReuse: true, task: { ...deploy.task!, lease: "testflight" } }],
+        agents: () => [m1],
+        adoptedSteps: [{ step: "testflight", agent: "m1" }],
+        work: () => Deferred.await(superseded),
+        result: () => notStarted,
+        meanwhile: Effect.gen(function* () {
+          yield* Rows.loadStep("app-2", "testflight").pipe(
+            Effect.repeat({
+              until: (row) => row?.status === "running",
+              schedule: Schedule.spaced("5 millis"),
+            }),
+          );
+          yield* RunsCore.use((core) => core.supersede("app-2", "superseded by #3"));
+          yield* Deferred.succeed(superseded, undefined);
+          yield* finished;
+        }).pipe(Effect.orDie),
+      });
+
+      expect(jobs).toEqual(["testflight (adopted on m1)"]);
+      expect(steps.get("testflight")?.status).toBe("cancelled");
+    }),
   );
 
   // The deploy's step reattaches its worker only once its setup ended, after the supersede.

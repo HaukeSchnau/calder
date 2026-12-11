@@ -106,7 +106,8 @@ export interface Options<R, O extends { readonly [name: string]: string }, A = v
   /**
    * For a deploy, such as a task with a `lease`: a line the command prints on stdout once stopping it
    * stops being harmless, such as just before an upload. A superseded run's started deploy finishes, but
-   * one that names this line stops like any other task until the controller has heard the line. Workers
+   * one that names this line stops like any other task until the controller has heard the line, once
+   * its worker said it may (a worker with an older SDK doesn't, and its deploy finishes). Workers
    * send their logs in batches, so the controller hears it a moment late: print it where a stop in the
    * next seconds still leaves nothing behind.
    */

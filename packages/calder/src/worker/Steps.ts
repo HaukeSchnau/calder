@@ -44,6 +44,7 @@ import { only } from "#/StorePaths.ts";
 import { nixSettings } from "#/NixSettings.ts";
 import { link, sdkPath } from "#/Gen.ts";
 import type { Job as JobSpec, JobResult, Outcome, Records, RunInfo } from "#/Protocol.ts";
+import { stopsUntil } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
 import { fetching, gitEnv, Job, reconnecting } from "./Client.ts";
 import * as BuildFailure from "./BuildFailure.ts";
@@ -1190,6 +1191,8 @@ export const deploying = (
           `${branch} moved on to ${head.value.slice(0, 12)}, so this run doesn't deploy`,
         );
     }
+
+    if (def.pointOfNoReturn !== undefined) yield* log("calder", stopsUntil(def.pointOfNoReturn));
 
     return { _tag: "Held", fence: lease.fence } as const;
   });
