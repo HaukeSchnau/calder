@@ -440,6 +440,41 @@ describe("a run whose workers ran on while the controller restarted", () => {
     }),
   );
 
+  // A new job runs it because the adopted worker never started it, so it is no further than that job.
+  it.live(
+    "stops a store build that runs anew after the restart until it printed its point of no return",
+    () =>
+      Effect.gen(function* () {
+        const deploy = task("testflight", "aarch64-darwin");
+        let starts = 0;
+
+        const { steps, jobs } = yield* drive({
+          steps: [
+            {
+              ...deploy,
+              neverReuse: true,
+              task: { ...deploy.task!, lease: "testflight", pointOfNoReturn: "uploading" },
+            },
+          ],
+          agents: () => [m1],
+          adoptedSteps: [{ step: "testflight", agent: "m1" }],
+          work: () =>
+            Effect.sync(() => void (starts += 1)).pipe(Effect.andThen(Effect.sleep("1 second"))),
+          result: () => (starts > 1 ? passed : notStarted),
+          meanwhile: Effect.gen(function* () {
+            yield* Effect.sync(() => starts).pipe(
+              Effect.repeat({ until: (n) => n > 1, schedule: Schedule.spaced("5 millis") }),
+            );
+            yield* RunsCore.use((core) => core.supersede("app-2", "superseded by #3"));
+            yield* finished;
+          }).pipe(Effect.orDie),
+        });
+
+        expect(jobs).toEqual(["testflight (adopted on m1)", "testflight"]);
+        expect(steps.get("testflight")?.status).toBe("cancelled");
+      }),
+  );
+
   // The deploy's step reattaches its worker only once its setup ended, after the supersede.
   it.live(
     "takes the result of a deploy whose run a newer push superseded while its setup ran",

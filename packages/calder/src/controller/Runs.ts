@@ -2400,6 +2400,7 @@ export const layerCore = Layer.effect(RunsCore)(
                 // Its worker never started the job, so a new one runs it.
                 if (done.result === notStarted) {
                   startedAt = null;
+                  committed = false;
 
                   return yield* fresh;
                 }

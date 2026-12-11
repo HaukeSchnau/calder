@@ -340,7 +340,11 @@ export interface TestflightOptions extends Omit<StoreBuildOptions, "platform"> {
  */
 const width = 4;
 
-/** The line a store build prints as it starts its upload: its point of no return (Task `pointOfNoReturn`). */
+/**
+ * The line a store build prints as it starts its upload: its point of no return (Task `pointOfNoReturn`).
+ * A stop in the seconds the controller takes to hear it leaves nothing behind: `xcodebuild -exportArchive`
+ * signs and packages before it uploads, and gplay commits its edit only after the bundle's upload.
+ */
 const uploading = "uploading to the store";
 
 /**
