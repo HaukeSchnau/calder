@@ -1,5 +1,7 @@
 import * as Effect from "effect/Effect";
 import { spawn } from "node:child_process";
+import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
 
 /** Git environment that reads the controller's mirror, which another user owns. */
@@ -36,6 +38,34 @@ export const insteadOf = (
     ]),
   ]);
 };
+
+/**
+ * Removes the lock files in a repository's git directory, and returns them. Git removes its locks when it
+ * fails or is stopped, but not when it is killed, as the OOM killer does, and then every later git command
+ * that takes the lock fails: a fetch killed on 10.12. left `shallow.lock` in a slot, and each job on that
+ * slot failed until someone deleted it. Only for a repository no git process can be using.
+ */
+export const unlock = (gitDir: string) =>
+  Effect.sync(() => {
+    // A job may have left symlinks in the slot: none is followed, so only this repository's locks go.
+    const locks = (dir: string, deep: boolean): ReadonlyArray<string> =>
+      readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
+        entry.isDirectory()
+          ? deep || entry.name === "refs"
+            ? locks(join(dir, entry.name), true)
+            : []
+          : entry.isFile() && entry.name.endsWith(".lock")
+            ? [join(dir, entry.name)]
+            : [],
+      );
+
+    if (!existsSync(gitDir) || !lstatSync(gitDir).isDirectory()) return [];
+    const found = locks(gitDir, false);
+
+    for (const path of found) rmSync(path, { force: true });
+
+    return found;
+  });
 
 export const make = (mirror: string, revision: string) =>
   Effect.gen(function* () {
