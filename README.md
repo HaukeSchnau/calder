@@ -59,7 +59,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   an agent with `--memory` shares with its jobs, such as fleet's rebuild drill, whose VMs lock 5 GiB of
   dev-hauke's memory. Once it has its slot, the build waits until `memory` bytes fit beside the agent's
   jobs and earlier reserves (`calder status` says how much is held, by whom and what waits ahead), and
-  while it runs the agent takes only jobs that fit beside it. While a reserve waits, the agent takes no
+  while it runs the agent takes only jobs that fit beside it. Other builds take its slot while it waits,
+  and once its memory fits it has its slot back at once, even past the pool's capacity: on 11 Dec four
+  drills that took turns on one agent held all of fleet's x86_64-linux build slots for hours. While a reserve waits, the agent takes no
   job that would leave too little for it, and two reserves that don't fit together take turns. An
   evaluation on the same host may hold more than it reserved, and an evaluator agent's (`--evaluator`)
   reserves nothing in the agent's memory: on 4 Dec dev-hauke's evaluator was OOM-killed five times beside
@@ -453,10 +455,11 @@ lease. Actions with grants stay refused.
 
 What steps of a pull request's run say with `PullRequest.comment`, such as a preview's URL, goes into
 Calder's one comment on the pull request, with how long after the push each said it; a run a newer one
-replaced says nothing there. Once a pull request has that comment, Calder edits it, a few seconds after
-the state of its newest run changed: each step's status, what a waiting step
-waits for, why a failed one failed, how long each waited for a slot and ran, how long the run planned, and how long the steps on the
-critical path queued. `On.pullRequestClosed` rules run when
+replaced says nothing there. Once a pull request has that comment, Calder edits it a few seconds after
+its text changed: a step said something, or a run started or ended. A run that hasn't ended shows only its
+link, since each edit wakes whoever watches the pull request and the commit's statuses show the steps'
+progress. Once it ended, the comment shows each step's status, why a failed one failed, how long each
+waited for a slot and ran, how long the run planned, and how long the steps on the critical path queued. `On.pullRequestClosed` rules run when
 a pull request is merged or closed, as a trusted run of the base branch's head (unless the base is a bot's
 branch) that knows the pull request's number, such as to remove its preview. `calder plan --event closed:<n>` shows them.
 

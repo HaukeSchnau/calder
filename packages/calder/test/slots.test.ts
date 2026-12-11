@@ -221,6 +221,124 @@ describe("Slots", () => {
     }),
   );
 
+  it.effect(
+    "lets other claims take the slot of one that waits for memory elsewhere, and gives it back past capacity",
+    () =>
+      Effect.gen(function* () {
+        const slots = Slots.make({ capacity: 1 });
+        const { order, hold, job } = yield* harness(slots);
+        const room = yield* Deferred.make<void>();
+        const drillClaim = { project: "fleet", expected: minutes(5), run: 0 };
+
+        const drill = yield* Effect.forkChild(
+          slots.with(
+            drillClaim,
+            slots
+              .aside(drillClaim, (park) => Effect.andThen(park, Deferred.await(room)))
+              .pipe(
+                Effect.andThen(Effect.sync(() => order.push("drill"))),
+                Effect.andThen(Deferred.await(hold)),
+              ),
+          ),
+        );
+
+        yield* Effect.yieldNow;
+        const plain = yield* job("plain", { project: "fleet", expected: minutes(5), run: 1 });
+        yield* Effect.yieldNow;
+        expect(order).toEqual(["plain"]);
+
+        // The drill's room came: it runs beside the plain build, and the next claim waits for both.
+        yield* Deferred.succeed(room, undefined);
+        yield* Effect.yieldNow;
+        expect(order).toEqual(["plain", "drill"]);
+        yield* job("next", { project: "fleet", expected: minutes(5), run: 2 });
+        yield* Effect.yieldNow;
+        expect(slots.usage()).toEqual({ running: 2, waiting: 1, capacity: 1 });
+
+        yield* Deferred.succeed(hold, undefined);
+        yield* Effect.forEach([drill, plain], Fiber.join);
+        yield* Effect.yieldNow;
+        expect(order).toEqual(["plain", "drill", "next"]);
+      }),
+  );
+
+  it.effect("keeps the slot of a claim whose wait ends before it has to park", () =>
+    Effect.gen(function* () {
+      const slots = Slots.make({ capacity: 1 });
+      const { order, hold, job } = yield* harness(slots);
+      const drillClaim = { project: "fleet", expected: minutes(5), run: 0 };
+
+      yield* Effect.forkChild(
+        slots.with(
+          drillClaim,
+          slots.aside(drillClaim, () => Effect.void).pipe(Effect.andThen(Deferred.await(hold))),
+        ),
+      );
+
+      yield* Effect.yieldNow;
+      yield* job("plain", { project: "fleet", expected: minutes(5), run: 1 });
+      yield* Effect.yieldNow;
+      expect(order).toEqual([]);
+      expect(slots.usage()).toEqual({ running: 1, waiting: 1, capacity: 1 });
+      yield* Deferred.succeed(hold, undefined);
+    }),
+  );
+
+  it.effect("parks nothing once the wait ended, however late `park` comes", () =>
+    Effect.gen(function* () {
+      const slots = Slots.make({ capacity: 1 });
+      const { order, hold, job } = yield* harness(slots);
+      const drillClaim = { project: "fleet", expected: minutes(5), run: 0 };
+      let late = Effect.void;
+
+      yield* Effect.forkChild(
+        slots.with(
+          drillClaim,
+          slots
+            .aside(drillClaim, (park) => Effect.sync(() => void (late = park)))
+            .pipe(Effect.andThen(Deferred.await(hold))),
+        ),
+      );
+
+      yield* Effect.yieldNow;
+      yield* late;
+      yield* job("plain", { project: "fleet", expected: minutes(5), run: 1 });
+      yield* Effect.yieldNow;
+      expect(order).toEqual([]);
+      yield* Deferred.succeed(hold, undefined);
+    }),
+  );
+
+  it.effect("leaves the lane to critical work while claims back from aside run past capacity", () =>
+    Effect.gen(function* () {
+      const slots = Slots.make({ capacity: 1, lane: 1 });
+      const { order, hold, job } = yield* harness(slots);
+      const room = yield* Deferred.make<void>();
+      const drillClaim = { project: "fleet", expected: minutes(5), run: 0 };
+
+      yield* Effect.forkChild(
+        slots.with(
+          drillClaim,
+          slots
+            .aside(drillClaim, (park) => Effect.andThen(park, Deferred.await(room)))
+            .pipe(Effect.andThen(Deferred.await(hold))),
+        ),
+      );
+
+      yield* Effect.yieldNow;
+      yield* job("plain", { project: "fleet", expected: minutes(5), run: 1 });
+      yield* Effect.yieldNow;
+      yield* Deferred.succeed(room, undefined);
+      yield* Effect.yieldNow;
+      yield* job("preview", { project: "fleet", expected: minutes(1), run: 2, critical: true });
+      yield* job("deploy", { project: "fleet", expected: minutes(1), run: 3, critical: true });
+      yield* Effect.yieldNow;
+      // The lane has one slot, which the preview took.
+      expect(order).toEqual(["plain", "preview"]);
+      yield* Deferred.succeed(hold, undefined);
+    }),
+  );
+
   it.effect("starts background work that waited only for claims withdrawn or given up", () =>
     Effect.gen(function* () {
       const slots = Slots.make({ capacity: 3, maxPerProject: 1 });
@@ -569,6 +687,63 @@ describe("pools that share this host's memory", () => {
       tasks: Slots.make({ capacity, lane: 1, memory }),
     };
   };
+
+  it.effect(
+    "keep the memory a claim parked aside reserved, for the agent on this host it waits for",
+    () =>
+      Effect.gen(function* () {
+        const { plans, tasks } = pools(1, { free: 8 * GiB, pressure: 0 });
+        const task = yield* harness(tasks);
+        const room = yield* Deferred.make<void>();
+        const drill = { project: "fleet", expected: minutes(5), run: 0, memory: 5 * GiB };
+
+        yield* Effect.forkChild(
+          plans.with(
+            drill,
+            plans.aside(drill, (park) => Effect.andThen(park, Deferred.await(room))),
+          ),
+        );
+
+        yield* Effect.yieldNow;
+        yield* task.job("test", {
+          project: "t3code",
+          expected: minutes(5),
+          run: 0,
+          memory: 4 * GiB,
+        });
+        yield* Effect.yieldNow;
+        // The drill's VMs will need its 5 GiB once its agent grants it: 4 more don't fit into 8.
+        expect(task.order).toEqual([]);
+        yield* Deferred.succeed(room, undefined);
+        yield* Deferred.succeed(task.hold, undefined);
+      }),
+  );
+
+  it.effect("start the first job beside a claim parked aside that reserved none of the host", () =>
+    Effect.gen(function* () {
+      const { memory, plans, tasks } = pools(1, { free: 2 * GiB, pressure: 50 });
+      const task = yield* harness(tasks);
+      const room = yield* Deferred.make<void>();
+      // Its reserve is on an agent elsewhere, so it reserves nothing here.
+      const drill = { project: "fleet", expected: minutes(5), run: 0, memory: 0 };
+
+      yield* Effect.forkChild(
+        plans.with(
+          drill,
+          plans.aside(drill, (park) => Effect.andThen(park, Deferred.await(room))),
+        ),
+      );
+
+      yield* Effect.yieldNow;
+      yield* task.job("test", { project: "t3code", expected: minutes(5), run: 0, memory: 4 * GiB });
+      yield* Effect.yieldNow;
+      expect(task.order).toEqual(["test"]);
+      yield* Deferred.succeed(room, undefined);
+      yield* Deferred.succeed(task.hold, undefined);
+      yield* Effect.yieldNow;
+      expect(memory.admitted).toBe(0);
+    }),
+  );
 
   it.effect("start the first job of all of them however full the host, and no other", () =>
     Effect.gen(function* () {
