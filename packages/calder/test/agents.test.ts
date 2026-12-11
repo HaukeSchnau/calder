@@ -1621,6 +1621,28 @@ describe("an agent whose host admits no jobs", () => {
       }),
   );
 
+  it.effect("that turns to refusing tells the jobs that wait for it, and takes none", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      const m1 = yield* connect(agents, { name: "m1", slots: 1 });
+      const busy = yield* waitFor(agents, "busy", "aarch64-darwin");
+      const job = yield* waitFor(agents, "job", "aarch64-darwin");
+
+      yield* agents.offer({ ...auth, name: "m1" }, 0, null, floor);
+      yield* ticks;
+      expect(job.log).toContain(`m1's host admits no jobs: ${floor}`);
+      expect(job.reasons.at(-1)).toBe(
+        `an agent of aarch64-darwin to take it; m1's host admits no jobs: ${floor}`,
+      );
+
+      // Its slot comes free while it refuses, and the job keeps waiting.
+      yield* agents.exited({ ...auth, name: "m1" }, "busy", 0);
+      expect(yield* Fiber.join(busy.fiber)).toBe(0);
+      yield* ticks;
+      expect(m1.orders).toEqual([{ _tag: "Start", job: "busy", token: "tbusy", pool: "trusted" }]);
+    }),
+  );
+
   it.effect(
     "evaluates nothing: another agent that evaluates takes the evaluation, or the controller does",
     () =>

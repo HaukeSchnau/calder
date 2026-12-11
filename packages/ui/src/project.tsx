@@ -316,7 +316,9 @@ function RunRow({ run }: { readonly run: Domain.Run }) {
         ) : failed ? (
           <span className="bad">{failed} failed</span>
         ) : (run.away?.length ?? 0) > 0 ? (
-          <span className="dim">waits for {run.away!.map((a) => a.host).join(", ")} (offline)</span>
+          <span className="dim">
+            waits for {[...new Set(run.away!.map((a) => a.host))].join(", ")} (offline)
+          </span>
         ) : isActive(run.status) ? (
           <span className="heat">{run.status}</span>
         ) : reused ? (

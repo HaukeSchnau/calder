@@ -558,8 +558,12 @@ export const run = (options: Options) =>
               { signal },
             ).catch(() => ({ ok: false, message: "the job ended during the publish" }));
 
-    /** Holds an admission slot for the scope. */
-    const admitted = (command: string) =>
+    /**
+     * Holds an admission slot for the scope. With `giveBack`, a job still waiting once the host refuses
+     * dies, and the controller places it again, elsewhere or waiting with the reason. A build stays: one the
+     * controller places again builds through Nix's remote builders, which wait for the same admission.
+     */
+    const admitted = (command: string, giveBack: boolean) =>
       Effect.gen(function* () {
         const release = yield* Deferred.make<void>();
         yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
@@ -571,10 +575,16 @@ export const run = (options: Options) =>
           }),
         );
 
+        const refused = Effect.sync(() => refusing).pipe(
+          Effect.repeat({ until: (r) => r !== null, schedule: Schedule.spaced("2 seconds") }),
+          Effect.flatMap((r) => Effect.die(new Error(`the host admits no jobs: ${r}`))),
+        );
+
         const ready = yield* lease.stdout.pipe(
           Stream.decodeText,
           Stream.splitLines,
           Stream.runHead,
+          giveBack ? Effect.raceFirst(refused) : (e) => e,
         );
 
         if (ready._tag === "None" || ready.value !== "ready")
@@ -639,7 +649,7 @@ export const run = (options: Options) =>
 
           // A deploy runs Calder's own code, as this agent's user, whom the host lets switch it.
           if (options.admission !== null && order.deploy !== true)
-            yield* admitted(options.admission);
+            yield* admitted(options.admission, order.build === undefined);
 
           if (
             order.deploy !== true &&
