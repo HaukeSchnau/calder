@@ -524,6 +524,32 @@ describe("a superseded run's running job", () => {
       }),
   );
 
+  it.live(
+    "takes only the latest result of its step, so a revert to an app built before uploads it again",
+    () =>
+      Effect.gen(function* () {
+        for (const reverted of [false, true]) {
+          const { steps, jobs } = yield* drive({
+            steps: [storeBuild],
+            // app-1 built this key; with `reverted`, a build of another key passed after it.
+            passed: ["testflight"],
+            seed: reverted
+              ? Effect.gen(function* () {
+                  const sql = yield* SqlClient.SqlClient;
+                  yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status, provenance)
+                  values ('another', 'app-1', 'testflight', 'trusted', 'null', '{}', 2, 'passed', 'default-branch')`.pipe(
+                    Effect.orDie,
+                  );
+                })
+              : Effect.void,
+          });
+
+          expect(steps.get("testflight")?.status).toBe(reverted ? "passed" : "reused");
+          expect(jobs).toEqual(reverted ? ["testflight"] : []);
+        }
+      }),
+  );
+
   it.live("lets a deploy run on while the newer run still plans", () =>
     Effect.gen(function* () {
       const { steps } = yield* superseded(storeBuild, {

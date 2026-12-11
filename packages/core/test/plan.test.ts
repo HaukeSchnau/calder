@@ -89,15 +89,20 @@ describe("Calder.plan", () => {
         });
 
       const reads = Task.make("reads", { run: cmd`./smoke ${deployed}`, reuse: "key" });
+      const keyed = after("key");
+      const unkeyed = after();
+      const then = Task.make("then", { run: cmd`./smoke`, after: [keyed] });
 
       const plan = yield* Calder.plan(
-        Calder.project({ rules: [On.push("main", [after("key"), after(), reads])] }),
+        Calder.project({ rules: [On.push("main", [keyed, unkeyed, reads, then])] }),
         Event.push("main"),
       );
 
-      expect(plan.get(after("key"))?.neverReuse).toBe(false);
-      expect(plan.get(after())?.neverReuse).toBe(true);
+      expect(plan.get(keyed)?.neverReuse).toBe(false);
+      expect(plan.get(unkeyed)?.neverReuse).toBe(true);
       expect(plan.get(reads)?.neverReuse).toBe(true);
+      // A step after it still runs after the action.
+      expect(plan.get(then)?.neverReuse).toBe(true);
     }),
   );
 

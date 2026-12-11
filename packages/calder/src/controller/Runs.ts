@@ -4214,13 +4214,20 @@ export const layerCore = Layer.effect(RunsCore)(
         const reusable = Rows.reusable(spec, reuse);
         const takes = Trust.reusable(poolOf(run), "result", reuse);
 
+        // A deploy takes only its step's latest result: after A, B and back to A, A's earlier result
+        // isn't what its target has now.
+        const latest = Rows.leased(task)
+          ? sql`and created_at = (select max(l.created_at) from results l join runs on runs.id = l.run_id
+            where runs.project = ${run.project} and l.step = ${name} and l.status = 'passed')`
+          : sql``;
+
         const lookup = (k: string) =>
           db(sql<{
             run_id: string;
             value: string | null;
             outputs: string | null;
           }>`select run_id, value, outputs from results
-          where key = ${k} and status = 'passed' and ${sql.in("provenance", takes)}
+          where key = ${k} and status = 'passed' and ${sql.in("provenance", takes)} ${latest}
           order by created_at desc limit 1`).pipe(
             // A result whose outputs left the store, such as one from before Calder kept them, is no use.
             Effect.map((rows) =>
