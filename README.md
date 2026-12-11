@@ -325,16 +325,18 @@ go on, and their logs say `stopped: superseded by #<n>`. infra-891's builds, sup
 the Macs' build slots for 25 minutes while the rerun of another pull request waited. Deploys finish, as
 actions do: a task with a lease or a preview's task, such as infra's host deploys, would otherwise stop
 mid-switch. A deploy whose task sets `pointOfNoReturn` stops like any task until its command runs
-`calder-pass`, which asks the controller whether it may go on: yes, and from then on it finishes, or no,
-once a supersede withdrew the job, and the command stops. A worker that is away waits at `calder-pass`
-until it is back. Expo's store builds ask just before they upload, so a superseded run's build gives its
-lease to the newer run's at once. A deploy whose worker never said it asks, such as an older worker or one
-adopted after a restart, finishes. A running build stops once no run that goes on builds its derivation
-and either another step waits for its slots or no run of the project still plans or has builds left to
-evaluate, which it asks every 30 s. A run that replaces it supersedes it before planning, so while nobody
-waits for the slot, the build runs on until that run knows what it builds. A build of a derivation another
-run's build has started on waits for it without a slot and takes its output, or builds itself if that one
-stopped or failed.
+`calder-pass`, which asks the controller whether it may go on. The answer is yes, and from then on the
+deploy finishes, or no once a supersede withdrew the job: `calder-pass` then fails, and the command must
+stop on that, as Expo's scripts do under `set -e`. A worker that is away waits at `calder-pass` as long as
+its calls wait for the controller, 15 minutes, and then gets no. Expo's store builds ask just before they
+upload, so a superseded run's build that hasn't asked yet gives its lease to the newer run's at once; one
+that asked finishes its upload first. A deploy whose worker never said it asks, such as an older worker or
+one adopted after a restart, finishes. A running build stops once no run that goes on builds its
+derivation and either another step waits for its slots or no run of the project still plans or has builds
+left to evaluate, which it asks every 30 s. A run that replaces it supersedes it before planning, so while
+nobody waits for the slot, the build runs on until that run knows what it builds. A build of a derivation
+another run's build has started on waits for it without a slot and takes its output, or builds itself if
+that one stopped or failed.
 
 A plan evaluates the flake once per revision. A commit with the same root tree as one planned before,
 such as a reworded commit or the merge of a pull request that was up to date, reuses that plan's derivations
