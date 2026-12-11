@@ -36,8 +36,8 @@ import * as Schema from "effect/Schema";
  * run whose branch moved on skips it, so an older commit never ships last. None of them waits for the
  * project's environment deploys or holds them up, although a store build holds its lease for as long
  * as it builds. A superseded run's store build stops until it starts its upload, once the newer run
- * builds another key, and its lease goes to that run's build; one of the same key finishes, and the
- * newer run takes its result. Once uploading it finishes, so Calder records what reached the store.
+ * builds another key, and its lease goes to that run's build; otherwise it finishes, and a newer run of
+ * the same key takes its result. Once uploading it finishes, so Calder records what reached the store.
  */
 
 /** Where a step runs: an agent of `platform`, the controller's by default, in the dev shell `shell`. */

@@ -4214,12 +4214,15 @@ export const layerCore = Layer.effect(RunsCore)(
         const reusable = Rows.reusable(spec, reuse);
         const takes = Trust.reusable(poolOf(run), "result", reuse);
 
-        // A deploy takes only its step's latest result: after A, B and back to A, A's earlier result
-        // isn't what its target has now.
-        const latest = Rows.leased(task)
-          ? sql`and created_at = (select max(l.created_at) from results l join runs on runs.id = l.run_id
-            where runs.project = ${run.project} and l.step = ${name} and l.status = 'passed')`
-          : sql``;
+        // A deploy takes only its step's latest result, and none while a build of another key runs: after
+        // A, B and back to A, A's earlier result isn't what its target has, or will have once B uploads.
+        const latest = (k: string) =>
+          Rows.leased(task) && count === 1
+            ? sql`and created_at = (select max(l.created_at) from results l join runs on runs.id = l.run_id
+              where runs.project = ${run.project} and l.step = ${name} and l.status = 'passed')
+              and not exists (select 1 from steps o join runs on runs.id = o.run_id
+              where runs.project = ${run.project} and o.name = ${name} and o.status = 'running' and o.key != ${k})`
+            : sql``;
 
         const lookup = (k: string) =>
           db(sql<{
@@ -4227,7 +4230,7 @@ export const layerCore = Layer.effect(RunsCore)(
             value: string | null;
             outputs: string | null;
           }>`select run_id, value, outputs from results
-          where key = ${k} and status = 'passed' and ${sql.in("provenance", takes)} ${latest}
+          where key = ${k} and status = 'passed' and ${sql.in("provenance", takes)} ${latest(k)}
           order by created_at desc limit 1`).pipe(
             // A result whose outputs left the store, such as one from before Calder kept them, is no use.
             Effect.map((rows) =>
@@ -4394,15 +4397,9 @@ export const layerCore = Layer.effect(RunsCore)(
                       expected: perShard,
                       ...(preview ? { pool: "trusted" as const } : {}),
                       // A deploy, as an action's (Rows `deploys`), such as a store build, which stops for
-                      // a supersede only once no run that may go on wants its result instead of building it.
+                      // a supersede only once a run that goes on builds another key in its place.
                       ...(Rows.leased(task)
-                        ? {
-                            deploy: true,
-                            stops: Effect.map(
-                              db(Rows.wantsResult(run, name, key)),
-                              (wanted) => !wanted,
-                            ),
-                          }
+                        ? { deploy: true, stops: db(Rows.builtInstead(run, name, key)) }
                         : {}),
                       ...(reach.length === 0 ? {} : { reach }),
                       action: false,
