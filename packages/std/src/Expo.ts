@@ -536,7 +536,8 @@ gplay release --package "$package" --track internal --bundle "$aab" ${changesNot
 /**
  * Builds a release bundle with a fresh versionCode, signed with the Play upload key, and releases it to
  * Google Play's internal testing track once Play processed it. Named `play`. The host provides the
- * Android SDK and a JDK (`ANDROID_HOME`, `JAVA_HOME`), `unzip` and `gplay`; the step brings the upload
+ * Android SDK and a JDK (`ANDROID_HOME`, `JAVA_HOME`), `unzip` and `gplay`, so it runs on an agent whose
+ * host has them, never on the controller's (`offload: "always"`); the step brings the upload
  * key and the service account, as `UPLOAD_KEYSTORE`, `UPLOAD_KEYSTORE_PASSWORD` and
  * `GPLAY_SERVICE_ACCOUNT_JSON`. When Play refuses the commit because `changesNotSentForReview` doesn't
  * fit the app's state in the Console, the step fails saying so, and Calder doesn't retry it.
@@ -546,6 +547,7 @@ export const playInternal = (options: PlayOptions) =>
     platform: "x86_64-linux",
     ...storeBuild(options),
     lease: "play",
+    offload: "always",
     pointOfNoReturn: true,
     env: { LANG: "en_US.UTF-8", ...options.env },
     secrets: {

@@ -566,6 +566,8 @@ describe("Expo.playInternal", scripts, () => {
   it("runs on the tower unless told otherwise, keyed by the runtime version alone", () => {
     const def = task(step);
     expect(def.platform).toBe("x86_64-linux");
+    // Never in the controller's own slots, whose host has no Android SDK.
+    expect(def.offload).toBe("always");
 
     const mac = Expo.playInternal({
       platform: "aarch64-darwin",

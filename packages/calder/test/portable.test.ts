@@ -114,6 +114,20 @@ describe("a task that may run on another Linux system", () => {
     }),
   );
 
+  it.live("that runs on agents only waits for one while this host has a free slot", () =>
+    Effect.gen(function* () {
+      // Task `offload: "always"`, as Expo.playInternal's, whose Android SDK only an agent's host has.
+      const play = task("play");
+
+      const { status, placements } = yield* drive({
+        steps: [{ ...play, task: { ...play.task!, agentsOnly: true } }],
+      });
+
+      expect(status).toBe("passed");
+      expect(placements.get("play")).toEqual({ remote: true, offload: false, systems: [] });
+    }),
+  );
+
   it.live("that waits for this host's slot goes to an agent once one has a free slot", () =>
     Effect.gen(function* () {
       // The controller has one task slot. Whichever task takes it frees the agent once the other queued

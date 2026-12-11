@@ -1835,7 +1835,8 @@ export const layerCore = Layer.effect(RunsCore)(
      * its first keep (`placed`): 0 for a job an agent lost, which a broken agent may lose again, so it takes
      * a slot here as before. A setup another run's critical step waits for (`once`, `urgent`) waits no longer.
      * One that runs on agents only (`agentsOnly`), such as a task that reaches hosts this host's egress proxy
-     * doesn't admit (Task `reach`), waits for one of them however long.
+     * doesn't admit (Task `reach`) or needs a toolchain only their hosts have (Task `offload: "always"`),
+     * waits for one of them however long.
      */
     const place = (
       run: Rows.RunRow,
@@ -4298,6 +4299,18 @@ export const layerCore = Layer.effect(RunsCore)(
             });
           }
 
+          // Nor one that runs on agents only (Task `offload: "always"`).
+          if (preview && task.agentsOnly === true) {
+            return yield* settle(run, row, {
+              status: "died",
+              error: {
+                tag: "Died",
+                message: `a preview task gets secrets, which stay on ${config.system}, so it can't run on agents only`,
+                json: null,
+              },
+            });
+          }
+
           const turned = yield* refusal(run, name, task.platform);
 
           if (turned !== null) return yield* settle(run, row, turned);
@@ -4394,7 +4407,7 @@ export const layerCore = Layer.effect(RunsCore)(
                 {
                   here: task.offload === false || preview,
                   systems: task.systems ?? [],
-                  agents: reach.length > 0,
+                  agents: reach.length > 0 || task.agentsOnly === true,
                 },
               );
 
@@ -4727,7 +4740,11 @@ export const layerCore = Layer.effect(RunsCore)(
                   },
                   mine,
                 ),
-              { here: task.offload === false, systems: task.systems ?? [] },
+              {
+                here: task.offload === false,
+                systems: task.systems ?? [],
+                agents: task.agentsOnly === true,
+              },
             );
 
             context.collect.tests.push(...mine.tests);

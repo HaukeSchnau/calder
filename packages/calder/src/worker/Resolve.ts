@@ -290,7 +290,8 @@ const linuxSystems: ReadonlyArray<string> = ["aarch64-linux", "x86_64-linux"];
 
 /**
  * Whether a task may run on an agent of another Linux system than the run's, in that system's dev shell: one
- * that offloads and makes or reaches nothing that depends on where it ran, so no outputs, artifacts, lease,
+ * that offloads by default, not one that runs on agents only (`offload: "always"`), whose toolchain is its
+ * agents' hosts', and makes or reaches nothing that depends on where it ran, so no outputs, artifacts, lease,
  * secrets or preview, and whose setup has no platform of its own. Its shells name an output of each system,
  * not one attribute (`Flake.attr`), and its command interpolates only tasks' and actions' values: a build's
  * or an output's store path holds binaries of the run's system.
@@ -302,7 +303,7 @@ export const portable = (
   def.shell !== undefined &&
   def.shell.output !== "attr" &&
   def.platform === undefined &&
-  def.offload !== false &&
+  def.offload === undefined &&
   !preview &&
   Object.keys(def.outputs).length === 0 &&
   Object.keys(def.artifacts).length === 0 &&
@@ -2612,6 +2613,7 @@ export const resolve = (
                   secrets: [...Step.taskSecrets(def)],
                   platform: def.platform ?? null,
                   offload: def.offload !== false,
+                  ...(def.offload === "always" ? { agentsOnly: true } : {}),
                   ...(systemsOf(p) === undefined ? {} : { systems: systemsOf(p)! }),
                   preview: p.preview,
                   lease: def.lease ?? false,
