@@ -120,6 +120,20 @@ describe("a pull request's preview", () => {
     }),
   );
 
+  it.live("task that runs on agents only stays here as a preview's, whose secrets stay here", () =>
+    Effect.gen(function* () {
+      const { reach: _, ...task } = reaching.task!;
+
+      const { status, placements } = yield* drive({
+        steps: [{ ...reaching, task: { ...task, preview: true, agentsOnly: true } }],
+        event: pullRequest,
+      });
+
+      expect(status).toBe("passed");
+      expect(placements.get("e2e")).toEqual({ remote: false, offload: false, systems: [] });
+    }),
+  );
+
   it.live("task runs as any other in a trusted run, whose network reaches its hosts anyway", () =>
     Effect.gen(function* () {
       const { status, placements } = yield* drive({ steps: [reaching] });

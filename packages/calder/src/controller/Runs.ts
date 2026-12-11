@@ -4395,7 +4395,8 @@ export const layerCore = Layer.effect(RunsCore)(
                 {
                   here: task.offload === false || preview,
                   systems: task.systems ?? [],
-                  agents: reach.length > 0 || task.agentsOnly === true,
+                  // A preview's secrets stay on this host, as its reach does (`reachOf`).
+                  agents: reach.length > 0 || (task.agentsOnly === true && !preview),
                 },
               );
 

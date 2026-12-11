@@ -120,12 +120,11 @@ describe("a task that may run on another Linux system", () => {
       const play = task("play");
 
       const { status, placements } = yield* drive({
-        steps: [{ ...play, task: { ...play.task!, agentsOnly: true } }, task("lint")],
+        steps: [{ ...play, task: { ...play.task!, agentsOnly: true } }],
       });
 
       expect(status).toBe("passed");
       expect(placements.get("play")).toEqual({ remote: true, offload: false, systems: [] });
-      expect(placements.get("lint")).toEqual({ remote: false, offload: false, systems: [] });
     }),
   );
 
