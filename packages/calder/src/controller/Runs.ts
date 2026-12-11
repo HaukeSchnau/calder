@@ -4214,14 +4214,14 @@ export const layerCore = Layer.effect(RunsCore)(
         const reusable = Rows.reusable(spec, reuse);
         const takes = Trust.reusable(poolOf(run), "result", reuse);
 
-        // A deploy takes only its step's latest result, and none while a build of another key runs: after
-        // A, B and back to A, A's earlier result isn't what its target has, or will have once B uploads.
+        // A deploy takes only its step's latest result, and none while a build of another key runs or records
+        // its outcome: after A, B and back to A, A's earlier result isn't what its target has, or will have.
         const latest = (k: string) =>
           Rows.leased(task) && count === 1
             ? sql`and created_at = (select max(l.created_at) from results l join runs on runs.id = l.run_id
               where runs.project = ${run.project} and l.step = ${name} and l.status = 'passed')
               and not exists (select 1 from steps o join runs on runs.id = o.run_id
-              where runs.project = ${run.project} and o.name = ${name} and o.status = 'running' and o.key != ${k})`
+              where runs.project = ${run.project} and o.name = ${name} and o.status in ('queued', 'running') and o.started_at is not null and o.key != ${k})`
             : sql``;
 
         const lookup = (k: string) =>

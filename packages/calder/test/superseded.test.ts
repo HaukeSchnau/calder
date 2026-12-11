@@ -153,6 +153,10 @@ describe("a superseded run's deploy", () => {
         yield* insert("app-3", { status: "planning" });
         yield* insert("app-4", { status: "running", builds: [[store("lint")]] });
         yield* insert("app-5", { status: "running", builds: [[store("testflight")]] });
+        // Nor does a pull request's run, which never replaces a push's.
+        yield* insert("app-8", { status: "running", builds: [[store("testflight")]] });
+        yield* sql`update runs set branch = 'feature', pr = 8 where id = 'app-8'`;
+        yield* key("app-8", "k2");
         expect(yield* stops).toBe(false);
 
         // One with another key does, while its step goes on.
