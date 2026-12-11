@@ -2308,7 +2308,8 @@ export const layerCore = Layer.effect(RunsCore)(
     ) =>
       Effect.gen(function* () {
         const onEvent = heard(run, row, options.shard, collect);
-        // The point of no return of the step's latest new job. An adopted job has none: its worker may have
+        const deploys = Rows.deploys(Rows.spec(row));
+        // The point of no return of a deploy's latest new job. An adopted job has none: its worker may have
         // passed it before the restart, so it finishes.
         let gate: Gate.Gate | undefined;
 
@@ -2440,12 +2441,12 @@ export const layerCore = Layer.effect(RunsCore)(
             // what they reported counts no more.
             yield* db(Rows.forgetJobs(run.id, { step: row.name, shard: options.shard }));
 
-            gate = Gate.make();
+            gate = deploys ? Gate.make() : undefined;
 
             const done = yield* jobs.run(job(ws), {
               pool,
               onEvent,
-              gate,
+              ...(gate === undefined ? {} : { gate }),
               reserved: options.slots.reservation(claim),
               // A job that waits for an agent, or that none takes, stays queued.
               onStart: Effect.suspend(() => {
@@ -2551,8 +2552,6 @@ export const layerCore = Layer.effect(RunsCore)(
         // another pull request waited for one. A deploy finishes, like an action: stopping one mid-switch
         // would leave its host half switched. One whose worker asks before its point of no return stops
         // until it asks (Gate), such as a store build before its upload.
-        const deploys = Rows.deploys(Rows.spec(row));
-
         const superseded = Deferred.await(supersedeSignal(run.id)).pipe(
           Effect.flatMap((reason) =>
             Effect.gen(function* () {

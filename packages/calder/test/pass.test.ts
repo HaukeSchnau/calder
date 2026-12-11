@@ -21,6 +21,8 @@ import * as Steps from "#/worker/Steps.ts";
 const worker = (answers: {
   readonly stoppable?: Effect.Effect<void, unknown>;
   readonly pass?: Effect.Effect<boolean, unknown>;
+  /** What logging does, such as wait for the controller, as a full buffer's flush does while it is away. */
+  readonly log?: Effect.Effect<void>;
 }) => {
   const logs: Array<string> = [];
 
@@ -35,7 +37,8 @@ const worker = (answers: {
       pass: () => answers.pass ?? Effect.succeed(true),
     },
     emit: () => Effect.void,
-    log: (_stream: string, text: string) => Effect.sync(() => void logs.push(text)),
+    log: (_stream: string, text: string) =>
+      Effect.sync(() => void logs.push(text)).pipe(Effect.andThen(answers.log ?? Effect.void)),
     redact: (text: string) => text,
   } as unknown as Job["Service"];
 
@@ -86,6 +89,10 @@ describe("a task's point of no return, on its worker", () => {
 
       const no = worker({ pass: Effect.succeed(false) });
       expect(yield* ask(yield* Pass.serve(no.self))).toBe(1);
+
+      // Once the controller said yes, the upload starts whatever its log line waits for.
+      const stuck = worker({ pass: Effect.succeed(true), log: Effect.never });
+      expect(yield* ask(yield* Pass.serve(stuck.self))).toBe(0);
 
       // Another process of the host doesn't have the port's token.
       const { CALDER_PASS } = yield* Pass.serve(yes.self);

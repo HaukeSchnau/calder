@@ -1299,13 +1299,13 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
     const taskEnv = env(job.run, step.name, {
       ...goMemLimit(),
       ...extraEnv,
-      ...passing,
       CALDER_SHARD_INDEX: String(shard.index),
       CALDER_SHARD_COUNT: String(shard.count),
       ...Object.fromEntries(artifactPaths(def, values)),
       ...(leased === undefined ? {} : { FLEET_FENCE: String(leased.fence) }),
       ...def.env,
       ...secretEnv,
+      ...passing,
     });
 
     let attempt = 0;

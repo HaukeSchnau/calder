@@ -52,14 +52,6 @@ export const serve = (self: Job["Service"]) =>
 
     const ask = reconnecting(self.client.pass({ job: self.id, token: self.token })).pipe(
       Effect.catchCause(() => Effect.succeed(false)),
-      Effect.tap((yes) =>
-        self.log(
-          "calder",
-          yes
-            ? "passing the point of no return"
-            : "stopping before the point of no return: the run was superseded, or the controller no longer knows this job",
-        ),
-      ),
     );
 
     const answer = (socket: Socket.Socket) =>
@@ -77,6 +69,14 @@ export const serve = (self: Job["Service"]) =>
         const yes = said.split("\n")[0] === token && (yield* ask);
         yield* writer.write(yes ? "yes\n" : "no\n");
         yield* writer.write(new Socket.CloseEvent());
+
+        // Only after the answer: a log that waits for the controller mustn't hold up the command.
+        yield* self.log(
+          "calder",
+          yes
+            ? "passing the point of no return"
+            : "stopping before the point of no return: the run was superseded, or the controller no longer knows this job",
+        );
       }).pipe(Effect.scoped, Effect.ignore);
 
     const server = yield* Effect.orDie(BunSocketServer.make({ host: "127.0.0.1", port: 0 }));

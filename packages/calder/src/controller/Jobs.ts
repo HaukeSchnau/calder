@@ -628,13 +628,14 @@ export const layer = Layer.effect(Jobs)(
     const forget = (id: string) =>
       Effect.gen(function* () {
         const job = jobs.get(id);
-
-        if (job !== undefined) yield* Scope.close(job.scope, Exit.void);
+        // Forgotten before what it holds goes, as in `run`'s cleanup.
         jobs.delete(id);
         adoptable.delete(id);
         sinks.delete(id);
         // One that reported its result keeps its row until its step's outcome commits (Rows `forgetJobs`).
         yield* db(sql`delete from jobs where id = ${id} and result is null`);
+
+        if (job !== undefined) yield* Scope.close(job.scope, Exit.void);
         const settled = settledOf.get(id);
 
         if (settled !== undefined) yield* Deferred.succeed(settled, undefined);
@@ -850,15 +851,17 @@ export const layer = Layer.effect(Jobs)(
         const onStart = options.onStart ?? Effect.void;
 
         // A worker the next controller adopts keeps what its job's scope holds, such as the deploy lease.
+        // Otherwise the job is forgotten before that goes: a worker that asks to pass its point of no return
+        // once a newer run holds the lease is refused, and no restart adopts it (WorkerServer `pass`).
         const cleanup = Effect.gen(function* () {
           if (stopping && persisted) return;
-          yield* Scope.close(job.scope, Exit.void);
           jobs.delete(id);
 
           if (existsSync(tokenFile)) rmSync(tokenFile);
 
           // One that reported its result keeps its row until its step's outcome commits (Rows `forgetJobs`).
           if (persisted) yield* db(sql`delete from jobs where id = ${id} and result is null`);
+          yield* Scope.close(job.scope, Exit.void);
         });
 
         // A stopping controller leaves its local workers, and the agents' it journaled, to the next one, which
