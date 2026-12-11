@@ -170,7 +170,21 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   Pull-request tasks reach the network only through the controller's egress allowlist. Their commands get
   the proxy in `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY`, with `NODE_USE_ENV_PROXY=1` so that Node's own
   fetch and http use it too. `NO_PROXY` names loopback and the wildcard addresses `0.0.0.0` and `::`, so a
-  test reaches a server it started on port 0 by the address the server reports. `secrets:
+  test reaches a server it started on port 0 by the address the server reports. A preview rule's task may
+  name hosts it reaches on private addresses beside that, such as the pull request's preview on a private
+  network: `reach: ["*.myapp.example.org"]`. The project's `reach` in the controller's config must cover
+  each, or the step dies saying so, and only a same-repo pull request's run grants them; a plain
+  pull-request rule's task with `reach` fails the plan, as one with secrets does. Such a task stays in the
+  pull request's sandbox, with no secrets and no lease, and runs on an agent only, since an agent serves each
+  job an egress proxy of its own and the controller's host one for all; it waits for one however long, and
+  wakes a sleeping agent of any system it may run on. Only agents that say so take it, since an older agent's proxy drops `reach`. The
+  proxy admits a reached host on port 443 at a public or Tailnet address (100.64.0.0/10,
+  fd7a:115c:a1e0::/48), outside the agent host's own networks, and links the connection only once its TLS
+  ClientHello asks for that very host.
+  The Host header inside TLS is beyond it, so the server on that address picks the site: every site it
+  serves to the agent's host on port 443 is in reach unless the server refuses a request whose Host its TLS
+  name doesn't match. A branch's pull request could hold the lease or secrets in a preview instead, which
+  run on the controller's host with its whole network, so `reach` gives it less than it has. `secrets:
   { ENV: Secret.file("name") }` hands a trusted task the path of a file holding the project's secret
   `name`, and ``cmd`... ${Secret.file("name")}` `` passes that path as an argument; a step that names a
   secret the project doesn't configure dies saying so. A secret in the project's `defaultBranchSecrets`

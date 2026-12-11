@@ -292,10 +292,13 @@ const linuxSystems: ReadonlyArray<string> = ["aarch64-linux", "x86_64-linux"];
  * Whether a task may run on an agent of another Linux system than the run's, in that system's dev shell: one
  * that offloads and makes or reaches nothing that depends on where it ran, so no outputs, artifacts, lease,
  * secrets or preview, and whose setup has no platform of its own. Its shells name an output of each system,
- * not one attribute (`Flake.attr`), and its command interpolates only tasks' values: a build's or an
- * output's store path holds binaries of the run's system.
+ * not one attribute (`Flake.attr`), and its command interpolates only tasks' and actions' values: a build's
+ * or an output's store path holds binaries of the run's system.
  */
-const portable = (def: Extract<Step.Any["def"], { readonly _tag: "Task" }>, preview: boolean) =>
+export const portable = (
+  def: Extract<Step.Any["def"], { readonly _tag: "Task" }>,
+  preview: boolean,
+) =>
   def.shell !== undefined &&
   def.shell.output !== "attr" &&
   def.platform === undefined &&
@@ -305,7 +308,7 @@ const portable = (def: Extract<Step.Any["def"], { readonly _tag: "Task" }>, prev
   Object.keys(def.artifacts).length === 0 &&
   def.lease === undefined &&
   Step.taskSecrets(def).length === 0 &&
-  Step.taskCommand(def).steps.every((s) => s.def._tag === "Task") &&
+  Step.taskCommand(def).steps.every((s) => s.def._tag === "Task" || s.def._tag === "Action") &&
   (def.setup === undefined ||
     (def.setup.def._tag === "Setup" &&
       def.setup.def.platform === undefined &&
@@ -2584,6 +2587,8 @@ export const resolve = (
                 outputs: Object.entries(def.outputs).toSorted(),
                 shards: def.shards?.count ?? null,
                 platform: def.platform ?? null,
+                // What it reaches decides what it checks. Absent without, so other tasks' keys stay.
+                ...((def.reach?.length ?? 0) === 0 ? {} : { reach: [...def.reach!].toSorted() }),
               });
 
               return {
@@ -2610,6 +2615,7 @@ export const resolve = (
                   ...(systemsOf(p) === undefined ? {} : { systems: systemsOf(p)! }),
                   preview: p.preview,
                   lease: def.lease ?? false,
+                  ...((def.reach?.length ?? 0) === 0 ? {} : { reach: def.reach! }),
                   ...(def.noRetryCode === undefined ? {} : { noRetryCode: def.noRetryCode }),
                 },
               };

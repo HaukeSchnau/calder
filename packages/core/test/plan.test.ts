@@ -11,6 +11,7 @@ import {
   Calder,
   Nix,
   On,
+  Report,
   Secret,
   Setup,
   Step,
@@ -189,6 +190,47 @@ describe("Calder.plan", () => {
       );
 
       expect(String(plain)).toContain("don't run steps with grants");
+    }),
+  );
+
+  it.effect("only a preview's task reaches hosts, and it stays in the pull request's sandbox", () =>
+    Effect.gen(function* () {
+      const e2e = Task.make("e2e", { reach: ["*.preview.example"], run: cmd`e2e` });
+
+      const preview = yield* Calder.plan(
+        Calder.project({ rules: [On.preview([e2e])] }),
+        Event.pullRequest({ number: 5 }),
+      );
+
+      expect(preview.runs(e2e)).toBe(true);
+      expect(preview.get(e2e)?.preview).toBe(false);
+
+      const plain = yield* Effect.exit(
+        Calder.plan(
+          Calder.project({ rules: [On.pullRequest([e2e])] }),
+          Event.pullRequest({ number: 5 }),
+        ),
+      );
+
+      expect(String(plain)).toContain(`but "e2e" has them: it reaches *.preview.example`);
+
+      const each = Task.make("each-e2e", {
+        reach: ["*.preview.example"],
+        each: Files.glob("*.e2e.ts"),
+        run: (shard) => cmd`e2e ${shard.files.join(" ")}`,
+        report: Report.junit("report.xml"),
+      });
+
+      const perFile = yield* Effect.exit(
+        Calder.plan(
+          Calder.project({ rules: [On.preview([each])] }),
+          Event.pullRequest({ number: 5 }),
+        ),
+      );
+
+      expect(String(perFile)).toContain(
+        `"each-e2e" checks files one by one, and such a task can't reach hosts`,
+      );
     }),
   );
 

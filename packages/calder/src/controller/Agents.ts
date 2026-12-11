@@ -37,6 +37,8 @@ interface Connection {
   readonly evaluates: boolean;
   /** Takes only jobs of other platforms that may run on its own (`also`). */
   readonly portableOnly: boolean;
+  /** Its egress proxies admit a job's `reach`; older agents' don't, and get no job that reaches hosts. */
+  readonly reachesHosts: boolean;
   /** Whose jobs it runs (`calder agent --units`); older agents run trusted jobs only. */
   readonly pools: ReadonlyArray<Pool>;
   /** The host whose deploys it runs (`calder agent --deploys`). */
@@ -112,6 +114,8 @@ interface Waiter extends Slots.Queued {
   readonly host: string | null;
   /** A build's derivation: only an agent of its platform that builds takes it, in a build slot. */
   readonly build: string | null;
+  /** Hosts a sandboxed job reaches beside the controller's allowlist (EgressPolicy `reach`). */
+  readonly reach: ReadonlyArray<string>;
   /** Bytes it is expected to hold at most, or null when its step has no recorded peak. */
   readonly memory: number | null;
   /** Agents that go first among those that may take it. */
@@ -378,6 +382,8 @@ export class Agents extends Context.Service<
         readonly rank?: Slots.Rank;
         /** A build of this derivation: only an agent of `platform` that builds takes it, in a build slot. */
         readonly build?: string;
+        /** Hosts a sandboxed job reaches beside the controller's allowlist (EgressPolicy `reach`). */
+        readonly reach?: ReadonlyArray<string>;
         /**
          * Records where the job goes before its agent hears of it (Jobs' journal), so a controller that dies
          * once the worker runs knows it and takes it over (`adopt`).
@@ -425,6 +431,7 @@ export class Agents extends Context.Service<
         readonly evaluator?: boolean;
         readonly evaluates?: boolean;
         readonly portableOnly?: boolean;
+        readonly reachesHosts?: boolean;
         readonly pools?: ReadonlyArray<Pool>;
         readonly deploys?: string | null;
         readonly memory?: number | null;
@@ -526,6 +533,7 @@ export const make = (
       readonly evaluator: boolean;
       readonly evaluates: boolean;
       readonly portableOnly: boolean;
+      readonly reachesHosts: boolean;
       readonly pools: ReadonlyArray<Pool>;
       readonly deploys: string | null;
       readonly memory: number | null;
@@ -732,7 +740,9 @@ export const make = (
    * Whether an agent that takes the build is connected, or away for less than `reconnectGrace`: once none
    * is, the build stops waiting, and the controller builds it itself.
    */
-  const buildable = (w: Pick<Waiter, "platform" | "also" | "evaluation" | "pool" | "build">) =>
+  const buildable = (
+    w: Pick<Waiter, "platform" | "also" | "evaluation" | "pool" | "build" | "reach">,
+  ) =>
     [...seen].some(
       ([name, a]) =>
         (connections.has(name) || graced.has(name)) &&
@@ -806,9 +816,9 @@ export const make = (
   const runsKind = (
     c: Pick<
       Connection,
-      "evaluator" | "evaluates" | "pools" | "portableOnly" | "platform" | "builds"
+      "evaluator" | "evaluates" | "pools" | "portableOnly" | "reachesHosts" | "platform" | "builds"
     >,
-    waiter: Pick<Waiter, "platform" | "also" | "evaluation" | "pool" | "build">,
+    waiter: Pick<Waiter, "platform" | "also" | "evaluation" | "pool" | "build" | "reach">,
   ) =>
     waiter.evaluation
       ? takesEvaluation(c, waiter.pool)
@@ -820,6 +830,7 @@ export const make = (
           c.pools.includes(waiter.pool)
         : !c.evaluator &&
           c.pools.includes(waiter.pool) &&
+          (waiter.reach.length === 0 || c.reachesHosts) &&
           (c.portableOnly ? waiter.also : [waiter.platform, ...waiter.also]).includes(c.platform);
 
   /**
@@ -1125,6 +1136,7 @@ export const make = (
       | "memory"
       | "order"
       | "build"
+      | "reach"
     >,
     drain: Drain | null = null,
   ) => {
@@ -1282,7 +1294,14 @@ export const make = (
         job: waiter.job.id,
         token: waiter.job.token,
         pool: waiter.pool,
-        ...(sandboxed(waiter.pool) ? { egress: egress ?? { allow: [], allowPrivate: [] } } : {}),
+        ...(sandboxed(waiter.pool)
+          ? {
+              egress: {
+                ...(egress ?? { allow: [], allowPrivate: [] }),
+                ...(waiter.reach.length === 0 ? {} : { reach: waiter.reach }),
+              },
+            }
+          : {}),
         ...(waiter.host === null ? {} : { deploy: true }),
         ...(waiter.evaluation ? { evaluation: true } : {}),
         ...(waiter.build === null ? {} : { build: waiter.build }),
@@ -1471,6 +1490,7 @@ export const make = (
           background: options?.evaluation === true && options.background === true,
           host: options?.host ?? null,
           build: options?.build ?? null,
+          reach: options?.reach ?? [],
           memory: options?.memory ?? null,
           prefer: options?.prefer ?? [],
           placed: Deferred.makeUnsafe<Placed>(),
@@ -1519,13 +1539,16 @@ export const make = (
           yield* waiter.onWaiting(waiter.told);
         }
 
-        // While the job waits, no connected agent of its platform has a free slot. An evaluation wakes no
+        // While the job waits, no connected agent of its platforms has a free slot. An evaluation wakes no
         // sleeper, which evaluates only while it is up anyway, and a deploy waits for its host to wake by
         // itself: it deploys once the host is up.
         const rousing =
           waiter.evaluation || waiter.host !== null
             ? Effect.never
-            : rouse(platform).pipe(Effect.andThen(Effect.sleep(wakeCheck)), Effect.forever);
+            : Effect.forEach([platform, ...waiter.also], rouse).pipe(
+                Effect.andThen(Effect.sleep(wakeCheck)),
+                Effect.forever,
+              );
 
         // An evaluation gives up only once the evaluators stalled for `within`: connected ones ran no job, such
         // as ones that offer no slots. Behind a busy one it waits, since its own turn there comes sooner than
@@ -1696,6 +1719,7 @@ export const make = (
               const evaluator = agent.evaluator === true;
               const evaluating = !evaluator && agent.evaluates === true;
               const portableOnly = agent.portableOnly === true;
+              const reachesHosts = agent.reachesHosts === true;
               const pools = agent.pools ?? ["trusted"];
               // The controller's config, not the agent, says who deploys a host: an agent's token proves
               // only its name.
@@ -1735,6 +1759,7 @@ export const make = (
                 evaluator,
                 evaluates: evaluating,
                 portableOnly,
+                reachesHosts,
                 pools,
                 deploys,
                 memory,
@@ -1766,6 +1791,7 @@ export const make = (
                 evaluator,
                 evaluates: evaluating,
                 portableOnly,
+                reachesHosts,
                 pools,
                 deploys,
                 memory,

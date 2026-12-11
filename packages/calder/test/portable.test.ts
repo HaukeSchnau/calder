@@ -1,5 +1,6 @@
 // Tasks that may run on agents of another Linux system than the controller's (PlannedStep `systems`).
 import { describe, expect, it } from "@effect/vitest";
+import { Action, cmd, Flake, Nix, Task } from "@calder-ci/core";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Schedule from "effect/Schedule";
@@ -7,6 +8,7 @@ import { vi } from "vite-plus/test";
 import type { AgentUsage } from "#/controller/Agents.ts";
 import * as Rows from "#/controller/Rows.ts";
 import { RunsCore } from "#/controller/Runs.ts";
+import { portable } from "#/worker/Resolve.ts";
 import { compatibility, type PlannedStep } from "#/Protocol.ts";
 import { drive, step } from "./drive.ts";
 import { insertStep } from "./sqlite.ts";
@@ -79,6 +81,22 @@ const until = (done: () => boolean) =>
   );
 
 describe("a task that may run on another Linux system", () => {
+  it("interpolates actions' and tasks' values, never a build's store path", () => {
+    const shell = Flake.make({ devShells: ["ci"] }).devShells.ci;
+
+    const url = Action.make("preview-url", {}, function* () {
+      return "https://pr-1.example.org";
+    });
+
+    const build = Nix.build(Flake.attr("packages.x86_64-linux.app"), { name: "app" });
+    const def = (step: ReturnType<typeof Task.make>) => step.def as Parameters<typeof portable>[0];
+
+    expect(portable(def(Task.make("e2e", { shell, run: cmd`e2e ${url}` })), false)).toBe(true);
+    expect(portable(def(Task.make("smoke", { shell, run: cmd`smoke ${build}` })), false)).toBe(
+      false,
+    );
+  });
+
   it.live("goes to a free agent of that system, and one that may not stays here", () =>
     Effect.gen(function* () {
       const { status, placements } = yield* drive({

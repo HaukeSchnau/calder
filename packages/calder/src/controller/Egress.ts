@@ -133,15 +133,28 @@ export const ownNetworks = (): ReadonlyArray<string> =>
 export const allowed = (host: string, patterns: ReadonlyArray<string>) =>
   patterns.some((p) => (p.startsWith("*.") ? host.endsWith(p.slice(1)) : host === p));
 
+/** The private addresses a reached host may resolve to (`admit`): the Tailnet's, Tailscale's ranges. */
+const tailnet: ReadonlyArray<string> = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"];
+
 /** The ports a host that only `*` admits may use: the web's, which every download needs. */
 const anyHostPorts: ReadonlySet<number> = new Set([80, 443]);
+
+/**
+ * Whether the proxy admits `host:port` only for TLS that asks for `host` (`serverName`): a host of the job's
+ * `reach` on port 443, which no other list admits.
+ */
+export const reached = (host: string, port: number, egress: EgressPolicy) =>
+  port === 443 &&
+  allowed(host, egress.reach ?? []) &&
+  !egress.allowPrivate.includes(`${host}:${port}`);
 
 /**
  * Why the proxy refuses `host:port`, or null. Without `addresses` it checks only the lists, before the
  * proxy resolves the host. A host in `allow` may resolve only to public addresses outside the proxy
  * host's own networks (`own`); a host that only `*` admits, only on ports 80 and 443. An entry of `allowPrivate`
  * names one host and port exactly (`git.schnau.dev:443`), which may resolve to any address: the forge on
- * the Tailnet shares its address with every other port of its host.
+ * the Tailnet shares its address with every other port of its host. A host of `reach` may resolve to a
+ * Tailnet address on port 443 (`reached`), but to no other private one nor the proxy host's own networks.
  */
 export const admit = (
   host: string,
@@ -150,7 +163,8 @@ export const admit = (
   egress: EgressPolicy,
   own: ReadonlyArray<string> = [],
 ): { readonly status: string; readonly reason: string } | null => {
-  const anywhere = egress.allowPrivate.includes(`${host}:${port}`);
+  const listed = egress.allowPrivate.includes(`${host}:${port}`);
+  const anywhere = listed || reached(host, port, egress);
   const anyHost = egress.allow.includes("*") && anyHostPorts.has(port);
 
   if (!anywhere && !anyHost && !allowed(host, egress.allow))
@@ -163,7 +177,17 @@ export const admit = (
   if (!anywhere && addresses.some(isPrivate))
     return { status: "403 Private Address", reason: "private address" };
 
-  if (!anywhere && addresses.some((a) => own.some((network) => within(a, network))))
+  // DNS decides where a reached host points, and a pull request's preview job may hold a token that writes
+  // its zone: it may name the Tailnet, but no other private address, such as an agent's LAN or a cloud's
+  // metadata service, nor (below) the proxy host's own networks.
+  if (
+    !listed &&
+    anywhere &&
+    addresses.some((a) => isPrivate(a) && !tailnet.some((n) => within(a, n)))
+  )
+    return { status: "403 Private Address", reason: "a private address off the Tailnet" };
+
+  if (!listed && addresses.some((a) => own.some((network) => within(a, network))))
     return { status: "403 Private Address", reason: "this host's own network" };
 
   return null;
@@ -180,11 +204,111 @@ export const connectTarget = (line: string) => {
   return port >= 1 && port <= 65535 ? { host: match[1]!.toLowerCase(), port } : null;
 };
 
+/** How much of a ClientHello the proxy reads for its server name: Chromium's, with post-quantum key shares, is under 2 KiB. */
+const helloLimit = 16384;
+
+/**
+ * The server name a TLS ClientHello at the start of `bytes` asks for: undefined while it is incomplete,
+ * null for anything else, such as no TLS, no name or more than one, or a hello larger than `helloLimit`.
+ * The hello may span records.
+ */
+export const serverName = (bytes: Uint8Array): string | null | undefined => {
+  const fragments: Array<Uint8Array> = [];
+  let size = 0;
+  let at = 0;
+  // The hello's whole length with its 4-byte header, once that header arrived.
+  let need: number | undefined;
+
+  while (need === undefined || size < need) {
+    // Empty records could make the hello's headers outgrow it.
+    if (at > 2 * helloLimit) return null;
+
+    if (bytes.length < at + 5) return undefined;
+
+    if (bytes[at] !== 0x16) return null;
+    const length = (bytes[at + 3]! << 8) | bytes[at + 4]!;
+
+    if (bytes.length < at + 5 + length) return undefined;
+    fragments.push(bytes.subarray(at + 5, at + 5 + length));
+    size += length;
+    at += 5 + length;
+
+    if (need === undefined && size >= 4) {
+      const head = Buffer.concat(fragments);
+
+      if (head[0] !== 0x01) return null;
+      need = 4 + ((head[1]! << 16) | (head[2]! << 8) | head[3]!);
+
+      if (need > helloLimit) return null;
+    }
+  }
+
+  return nameIn(Buffer.concat(fragments).subarray(4, need));
+};
+
+/** The one host name of a ClientHello body's server_name extension, or null. */
+const nameIn = (body: Uint8Array): string | null => {
+  const view = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  let at = 2 + 32;
+
+  if (view.length < at + 1) return null;
+  at += 1 + view[at]!;
+
+  if (view.length < at + 2) return null;
+  at += 2 + view.readUInt16BE(at);
+
+  if (view.length < at + 1) return null;
+  at += 1 + view[at]!;
+
+  if (view.length < at + 2) return null;
+  const end = at + 2 + view.readUInt16BE(at);
+  at += 2;
+
+  if (end > view.length) return null;
+
+  while (at + 4 <= end) {
+    const type = view.readUInt16BE(at);
+    const size = view.readUInt16BE(at + 2);
+    const data = at + 4;
+    at = data + size;
+
+    if (at > end) return null;
+
+    if (type !== 0) continue;
+
+    if (size < 2) return null;
+    const names: Array<string> = [];
+    let n = data + 2;
+    const last = data + 2 + view.readUInt16BE(data);
+
+    if (last !== at) return null;
+
+    while (n + 3 <= last) {
+      const kind = view[n]!;
+      const len = view.readUInt16BE(n + 1);
+
+      if (n + 3 + len > last) return null;
+
+      if (kind === 0) names.push(view.toString("latin1", n + 3, n + 3 + len).toLowerCase());
+      n += 3 + len;
+    }
+
+    return names.length === 1 ? names[0]! : null;
+  }
+
+  return null;
+};
+
 interface Client extends Tunnel.End {
   head: Array<Uint8Array>;
   decided: boolean;
   /** Bytes queued in `early` while the upstream connects. */
   earlyBytes: number;
+  /**
+   * A connected upstream that waits for the client's ClientHello to ask for `host` before the two are
+   * linked (`reached`).
+   */
+  hello: { readonly host: string; readonly upstream: Socket<Tunnel.End> } | null;
 }
 
 /**
@@ -218,7 +342,8 @@ const refuse = (socket: Socket<Client>, status: string) => {
 
 /**
  * The only way out for sandboxed workers (pull-request runs, `PrivateNetwork=yes`): an HTTP CONNECT
- * proxy on the unix socket `path` that reaches allowlisted hosts (`admit`). Workers bridge it to a
+ * proxy on the unix socket `path` that reaches allowlisted hosts (`admit`), a host of `reach` only once
+ * the client's ClientHello asks for it. Workers bridge it to a
  * loopback port inside their network namespace. `log` hears every refusal of a listed host's address
  * and of an unlisted host. Closes with the scope.
  */
@@ -258,8 +383,42 @@ export const serve = (path: string, egress: EgressPolicy, log: (message: string)
         const upstream = await connectAny(addresses, port);
 
         if (upstream === null) return refuse(socket, "502 Connect Failed");
+
+        // The client left while the proxy resolved and dialled: nothing would close the upstream.
+        if (socket.data.gone) return void upstream.end();
         socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-        Tunnel.link(socket, upstream);
+
+        if (!reached(host, port, egress)) return Tunnel.link(socket, upstream);
+        socket.data.hello = { host, upstream };
+        verify(socket);
+      };
+
+      /**
+       * Links a client that waits for its ClientHello (`hello`) once the hello asks for the host it connected
+       * to, and closes both ends once it asks for another or isn't one.
+       */
+      const verify = (socket: Socket<Client>) => {
+        const hello = socket.data.hello;
+
+        if (hello === null) return;
+        // A hello the parser didn't foresee counts as none.
+        let name: string | null | undefined;
+
+        try {
+          name = serverName(Buffer.concat(socket.data.early));
+        } catch {
+          name = null;
+        }
+
+        if (name === undefined) return;
+        socket.data.hello = null;
+
+        if (name === hello.host) return Tunnel.link(socket, hello.upstream);
+        log(
+          `egress refused ${hello.host}:443: its TLS asked for ${name ?? "no single server name"}`,
+        );
+        hello.upstream.end();
+        socket.end();
       };
 
       return Bun.listen<Client>({
@@ -267,7 +426,17 @@ export const serve = (path: string, egress: EgressPolicy, log: (message: string)
         socket: {
           ...Tunnel.handlers,
           open(socket) {
-            socket.data = { ...Tunnel.end(), head: [], decided: false, earlyBytes: 0 };
+            socket.data = {
+              ...Tunnel.end(),
+              head: [],
+              decided: false,
+              earlyBytes: 0,
+              hello: null,
+            };
+          },
+          close(socket) {
+            socket.data.hello?.upstream.end();
+            Tunnel.handlers.close(socket);
           },
           data(socket, chunk) {
             if (socket.data.decided) {
@@ -276,8 +445,9 @@ export const serve = (path: string, egress: EgressPolicy, log: (message: string)
                 (socket.data.earlyBytes += chunk.length) > earlyLimit
               )
                 return void socket.end();
+              Tunnel.handlers.data(socket, chunk);
 
-              return Tunnel.handlers.data(socket, chunk);
+              return verify(socket);
             }
 
             socket.data.head.push(chunk);

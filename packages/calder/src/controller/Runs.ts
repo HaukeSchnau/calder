@@ -1833,6 +1833,8 @@ export const layerCore = Layer.effect(RunsCore)(
      * agents, while the agents' hosts had idle cores. It waits until `until`, which a job's placements after
      * its first keep (`placed`): 0 for a job an agent lost, which a broken agent may lose again, so it takes
      * a slot here as before. A setup another run's critical step waits for (`once`, `urgent`) waits no longer.
+     * One that runs on agents only (`agentsOnly`), such as a task that reaches hosts this host's egress proxy
+     * doesn't admit (Task `reach`), waits for one of them however long.
      */
     const place = (
       run: Rows.RunRow,
@@ -1844,9 +1846,10 @@ export const layerCore = Layer.effect(RunsCore)(
       memory: number | null = null,
       until = Date.now() + Duration.toMillis(agentsFirst),
       urgent?: Deferred.Deferred<void>,
+      agentsOnly = false,
     ) => {
       const foreign = platform !== null && platform !== config.system;
-      const spills = !foreign && !here;
+      const spills = !foreign && !here && !agentsOnly;
       const pool = poolOf(run);
       const to = [config.system, ...systems];
 
@@ -1859,7 +1862,7 @@ export const layerCore = Layer.effect(RunsCore)(
         able.some((a) => a.free > 0 && roomFor(a, memory) && (!held || holdsWhole(a, memory)));
 
       const away = spills && !offload && held && !fitsHere(memory);
-      const remote = foreign || offload || away;
+      const remote = foreign || offload || away || agentsOnly;
       const system = platform ?? config.system;
 
       const where = remote
@@ -1878,7 +1881,7 @@ export const layerCore = Layer.effect(RunsCore)(
         offload,
         where,
         platform: remote ? system : platform,
-        systems: offload || away ? systems : [],
+        systems: offload || away || agentsOnly ? systems : [],
         memory,
         until,
         spill:
@@ -1937,6 +1940,8 @@ export const layerCore = Layer.effect(RunsCore)(
         readonly systems?: ReadonlyArray<string>;
         /** Completes once critical work waits for this shared setup (`once`). */
         readonly urgent?: Deferred.Deferred<void>;
+        /** Runs on an agent only, never here (`place`). */
+        readonly agents?: boolean;
       } = {},
     ) =>
       Effect.gen(function* () {
@@ -1962,6 +1967,7 @@ export const layerCore = Layer.effect(RunsCore)(
                 memory,
                 placement.until,
                 options.urgent,
+                options.agents,
               );
               r = yield* attempt(placement);
             }
@@ -2001,6 +2007,7 @@ export const layerCore = Layer.effect(RunsCore)(
             memory,
             undefined,
             options.urgent,
+            options.agents,
           ),
         );
 
@@ -2036,7 +2043,18 @@ export const layerCore = Layer.effect(RunsCore)(
               `${result.message}, so it runs again (attempt ${tries} of ${lostAttempts})`,
             );
             ({ r, placement } = yield* runs(
-              place(run, info, platform, options.here, options.systems, false, memory, 0),
+              place(
+                run,
+                info,
+                platform,
+                options.here,
+                options.systems,
+                false,
+                memory,
+                0,
+                undefined,
+                options.agents,
+              ),
             ));
             continue;
           }
@@ -2045,11 +2063,12 @@ export const layerCore = Layer.effect(RunsCore)(
           const local = result._tag === "Died" && result.exited === true;
           const exited = local && !leased;
 
-          // One larger than this host's jobs may hold would only swap here.
+          // One larger than this host's jobs may hold would only swap here, and one for agents only can't run here.
           const there =
             ((placement.remote && result._tag === "Died" && !local) ||
               (options.setup === true && placement.offload && result._tag === "Failed")) &&
-            fitsHere(memory);
+            fitsHere(memory) &&
+            options.agents !== true;
 
           if (once || (!exited && !there)) return r;
           once = true;
@@ -2276,6 +2295,8 @@ export const layerCore = Layer.effect(RunsCore)(
         readonly host?: string;
         /** A build of this derivation on an agent of `platform` that builds (Jobs `build`). */
         readonly build?: string;
+        /** Hosts the job reaches through its agent's egress proxy (Jobs `reach`). */
+        readonly reach?: ReadonlyArray<string>;
         /** Memory of an agent's the job holds while it runs, once it fits there (Agents `hold`). */
         readonly reserve?: { readonly agent: string; readonly memory: number };
       },
@@ -2425,6 +2446,7 @@ export const layerCore = Layer.effect(RunsCore)(
               evaluation: options.evaluation === true,
               ...(options.host === undefined ? {} : { host: options.host }),
               ...(options.build === undefined ? {} : { build: options.build }),
+              ...((options.reach?.length ?? 0) === 0 ? {} : { reach: options.reach }),
               memory: options.memory ?? null,
               prefer: options.prefer ?? [],
               rank: claim,
@@ -4152,6 +4174,10 @@ export const layerCore = Layer.effect(RunsCore)(
 
         if ("refused" in granted) return yield* settle(run, row, granted.refused);
         const { secrets } = granted;
+        const reaching = reachOf(run, name, preview ? [] : (task.reach ?? []));
+
+        if ("refused" in reaching) return yield* settle(run, row, reaching.refused);
+        const { reach } = reaching;
 
         const again = yield* fromRerun(
           run,
@@ -4327,6 +4353,7 @@ export const layerCore = Layer.effect(RunsCore)(
                       ...(preview ? { pool: "trusted" as const } : {}),
                       // A deploy, as an action's (Rows `deploys`).
                       ...(Rows.leased(task) ? { deploy: true } : {}),
+                      ...(reach.length === 0 ? {} : { reach }),
                       action: false,
                       shard: sharded ? index : null,
                       workspace: true,
@@ -4343,7 +4370,11 @@ export const layerCore = Layer.effect(RunsCore)(
                     },
                     collect,
                   ),
-                { here: task.offload === false || preview, systems: task.systems ?? [] },
+                {
+                  here: task.offload === false || preview,
+                  systems: task.systems ?? [],
+                  agents: reach.length > 0,
+                },
               );
 
               if (!sharded) return r;
@@ -4933,6 +4964,45 @@ export const layerCore = Layer.effect(RunsCore)(
      * key's format can need its final newline. A step that names one of the project's default-branch secrets in
      * a run that isn't the default branch's gets nothing and dies instead, before it runs or takes a result.
      */
+    /**
+     * The hosts a same-repo pull request's task reaches on private addresses (Task `reach`), each of which
+     * the project's `reach` must cover: an exact name its own or one of its `*.` patterns', a pattern one
+     * of its patterns or under one. Only a same-repo pull request's run grants them: trusted runs' network
+     * reaches the hosts anyway, and other untrusted runs' tasks reach none.
+     */
+    const reachOf = (
+      run: Rows.RunRow,
+      step: string,
+      wanted: ReadonlyArray<string>,
+    ): { readonly reach: ReadonlyArray<string> } | { readonly refused: Settled } => {
+      const event = JSON.parse(run.event) as Domain.Event;
+
+      // As the plan grants it (Plan.ts `reaches`), checked here too, since a planning worker runs the
+      // pull request's code and reports its plan itself.
+      const ofBranch =
+        run.trust === "pr" &&
+        run.fork === 0 &&
+        event._tag === "PullRequest" &&
+        event.fork === false;
+
+      if (wanted.length === 0 || !ofBranch) return { reach: [] };
+      const granted = projects.get(run.project)?.reach ?? [];
+
+      const covered = (host: string) =>
+        granted.some(
+          (g) =>
+            host === g ||
+            (g.startsWith("*.") && host.slice(host.startsWith("*.") ? 1 : 0).endsWith(g.slice(1))),
+        );
+
+      const not = wanted.filter((host) => !covered(host));
+
+      if (not.length === 0) return { reach: wanted };
+      const message = `${step} reaches ${not.join(", ")}, which the project's reach (${granted.join(", ") || "none"}) doesn't cover`;
+
+      return { refused: { status: "died", error: { tag: "Died", message, json: null } } };
+    };
+
     const grant = (
       run: Rows.RunRow,
       step: string,
