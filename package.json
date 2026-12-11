@@ -8,12 +8,12 @@
     "test": "vp test run"
   },
   "devDependencies": {
-    "@effect/tsgo": "0.74.1",
+    "@effect/tsgo": "0.76.2",
     "@effect/vitest": "4.0.0",
     "@schnau/oxlint": "catalog:",
     "@schnau/tsconfig": "catalog:",
     "@types/bun": "1.4.2",
-    "tsrs": "7.1.0-beta.tsrs4",
+    "tsrs": "7.1.0-rc.1",
     "vite-plus": "catalog:"
   },
   "engines": {
