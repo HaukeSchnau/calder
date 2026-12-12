@@ -683,23 +683,31 @@ const checkPromote = strict<PlayPromoteOptions>("Expo.playPromote", {
 
 /**
  * `$1` is the package, `$2` the track, `$3` the versionCode and `$4` the release's other fields as
- * JSON. The edit holds nothing but the track, and goes if the step fails before committing it.
+ * JSON. Each attempt's edit holds nothing but the track, and goes if the attempt fails. Committing
+ * another edit of the app, such as a store build's upload, replaces an open one, so an attempt that
+ * failed for another reason than the Console's review state (gplay's 6) tries once more.
  */
 const promoteScript = (changesNotSentForReview: boolean) => `set -euo pipefail
-package=$1 track=$2 code=$3
+package=$1 track=$2 code=$3 release=$4
 case $code in
   "" | *[!0-9]*) echo "the versionCode to promote is \\"$code\\", not a number" >&2; exit 1 ;;
 esac
+drop() { gplay edits delete --package "$package" --edit "$edit" --confirm >/dev/null 2>&1 || true; }
+attempt() {
+  edit=$(gplay edits create --package "$package" --output json | sed -n 's/.*"id": *"\\([^"]*\\)".*/\\1/p') || return
+  if [ -z "$edit" ]; then
+    echo "gplay created no edit" >&2
+    return 1
+  fi
+  gplay tracks update --package "$package" --edit "$edit" --track "$track" --releases "[{\\"versionCodes\\":[\\"$code\\"],$release}]" &&
+    gplay edits commit --package "$package" --edit "$edit"${changesNotSentForReview ? " --changes-not-sent-for-review" : ""} || { status=$?; drop; return "$status"; }
+}
 echo "releasing versionCode $code of $package to $track"
-edit=$(gplay edits create --package "$package" | sed -n 's/.*"id": *"\\([^"]*\\)".*/\\1/p')
-if [ -z "$edit" ]; then
-  echo "gplay created no edit" >&2
-  exit 1
-fi
-trap 'gplay edits delete --package "$package" --edit "$edit" --confirm >/dev/null || true' EXIT
-gplay tracks update --package "$package" --edit "$edit" --track "$track" --releases "[{\\"versionCodes\\":[\\"$code\\"],$4}]"
-gplay edits commit --package "$package" --edit "$edit"${changesNotSentForReview ? " --changes-not-sent-for-review" : ""}
-trap - EXIT`;
+attempt && exit
+status=$?
+if [ "$status" = 6 ]; then exit 6; fi
+echo "trying once more, since another edit of $package may have replaced this one" >&2
+attempt`;
 
 /**
  * Releases the build `versionCode` to the Play track `track`, to all users or to the share `rollout`,
@@ -707,7 +715,9 @@ trap - EXIT`;
  * at the time, it names the build, so a newer upload in between never goes out in its place. It holds
  * the lease named after it and runs every time its rule does, since Play's track may have changed
  * since. The host provides `gplay`; the step brings the service account as
- * `GPLAY_SERVICE_ACCOUNT_JSON`. When Play refuses the commit for the app's review state in the
+ * `GPLAY_SERVICE_ACCOUNT_JSON`. Steps of the app's other channels hold other leases, so a store
+ * build's upload may commit an edit of the same app meanwhile, which replaces this one's; any other
+ * failure gets one more attempt. When Play refuses the commit for the app's review state in the
  * Console, it fails as `playInternal` does, and Calder doesn't retry it.
  */
 export const playPromote = (options: PlayPromoteOptions) => {
@@ -715,7 +725,9 @@ export const playPromote = (options: PlayPromoteOptions) => {
   const name = options.name ?? `play-${options.track}`;
   const rollout = options.rollout ?? 1;
 
-  // Play refuses a share outside (0, 1].
+  if (!(rollout > 0 && rollout <= 1))
+    throw new Error(`${name}: rollout ${rollout} is not above 0 and at most 1`);
+
   const release =
     rollout === 1 ? `"status":"completed"` : `"status":"inProgress","userFraction":${rollout}`;
 

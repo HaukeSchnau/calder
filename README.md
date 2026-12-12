@@ -601,7 +601,8 @@ when a reverted native change sends the update to an older runtime version, whic
 load. Its value is each platform's update. `Expo.playPromote` releases one build, named by its versionCode (a
 number, or a step whose value is one), to a Play track, to everyone or to a `rollout` share; unlike `gplay
 promote`, which copies whatever another track holds at the time, a newer upload in between never goes out in
-its place.
+its place. Another channel's upload can replace its open edit, so it tries once more after any failure but
+the Console's review-state refusal.
 
 The publish, the store builds and the promotion each hold a deploy lease named after the step,
 `<project>#<name>`, such as `#ota-production`, `#testflight` and `#play`, so a second channel's steps, which take

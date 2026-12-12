@@ -39,6 +39,8 @@ interface World {
   readonly pass?: number;
   /** How gplay exits, 0 unless given. */
   readonly gplay?: number;
+  /** How many of gplay's `edits commit` fail before one passes, and with which exit code. */
+  readonly commits?: { readonly fails: number; readonly exit: number };
 }
 
 const config = {
@@ -81,6 +83,9 @@ if [ "$1" = versions ]; then cat "$FAKE/versions.json"; fi`,
 case "$1 $2" in
   "edits create") echo '{"id":"edit-7","expiryTimeSeconds":"1765500000"}'; exit ;;
   "edits delete") exit ;;
+  "edits commit")
+    left=$(cat "$FAKE/commit-fails")
+    if [ "$left" -gt 0 ]; then echo $((left - 1)) > "$FAKE/commit-fails"; echo "Error: commit refused" >&2; exit "$(cat "$FAKE/commit-exit")"; fi ;;
 esac
 exit "$(cat "$FAKE/gplay-exit")"`,
   git: `echo "feat: a change"`,
@@ -159,6 +164,8 @@ const run = (
   writeFileSync(join(fake, "embedded-ios"), world.embedded?.ios ?? "rv-ios");
   writeFileSync(join(fake, "embedded-android"), world.embedded?.android ?? "rv-android");
   writeFileSync(join(fake, "gplay-exit"), String(world.gplay ?? 0));
+  writeFileSync(join(fake, "commit-fails"), String(world.commits?.fails ?? 0));
+  writeFileSync(join(fake, "commit-exit"), String(world.commits?.exit ?? 1));
   writeFileSync(join(fake, "pass-exit"), String(world.pass ?? 0));
   writeFileSync(
     join(fake, "versions.json"),
@@ -619,7 +626,7 @@ describe("Expo.playPromote", scripts, () => {
     const ran = run(step);
     expect(ran.status).toBe(0);
     expect(ran.calls.filter((call) => call.startsWith("gplay"))).toEqual([
-      "gplay / edits create --package dev.example.hop",
+      "gplay / edits create --package dev.example.hop --output json",
       'gplay / tracks update --package dev.example.hop --edit edit-7 --track production --releases [{"versionCodes":["29950692"],"status":"completed"}]',
       "gplay / edits commit --package dev.example.hop --edit edit-7",
     ]);
@@ -676,6 +683,9 @@ describe("Expo.playPromote", scripts, () => {
     expect(bad.calls.some((call) => call.startsWith("gplay"))).toBe(false);
   });
 
+  const gplayCalls = (ran: Ran) =>
+    ran.calls.filter((call) => call.startsWith("gplay")).map((call) => call.split(" ")[3]);
+
   it("removes its edit when Play refuses the track, and fails with its noRetryCode", () => {
     const ran = run(step, { world: { gplay: 6 } });
     expect(ran.status).toBe(6);
@@ -684,6 +694,36 @@ describe("Expo.playPromote", scripts, () => {
       "gplay / edits delete --package dev.example.hop --edit edit-7 --confirm",
     );
     expect(ran.calls.some((call) => call.includes("edits commit"))).toBe(false);
+  });
+
+  it("fails at once with the Console's refusal of the commit, and removes its edit", () => {
+    const ran = run(step, { world: { commits: { fails: 1, exit: 6 } } });
+    expect(ran.status).toBe(6);
+    expect(gplayCalls(ran)).toEqual(["create", "update", "commit", "delete"]);
+    expect(ran.stderr.trim().split("\n").at(-1)).toBe("Error: commit refused");
+  });
+
+  it("tries once more when the commit fails otherwise, as when another edit replaced its own", () => {
+    const ran = run(step, { world: { commits: { fails: 1, exit: 1 } } });
+    expect(ran.status).toBe(0);
+    expect(gplayCalls(ran)).toEqual([
+      "create",
+      "update",
+      "commit",
+      "delete",
+      "create",
+      "update",
+      "commit",
+    ]);
+    expect(run(step, { world: { commits: { fails: 2, exit: 1 } } }).status).toBe(1);
+  });
+
+  it("refuses a rollout outside (0, 1] where the pipeline defines it", () => {
+    expect(() => Expo.playPromote({ ...options, rollout: 0 })).toThrow(
+      "play-production: rollout 0 is not above 0 and at most 1",
+    );
+    expect(() => Expo.playPromote({ ...options, rollout: 1.5 })).toThrow("rollout 1.5");
+    expect(() => Expo.playPromote({ ...options, rollout: Number.NaN })).toThrow("rollout NaN");
   });
 
   it("runs every time on an agent with gplay, holding a lease named after it", () => {
