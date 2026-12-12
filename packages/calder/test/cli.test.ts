@@ -220,10 +220,10 @@ describe("calder merge", () => {
 
   it("says what a pull request waits behind, and lists the queue", () => {
     expect(Cli.position(queue, 198)).toBe(
-      "#198 waiting, 2 of 3 for main, behind #200 (updating: run studienbuch-2028 running, check waits for a task slot); its run studienbuch-2020 passed",
+      "#198 waiting, 2 of 2 for main, behind #200 (updating: run studienbuch-2028 running, check waits for a task slot); its run studienbuch-2020 passed",
     );
     expect(Cli.position(queue, 200)).toBe(
-      "#200 updating, 1 of 3 for main, it holds main while its update runs; its run studienbuch-2028 running, check waits for a task slot",
+      "#200 updating, 1 of 2 for main, it holds main while its update runs; its run studienbuch-2028 running, check waits for a task slot",
     );
     expect(Cli.position(queue, 394)).toBe(
       "#394 dropped: merging main conflicts in nix/pnpm-deps.json; push a merge or rebase, which queues it again",

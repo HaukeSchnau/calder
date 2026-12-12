@@ -119,7 +119,11 @@ describe("a regenerate job", () => {
 
   it.live("runs the command in an export of the merge and reports the files it names", () =>
     Effect.gen(function* () {
-      const result = yield* regenerating(`printf 'of %s' "$(cat lock)" > hash`);
+      // From a home of its own, which no other pull request's job wrote to.
+      const result = yield* regenerating(
+        `[ -z "$(ls -A "$HOME")" ] && [ "$HOME" != "$TMPDIR" ] && printf 'of %s' "$(cat lock)" > hash`,
+      );
+
       expect(result).toEqual({
         _tag: "Regenerated",
         files: {

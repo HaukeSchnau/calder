@@ -430,6 +430,8 @@ export const position = (queue: Domain.MergeQueue, pr: number) => {
   const request = base.requests[at]!;
 
   if (request.status === "dropped") return `#${pr} dropped: ${request.message}`;
+  // Dropped requests wait for nothing, so they take no place in line.
+  const line = base.requests.filter((r) => r.status !== "dropped");
   const h = base.hold;
   const holds = h?._tag === "Update" && h.pr === pr;
   // A holder's own run is its update's, which the newest run of the pull request only becomes once it starts.
@@ -445,7 +447,7 @@ export const position = (queue: Domain.MergeQueue, pr: number) => {
           : `behind ${hold(h)}`;
 
   return [
-    `#${pr} ${request.status}, ${at + 1} of ${base.requests.length} for ${base.base}${where === null ? "" : `, ${where}`}`,
+    `#${pr} ${request.status}, ${line.indexOf(request) + 1} of ${line.length} for ${base.base}${where === null ? "" : `, ${where}`}`,
     run === null ? "no run yet" : `its ${queueRun(run)}`,
     request.message,
   ]

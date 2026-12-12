@@ -982,6 +982,47 @@ describe("the merge queue", () => {
       }).pipe(Effect.provide(sqlite)),
   );
 
+  it.effect("drops every pull request of a train none of whose heads merges with the base", () =>
+    Effect.gen(function* () {
+      const { sql, comments, layer } = yield* setup({ contained: false, conflicts: [1, 2] });
+
+      for (const pr of [1, 2])
+        yield* insertRun(`app-${pr}`, { at: pr, status: "passed", sha: `sha-${pr}` });
+      yield* sql`update runs set pr = substr(id, 5)`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at)
+        values ('app', 1, 'main', 'waiting', null, 1), ('app', 2, 'main', 'waiting', null, 2)`;
+
+      const requests = yield* Effect.gen(function* () {
+        const queue = yield* Merges;
+        yield* TestClock.adjust("1 second");
+
+        return yield* queue.list("app");
+      }).pipe(Effect.provide(layer));
+
+      expect(requests.map((r) => [r.pr, r.status]).toSorted()).toEqual([
+        [1, "dropped"],
+        [2, "dropped"],
+      ]);
+      expect(comments).toHaveLength(2);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("forgets why a dropped request was dropped once it is retargeted", () =>
+    Effect.gen(function* () {
+      const { sql, layer } = yield* setup({ contained: false, retargeted: [1] });
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at, aside, conflicts)
+        values ('app', 1, 'main', 'dropped', 'merging main conflicts in a', 1, 'sha-1', '["a"]')`;
+      yield* Effect.gen(function* () {
+        yield* Merges;
+        yield* TestClock.adjust("1 second");
+      }).pipe(Effect.provide(layer));
+
+      expect(yield* sql`select base, status, message, aside from merges where pr = 1`).toEqual([
+        { base: "release", status: "waiting", message: null, aside: null },
+      ]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
   it.effect("queues a dropped pull request again once a push moves its head", () =>
     Effect.gen(function* () {
       const { sql, state, branches, layer } = yield* setup({

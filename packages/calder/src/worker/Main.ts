@@ -180,6 +180,14 @@ export const regenerate = (spec: Extract<JobSpec, { readonly _tag: "Regenerate" 
       Effect.gen(function* () {
         const { files, run } = spec.regenerated;
 
+        // The pool's HOME is shared by every pull request, and what the command leaves is committed into
+        // another's merge, so it starts from a home and a TMPDIR of its own.
+        const tree = join(dir, "tree");
+        const home = join(dir, "home");
+        const tmp = join(dir, "tmp");
+
+        for (const made of [tree, home, tmp]) mkdirSync(made);
+
         yield* Exec.run(
           [
             "bash",
@@ -188,14 +196,16 @@ export const regenerate = (spec: Extract<JobSpec, { readonly _tag: "Regenerate" 
             "calder",
             spec.run.mirror,
             spec.run.revision,
-            dir,
+            tree,
           ],
           { env: Repo.gitEnv },
         );
 
         const ran = yield* Exec.exec(["bash", "-c", run], {
-          cwd: dir,
+          cwd: tree,
           env: {
+            HOME: home,
+            TMPDIR: tmp,
             PATH: `${process.env.PATH ?? ""}${Steps.hostPath}`,
             NIX_CONFIG: "experimental-features = nix-command flakes",
           },
@@ -213,7 +223,7 @@ export const regenerate = (spec: Extract<JobSpec, { readonly _tag: "Regenerate" 
         const taken: Record<string, { content: string; executable: boolean }> = {};
 
         for (const file of files) {
-          const path = join(dir, file);
+          const path = join(tree, file);
           const stat = lstatSync(path, { throwIfNoEntry: false });
 
           if (stat === undefined || !stat.isFile())

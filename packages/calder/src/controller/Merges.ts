@@ -175,7 +175,8 @@ export const layer = Layer.effect(Merges)(
         // A retargeted pull request merges into its new base, from the next tick on.
         if (pull.base !== row.base) {
           yield* db(sql`update merges set base = ${pull.base}, aside = null, conflicts = null,
-            status = case when status = 'dropped' then 'waiting' else status end
+            status = case when status = 'dropped' then 'waiting' else status end,
+            message = case when status = 'dropped' then null else message end
           where project = ${row.project} and pr = ${row.pr} and status in ('waiting', 'updating', 'dropped')`);
 
           return null;
@@ -401,10 +402,12 @@ export const layer = Layer.effect(Merges)(
             return yield* Effect.fail("message" in result ? result.message : result._tag);
           const named = Object.keys(result.files);
 
-          // Only the files it declares, so nothing else of the merge's tree comes from the job.
+          // Only the files it declares, at paths of the repository's own, so nothing else of the merge's tree
+          // or of this host comes from the job.
           if (
             named.length !== regenerated.files.length ||
-            regenerated.files.some((f) => !named.includes(f))
+            regenerated.files.some((f) => !named.includes(f)) ||
+            named.some((f) => f.split("/").some((part) => ["", ".", "..", ".git"].includes(part)))
           )
             return yield* Effect.fail(
               `its worker reported ${named.join(", ")}, not ${regenerated.files.join(", ")}`,
@@ -777,7 +780,22 @@ export const layer = Layer.effect(Merges)(
           )
           .pipe(Effect.orDie);
 
-        if (built.sha === null) return yield* update(stale[0]!);
+        // No head merged, each onto the base alone: those that conflict with it are dropped, and the first
+        // that failed otherwise gets an update of its own, which says why.
+        if (built.sha === null) {
+          for (const { pr, refusal } of built.conflicts)
+            if ("conflicts" in refusal)
+              yield* drop(
+                stale.find((s) => s.head.pr === pr)!,
+                refusal.conflicts,
+              );
+          const other = built.conflicts.find((c) => "refused" in c.refusal);
+
+          return other === undefined
+            ? undefined
+            : yield* update(stale.find((s) => s.head.pr === other.pr)!);
+        }
+
         const run = yield* runTrain(project, base, built.sha);
         const members = stale.filter((s) => !built.conflicts.some((c) => c.pr === s.head.pr));
         // Those the train before had at the same head heard of it then, as when that one's base moved.
