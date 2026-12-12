@@ -1,10 +1,12 @@
-"""Retention of one pool's job state on a Calder agent (agent.nix), run daily as the pool's user.
+"""Retention of one pool's job state on a Calder agent (agent.nix), run hourly as the pool's user.
 
 It moves into a trash directory the slots no job of the pool opened for --days, by the modification
-time the worker sets whenever a job opens one, the projects left without a slot, and the pipelines
+time the worker sets whenever a job opens one, each project's slots past its first --keep, the
+projects left without a slot, and the pipelines
 extracted per revision (.revs) more than --days ago. It also moves the dev-shell roots jobs that died left behind (.shells)
-and, every --home-days, everything in the pool's home, which holds only caches. Then it deletes the
-trash and the files of the pool's pnpm store that nothing links any more, which slots held.
+and, every --home-days, everything in the pool's home, which holds only caches. It compacts the git
+of each slot it keeps once that holds more than GIT_LIMIT. Then it deletes the trash and the files of
+the pool's pnpm store that nothing links any more, which slots held.
 
 Every job of the pool holds a shared lock on --workspaces for as long as it runs. Retention moves
 and prunes only while it holds that lock alone, at an instant no job of the pool runs, so no job
@@ -28,6 +30,9 @@ import time
 
 SLOT = re.compile(r"slot-(0|[1-9][0-9]*)")
 DAY = 86400
+# A remote agent's job fetches its revision into the slot's own git, whose HEAD's reflog keeps every
+# earlier one: t3code's busiest slot on dev-hauke held 4.1 GiB in 523 revisions, and 0.2 GiB after.
+GIT_LIMIT = 2**29
 
 
 class Busy(Exception):
@@ -97,7 +102,7 @@ def alone(workspaces, wait):
         os.close(fd)
 
 
-def unused(workspaces, pool, cutoff, now):
+def unused(workspaces, pool, cutoff, keep, now):
     """What no job of the pool needs any more, while none runs, and why."""
     found = []
     # The controller hands an agent's jobs `<pool>/<project>/slot-<i>` within the pool's workspaces.
@@ -109,6 +114,9 @@ def unused(workspaces, pool, cutoff, now):
             found.append((project, "no slot" if newest is None else f"no slot opened for {newest:.1f} days"))
             continue
         found += [(p, f"opened {age(p, now):.1f} days ago") for p in stale]
+        # The controller gives a job the lowest index no running job holds, so the ones past `keep` last
+        # served a burst of jobs and the next burst.
+        found += [(p, f"past the {keep} slots a project keeps") for p in slots if p not in stale and int(SLOT.fullmatch(p.name)[1]) >= keep]
         # A job removes its shell's root when it ends; one whose worker died left it.
         found += [(p, "left by a job that died") for p in entries(project / ".shells")]
     for project in directories(workspaces / ".revs"):
@@ -171,19 +179,50 @@ def prune(candidates):
     return removed, freed
 
 
+def size(path):
+    total = 0
+    for root, _, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_blocks * 512
+            except FileNotFoundError:
+                continue
+    return total
+
+
+def compact(slot):
+    """Drops the objects only the reflog keeps: the revisions earlier jobs checked out. HEAD and the index stay."""
+    git = slot / "src/.git"
+    try:
+        if not stat.S_ISDIR(git.lstat().st_mode):
+            return None
+    except FileNotFoundError:
+        return None
+    before = size(git / "objects")
+    if before <= GIT_LIMIT:
+        return None
+    # The slot's config is a job's to write, and a pull request's job is untrusted: no hook or
+    # fsmonitor runs, and the timeout keeps the pool's lock from being held for long.
+    command = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", f"--git-dir={git}"]
+    env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+    for args in (["reflog", "expire", "--expire=now", "--all"], ["gc", "--prune=now", "--quiet"]):
+        subprocess.run(command + args, cwd=git, env=env, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=600)
+    return before, size(git / "objects")
+
+
 def free(path):
     info = os.statvfs(path)
     return info.f_bavail * info.f_frsize / 2**30
 
 
-def run(pool, workspaces, home, days, home_days, wait, now=None):
+def run(pool, workspaces, home, days, home_days, keep, wait, now=None):
     before = free(workspaces)
-    retire(pool, workspaces, home, days, home_days, wait, time.time() if now is None else now)
+    retire(pool, workspaces, home, days, home_days, keep, wait, time.time() if now is None else now)
     after = free(workspaces)
     print(f"{after:.1f} GiB free on the disk, {after - before:+.1f} GiB since the run started")
 
 
-def retire(pool, workspaces, home, days, home_days, wait, now):
+def retire(pool, workspaces, home, days, home_days, keep, wait, now):
     trash = workspaces / ".trash"
     home_trash = home / ".trash"
     stamp = home / ".calder-retention"
@@ -191,10 +230,18 @@ def retire(pool, workspaces, home, days, home_days, wait, now):
         if busy:
             print(f"{busy}; retention of {pool} waits for its next run")
             return
-        found = unused(workspaces, pool, now - days * DAY, now)
+        found = unused(workspaces, pool, now - days * DAY, keep, now)
         move([p for p, _ in found], trash)
         for path, why in found:
             print(f"removed {path.relative_to(workspaces)}: {why}")
+        for slot in (s for project in directories(workspaces / pool) for s in directories(project) if SLOT.fullmatch(s.name)):
+            try:
+                compacted = compact(slot)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                print(f"left the git of {slot.relative_to(workspaces)} as it was: {error}")
+                continue
+            if compacted:
+                print(f"compacted the git of {slot.relative_to(workspaces)} from {compacted[0] / 2**30:.1f} to {compacted[1] / 2**30:.1f} GiB")
         if not stamp.exists() or stamp.stat().st_mtime < now - home_days * DAY:
             move([p for p in entries(home) if p not in (home_trash, stamp)], home_trash)
             stamp.touch()
@@ -221,9 +268,10 @@ def main():
     parser.add_argument("--home", type=Path, required=True)
     parser.add_argument("--days", type=float, required=True)
     parser.add_argument("--home-days", type=float, required=True)
+    parser.add_argument("--keep", type=int, required=True, help="slots per project")
     parser.add_argument("--wait", type=float, required=True, help="seconds")
     args = parser.parse_args()
-    run(args.pool, args.workspaces, args.home, args.days, args.home_days, args.wait)
+    run(args.pool, args.workspaces, args.home, args.days, args.home_days, args.keep, args.wait)
 
 
 if __name__ == "__main__":

@@ -59,11 +59,29 @@ class Retention(unittest.TestCase):
         (path / ".calder").mkdir(parents=True)
         return aged(path, days)
 
-    def run_retention(self, now=NOW, wait=5):
+    def run_retention(self, now=NOW, wait=5, keep=8):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            retention.run("pr", self.workspaces, self.home, days=3, home_days=7, wait=wait, now=now)
+            retention.run("pr", self.workspaces, self.home, days=3, home_days=7, keep=keep, wait=wait, now=now)
         return out.getvalue()
+
+    def git(self, slot, *args):
+        command = ["git", "-c", "user.name=calder", "-c", "user.email=calder@localhost", "-C", slot / "src", *args]
+        return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
+
+    def checkouts(self, slot, *contents):
+        """A slot's git as a remote agent's jobs leave it: each checked out a revision no ref names."""
+        self.git(slot, "init", "-q")
+        blobs = []
+        for content in contents:
+            self.git(slot, "checkout", "-q", "--orphan", "job")
+            (slot / "src/file").write_bytes(content)
+            self.git(slot, "add", "file")
+            self.git(slot, "commit", "-q", "-m", "job")
+            blobs.append(self.git(slot, "rev-parse", "HEAD:file"))
+            self.git(slot, "checkout", "-q", "--detach")
+            self.git(slot, "branch", "-q", "-D", "job")
+        return blobs
 
     def test_removes_what_no_job_used_for_days(self):
         used = self.slot("t3code", 0, 0.5)
@@ -90,6 +108,43 @@ class Retention(unittest.TestCase):
             self.assertFalse(path.exists(), path)
             self.assertIn(str(path.relative_to(self.workspaces)), out)
         self.assertFalse((self.workspaces / ".trash").exists())
+
+    def test_keeps_the_lowest_slots_of_a_project(self):
+        kept = [self.slot("t3code", i, 0.5) for i in (0, 1)]
+        burst = self.slot("t3code", 2, 0.5)
+
+        out = self.run_retention(keep=2)
+
+        for path in kept:
+            self.assertTrue(path.exists(), path)
+        self.assertFalse(burst.exists())
+        self.assertIn("removed pr/t3code/slot-2: past the 2 slots a project keeps", out)
+
+    def test_compacts_the_git_of_a_slot_it_keeps(self):
+        slot = self.slot("t3code", 0, 0.5)
+        *earlier, head = self.checkouts(slot, os.urandom(2**20), os.urandom(2**20), b"latest")
+        aged(slot, 0.5)
+
+        with mock.patch.object(retention, "GIT_LIMIT", 2**20):
+            out = self.run_retention()
+
+        self.assertIn("compacted the git of pr/t3code/slot-0", out)
+        self.assertEqual(self.git(slot, "rev-parse", "HEAD:file"), head)
+        self.assertEqual(self.git(slot, "ls-files", "-s").split()[1], head)
+        for blob in earlier:
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.git(slot, "cat-file", "-e", blob)
+        self.git(slot, "fsck", "--connectivity-only")
+
+    def test_leaves_a_small_git_as_it_is(self):
+        slot = self.slot("t3code", 0, 0.5)
+        earlier, _ = self.checkouts(slot, b"earlier", b"latest")
+        aged(slot, 0.5)
+
+        out = self.run_retention()
+
+        self.assertNotIn("compacted", out)
+        self.git(slot, "cat-file", "-e", earlier)
 
     def test_waits_while_a_job_of_the_pool_runs(self):
         idle = self.slot("t3code", 1, 4, packages=["unlinked-later"])
