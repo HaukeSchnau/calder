@@ -173,7 +173,13 @@ lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
         touch "$out"
       '';
   calder-agent-retention =
-    pkgs.runCommand "calder-agent-retention-tests" { nativeBuildInputs = [ pkgs.python3 ]; }
+    pkgs.runCommand "calder-agent-retention-tests"
+      {
+        nativeBuildInputs = [
+          pkgs.git
+          pkgs.python3
+        ];
+      }
       ''
         cp ${./agent-retention.py} agent-retention.py
         cp ${./test_agent_retention.py} test_agent_retention.py

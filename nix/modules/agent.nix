@@ -354,12 +354,17 @@ in
       enable = lib.mkOption {
         type = lib.types.bool;
         default = true;
-        description = "Daily retention of each pool's job state (agent-retention.py) while no job of the pool runs: slots and extracted pipelines (`.revs`) no job used for `days`, the pnpm store's files only those slots linked, and every `homeDays` the pool's home, which holds caches. A job holds its pool's lock (`flock --shared` on the pool's workspaces) while it runs.";
+        description = "Hourly retention of each pool's job state (agent-retention.py) while no job of the pool runs: slots and extracted pipelines (`.revs`) no job used for `days`, each project's slots past its first `keep`, the pnpm store's files only those slots linked, the git objects only a kept slot's reflog holds, and every `homeDays` the pool's home, which holds caches. A job holds its pool's lock (`flock --shared` on the pool's workspaces) while it runs.";
       };
       days = lib.mkOption {
         type = lib.types.ints.positive;
         default = 3;
         description = "Days after which a slot no job opened, or a revision's extracted pipeline, goes.";
+      };
+      keep = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 16;
+        description = "Slots each project keeps per pool, the lowest indexes, which the controller hands out first. It numbers a project's slots across all agents, so this covers the fleet's usual concurrency: on 11 Dec, t3code's and Studienbuch's pull requests reached index 13. A job beyond them sets up a new slot: t3code's setup took 13 to 73 s.";
       };
       homeDays = lib.mkOption {
         type = lib.types.ints.positive;
@@ -634,7 +639,10 @@ in
         systemd.services."calder-jobs-retention@" = lib.mkIf cfg.retention.enable {
           description = "Retention of the Calder %i pool's slots, store and home";
           restartIfChanged = false;
-          path = [ pkgs.coreutils ];
+          path = [
+            pkgs.coreutils
+            pkgs.git
+          ];
           serviceConfig = {
             Type = "oneshot";
             ExecStart = lib.escapeShellArgs [
@@ -649,6 +657,8 @@ in
               (toString cfg.retention.days)
               "--home-days"
               (toString cfg.retention.homeDays)
+              "--keep"
+              (toString cfg.retention.keep)
               "--wait"
               (toString (12 * 3600))
             ];
@@ -676,8 +686,10 @@ in
               lib.nameValuePair "calder-jobs-retention@${pool}" {
                 wantedBy = [ "timers.target" ];
                 timerConfig = {
-                  OnCalendar = "*-*-* 04:30:00";
-                  RandomizedDelaySec = "30m";
+                  # Hourly, so a burst's slots go once it ends rather than at night: on 12 Dec dev-hauke's
+                  # disk ran down to 7 GB at 01:29 with 116 GB in its pools.
+                  OnCalendar = "hourly";
+                  RandomizedDelaySec = "10m";
                   Persistent = true;
                 };
               }

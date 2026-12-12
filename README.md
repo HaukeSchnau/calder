@@ -124,7 +124,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   the flake. Before each task the workspace is checked out and cleaned with `git clean -ffdx`, except what its
   setup keeps, after removing the git lock files a git killed in an earlier job left (the job's unit ended its
   processes), and a fetch that fails removes those it left before it tries again. Its slot's directory gets the time as its modification time, by which the host's
-  retention removes slots unused for a week on the controller and for three days on an agent. A task is reused
+  retention removes slots unused for a week on the controller and for three days on an agent. An agent's hourly
+  retention also keeps only each project's first sixteen slots per pool, which the controller hands out first,
+  and drops the git objects of revisions earlier jobs checked out once a slot's git passes 512 MiB. A task is reused
   when its key matches: git tree ids of its inputs (`inputs: Files.workspace(...)`, the whole
   repository by default), its setup's key, the dev shell, the command and the values it interpolates.
   A task with a setup needn't list manifests or lockfiles, since the setup's key covers them. A path
