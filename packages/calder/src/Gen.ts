@@ -1,4 +1,5 @@
 import * as Effect from "effect/Effect";
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -154,9 +155,9 @@ export const link = (path: string, target: string) => {
   } else if (existsSync(path)) rmSync(path, { recursive: true, force: true });
 
   // Workers of one revision on an agent share its `.calder/` and relink it at once after an upgrade:
-  // a rename replaces the link in one step, so none of them sees it missing or fails on another's.
-  const next = `${path}.${process.pid}`;
-  rmSync(next, { force: true });
+  // a rename replaces the link in one step, so none of them sees it missing or fails on another's. Not
+  // the pid in the name: each job unit has its own PID namespace, where every worker has the same one.
+  const next = `${path}.${randomUUID()}`;
   symlinkSync(target, next);
   renameSync(next, path);
 };
