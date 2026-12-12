@@ -451,6 +451,29 @@ describe("Agents", () => {
       }),
   );
 
+  it.effect("a job wakes no sleeper whose agent said it runs no jobs of the job's pool", () =>
+    Effect.gen(function* () {
+      const { agents, woken } = sleeping(Effect.void);
+
+      const tower = yield* connect(agents, {
+        name: "tower",
+        platform: "x86_64-linux",
+        pools: ["trusted"],
+      });
+
+      yield* Fiber.interrupt(tower.fiber);
+      yield* later("10 minutes");
+      yield* Effect.forkChild(
+        agents.run({ id: "pr", token: "pr" }, "x86_64-linux", { pool: "pr" }),
+      );
+      yield* later("5 minutes");
+      expect(woken.count).toBe(0);
+
+      yield* waitFor(agents, "trusted");
+      expect(woken.count).toBe(1);
+    }),
+  );
+
   it.effect("a woken agent says how long it took to connect, and takes the waiting jobs", () =>
     Effect.gen(function* () {
       const { agents, woken } = sleeping(Effect.void);
@@ -1931,6 +1954,49 @@ describe("an agent with memory", () => {
         yield* ticks;
         expect(started(unsized)).toEqual(["small-2"]);
         expect(started(dev)).toEqual(["play", "play-2", "play-3"]);
+      }),
+  );
+
+  it.effect(
+    "a job that waits for the agent that holds it whole wakes no sleeper too small for it",
+    () =>
+      Effect.gen(function* () {
+        const { agents, woken } = sleeping(Effect.void);
+
+        const dev = yield* connect(agents, {
+          name: "dev-hauke-tasks",
+          platform: "x86_64-linux",
+          slots: 1,
+          memory: 31.5 * GiB,
+          portableOnly: true,
+        });
+
+        const tower = yield* connect(agents, {
+          name: "tower",
+          platform: "x86_64-linux",
+          slots: 3,
+          memory: 5.5 * GiB,
+        });
+
+        yield* Fiber.interrupt(tower.fiber);
+        yield* later("10 minutes");
+
+        const run = (id: string, memory: number) =>
+          Effect.forkChild(agents.run({ id, token: id }, "x86_64-linux", { memory }));
+
+        yield* run("play", 9.7 * GiB);
+        yield* ticks;
+        expect(dev.orders.map((o) => o._tag === "Start" && o.job)).toEqual(["play"]);
+
+        // The next Play build waits for dev-hauke-tasks, which holds it whole: the tower couldn't take it.
+        yield* run("play-2", 9.7 * GiB);
+        yield* later("5 minutes");
+        expect(woken.count).toBe(0);
+
+        // A job the tower takes still wakes it.
+        yield* run("small", 2 * GiB);
+        yield* ticks;
+        expect(woken.count).toBe(1);
       }),
   );
 

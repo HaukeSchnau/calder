@@ -451,28 +451,6 @@ describe("a pull request's task", () => {
     }),
   );
 
-  it.live("doesn't wake an agent's host that said it runs no pull requests' jobs", () =>
-    Effect.gen(function* () {
-      const ran = new Set<string>();
-
-      const { status, roused } = yield* drive({
-        steps: [task("a", ["aarch64-linux"]), task("b", ["aarch64-linux"])],
-        // Away, as a sleeping host's agent is: it has no free slot, but the controller saw what it runs.
-        agents: () => [{ ...agent("m1-linux", "aarch64-linux", 1), connected: false, free: 0 }],
-        event: pullRequest,
-        work: (name) =>
-          Effect.gen(function* () {
-            ran.add(name);
-
-            if (ran.size === 1) yield* Effect.sleep("100 millis");
-          }),
-      });
-
-      expect(status).toBe("passed");
-      expect(roused).not.toContain("aarch64-linux");
-    }),
-  );
-
   it.live("that gets its preview's secrets stays here", () =>
     Effect.gen(function* () {
       const preview = task("preview", ["aarch64-linux"]);
