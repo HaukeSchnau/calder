@@ -5892,19 +5892,18 @@ export const layerCore = Layer.effect(RunsCore)(
         }
       }
 
-      const known = agents.usage().filter((a) => !a.evaluator);
-
-      const wanted = new Set(
-        slots.tasks.spilling().flatMap(({ to, pool }) =>
-          to.filter((platform) => {
-            const of = known.filter((a) => a.platform === platform);
-
-            return of.length === 0 || of.some((a) => a.pools.includes(pool));
-          }),
-        ),
-      );
-
-      if (Date.now() >= rouseFrom) for (const platform of wanted) yield* agents.rouse(platform);
+      if (Date.now() >= rouseFrom)
+        for (const { to, pool, memory } of slots.tasks.spilling())
+          yield* agents.rouse({
+            platform: to[0]!,
+            also: to.slice(1),
+            pool,
+            memory,
+            evaluation: false,
+            build: null,
+            reach: [],
+            host: null,
+          });
 
       // Jobs that wait here for room on this host start once it came free (Slots `hostGate`), and those that
       // waited for agents that left start here (Slots `elsewhere`).

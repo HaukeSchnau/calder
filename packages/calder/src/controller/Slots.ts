@@ -709,9 +709,15 @@ export const make = (options: {
     /** Grants what may have a slot now, such as a claim an agent elsewhere no longer may take (`elsewhere`). */
     poke: () => grant(),
     /** Where and for whom the claims waiting right now may spill (`Claim.spill`). */
-    spilling: (): ReadonlyArray<{ readonly to: ReadonlyArray<string>; readonly pool: Pool }> =>
+    spilling: (): ReadonlyArray<{
+      readonly to: ReadonlyArray<string>;
+      readonly pool: Pool;
+      readonly memory: number | null;
+    }> =>
       waiters.flatMap((w) =>
-        w.spill === undefined ? [] : [{ to: w.spill.to, pool: w.spill.pool }],
+        w.spill === undefined
+          ? []
+          : [{ to: w.spill.to, pool: w.spill.pool, memory: w.spill.memory ?? null }],
       ),
     /**
      * Why `claim` would wait for a slot right now, such as `3 of 3 busy: t3code-452 test-server, ...`, or

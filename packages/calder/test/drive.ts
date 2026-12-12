@@ -515,7 +515,7 @@ export const drive = ({
     >();
 
     const statuses = new Map<string, string>();
-    /** The platforms whose sleeping agents' hosts the controller woke (Agents `rouse`). */
+    /** The platforms of the jobs for which the controller woke sleeping agents' hosts (Agents `rouse`). */
     const roused: Array<string> = [];
     /** Every commit status Calder reported, in order, as `context: state: description`. */
     const history: Array<string> = [];
@@ -601,7 +601,7 @@ export const drive = ({
           ...taskAgents(),
         ],
         evaluating: () => Effect.succeed(evaluator),
-        rouse: (platform) => Effect.sync(() => void roused.push(platform)),
+        rouse: (kind) => Effect.sync(() => void roused.push(kind.platform, ...kind.also)),
         ...(hold === undefined ? {} : { hold }),
       }),
       Layer.succeed(Cache)(cache),

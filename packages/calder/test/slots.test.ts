@@ -1184,8 +1184,8 @@ describe("a build's expected time", () => {
         yield* job("push", { project: "a", expected: minutes(2), run: 0, spill: push });
         yield* Effect.yieldNow;
         expect(slots.spilling()).toEqual([
-          { to: ["aarch64-linux", "x86_64-linux"], pool: "pr" },
-          { to: ["aarch64-linux", "x86_64-linux"], pool: "trusted" },
+          { to: ["aarch64-linux", "x86_64-linux"], pool: "pr", memory: null },
+          { to: ["aarch64-linux", "x86_64-linux"], pool: "trusted", memory: null },
         ]);
 
         // An agent that runs its workers itself takes only the push's, though the pull request's goes first.

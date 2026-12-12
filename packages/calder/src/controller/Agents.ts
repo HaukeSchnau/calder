@@ -154,9 +154,9 @@ interface Waiter extends Slots.Queued {
 }
 
 /** What decides which agents run a waiter's kind of job (`runsKind`). */
-type Kind = Pick<
+export type Kind = Pick<
   Waiter,
-  "platform" | "also" | "evaluation" | "pool" | "build" | "reach" | "memory"
+  "platform" | "also" | "evaluation" | "pool" | "build" | "reach" | "memory" | "host"
 >;
 
 /** Memory held on an agent for work outside its jobs (`hold`). */
@@ -373,10 +373,10 @@ export class Agents extends Context.Service<
     /**
      * Starts the job's worker on an agent and waits for it to exit; returns the exit code, -1 if it was
      * lost. Without `wait`, a job no agent can take right now returns -2 at once. `onPlaced` runs once an
-     * agent took the job. While the job waits, the hosts of its platform's sleepers that are away are
-     * woken; `onWaiting` hears what the job waits for whenever that changes, and `onLog` how the wakes go.
-     * An `evaluation` job goes to an agent of any platform that evaluates (`takesEvaluation`), and only
-     * such agents take one. `onPlaced` hears the agent's name.
+     * agent took the job. While the job waits, the hosts of the sleepers that are away and could take it
+     * are woken (`mayTake`); `onWaiting` hears what the job waits for whenever that changes, and `onLog`
+     * how the wakes go. An `evaluation` job goes to an agent of any platform that evaluates
+     * (`takesEvaluation`), and only such agents take one. `onPlaced` hears the agent's name.
      */
     readonly run: (
       job: { readonly id: string; readonly token: string },
@@ -522,10 +522,10 @@ export class Agents extends Context.Service<
     /** How many builds of `platform` in `pool` wait for an agent that builds (`run`'s `build`). */
     readonly waitingBuilds: (platform: string, pool: Pool) => number;
     /**
-     * Wakes the hosts of `platform`'s sleepers that are away, as a job waiting for an agent of it does,
-     * for work that waits here but an agent of it could take (Runs `spill`).
+     * Wakes the hosts of the sleepers that are away and could take a job of `kind`, as a job waiting for
+     * an agent does, for work that waits here but an agent could take (Runs `spill`).
      */
-    readonly rouse: (platform: string) => Effect.Effect<void>;
+    readonly rouse: (kind: Kind) => Effect.Effect<void>;
   }
 >()("calder/controller/Agents") {}
 
@@ -926,10 +926,10 @@ export const make = (
    * on no smaller agent. An evaluation runs on a smaller one too: its evaluators start over within the
    * agent's memory instead of swapping, slower but no worse for the jobs beside it (Resolve.ts `evaluate`).
    */
-  const holders = (w: Waiter) => ofKind(w, true);
+  const holders = (w: Kind) => ofKind(w, true);
 
   /** The agents `holders` names, also those that don't hold all of the waiter with `whole` false. */
-  const ofKind = (w: Waiter, whole: boolean) =>
+  const ofKind = (w: Kind, whole: boolean) =>
     w.host !== null || w.evaluation || w.build !== null
       ? []
       : [...seen]
@@ -1583,15 +1583,37 @@ export const make = (
   };
 
   /**
-   * Wakes the hosts of the platform's sleepers whose agents have been away for `awayBeforeWake`, each
-   * once per `wakeEvery` and only after its last wake brought the agent or failed.
+   * Whether the sleeper's agent, as last seen, could take a job of `kind` once its host is up: it runs
+   * that kind of job, and while an agent that holds all of it is there (`holders`), it holds all of it
+   * too, since the job then goes to no smaller one. A Play build that only dev-hauke-tasks holds whole
+   * woke the tower, which then sat idle and couldn't sleep. One not seen since the controller started
+   * is woken, since nothing says what it takes.
    */
-  const rouse = (platform: string) =>
+  const mayTake = (sleeper: Sleeper, kind: Kind) => {
+    const known = seen.get(sleeper.name);
+
+    return (
+      known === undefined ||
+      (runsKind(known, kind) && (holdsWhole(known, kind.memory) || holders(kind).length === 0))
+    );
+  };
+
+  /**
+   * Wakes the hosts of the sleepers that could take a job of `kind` (`mayTake`) and whose agents have
+   * been away for `awayBeforeWake`, each once per `wakeEvery` and only after its last wake brought the
+   * agent or failed.
+   */
+  const rouse = (kind: Kind) =>
     Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;
 
       for (const sleeper of sleepers) {
-        if (sleeper.platform !== platform || connections.has(sleeper.name)) continue;
+        if (
+          ![kind.platform, ...kind.also].includes(sleeper.platform) ||
+          connections.has(sleeper.name) ||
+          !mayTake(sleeper, kind)
+        )
+          continue;
         const away = leftAt.get(sleeper.name);
 
         if (away !== undefined && now - away < Duration.toMillis(awayBeforeWake)) continue;
@@ -1675,10 +1697,7 @@ export const make = (
         const rousing =
           waiter.evaluation || waiter.host !== null
             ? Effect.never
-            : Effect.forEach([platform, ...waiter.also], rouse).pipe(
-                Effect.andThen(Effect.sleep(wakeCheck)),
-                Effect.forever,
-              );
+            : rouse(waiter).pipe(Effect.andThen(Effect.sleep(wakeCheck)), Effect.forever);
 
         // An evaluation gives up only once the evaluators stalled for `within`: connected ones ran no job, such
         // as ones that offer no slots. Behind a busy one it waits, since its own turn there comes sooner than
