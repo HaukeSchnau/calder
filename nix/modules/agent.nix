@@ -259,7 +259,7 @@ in
     portableOnly = lib.mkOption {
       type = lib.types.bool;
       default = false;
-      description = "Takes only other systems' tasks that may run here, none of this platform's own jobs (`--portable-only`).";
+      description = "Takes only other systems' tasks that may run here, and of this platform's own jobs only those larger than every other agent of it holds (`--portable-only`).";
     };
     slice = lib.mkOption {
       type = lib.types.str;

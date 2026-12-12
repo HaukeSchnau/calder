@@ -113,7 +113,10 @@ export interface Options {
    * the store URL names, stays with the agent; one it starts itself pushes them on its own.
    */
   readonly evaluationStore: string | null;
-  /** Takes only tasks of other systems that may run on this one (PlannedStep `systems`), none of its platform's own. */
+  /**
+   * Takes only tasks of other systems that may run on this one (PlannedStep `systems`), and of its platform's
+   * own only those too large for its other agents.
+   */
   readonly portableOnly: boolean;
   /**
    * Starts each job's worker as the host's systemd unit of the job's pool (`unitOf`), which the host

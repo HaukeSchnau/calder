@@ -35,7 +35,10 @@ interface Connection {
    * --evaluation-store`).
    */
   readonly evaluates: boolean;
-  /** Takes only jobs of other platforms that may run on its own (`also`). */
+  /**
+   * Takes only jobs of other platforms that may run on its own (`also`), and those of its own that every
+   * other agent of it is too small for (`outgrows`).
+   */
   readonly portableOnly: boolean;
   /** Its egress proxies admit a job's `reach`; older agents' don't, and get no job that reaches hosts. */
   readonly reachesHosts: boolean;
@@ -149,6 +152,12 @@ interface Waiter extends Slots.Queued {
   /** When it asked among the waiters and holds: a hold waits for the evaluations that asked first. */
   readonly order: number;
 }
+
+/** What decides which agents run a waiter's kind of job (`runsKind`). */
+type Kind = Pick<
+  Waiter,
+  "platform" | "also" | "evaluation" | "pool" | "build" | "reach" | "memory"
+>;
 
 /** Memory held on an agent for work outside its jobs (`hold`). */
 interface Hold {
@@ -798,9 +807,7 @@ export const make = (
    * Whether an agent that takes the build is connected, or away for less than `reconnectGrace`: once none
    * is, the build stops waiting, and the controller builds it itself.
    */
-  const buildable = (
-    w: Pick<Waiter, "platform" | "also" | "evaluation" | "pool" | "build" | "reach">,
-  ) =>
+  const buildable = (w: Kind) =>
     [...seen].some(
       ([name, a]) =>
         (connections.has(name) || graced.has(name)) &&
@@ -876,8 +883,8 @@ export const make = (
       Connection,
       "evaluator" | "evaluates" | "pools" | "portableOnly" | "reachesHosts" | "platform" | "builds"
     >,
-    waiter: Pick<Waiter, "platform" | "also" | "evaluation" | "pool" | "build" | "reach">,
-  ) =>
+    waiter: Kind,
+  ): boolean =>
     waiter.evaluation
       ? takesEvaluation(c, waiter.pool)
       : // Nix builds it on the agent's host, which has to be of its system.
@@ -889,7 +896,28 @@ export const make = (
         : !c.evaluator &&
           c.pools.includes(waiter.pool) &&
           (waiter.reach.length === 0 || c.reachesHosts) &&
-          (c.portableOnly ? waiter.also : [waiter.platform, ...waiter.also]).includes(c.platform);
+          (c.portableOnly
+            ? waiter.also.includes(c.platform) ||
+              (c.platform === waiter.platform && outgrows(waiter))
+            : [waiter.platform, ...waiter.also].includes(c.platform));
+
+  /**
+   * Whether the waiter's expected peak is larger than the `memory` of every agent seen that runs its
+   * platform's own jobs of its pool, while there is one: an agent that takes only other systems' tasks
+   * then takes it too. Otherwise it runs alone on a smaller agent, beside what else its host runs: Play's
+   * 9.7 GiB on the tower's 5.5 GiB, beside T3's agents and the pool's emulators, swapped at load 35 to 47
+   * (12 Dec).
+   */
+  const outgrows = (waiter: Kind) => {
+    const own = [...seen.values()].filter(
+      (a) => !a.portableOnly && a.compatibility === version && runsKind(a, waiter),
+    );
+
+    return (
+      own.length > 0 &&
+      own.every((a) => a.memory !== null && waiter.memory !== null && waiter.memory > a.memory)
+    );
+  };
 
   /**
    * Agents that hold the whole of the waiter's expected peak (`holdsWhole`), any of its kind for a job

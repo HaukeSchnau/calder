@@ -975,7 +975,7 @@ describe("Agents", () => {
           portableOnly: true,
         });
 
-        // Pinned to x86_64-linux, such as an Android build that needs the tower's SDK.
+        // Pinned to x86_64-linux, which a plain agent of it takes, though none is there yet.
         expect(
           yield* agents.run({ id: "pinned", token: "tp" }, "x86_64-linux", { wait: false }),
         ).toBe(-2);
@@ -1866,6 +1866,65 @@ describe("an agent with memory", () => {
           "big",
         ]);
         yield* Fiber.interrupt(big);
+      }),
+  );
+
+  it.effect(
+    "a job of its own platform larger than every other agent of it goes to one that takes only other systems' tasks",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+
+        const started = (agent: { readonly orders: ReadonlyArray<AgentOrder> }) =>
+          agent.orders.flatMap((o) => (o._tag === "Start" ? [o.job] : []));
+
+        const dev = yield* connect(agents, {
+          name: "dev-hauke-tasks",
+          platform: "x86_64-linux",
+          slots: 4,
+          memory: 31.5 * GiB,
+          portableOnly: true,
+        });
+
+        // While no plain agent of x86_64-linux was seen, it waits for one, however large.
+        expect(
+          yield* agents.run({ id: "early", token: "early" }, "x86_64-linux", {
+            wait: false,
+            memory: 9.7 * GiB,
+          }),
+        ).toBe(-2);
+
+        const tower = yield* connect(agents, {
+          name: "tower",
+          platform: "x86_64-linux",
+          slots: 3,
+          memory: 5.5 * GiB,
+        });
+
+        const run = (id: string, memory: number | null) =>
+          Effect.forkChild(agents.run({ id, token: id }, "x86_64-linux", { memory }));
+
+        yield* run("play", 9.7 * GiB);
+        yield* run("small", 2 * GiB);
+        yield* run("unmeasured", null);
+        yield* ticks;
+        expect(started(dev)).toEqual(["play"]);
+        expect(started(tower)).toEqual(["small", "unmeasured"]);
+
+        // The tower sleeps: a large job still goes to dev-hauke-tasks, and a small one waits for the tower.
+        yield* Fiber.interrupt(tower.fiber);
+        yield* later("10 minutes");
+        yield* run("play-2", 9.7 * GiB);
+        yield* run("small-2", 2 * GiB);
+        yield* ticks;
+        expect(started(dev)).toEqual(["play", "play-2"]);
+
+        // A plain agent that says nothing of its memory may hold any job, so none goes past it.
+        const unsized = yield* connect(agents, { name: "unsized", platform: "x86_64-linux" });
+        yield* run("play-3", 9.7 * GiB);
+        yield* ticks;
+        expect(started(unsized)).toEqual(["small-2"]);
+        expect(started(dev)).toEqual(["play", "play-2"]);
       }),
   );
 
