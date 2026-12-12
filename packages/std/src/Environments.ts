@@ -11,6 +11,12 @@ export interface Environment<A> {
   /** Steps that must pass before it deploys, such as the checks. Its artifacts it waits for anyway. */
   readonly after?: ReadonlyArray<Step.Any>;
   /**
+   * What its deploy hands the stack besides the project's `artifacts`, and in place of one by the same
+   * variable, such as over-the-air updates signed for it alone. Only its deploy builds them: pull
+   * requests and its plan don't, so they may need secrets only its trigger's runs get.
+   */
+  readonly artifacts?: Alchemy.Artifacts;
+  /**
    * Steps that run once it is deployed and ready, such as an OTA update or app store builds. They get
    * the step that deployed it, whose value is the stack's outputs, to wait for or read.
    */
@@ -180,6 +186,7 @@ const checkPreviews = strict<Previews<any>>("Environments.project previews", {
 const checkEnvironment = strict<Environment<any>>("Environments.project environment", {
   on: true,
   after: true,
+  artifacts: true,
   then: true,
 });
 
@@ -224,7 +231,9 @@ export const project = <A = void>(options: Options<A>): Calder.Project => {
     const stage = Alchemy.stageName(name);
 
     const { deployed, ready, last } = deploy(
-      deploys,
+      environment.artifacts === undefined
+        ? deploys
+        : { ...deploys, artifacts: { ...deploys.artifacts, ...environment.artifacts } },
       stage,
       environment.after === undefined ? {} : { after: environment.after },
     );
