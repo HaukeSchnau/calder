@@ -6,6 +6,7 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -148,12 +149,16 @@ export const linkCheckout = (pipelineDir: string) =>
   link(join(pipelineDir, "node_modules"), stableSdk(sdkPath, process.env.PATH ?? ""));
 
 export const link = (path: string, target: string) => {
-  if (existsSync(path) || isLink(path)) {
-    if (isLink(path) && readlinkSync(path) === target) return;
-    rmSync(path, { recursive: true, force: true });
-  }
+  if (isLink(path)) {
+    if (readlinkSync(path) === target) return;
+  } else if (existsSync(path)) rmSync(path, { recursive: true, force: true });
 
-  symlinkSync(target, path);
+  // Workers of one revision on an agent share its `.calder/` and relink it at once after an upgrade:
+  // a rename replaces the link in one step, so none of them sees it missing or fails on another's.
+  const next = `${path}.${process.pid}`;
+  rmSync(next, { force: true });
+  symlinkSync(target, next);
+  renameSync(next, path);
 };
 
 const isLink = (path: string) => {
