@@ -385,8 +385,8 @@ const checkTestflight = strict<TestflightOptions & Pick<Host, "platform">>("Expo
 /**
  * How many compile jobs a store build runs at once: m1, which builds both, has 8 cores, and its
  * builder admits two heavy jobs. At the host's full width two builds beside simulators drove its load
- * into the hundreds (10 Dec). The Android Gradle plugin starts each native library's ninja itself and
- * passes no width, so ninja still compiles at the host's.
+ * into the hundreds (10 Dec). The Play build passes it to Gradle and to CMake's ninja. Prebuild sets
+ * `org.gradle.parallel`, so up to `width` native libraries compile at once, each at `width`.
  */
 const width = 4;
 
@@ -583,6 +583,20 @@ cat >"$key/sdk.gradle" <<'GRADLE'
 ${sdkInit}
 GRADLE
 
+# The Android Gradle plugin runs each native library's ninja without a width, which then compiles at the
+# host's: 24 wide on dev-hauke, 11.8 GiB and load 47 (12 Dec). It runs the ninja beside the CMake that
+# local.properties' cmake.dir names, so that CMake gets one that passes the width.
+cmakes=("$ANDROID_HOME"/cmake/*/bin)
+if [ "\${#cmakes[@]}" != 1 ] || [ ! -x "\${cmakes[0]}/cmake" ]; then
+  echo "expected one CMake in $ANDROID_HOME/cmake, found \${cmakes[*]}" >&2
+  exit 1
+fi
+mkdir -p "$key/cmake/bin"
+ln -s "\${cmakes[0]}/cmake" "$key/cmake/bin/cmake"
+printf '#!/bin/sh\\nexec "%s" -j${width} "$@"\\n' "\${cmakes[0]}/ninja" >"$key/cmake/bin/ninja"
+chmod 700 "$key/cmake/bin/ninja"
+echo "cmake.dir=$key/cmake" >>android/local.properties
+
 # --no-daemon: builders are shared, so no Gradle daemon should linger for hours. Metro bundles in a Gradle
 # run of its own: beside the compile's JVMs under a builder's job memory it thrashed for half an hour.
 gradle() { (cd android && ./gradlew --no-daemon --max-workers=${width} --console=plain --quiet --init-script "$key/sdk.gradle" "$@"); }
@@ -616,8 +630,8 @@ const checkPlay = strict<PlayOptions>("Expo.playInternal", {
 /**
  * Builds a release bundle with a fresh versionCode, signed with the Play upload key, and releases it to
  * Google Play's internal testing track once Play processed it. Named `play`. The host provides the
- * Android SDK and a JDK (`ANDROID_HOME`, `JAVA_HOME`), `unzip` and `gplay`, so it runs on an agent whose
- * host has them, never on the controller's (`offload: "always"`); the step brings the upload
+ * Android SDK with one CMake and a JDK (`ANDROID_HOME`, `JAVA_HOME`), `unzip` and `gplay`, so it runs on
+ * an agent whose host has them, never on the controller's (`offload: "always"`); the step brings the upload
  * key and the service account, as `UPLOAD_KEYSTORE`, `UPLOAD_KEYSTORE_PASSWORD` and
  * `GPLAY_SERVICE_ACCOUNT_JSON`. When Play refuses the commit because `changesNotSentForReview` doesn't
  * fit the app's state in the Console, the step fails saying so, and Calder doesn't retry it.

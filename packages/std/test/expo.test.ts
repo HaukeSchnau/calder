@@ -41,6 +41,8 @@ interface World {
   readonly gplay?: number;
   /** How many of gplay's `edits commit` fail before one passes, and with which exit code. */
   readonly commits?: { readonly fails: number; readonly exit: number };
+  /** The CMake versions in the Android SDK, 3.22.1 unless given. */
+  readonly cmakes?: ReadonlyArray<string>;
 }
 
 const config = {
@@ -98,11 +100,16 @@ case "$1" in
 esac`,
 };
 
-/** Prebuild's Gradle wrapper: keeps what it was given and writes the bundle. */
+/**
+ * Prebuild's Gradle wrapper: keeps what it was given, runs the ninja beside the CMake that
+ * local.properties names, as the Android Gradle plugin does, and writes the bundle.
+ */
 const gradlew = `#!/usr/bin/env bash
 echo "gradlew \${PWD#$REPO} $*" >> "$FAKE/calls"
 cp gradle.properties "$FAKE/gradle.properties"
 cp "\${@: -2:1}" "$FAKE/init.gradle"
+cmake=$(sed -n 's/^cmake\\.dir=//p' local.properties 2>/dev/null)
+"\${cmake:-$ANDROID_HOME/cmake/3.22.1}/bin/ninja" -C app/.cxx
 mkdir -p app/build/outputs/bundle/release
 touch app/build/outputs/bundle/release/app-release.aab
 `;
@@ -152,6 +159,18 @@ const run = (
   }
 
   writeFileSync(join(fake, "gradlew"), gradlew, { mode: 0o755 });
+
+  for (const version of world.cmakes ?? ["3.22.1"]) {
+    const cmake = join(fake, "sdk", "cmake", version, "bin");
+    mkdirSync(cmake, { recursive: true });
+    writeFileSync(join(cmake, "cmake"), "#!/bin/sh\n", { mode: 0o755 });
+    writeFileSync(
+      join(cmake, "ninja"),
+      `#!/usr/bin/env bash\necho "ninja \${PWD#$REPO} $*" >> "$FAKE/calls"\n`,
+      { mode: 0o755 },
+    );
+  }
+
   writeFileSync(join(fake, "config.json"), JSON.stringify(config));
   writeFileSync(
     join(fake, "runtime-ios"),
@@ -209,6 +228,7 @@ const run = (
       PATH: `${bin}:${process.env.PATH}`,
       // A host's own JDK would run its real keytool on the stand-in bundle instead of the stand-in.
       JAVA_HOME: "",
+      ANDROID_HOME: join(fake, "sdk"),
       FAKE: fake,
       REPO: repo,
     },
@@ -541,6 +561,22 @@ describe("Expo.playInternal", scripts, () => {
       ":app:createBundleReleaseJsAndAssets",
       ":app:bundleRelease",
     ]);
+  });
+
+  it("compiles the native libraries at its width, which ninja would otherwise take from the host", () => {
+    const ran = run(step, { values });
+    expect(ran.status).toBe(0);
+    const ninja = ran.calls.filter((call) => call.startsWith("ninja"));
+    expect(ninja).toEqual(["ninja /android -j4 -C app/.cxx", "ninja /android -j4 -C app/.cxx"]);
+  });
+
+  it("compiles nothing when the Android SDK holds no CMake or more than one", () => {
+    for (const cmakes of [[], ["3.22.1", "3.31.6"]]) {
+      const ran = run(step, { values, world: { cmakes } });
+      expect(ran.status).toBe(1);
+      expect(ran.stderr).toContain("expected one CMake in");
+      expect(ran.calls.some((call) => call.startsWith("gradlew"))).toBe(false);
+    }
   });
 
   it("commits without sending the app's changes to review when asked", () => {
