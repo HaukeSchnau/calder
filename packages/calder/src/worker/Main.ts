@@ -108,7 +108,6 @@ export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
     }),
   );
 
-/** An agent's worker extracts the revision's `.calder/` itself, once per revision. */
 /**
  * Builds one of the pipeline's `generated` outputs for a merge the merge queue made, and reports its store
  * path, which the controller roots and reads. The flake is the pull request's code, so this runs in the
@@ -140,14 +139,24 @@ export const generate = (spec: Extract<JobSpec, { readonly _tag: "Generate" }>) 
     }),
   );
 
-const pipelineDir = (spec: Extract<JobSpec, { readonly _tag: "Step" }>) =>
+/**
+ * An agent's worker extracts the revision's `.calder/` itself, once per revision, with `node_modules` linked to
+ * `sdk`. A copy extracted before a Calder upgrade is linked again, so its ci.ts loads with this Calder's std.
+ */
+export const pipelineDir = (spec: Extract<JobSpec, { readonly _tag: "Step" }>, sdk: string) =>
   Effect.gen(function* () {
     const job = yield* Client.Job;
 
     if (job.remote === null) return spec.run.pipelineDir;
     const root = join(job.remote.workspaces, ".revs", spec.run.project, spec.run.revision);
+    const dir = join(root, ".calder");
 
-    if (existsSync(join(root, ".calder", "ci.ts"))) return join(root, ".calder");
+    if (existsSync(join(dir, "ci.ts"))) {
+      link(join(dir, "node_modules"), sdk);
+
+      return dir;
+    }
+
     const scratch = `${root}.${job.id}`;
     mkdirSync(scratch, { recursive: true });
 
@@ -166,12 +175,12 @@ const pipelineDir = (spec: Extract<JobSpec, { readonly _tag: "Step" }>) =>
     ]);
     yield* Exec.run(["tar", "-x", "-C", scratch, "-f", join(scratch, "pipeline.tar")]);
     rmSync(join(scratch, "git"), { recursive: true, force: true });
-    link(join(scratch, ".calder", "node_modules"), sdkPath);
+    link(join(scratch, ".calder", "node_modules"), sdk);
 
     if (existsSync(root)) rmSync(scratch, { recursive: true, force: true });
     else renameSync(scratch, root);
 
-    return join(root, ".calder");
+    return dir;
   });
 
 /**
@@ -253,7 +262,7 @@ export const step = (spec: Extract<JobSpec, { readonly _tag: "Step" }>) =>
     // loads the pipeline: everything it needs comes with the job.
     if (spec.deploy !== undefined) return yield* Deploy.host(spec, spec.deploy);
 
-    const project = yield* Load.project(yield* pipelineDir(spec).pipe(Effect.orDie));
+    const project = yield* Load.project(yield* pipelineDir(spec, sdkPath).pipe(Effect.orDie));
     const step = yield* Load.step(project, spec.step);
     const def = step.def;
 
