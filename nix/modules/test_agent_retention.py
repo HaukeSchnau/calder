@@ -59,7 +59,7 @@ class Retention(unittest.TestCase):
         (path / ".calder").mkdir(parents=True)
         return aged(path, days)
 
-    def run_retention(self, now=NOW, wait=5, keep=8):
+    def run_retention(self, now=NOW, wait=5, keep=16):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             retention.run("pr", self.workspaces, self.home, days=3, home_days=7, keep=keep, wait=wait, now=now)
@@ -112,13 +112,16 @@ class Retention(unittest.TestCase):
     def test_keeps_the_lowest_slots_of_a_project(self):
         kept = [self.slot("t3code", i, 0.5) for i in (0, 1)]
         burst = self.slot("t3code", 2, 0.5)
+        stale = self.slot("t3code", 3, 4)
 
         out = self.run_retention(keep=2)
 
         for path in kept:
             self.assertTrue(path.exists(), path)
         self.assertFalse(burst.exists())
+        self.assertFalse(stale.exists())
         self.assertIn("removed pr/t3code/slot-2: past the 2 slots a project keeps", out)
+        self.assertEqual(out.count("pr/t3code/slot-3"), 1)
 
     def test_compacts_the_git_of_a_slot_it_keeps(self):
         slot = self.slot("t3code", 0, 0.5)
@@ -135,6 +138,16 @@ class Retention(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.git(slot, "cat-file", "-e", blob)
         self.git(slot, "fsck", "--connectivity-only")
+
+    def test_leaves_a_git_it_compacted_as_it_is(self):
+        slot = self.slot("t3code", 0, 0.5)
+        self.checkouts(slot, os.urandom(2**20), os.urandom(2**20))
+        aged(slot, 0.5)
+
+        with mock.patch.object(retention, "GIT_LIMIT", 2**10):
+            self.assertIn("compacted", self.run_retention())
+            # Only what HEAD needs is left, still past the limit.
+            self.assertNotIn("compacted", self.run_retention())
 
     def test_leaves_a_small_git_as_it_is(self):
         slot = self.slot("t3code", 0, 0.5)

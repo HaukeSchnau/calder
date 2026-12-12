@@ -114,8 +114,8 @@ def unused(workspaces, pool, cutoff, keep, now):
             found.append((project, "no slot" if newest is None else f"no slot opened for {newest:.1f} days"))
             continue
         found += [(p, f"opened {age(p, now):.1f} days ago") for p in stale]
-        # The controller gives a job the lowest index no running job holds, so the ones past `keep` last
-        # served a burst of jobs and the next burst.
+        # The controller gives a job the lowest index no running job of the project's pool holds on any
+        # agent, so the ones past `keep` last served a burst of jobs and serve the next.
         found += [(p, f"past the {keep} slots a project keeps") for p in slots if p not in stale and int(SLOT.fullmatch(p.name)[1]) >= keep]
         # A job removes its shell's root when it ends; one whose worker died left it.
         found += [(p, "left by a job that died") for p in entries(project / ".shells")]
@@ -198,15 +198,23 @@ def compact(slot):
             return None
     except FileNotFoundError:
         return None
+    # Each job's checkout adds a line; after a compaction there is at most one, and nothing to drop.
+    try:
+        with open(git / "logs/HEAD", "rb") as log:
+            if sum(1 for _ in log) <= 1:
+                return None
+    except FileNotFoundError:
+        return None
     before = size(git / "objects")
     if before <= GIT_LIMIT:
         return None
-    # The slot's config is a job's to write, and a pull request's job is untrusted: no hook or
-    # fsmonitor runs, and the timeout keeps the pool's lock from being held for long.
-    command = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", f"--git-dir={git}"]
-    env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+    # The slot's config is a job's to write, and git may run a command it names, such as
+    # gc.recentObjectsHook. The pool's jobs run as this same user and the next job's git reads that
+    # config anyway, and this unit can reach less than a job. The timeout bounds how long the pool's
+    # lock is held; the threads bound git's memory under the unit's MemoryMax.
+    command = ["git", "-c", "pack.threads=4", f"--git-dir={git}"]
     for args in (["reflog", "expire", "--expire=now", "--all"], ["gc", "--prune=now", "--quiet"]):
-        subprocess.run(command + args, cwd=git, env=env, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=600)
+        subprocess.run(command + args, cwd=git, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=600)
     return before, size(git / "objects")
 
 
