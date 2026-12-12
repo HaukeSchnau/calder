@@ -498,8 +498,11 @@ when its trigger fires: pushes to a branch (`{ push: "main" }`) or `calder trigg
 matching inputs (`{ manual: { release: Schema.Literal("prod") } }`). Its deploy (`deploy-<stage>`,
 `Alchemy.deploy`) holds the lease, waits for what `after` names and hands the stack the `artifacts`, each
 store path in its environment variable; with `readiness`, a URL from the stack's outputs, `ready-<stage>`
-then waits until that URL's JSON `revision` reports the run's commit. `then` adds steps after it, such
-as an OTA update. Pull requests run the `checks` and build the artifacts; with `previews`, a same-repo
+then waits until that URL's JSON `revision` reports the run's commit. An environment's own `artifacts`
+go to its deploy alone, beside the project's, such as over-the-air updates signed for it: pull requests,
+other stages and its `plan-<stage>` neither build nor get them, so they may need secrets only its
+trigger's runs have. `then` adds steps after it, such
+as an OTA update. Pull requests run the `checks` and build the project's artifacts; with `previews`, a same-repo
 pull request deploys stage `pr-<n>` as soon as its artifacts are built (not after the checks, unless
 `previews.after` gates it on some, which then take the latency lane with it), links it in Calder's comment once it's ready, and closing it destroys the stage.
 
@@ -518,7 +521,12 @@ export default Environments.project({
   readiness: (outputs) => outputs.readiness,
   previews: { url: (_pr, outputs) => outputs.url, then: (deployed) => [e2eWeb(deployed)] },
   environments: {
-    beta: { on: { push: "main" }, after: checks, then: (deployed) => [ota("beta", deployed)] },
+    beta: {
+      on: { push: "main" },
+      after: checks,
+      artifacts: { CALDER_UPDATES: signUpdates.outputs.updates },
+      then: (deployed) => [ota("beta", deployed)],
+    },
     prod: { on: { manual: { release: Schema.Literal("prod") } } },
   },
   nightly: "0 3 * * *",
@@ -590,10 +598,15 @@ Mac, where React Native's Hermes compiler runs, and `Expo.publishUpdate` publish
 channel with the app's own `eas` (eas-cli in its devDependencies, so the lockfile pins it) on every run, after
 checking that its host resolves the runtime versions CI did. Only eas gets the Expo token. The publish warns
 when a reverted native change sends the update to an older runtime version, which builds of the newer one never
-load. Its value is each platform's update.
+load. Its value is each platform's update. `Expo.playPromote` releases one build, named by its versionCode (a
+number, or a step whose value is one), to a Play track, to everyone or to a `rollout` share; unlike `gplay
+promote`, which copies whatever another track holds at the time, a newer upload in between never goes out in
+its place. Another channel's upload can replace its open edit, so it tries once more after any failure but
+the Console's review-state refusal.
 
-The publish and the store builds hold deploy leases of their own, `<project>#ota`, `#testflight` and `#play`:
-each runs one at a time, a newer run's replaces an older one's that still waits, and a run whose branch moved on
+The publish, the store builds and the promotion each hold a deploy lease named after the step,
+`<project>#<name>`, such as `#ota-production`, `#testflight` and `#play`, so a second channel's steps, which take
+other names (`name: "testflight-prod"`), never wait for the first's: each runs one at a time, a newer run's replaces an older one's that still waits, and a run whose branch moved on
 skips it, so an older commit never ships last. None of them waits for the project's environment deploys or holds
 them up. Give every step of an app the same `env`, such as `EXPO_PUBLIC_API_URL`:
 the runtime versions, the export, the publish and the store builds all evaluate the app config, and a variable
@@ -1056,16 +1069,16 @@ only a person changes, starts no rerun either; a rerun that another failed step 
 
 ## Layout
 
-| Path              | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `packages/core`   | `@calder-ci/core`: the API and the plan engine (`Calder.plan` is pure and testable)                                                                                                                                                                                                                                                                                                                                                                                    |
-| `packages/std`    | `@calder-ci/std`: `Environments.project`, `Project.standard`, `Project.alchemy` and `Alchemy`, `Npm.publish`, `Expo` (runtime versions, EAS updates, TestFlight, Play internal), `Release.promote` (deploy lease, a release per host system, preflight, head check, fencing token, readiness; fails when a host can't be reached, none runs the app or a host's system has no release), `Pnpm.install`, `Bun.install`, `Vitest.files`, `Vp` (`vp check` and `vp test`) |
-| `packages/api`    | Schemas and the RPC group the UI speaks                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `packages/calder` | The CLI: controller (Gitea webhooks, runs driven from a SQLite journal, statuses, leases, agents, egress proxy), worker and agent                                                                                                                                                                                                                                                                                                                                      |
-| `packages/ui`     | The web UI (React, Vite), served by the controller                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `sdk`             | What `.calder/node_modules` links to, so ci.ts and the worker share one copy of Effect, and the tsconfig `.calder/tsconfig.json` extends                                                                                                                                                                                                                                                                                                                               |
-| `site`            | The website, plain HTML, CSS and JavaScript that the flake packages as `packages.site` and the proxy serves at `/` of https://calder.schnau.dev                                                                                                                                                                                                                                                                                                                        |
-| `nix`             | The flake's packages, and the NixOS and darwin modules that run the controller, agents and deploys on a host (`nix/modules/README.md`)                                                                                                                                                                                                                                                                                                                                 |
+| Path              | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/core`   | `@calder-ci/core`: the API and the plan engine (`Calder.plan` is pure and testable)                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `packages/std`    | `@calder-ci/std`: `Environments.project`, `Project.standard`, `Project.alchemy` and `Alchemy`, `Npm.publish`, `Expo` (runtime versions, EAS updates, TestFlight, Play internal, Play promotion by versionCode), `Release.promote` (deploy lease, a release per host system, preflight, head check, fencing token, readiness; fails when a host can't be reached, none runs the app or a host's system has no release), `Pnpm.install`, `Bun.install`, `Vitest.files`, `Vp` (`vp check` and `vp test`) |
+| `packages/api`    | Schemas and the RPC group the UI speaks                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `packages/calder` | The CLI: controller (Gitea webhooks, runs driven from a SQLite journal, statuses, leases, agents, egress proxy), worker and agent                                                                                                                                                                                                                                                                                                                                                                     |
+| `packages/ui`     | The web UI (React, Vite), served by the controller                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `sdk`             | What `.calder/node_modules` links to, so ci.ts and the worker share one copy of Effect, and the tsconfig `.calder/tsconfig.json` extends                                                                                                                                                                                                                                                                                                                                                              |
+| `site`            | The website, plain HTML, CSS and JavaScript that the flake packages as `packages.site` and the proxy serves at `/` of https://calder.schnau.dev                                                                                                                                                                                                                                                                                                                                                       |
+| `nix`             | The flake's packages, and the NixOS and darwin modules that run the controller, agents and deploys on a host (`nix/modules/README.md`)                                                                                                                                                                                                                                                                                                                                                                |
 
 ```
 pnpm install

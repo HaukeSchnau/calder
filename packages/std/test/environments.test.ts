@@ -189,6 +189,52 @@ describe("Environments.project", () => {
   );
 
   it.effect(
+    "an environment's own artifacts reach only its deploy, never a pull request, its plan or another stage",
+    () =>
+      Effect.gen(function* () {
+        const updates = Task.make("sign-updates", {
+          shell,
+          run: cmd`sign`,
+          outputs: { updates: ".calder-updates" },
+        });
+
+        const signed = Environments.project({
+          stack,
+          checks,
+          artifacts: { CALDER_BUNDLE: bundle },
+          previews: { url: (_pr, outputs) => outputs.url },
+          environments: {
+            beta: {
+              on: { push: "main" },
+              after: checks,
+              artifacts: { CALDER_UPDATES: updates.outputs.updates },
+            },
+            prod: { on: { manual: {} } },
+          },
+        });
+
+        const push = yield* Calder.plan(signed, Event.push("main"));
+        expect(push.get("deploy-beta")?.needs).toEqual([
+          "deploy-install",
+          "bundle",
+          "sign-updates.updates",
+        ]);
+        const deploy = push.get("deploy-beta")!.step.def;
+
+        expect(deploy._tag === "Task" && Object.keys(deploy.artifacts).toSorted()).toEqual([
+          "CALDER_BUNDLE",
+          "CALDER_UPDATES",
+        ]);
+        const pr = yield* Calder.plan(signed, Event.pullRequest({ number: 5 }));
+        expect(pr.steps.map((s) => s.name)).not.toContain("sign-updates");
+        expect(pr.get("plan-beta")?.needs).toEqual(["deploy-install", "bundle"]);
+        expect(pr.get("preview")?.needs).toEqual(["deploy-install", "bundle"]);
+        const prod = yield* Calder.plan(signed, Event.manual({}));
+        expect(prod.get("deploy-prod")?.needs).toEqual(["deploy-install", "bundle"]);
+      }),
+  );
+
+  it.effect(
     "closing a pull request destroys its stage, and the nightly run builds everything without reuse",
     () =>
       Effect.gen(function* () {

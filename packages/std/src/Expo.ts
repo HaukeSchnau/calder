@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema";
 
 /**
  * Releases of an Expo app: its runtime versions, over-the-air updates through EAS Update, TestFlight
- * and Google Play's internal track. Each is a step, so a pipeline puts them where it wants:
+ * and Google Play's tracks. Each is a step, so a pipeline puts them where it wants:
  *
  * ```ts
  * const ios = Expo.runtimeVersion("ios", { shell, setup: install })
@@ -13,6 +13,7 @@ import * as Schema from "effect/Schema";
  * const ota = Expo.publishUpdate({ shell, setup: install, update, channel: "production", token: "expo-token", runtimes: { ios, android } })
  * const testflight = Expo.testflight({ runtime: ios, appId: "6818526671", appStoreConnect })
  * const play = Expo.playInternal({ shell, runtime: android, keystore, password, serviceAccount })
+ * const production = Expo.playPromote({ package: "dev.example.hop", versionCode, track: "production", rollout: 0.2, serviceAccount })
  * ```
  *
  * The app's runtime version policy is `fingerprint`: Expo's hash of its native code, which store
@@ -32,13 +33,15 @@ import * as Schema from "effect/Schema";
  * Give every step of an app the same `env`: the runtime versions, the export, the publish and the
  * store builds evaluate the app config, and a variable one of them lacks can change what it computes.
  *
- * The publish and the store builds hold deploy leases of their own, `<project>#ota`, `#testflight`
- * and `#play`: each runs one at a time, a newer run's replaces an older one's that still waits, and a
- * run whose branch moved on skips it, so an older commit never ships last. None of them waits for the
- * project's environment deploys or holds them up, although a store build holds its lease for as long
- * as it builds. A superseded run's store build stops until it starts its upload, once the newer run
- * builds another key, and its lease goes to that run's build; otherwise it finishes, and a newer run of
- * the same key takes its result. Once uploading it finishes, so Calder records what reached the store.
+ * The publish, the store builds and the promotion each hold a deploy lease named after the step,
+ * `<project>#<name>`, such as `#testflight` and `#play`, so steps of another channel, which take
+ * another name, never wait for them: each runs one at a time, a newer run's replaces an older one's
+ * that still waits, and a run whose branch moved on skips it, so an older commit never ships last.
+ * None of them waits for the project's environment deploys or holds them up, although a store build
+ * holds its lease for as long as it builds. A superseded run's store build stops until it starts its
+ * upload, once the newer run builds another key, and its lease goes to that run's build; otherwise it
+ * finishes, and a newer run of the same key takes its result. Once uploading it finishes, so Calder
+ * records what reached the store.
  */
 
 /** Where a step runs: an agent of `platform`, the controller's by default, in the dev shell `shell`. */
@@ -290,7 +293,7 @@ mv "$published" "$value"`;
 
 /**
  * Publishes an exported update to the EAS Update channel `channel`, named `ota-<channel>`, for the
- * installed builds whose runtime version matches. It holds the lease `<project>#ota`, and runs every time its
+ * installed builds whose runtime version matches. It holds the lease named after it, and runs every time its
  * rule does, since a revert has to ship too, although an update with its files went out before, except in
  * a rerun of a run where it published with the same key and secrets and no newer run published since
  * (`calder rerun --force` publishes). It
@@ -300,12 +303,13 @@ mv "$published" "$value"`;
 export const publishUpdate = (options: PublishOptions) => {
   checkPublish(options, options.name);
   const dir = options.dir ?? ".";
+  const name = options.name ?? `ota-${options.channel}`;
 
-  return Task.make(options.name ?? `ota-${options.channel}`, {
+  return Task.make(name, {
     ...hostOf(options),
     setup: options.setup,
     after: options.after ?? [],
-    lease: "ota",
+    lease: name,
     reuse: "never",
     // eas wants --environment only for the variables it bundles with, and the export is bundled already.
     env: { EAS_UPDATE_SKIP_ENVIRONMENT_CHECK: "1", ...options.env },
@@ -336,7 +340,7 @@ const installLine = (options: StoreBuildOptions) =>
 
 /**
  * A store build's toolchain and key: it installs itself, so that a lockfile change alone doesn't build
- * again. Each store build also holds a lease of its own, so that uploads happen in the order of their runs.
+ * again. Each store build also holds a lease named after it, so that uploads happen in the order of their runs.
  */
 const storeBuild = (options: StoreBuildOptions) => ({
   ...hostOf(options),
@@ -479,11 +483,12 @@ asc builds wait --app "$app" --version "$version" --build-number "$IOS_BUILD_NUM
  */
 export const testflight = (options: TestflightOptions) => {
   checkTestflight(options, options.name);
+  const name = options.name ?? "testflight";
 
-  return Task.make(options.name ?? "testflight", {
+  return Task.make(name, {
     ...storeBuild(options),
     platform: "aarch64-darwin",
-    lease: "testflight",
+    lease: name,
     pointOfNoReturn: true,
     env: {
       // CocoaPods fails without a UTF-8 locale, and launchd starts agents without one.
@@ -619,11 +624,12 @@ const checkPlay = strict<PlayOptions>("Expo.playInternal", {
  */
 export const playInternal = (options: PlayOptions) => {
   checkPlay(options, options.name);
+  const name = options.name ?? "play";
 
-  return Task.make(options.name ?? "play", {
+  return Task.make(name, {
     platform: "x86_64-linux",
     ...storeBuild(options),
-    lease: "play",
+    lease: name,
     offload: "always",
     pointOfNoReturn: options.finishesWhenSuperseded !== true,
     env: { LANG: "en_US.UTF-8", ...options.env },
@@ -635,6 +641,105 @@ export const playInternal = (options: PlayOptions) => {
     run: cmd`bash -c ${playScript(installLine(options), options.changesNotSentForReview === true, options.finishesWhenSuperseded !== true)} calder-expo ${options.dir ?? "."} ${options.runtime}`,
     // infra's gplay exits with 6 when Play refuses the commit for the app's review state in the Console:
     // a rejected change without `changesNotSentForReview`, or the flag with none. A person decides.
+    noRetryCode: 6,
+  });
+};
+
+export interface PlayPromoteOptions {
+  /** The agent's platform, x86_64 Linux by default, whose host provides `gplay`. */
+  readonly platform?: Step.Platform;
+  /** The step's name, and its lease's: `play-<track>` by default. */
+  readonly name?: string;
+  readonly after?: ReadonlyArray<Step.Any>;
+  /** The app's package, its Expo config's `android.package`. */
+  readonly package: string;
+  /**
+   * The build that goes out, by its versionCode: a number, or a step whose value is one, such as an
+   * action that reads it from the run's inputs. Play must have the bundle already, from an upload to
+   * any track, such as `playInternal`'s.
+   */
+  readonly versionCode: number | Step.Step<string | number, any, any, any, any>;
+  /** The track it goes to, such as `production`. */
+  readonly track: string;
+  /** The share of users who get it, above 0 and at most 1. Below 1 it is a staged rollout. 1 by default. */
+  readonly rollout?: number;
+  /** The project's secret with the JSON key of a Play Console service account that may release. */
+  readonly serviceAccount: string;
+  /** As `playInternal`'s: commits without sending the app's queued changes to Google's review. */
+  readonly changesNotSentForReview?: boolean;
+}
+
+const checkPromote = strict<PlayPromoteOptions>("Expo.playPromote", {
+  platform: true,
+  name: true,
+  after: true,
+  package: true,
+  versionCode: true,
+  track: true,
+  rollout: true,
+  serviceAccount: true,
+  changesNotSentForReview: true,
+});
+
+/**
+ * `$1` is the package, `$2` the track, `$3` the versionCode and `$4` the release's other fields as
+ * JSON. Each attempt's edit holds nothing but the track, and goes if the attempt fails. Committing
+ * another edit of the app, such as a store build's upload, replaces an open one, so an attempt that
+ * failed for another reason than the Console's review state (gplay's 6) tries once more.
+ */
+const promoteScript = (changesNotSentForReview: boolean) => `set -euo pipefail
+package=$1 track=$2 code=$3 release=$4
+case $code in
+  "" | *[!0-9]*) echo "the versionCode to promote is \\"$code\\", not a number" >&2; exit 1 ;;
+esac
+drop() { gplay edits delete --package "$package" --edit "$edit" --confirm >/dev/null 2>&1 || true; }
+attempt() {
+  edit=$(gplay edits create --package "$package" --output json | sed -n 's/.*"id": *"\\([^"]*\\)".*/\\1/p') || return
+  if [ -z "$edit" ]; then
+    echo "gplay created no edit" >&2
+    return 1
+  fi
+  gplay tracks update --package "$package" --edit "$edit" --track "$track" --releases "[{\\"versionCodes\\":[\\"$code\\"],$release}]" &&
+    gplay edits commit --package "$package" --edit "$edit"${changesNotSentForReview ? " --changes-not-sent-for-review" : ""} || { status=$?; drop; return "$status"; }
+}
+echo "releasing versionCode $code of $package to $track"
+attempt && exit
+status=$?
+if [ "$status" = 6 ]; then exit 6; fi
+echo "trying once more, since another edit of $package may have replaced this one" >&2
+attempt`;
+
+/**
+ * Releases the build `versionCode` to the Play track `track`, to all users or to the share `rollout`,
+ * and replaces what the track held. Unlike `gplay promote`, which copies whatever another track holds
+ * at the time, it names the build, so a newer upload in between never goes out in its place. It holds
+ * the lease named after it and runs every time its rule does, since Play's track may have changed
+ * since. The host provides `gplay`; the step brings the service account as
+ * `GPLAY_SERVICE_ACCOUNT_JSON`. Steps of the app's other channels hold other leases, so a store
+ * build's upload may commit an edit of the same app meanwhile, which replaces this one's; any other
+ * failure gets one more attempt. When Play refuses the commit for the app's review state in the
+ * Console, it fails as `playInternal` does, and Calder doesn't retry it.
+ */
+export const playPromote = (options: PlayPromoteOptions) => {
+  checkPromote(options, options.name);
+  const name = options.name ?? `play-${options.track}`;
+  const rollout = options.rollout ?? 1;
+
+  if (!(rollout > 0 && rollout <= 1))
+    throw new Error(`${name}: rollout ${rollout} is not above 0 and at most 1`);
+
+  const release =
+    rollout === 1 ? `"status":"completed"` : `"status":"inProgress","userFraction":${rollout}`;
+
+  return Task.make(name, {
+    platform: options.platform ?? "x86_64-linux",
+    after: options.after ?? [],
+    inputs: Files.of(),
+    lease: name,
+    reuse: "never",
+    offload: "always",
+    secrets: { GPLAY_SERVICE_ACCOUNT_JSON: Secret.file(options.serviceAccount) },
+    run: cmd`bash -c ${promoteScript(options.changesNotSentForReview === true)} calder-expo ${options.package} ${options.track} ${options.versionCode} ${release}`,
     noRetryCode: 6,
   });
 };
