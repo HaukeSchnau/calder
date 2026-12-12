@@ -1007,17 +1007,19 @@ describe("the merge queue", () => {
     }).pipe(Effect.provide(sqlite)),
   );
 
-  it.effect("forgets why a dropped request was dropped once it is retargeted", () =>
+  it.effect("forgets why a request was dropped or set aside once it is retargeted", () =>
     Effect.gen(function* () {
-      const { sql, layer } = yield* setup({ contained: false, retargeted: [1] });
+      const { sql, layer } = yield* setup({ contained: false, retargeted: [1, 2] });
       yield* sql`insert into merges (project, pr, base, status, message, requested_at, aside, conflicts)
-        values ('app', 1, 'main', 'dropped', 'merging main conflicts in a', 1, 'sha-1', '["a"]')`;
+        values ('app', 1, 'main', 'dropped', 'merging main conflicts in a', 1, 'sha-1', '["a"]'),
+          ('app', 2, 'main', 'waiting', 'set aside: merged into main alone', 2, 'sha-2', null)`;
       yield* Effect.gen(function* () {
         yield* Merges;
         yield* TestClock.adjust("1 second");
       }).pipe(Effect.provide(layer));
 
-      expect(yield* sql`select base, status, message, aside from merges where pr = 1`).toEqual([
+      expect(yield* sql`select base, status, message, aside from merges order by pr`).toEqual([
+        { base: "release", status: "waiting", message: null, aside: null },
         { base: "release", status: "waiting", message: null, aside: null },
       ]);
     }).pipe(Effect.provide(sqlite)),

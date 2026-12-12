@@ -176,7 +176,7 @@ export const layer = Layer.effect(Merges)(
         if (pull.base !== row.base) {
           yield* db(sql`update merges set base = ${pull.base}, aside = null, conflicts = null,
             status = case when status = 'dropped' then 'waiting' else status end,
-            message = case when status = 'dropped' then null else message end
+            message = case when aside is not null then null else message end
           where project = ${row.project} and pr = ${row.pr} and status in ('waiting', 'updating', 'dropped')`);
 
           return null;
