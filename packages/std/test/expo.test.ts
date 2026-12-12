@@ -82,7 +82,7 @@ if [ "$1" = versions ]; then cat "$FAKE/versions.json"; fi`,
   gplay: `echo "$GPLAY_SERVICE_ACCOUNT_JSON" > "$FAKE/gplay-account"
 case "$1 $2" in
   "edits create") echo '{"id":"edit-7","expiryTimeSeconds":"1765500000"}'; exit ;;
-  "edits delete") exit ;;
+  "edits delete") echo "Error: edit not found" >&2; exit 3 ;;
   "edits commit")
     left=$(cat "$FAKE/commit-fails")
     if [ "$left" -gt 0 ]; then echo $((left - 1)) > "$FAKE/commit-fails"; echo "Error: commit refused" >&2; exit "$(cat "$FAKE/commit-exit")"; fi ;;
@@ -715,7 +715,18 @@ describe("Expo.playPromote", scripts, () => {
       "update",
       "commit",
     ]);
-    expect(run(step, { world: { commits: { fails: 2, exit: 1 } } }).status).toBe(1);
+    const twice = run(step, { world: { commits: { fails: 2, exit: 1 } } });
+    expect(twice.status).toBe(1);
+    expect(gplayCalls(twice)).toEqual([
+      "create",
+      "update",
+      "commit",
+      "delete",
+      "create",
+      "update",
+      "commit",
+      "delete",
+    ]);
   });
 
   it("refuses a rollout outside (0, 1] where the pipeline defines it", () => {
