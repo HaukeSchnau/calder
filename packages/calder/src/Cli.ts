@@ -407,7 +407,10 @@ export const mergeQueue = (queue: Domain.MergeQueue) =>
             `  ${i + 1}`,
             `#${r.pr}`,
             r.status,
-            [r.run === null ? "no run yet" : queueRun(r.run), r.message]
+            [
+              r.status === "dropped" ? null : r.run === null ? "no run yet" : queueRun(r.run),
+              r.message,
+            ]
               .filter((part) => part !== null)
               .join("; "),
           ]),
@@ -417,7 +420,7 @@ export const mergeQueue = (queue: Domain.MergeQueue) =>
 /**
  * Where one pull request stands in the merge queue, such as `#198 waiting, 2 of 3 for main, behind #200
  * (updating: run studienbuch-2028 running, check waits for a task slot); its run studienbuch-2020 passed`.
- * Null when it doesn't wait.
+ * A dropped one says why: `#198 dropped: merging main conflicts in a.ts; …`. Null when it doesn't wait.
  */
 export const position = (queue: Domain.MergeQueue, pr: number) => {
   const base = queue.find((b) => b.requests.some((r) => r.pr === pr));
@@ -425,6 +428,10 @@ export const position = (queue: Domain.MergeQueue, pr: number) => {
   if (base === undefined) return null;
   const at = base.requests.findIndex((r) => r.pr === pr);
   const request = base.requests[at]!;
+
+  if (request.status === "dropped") return `#${pr} dropped: ${request.message}`;
+  // Dropped requests wait for nothing, so they take no place in line.
+  const line = base.requests.filter((r) => r.status !== "dropped");
   const h = base.hold;
   const holds = h?._tag === "Update" && h.pr === pr;
   // A holder's own run is its update's, which the newest run of the pull request only becomes once it starts.
@@ -440,7 +447,7 @@ export const position = (queue: Domain.MergeQueue, pr: number) => {
           : `behind ${hold(h)}`;
 
   return [
-    `#${pr} ${request.status}, ${at + 1} of ${base.requests.length} for ${base.base}${where === null ? "" : `, ${where}`}`,
+    `#${pr} ${request.status}, ${line.indexOf(request) + 1} of ${line.length} for ${base.base}${where === null ? "" : `, ${where}`}`,
     run === null ? "no run yet" : `its ${queueRun(run)}`,
     request.message,
   ]

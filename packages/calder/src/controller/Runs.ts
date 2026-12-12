@@ -1213,9 +1213,11 @@ export const layerCore = Layer.effect(RunsCore)(
           run.branch !== null &&
           (event._tag === "Push" || event._tag === "Schedule" || event._tag === "Manual")
         ) {
-          yield* db(sql`insert into pipeline_generated (project, branch, generated, run_created_at)
-          values (${run.project}, ${run.branch}, ${JSON.stringify(spec.generated ?? [])}, ${run.created_at})
-          on conflict do update set generated = excluded.generated, run_created_at = excluded.run_created_at
+          yield* db(sql`insert into pipeline_generated (project, branch, generated, regenerated, run_created_at)
+          values (${run.project}, ${run.branch}, ${JSON.stringify(spec.generated ?? [])},
+            ${JSON.stringify(spec.regenerated ?? [])}, ${run.created_at})
+          on conflict do update set generated = excluded.generated, regenerated = excluded.regenerated,
+            run_created_at = excluded.run_created_at
           where excluded.run_created_at >= pipeline_generated.run_created_at`);
         }
 
@@ -1682,6 +1684,7 @@ export const layerCore = Layer.effect(RunsCore)(
         case "PlanFailed":
         case "Planned":
         case "Generated":
+        case "Regenerated":
           return {
             status: "died",
             error: { tag: "Died", message: `unexpected ${result._tag}`, json: null },

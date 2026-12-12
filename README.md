@@ -768,7 +768,8 @@ calder rerun <run> [--force]           # runs the run's failed steps again in th
                                      # starts a new run that isn't a rerun, so deploys run again, while other
                                      # steps are reused by their key as in any new run of its event
 calder merge <project> <pr>            # merges the pull request once its run on its head passes and the head
-                                     # contains its base, and says where it waits and behind what
+                                     # contains its base, and says where it waits and behind what, or that
+                                     # it was dropped because main conflicts with it, in which files
 calder merge <project>                 # lists the merge queue: each base, what holds it, its requests in order
 calder cancel <run>                    # run ids look like studienbuch-12
 calder audit <project>                 # checks the footprint records the default branch head's plan would take
@@ -1020,17 +1021,22 @@ as a new run instead, and `--force` always starts a new run that isn't a rerun: 
 steps are reused by their key as in any new run of its event.
 
 `calder merge <project> <pr>` queues a pull request. Calder merges it once the newest run of its head passed
-and its head contains its base; a pull request behind its base gets the base merged in first. A run that
-fails keeps the request: Calder says so once on the pull request and merges it once a rerun of that run
-passes, or the run of a new push does. Meanwhile the request doesn't hold its base, so other requests merge.
-A conflict or a merge Gitea refuses ends the request with a comment. While a train's run or an update's run
+and its head contains its base; a pull request behind its base gets the base merged in first, a merge Calder
+makes in its mirror and pushes to the branch only onto the head whose run passed. A run that fails keeps the
+request: Calder says so once on the pull request and merges it once a rerun of that run passes, or the run of
+a new push does. Meanwhile the request doesn't hold its base, so other requests merge. A head the base
+conflicts with is dropped: `calder merge` lists it as `dropped`, with the files, and one comment on the pull
+request says so. A push to it queues it again. Asked to merge it again at the same head, Calder checks the
+conflict anew and keeps it dropped while the base still conflicts in one of those files. A merge Gitea refuses
+ends the request with a comment. While a train's run or an update's run
 is pending, it holds its base, and the base's other requests wait for it. `calder merge` says what holds each
 base, as the queue's last tick found it, with the first step of that run that waits and what for, and each
 request's newest run.
 
 Green pull requests behind their base merge together in a train: the base with each head merged in, in the
-order they were requested, which gets one run. A head that doesn't merge into what merged before it stays out
-of that train, and its request says so, naming the files, as does one comment on its pull request. A train
+order they were requested, which gets one run. A head that doesn't merge into the heads merged before it stays
+out of that train, and its request says so, naming the files, as does one comment on its pull request; one
+that conflicts with the base itself is dropped. A train
 whose run failed for its hosts rather than its checks, because it couldn't be planned or only steps that died
 failed it, such as an evaluation killed or an agent gone, runs again as it is, up to three tries. A train whose
 checks failed never runs again as it was. Each merge of a train is the train of its members up to there, so
@@ -1055,6 +1061,14 @@ than the default that no push rule names isn't planned, so merges into such a br
 neither do merges into a branch none of whose runs a Calder with this has planned yet. A pull request's own run
 still checks its head as pushed, so a pull request that didn't regenerate its own change fails before it
 merges.
+
+Files that only a command can regenerate, such as the hash of a lock file's dependencies, which takes a fetch,
+are `regenerated: [{ files, run }]` in `Calder.project`. A merge whose conflicts are all in such files,
+in their content, runs the command of each entry whose files conflict, in a pull-request worker, at the root
+of an export of the merged tree, conflict markers and all, and takes the files it names from what it leaves;
+then the merge's `generated` outputs build. A merge with no conflict in them runs nothing, and a conflict in
+any other file still drops the pull request. The command has to exit 0 and leave each file a regular file
+without conflict markers, or the merge isn't made and the request ends with why.
 
 A project whose pushes deploy converges on its default branch's head. Its deployed revision is that of the newest
 passed push, or of a passed schedule or manual run that deploys (a nightly that only checks doesn't count).

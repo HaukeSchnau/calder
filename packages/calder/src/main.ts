@@ -716,7 +716,9 @@ const merge = Command.make(
       );
 
       yield* Console.log(
-        `${project} ${position ?? `#${request.pr} ${request.status}`}; Calder merges it once it is green and up to date${position === undefined ? " (the controller didn't say where it waits)" : ""}`,
+        request.status === "dropped"
+          ? `${project} #${request.pr} dropped: ${request.message}`
+          : `${project} ${position ?? `#${request.pr} ${request.status}`}; Calder merges it once it is green and up to date${position === undefined ? " (the controller didn't say where it waits)" : ""}`,
       );
     }).pipe(Effect.scoped, Effect.provide(Remote.layer(url))),
 ).pipe(

@@ -99,7 +99,9 @@ const toResult = <A>(
 };
 
 // Gitea's host runners gave jobs the system profile (curl, ssh, ...) and pipelines rely on it.
-const hostPath = existsSync("/run/current-system/sw/bin") ? ":/run/current-system/sw/bin" : "";
+export const hostPath = existsSync("/run/current-system/sw/bin")
+  ? ":/run/current-system/sw/bin"
+  : "";
 
 const env = (
   run: RunInfo,

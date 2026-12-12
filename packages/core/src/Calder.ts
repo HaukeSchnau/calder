@@ -148,6 +148,17 @@ export interface Project {
   readonly layer: Layer.Layer<never, unknown, Base> | undefined;
   readonly rules: ReadonlyArray<Rule<"pr" | "trusted", any>>;
   readonly generated: ReadonlyArray<FlakeRef>;
+  readonly regenerated: ReadonlyArray<Regenerated>;
+}
+
+/**
+ * Files the repository commits but regenerates with a command rather than a flake output, such as the
+ * hash of a lock file's dependencies, which only a fetch can tell. `run` is a bash command, run at the
+ * root of an export of the merged tree (no `.git`) in a pull-request sandbox, with Nix on its PATH.
+ */
+export interface Regenerated {
+  readonly files: ReadonlyArray<string>;
+  readonly run: string;
 }
 
 export const isProject = (u: unknown): u is Project =>
@@ -167,6 +178,13 @@ export interface ProjectOptions<ROut, E> {
    * newest push, schedule or manual run has them.
    */
   readonly generated?: ReadonlyArray<FlakeRef>;
+  /**
+   * Files that a merge whose only conflicts are in them settles by running their command on the merged
+   * tree, conflict markers and all, and taking the files it leaves. A merge without such a conflict runs
+   * nothing, and a conflict in any other file still drops the pull request from the merge queue. The base
+   * branch's pipeline says them, as it says `generated`.
+   */
+  readonly regenerated?: ReadonlyArray<Regenerated>;
 }
 
 const check = strict<ProjectOptions<any, any>>("Calder.project", {
@@ -174,6 +192,12 @@ const check = strict<ProjectOptions<any, any>>("Calder.project", {
   layer: true,
   rules: true,
   generated: true,
+  regenerated: true,
+});
+
+const checkRegenerated = strict<Regenerated>("Calder.project's regenerated", {
+  files: true,
+  run: true,
 });
 
 /**
@@ -183,12 +207,15 @@ const check = strict<ProjectOptions<any, any>>("Calder.project", {
 export const project = <ROut = never, E = never>(options: ProjectOptions<ROut, E>): Project => {
   check(options);
 
+  for (const entry of options.regenerated ?? []) checkRegenerated(entry);
+
   return {
     [ProjectTypeId]: ProjectTypeId,
     shared: options.shared,
     layer: options.layer,
     rules: options.rules,
     generated: options.generated ?? [],
+    regenerated: options.regenerated ?? [],
   };
 };
 

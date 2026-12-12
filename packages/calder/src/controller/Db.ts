@@ -451,6 +451,13 @@ export const migrations = {
     // Why a run that ended errored couldn't be planned: `Died` for its hosts, `PlanFailed` for its code.
     yield* sql`alter table runs add column error_tag text`;
   }),
+  "0040_merge_conflicts": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // The files a dropped request's head conflicts with its base in, which `calder merge` checks again.
+    yield* sql`alter table merges add column conflicts text`;
+    // The base branch's pipeline's `regenerated` (Merges `generationOf`), beside its `generated`.
+    yield* sql`alter table pipeline_generated add column regenerated text not null default '[]'`;
+  }),
 };
 
 /**

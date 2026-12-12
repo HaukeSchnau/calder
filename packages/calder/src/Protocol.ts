@@ -199,6 +199,14 @@ const NixSettings = Schema.Struct({
   features: Schema.optional(Schema.String),
 });
 
+/** A pipeline's `regenerated` entry (core `Calder.Regenerated`). */
+export const Regenerated = Schema.Struct({
+  files: Schema.Array(Schema.String),
+  run: Schema.String,
+});
+
+export type Regenerated = typeof Regenerated.Type;
+
 export const PlanSpec = Schema.Struct({
   version: Schema.Literal(1),
   /** The app the release deploys as (`lib.project.project`), when the flake declares one. */
@@ -213,6 +221,8 @@ export const PlanSpec = Schema.Struct({
    * builds for each merge it makes. Older plans lack it.
    */
   generated: Schema.optional(Schema.Array(Schema.String)),
+  /** The pipeline's `regenerated` files and their commands, which the merge queue runs on a conflict in them. Older plans lack it. */
+  regenerated: Schema.optional(Schema.Array(Regenerated)),
   steps: Schema.Array(PlannedStep),
   /**
    * What the plan evaluated, by attribute: the builds' and dev shells' derivations, which a later plan
@@ -373,7 +383,17 @@ export const StepJob = Schema.TaggedStruct("Step", {
  */
 export const GenerateJob = Schema.TaggedStruct("Generate", { run: RunInfo, attr: Schema.String });
 
-export const Job = Schema.Union([PlanJob, StepJob, GenerateJob]);
+/**
+ * Runs a pipeline's `regenerated` command on a merge the merge queue made, in an export of its tree, and
+ * reports the files it names. The command and the tree are the pull request's code, so it runs in the
+ * pull-request sandbox.
+ */
+export const RegenerateJob = Schema.TaggedStruct("Regenerate", {
+  run: RunInfo,
+  regenerated: Regenerated,
+});
+
+export const Job = Schema.Union([PlanJob, StepJob, GenerateJob, RegenerateJob]);
 
 export type Job = typeof Job.Type;
 
@@ -458,6 +478,13 @@ export const JobResult = Schema.Union([
   }),
   /** A generate job's output. */
   Schema.TaggedStruct("Generated", { output: Schema.String }),
+  /** A regenerate job's files, by path, base64-encoded, and whether each is executable. */
+  Schema.TaggedStruct("Regenerated", {
+    files: Schema.Record(
+      Schema.String,
+      Schema.Struct({ content: Schema.String, executable: Schema.Boolean }),
+    ),
+  }),
   Schema.TaggedStruct("Died", {
     message: Schema.String,
     /** The worker exited without a result rather than report why it died (Jobs), so it may run again. */

@@ -153,8 +153,6 @@ export class Gitea extends Context.Service<
       repo: string,
       sha: string,
     ) => Effect.Effect<number | null, HttpClientError.HttpClientError | Schema.SchemaError>;
-    /** Merges the base branch into the pull request's branch; fails with Gitea's message, such as a conflict. */
-    readonly updatePull: (repo: string, number: number) => Effect.Effect<void, string>;
     /**
      * Merges the pull request with a merge commit if its head is still `sha`; fails with Gitea's message,
      * such as a missing required check or a head that moved.
@@ -415,8 +413,6 @@ export const layer = Layer.effect(Gitea)(
             () => Effect.succeed(null),
           ),
         ),
-      updatePull: (repo, number) =>
-        attempt(`/repos/${repo}/pulls/${number}/update?style=merge`, {}),
       mergePull: (repo, number, sha) =>
         attempt(`/repos/${repo}/pulls/${number}/merge`, { Do: "merge", head_commit_id: sha }),
       hasFile: (repo, ref, path) =>

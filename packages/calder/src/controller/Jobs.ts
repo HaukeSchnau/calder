@@ -680,6 +680,7 @@ export const layer = Layer.effect(Jobs)(
       // reported its result goes on to its step however its worker ended.
       const running =
         spec._tag !== "Generate" &&
+        spec._tag !== "Regenerate" &&
         (finished !== null ||
           (row.remote === 1
             ? placement !== null
@@ -820,6 +821,7 @@ export const layer = Layer.effect(Jobs)(
         const persisted =
           options.adoptable === true &&
           spec._tag !== "Generate" &&
+          spec._tag !== "Regenerate" &&
           (remote || config.jobs.mode === "systemd");
 
         const job: ActiveJob = {

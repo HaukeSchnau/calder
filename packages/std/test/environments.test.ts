@@ -47,6 +47,15 @@ const project = Environments.project({
 });
 
 describe("Environments.project", () => {
+  it("hands its regenerated files to the project, which the merge queue reads", () => {
+    const regenerated = [{ files: ["nix/pnpm-deps.json"], run: "nix/update-pnpm-hash.sh" }];
+
+    expect(
+      Environments.project({ stack, checks, environments: {}, regenerated }).regenerated,
+    ).toEqual(regenerated);
+    expect(project.regenerated).toEqual([]);
+  });
+
   it.effect(
     "a pull request deploys its preview as soon as the bundle is built, beside the checks",
     () =>
