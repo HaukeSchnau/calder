@@ -116,6 +116,22 @@ describe("a task that may run on another Linux system", () => {
     }),
   );
 
+  it.live("leaves an agent's slot to the agent that takes it, and takes this host's here", () =>
+    Effect.gen(function* () {
+      const { status, workspaces } = yield* drive({
+        steps: [task("test", ["aarch64-linux"]), task("lint")],
+        agents: () => [agent("m1-linux", "aarch64-linux", 2)],
+      });
+
+      expect(status).toBe("passed");
+      expect(workspaces.get("test")).toEqual({ workspace: null, workspaces: "default-branch/app" });
+      expect(workspaces.get("lint")).toEqual({
+        workspace: "/nonexistent/state/workspaces/default-branch/app/slot-0",
+        workspaces: undefined,
+      });
+    }),
+  );
+
   it.live("that runs on agents only waits for one while this host has a free slot", () =>
     Effect.gen(function* () {
       // Task `offload: "always"`, as Expo.playInternal's, whose Android SDK only an agent's host has.

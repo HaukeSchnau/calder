@@ -80,6 +80,11 @@ export interface Placement {
   readonly reserves: number;
   /** Whose job it is, for the project's share of the agents (`load`). Unknown for one placed before it was recorded. */
   readonly project?: string;
+  /**
+   * The slot it works in within the agent's workspaces, such as `pr/t3code/slot-0` (`run`'s `workspaces`).
+   * The journal keeps it in the job's spec, which an adoption reads it from.
+   */
+  readonly workspace?: string;
 }
 
 interface Placed extends Placement {
@@ -90,6 +95,13 @@ interface Placed extends Placement {
    * it reports the worker gone.
    */
   stopping: boolean;
+}
+
+/** The agent that takes a job, and the slot the job works in there, if it takes one. */
+export interface Assigned {
+  readonly name: string;
+  readonly platform: string;
+  readonly workspace: string | null;
 }
 
 /** A job that waits for an agent. Agents take the waiting jobs in the order the controller's pools take claims (Slots `first`). */
@@ -103,8 +115,10 @@ interface Waiter extends Slots.Queued {
   readonly pool: Pool;
   /** Other platforms whose agents may take it too (Jobs `systems`). */
   readonly also: ReadonlyArray<string>;
-  /** Hears the agent that takes the job before the agent hears of it. */
-  readonly assigned: (agent: { readonly name: string; readonly platform: string }) => void;
+  /** Hears the agent that takes the job, and its slot there, before the agent hears of it. */
+  readonly assigned: (agent: Assigned) => void;
+  /** Where on its agent it takes a slot (`run`'s `workspaces`), or null for a job without one. */
+  readonly workspaces: string | null;
   /** An evaluation job, which only agents that evaluate take, whatever their platform. */
   readonly evaluation: boolean;
   /**
@@ -378,9 +392,16 @@ export class Agents extends Context.Service<
         readonly also?: ReadonlyArray<string>;
         /**
          * Hears the agent that takes the job before that agent hears of it, so the job's spec can still
-         * name the agent's system before its worker reads it.
+         * name the agent's system and the job's slot there before its worker reads it.
          */
-        readonly assigned?: (agent: { readonly name: string; readonly platform: string }) => void;
+        readonly assigned?: (agent: Assigned) => void;
+        /**
+         * The directory within the agent's workspaces whose slots the job takes one of, such as
+         * `pr/t3code`: the lowest `slot-<i>` that none of that agent's placed jobs holds. Each agent
+         * numbers its own, so its slots stay below its `slots`, and its jobs land in the slots that ran
+         * last, which its retention keeps.
+         */
+        readonly workspaces?: string;
         /**
          * A deploy of this host: only the agent that deploys it takes the job, without a slot, and while
          * that agent is away the job waits without waking its host.
@@ -721,6 +742,22 @@ export const make = (
 
   /** The jobs that take the agent's slots: all but deploys and builds. */
   const slotted = (agent: string) => on(agent).filter((p) => !p.deploy && !p.build);
+
+  /**
+   * The lowest slot in `dir` that none of the agent's placed jobs holds, a stopping one's included, whose
+   * worker may still write to it.
+   */
+  const slotOn = (agent: string, dir: string) => {
+    const held = new Set(
+      [...placed.values()].filter((p) => p.agent === agent).map((p) => p.workspace),
+    );
+
+    let i = 0;
+
+    while (held.has(`${dir}/slot-${i}`)) i++;
+
+    return `${dir}/slot-${i}`;
+  };
 
   /**
    * How many of the project's jobs take slots of agents of `platforms`, evaluations aside, which agents that
@@ -1267,7 +1304,8 @@ export const make = (
       const reserves =
         waiter.host === null && waiter.build === null ? reserve(agent, waiter.memory) : 0;
 
-      waiter.assigned({ name: agent.name, platform: agent.platform });
+      const workspace = waiter.workspaces === null ? null : slotOn(agent.name, waiter.workspaces);
+      waiter.assigned({ name: agent.name, platform: agent.platform, workspace });
 
       const p: Placed = {
         agent: agent.name,
@@ -1280,6 +1318,7 @@ export const make = (
         reserves,
         // An unranked job (Waiter `rank`) counts for no project.
         ...(waiter.project === "" ? {} : { project: waiter.project }),
+        ...(workspace === null ? {} : { workspace }),
         stopping: false,
       };
 
@@ -1548,6 +1587,7 @@ export const make = (
           pool: options?.pool ?? "trusted",
           also: options?.also ?? [],
           assigned: options?.assigned ?? (() => {}),
+          workspaces: options?.workspaces ?? null,
           evaluation: options?.evaluation === true,
           background: options?.evaluation === true && options.background === true,
           host: options?.host ?? null,

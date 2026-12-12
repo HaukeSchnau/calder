@@ -3468,3 +3468,128 @@ describe("a job's placement, which the journal keeps for the next controller", (
       }),
   );
 });
+
+describe("an agent's slots", () => {
+  /** Jobs of `dir` (`<pool>/<project>`) that wait for an x86_64-linux agent, and the slot each got where. */
+  const slotted = (agents: Agents.Agents["Service"], dir: string, ids: ReadonlyArray<string>) =>
+    Effect.gen(function* () {
+      const got = new Map<string, { readonly agent: string; readonly workspace: string | null }>();
+
+      for (const id of ids)
+        yield* Effect.forkChild(
+          agents.run({ id, token: `t${id}` }, "x86_64-linux", {
+            pool: "pr",
+            workspaces: dir,
+            assigned: (a) => void got.set(id, { agent: a.name, workspace: a.workspace }),
+          }),
+        );
+
+      yield* ticks;
+
+      return got;
+    });
+
+  const on = (
+    got: ReadonlyMap<string, { readonly agent: string; readonly workspace: string | null }>,
+    agent: string,
+  ) =>
+    [...got.values()]
+      .filter((g) => g.agent === agent)
+      .map((g) => g.workspace)
+      .toSorted();
+
+  it.effect(
+    "are numbered by each agent from its lowest free one, so none passes the agent's own slots",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("secret", 1);
+        const pr = ["pr"] as const;
+        yield* connect(agents, {
+          name: "dev-hauke",
+          platform: "x86_64-linux",
+          slots: 4,
+          pools: pr,
+        });
+        yield* connect(agents, { name: "tower", platform: "x86_64-linux", slots: 3, pools: pr });
+
+        // A burst of eight: seven run, the eighth waits.
+        const ids = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        const got = yield* slotted(agents, "pr/t3code", ids);
+
+        expect(got.size).toBe(7);
+        expect(on(got, "dev-hauke")).toEqual([0, 1, 2, 3].map((i) => `pr/t3code/slot-${i}`));
+        expect(on(got, "tower")).toEqual([0, 1, 2].map((i) => `pr/t3code/slot-${i}`));
+
+        // The waiting job takes the slot a finished one left, as soon as its agent says so.
+        const [done, { workspace }] = [...got].find(
+          ([, g]) => g.agent === "tower" && g.workspace === "pr/t3code/slot-1",
+        )!;
+
+        yield* agents.exited({ token: "secret", name: "tower" }, done, 0);
+        yield* ticks;
+        expect(got.get("h")).toEqual({ agent: "tower", workspace });
+      }),
+  );
+
+  it.effect("are numbered per pool and project", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      yield* connect(agents, { name: "tower", platform: "x86_64-linux", slots: 3, pools: ["pr"] });
+
+      const t3code = yield* slotted(agents, "pr/t3code", ["a"]);
+      const studienbuch = yield* slotted(agents, "pr/studienbuch", ["b", "c"]);
+
+      expect(on(t3code, "tower")).toEqual(["pr/t3code/slot-0"]);
+      expect(on(studienbuch, "tower")).toEqual(["pr/studienbuch/slot-0", "pr/studienbuch/slot-1"]);
+    }),
+  );
+
+  it.effect("stay held by a worker a restarted controller took over", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+
+      yield* agents
+        .adopt("earlier", {
+          agent: "tower",
+          at: 0,
+          deploy: false,
+          build: false,
+          background: false,
+          evaluation: false,
+          reserves: 0,
+          workspace: "pr/t3code/slot-0",
+        })
+        .pipe(Effect.flatten, Effect.forkChild);
+
+      yield* connect(agents, {
+        name: "tower",
+        platform: "x86_64-linux",
+        slots: 3,
+        pools: ["pr"],
+        running: ["earlier"],
+      });
+
+      const got = yield* slotted(agents, "pr/t3code", ["a"]);
+
+      expect(on(got, "tower")).toEqual(["pr/t3code/slot-1"]);
+    }),
+  );
+
+  it.effect("go to no job without a workspace, such as a build", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("secret", 1);
+      yield* connect(agents, { name: "tower", platform: "x86_64-linux", slots: 3, pools: ["pr"] });
+      let workspace: string | null | undefined;
+
+      yield* Effect.forkChild(
+        agents.run({ id: "a", token: "ta" }, "x86_64-linux", {
+          pool: "pr",
+          assigned: (a) => void (workspace = a.workspace),
+        }),
+      );
+      yield* ticks;
+
+      expect(workspace).toBeNull();
+    }),
+  );
+});

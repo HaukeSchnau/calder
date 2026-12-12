@@ -416,8 +416,9 @@ export const handlers = UiRpcs.toLayer(
                 (j) => !j.remote && j.spec._tag === "Step" && j.spec.workspace !== null,
               ).length,
               tasksMax: config.jobs.slots.tasks,
-              builds: running.filter((j) => j.spec._tag === "Step" && j.spec.workspace === null)
-                .length,
+              builds: running.filter(
+                (j) => !j.remote && j.spec._tag === "Step" && j.spec.workspace === null,
+              ).length,
               buildsMax: config.jobs.slots.builds,
             },
             agents: agents.usage(),

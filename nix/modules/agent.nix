@@ -363,8 +363,9 @@ in
       };
       keep = lib.mkOption {
         type = lib.types.ints.positive;
-        default = 16;
-        description = "Slots each project keeps per pool, the lowest indexes, which the controller hands out first. It numbers a project's slots across all agents, so this covers the fleet's usual concurrency: on 11 Dec, t3code's and Studienbuch's pull requests reached index 13. A job beyond them sets up a new slot: t3code's setup took 13 to 73 s.";
+        default = cfg.slots;
+        defaultText = lib.literalExpression "config.services.calder.agent.slots";
+        description = "Slots each project keeps per pool, the lowest indexes: the controller numbers each agent's slots of a project from its lowest free one, so no job here takes one past `slots`.";
       };
       homeDays = lib.mkOption {
         type = lib.types.ints.positive;

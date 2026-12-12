@@ -114,8 +114,8 @@ def unused(workspaces, pool, cutoff, keep, now):
             found.append((project, "no slot" if newest is None else f"no slot opened for {newest:.1f} days"))
             continue
         found += [(p, f"opened {age(p, now):.1f} days ago") for p in stale]
-        # The controller gives a job the lowest index no running job of the project's pool holds on any
-        # agent, so the ones past `keep` last served a burst of jobs and serve the next.
+        # The controller gives a job the lowest index no running job of the project's pool holds on this
+        # agent, so with `keep` at the agent's slots, none past it serves a job.
         found += [(p, f"past the {keep} slots a project keeps") for p in slots if p not in stale and int(SLOT.fullmatch(p.name)[1]) >= keep]
         # A job removes its shell's root when it ends; one whose worker died left it.
         found += [(p, "left by a job that died") for p in entries(project / ".shells")]
