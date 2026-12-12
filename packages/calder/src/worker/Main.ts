@@ -2,7 +2,16 @@ import { Flake, Calder } from "@calder-ci/core";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
 import { link, sdkPath } from "#/Gen.ts";
@@ -65,6 +74,22 @@ export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
       });
     }
 
+    // What a merge takes from a command's tree has to be a file of the repository's own.
+    const badPaths = project.regenerated.flatMap((r) =>
+      r.files.length === 0 || r.run.trim() === ""
+        ? ["an entry without files or a command"]
+        : r.files.filter(
+            (file) =>
+              file === "" || file.split("/").some((part) => ["", ".", "..", ".git"].includes(part)),
+          ),
+    );
+
+    if (badPaths.length > 0) {
+      return yield* Calder.PlanError.make({
+        message: `regenerated: ${badPaths.join(", ")}: each entry needs a command and files at relative paths in the repository`,
+      });
+    }
+
     const empty: PlanSpec = {
       version: 1,
       app: null,
@@ -73,6 +98,7 @@ export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
       schedules: planned.schedules,
       pushes: planned.pushes,
       generated,
+      regenerated: project.regenerated,
       steps: [],
     };
 
@@ -98,7 +124,10 @@ export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
       records: spec.records,
     });
 
-    return { _tag: "Planned", plan: { ...plan, generated } } satisfies JobResult;
+    return {
+      _tag: "Planned",
+      plan: { ...plan, generated, regenerated: project.regenerated },
+    } satisfies JobResult;
   }).pipe(
     Effect.catchTags({
       LoadFailed: (e) =>
@@ -137,6 +166,74 @@ export const generate = (spec: Extract<JobSpec, { readonly _tag: "Generate" }>) 
         ? { _tag: "Generated", output: outputs[0]! }
         : { _tag: "Died", message: `${spec.attr} has ${outputs.length} outputs, not one` };
     }),
+  );
+
+/**
+ * Runs one of the pipeline's `regenerated` commands for a merge the merge queue made, in an export of the
+ * merge's tree, and reports the files it names, which the controller takes into the merge. Each has to be
+ * a regular file the command left without conflict markers.
+ */
+export const regenerate = (spec: Extract<JobSpec, { readonly _tag: "Regenerate" }>) =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => mkdtempSync(join(tmpdir(), "calder-regenerate-"))),
+    (dir) =>
+      Effect.gen(function* () {
+        const { files, run } = spec.regenerated;
+
+        yield* Exec.run(
+          [
+            "bash",
+            "-c",
+            `set -o pipefail; git --git-dir "$1" archive "$2" | tar -x -C "$3"`,
+            "calder",
+            spec.run.mirror,
+            spec.run.revision,
+            dir,
+          ],
+          { env: Repo.gitEnv },
+        );
+
+        const ran = yield* Exec.exec(["bash", "-c", run], {
+          cwd: dir,
+          env: {
+            PATH: `${process.env.PATH ?? ""}${Steps.hostPath}`,
+            NIX_CONFIG: "experimental-features = nix-command flakes",
+          },
+        });
+
+        if (ran.exitCode !== 0) {
+          const tail = `${ran.stdout}\n${ran.stderr}`.trim().split("\n").slice(-20).join("\n");
+
+          return {
+            _tag: "Died",
+            message: `${run} exited with ${ran.exitCode}: ${tail}`,
+          } satisfies JobResult;
+        }
+
+        const taken: Record<string, { content: string; executable: boolean }> = {};
+
+        for (const file of files) {
+          const path = join(dir, file);
+          const stat = lstatSync(path, { throwIfNoEntry: false });
+
+          if (stat === undefined || !stat.isFile())
+            return { _tag: "Died", message: `${run} left no file at ${file}` } satisfies JobResult;
+          const content = readFileSync(path);
+
+          if (/^(<{7}|>{7})( |$)/m.test(content.toString("latin1")))
+            return {
+              _tag: "Died",
+              message: `${run} left conflict markers in ${file}`,
+            } satisfies JobResult;
+          taken[file] = {
+            content: content.toString("base64"),
+            executable: (stat.mode & 0o111) !== 0,
+          };
+        }
+
+        return { _tag: "Regenerated", files: taken } satisfies JobResult;
+      }),
+    (dir) => Effect.sync(() => rmSync(dir, { recursive: true, force: true })),
   );
 
 /**
@@ -417,7 +514,9 @@ const job = (id: string, token: string, remote: Client.Remote | null, bridged: b
         ? withOwnNix(plan(spec))
         : spec._tag === "Generate"
           ? withOwnNix(generate(spec))
-          : step(spec)
+          : spec._tag === "Regenerate"
+            ? withOwnNix(regenerate(spec))
+            : step(spec)
     ).pipe(
       Effect.provideService(Client.Job, job),
       Effect.catchCause((cause) =>

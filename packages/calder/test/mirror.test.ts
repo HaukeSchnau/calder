@@ -31,6 +31,14 @@ vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
 const { extract } = Mirror;
 
+/** A merge that makes no generated files. */
+const plain: Mirror.Generation = {
+  generated: [],
+  build: () => Effect.die("unused"),
+  regenerated: [],
+  regenerate: () => Effect.die("unused"),
+};
+
 const revision = () => join(mkdtempSync(join(tmpdir(), "calder-revs-")), "project", "sha");
 
 /** Writes `.calder/ci.ts` first and `.calder/flake.ts` after other fibers had a turn. */
@@ -284,16 +292,13 @@ describe("Mirror", () => {
               { pr: 2, sha: clash },
               { pr: 3, sha: two },
             ],
-            [],
-            () => Effect.die("unused"),
+            plain,
           );
 
           yield* mirror.push("app", built.sha!, "refs/heads/main");
 
           // The next train starts from the landed one, whose tip is a train's merge too.
-          const second = yield* mirror.train("app", built.sha!, [{ pr: 4, sha: three }], [], () =>
-            Effect.die("unused"),
-          );
+          const second = yield* mirror.train("app", built.sha!, [{ pr: 4, sha: three }], plain);
 
           return {
             built,
@@ -315,7 +320,7 @@ describe("Mirror", () => {
           ),
         );
 
-        expect(built.conflicts).toEqual([{ pr: 2, reason: "it conflicts in b" }]);
+        expect(built.conflicts).toEqual([{ pr: 2, refusal: { conflicts: ["b"] } }]);
         const first = git("--git-dir", remote, "rev-parse", `${built.sha}^1`);
         expect(of).toEqual({
           base,
@@ -499,7 +504,7 @@ describe("Mirror", () => {
           yield* mirror.fetch("app");
 
           const merge = (theirs: string, generated: ReadonlyArray<string>) =>
-            mirror.merge("app", one, theirs, "update", generated, build);
+            mirror.merge("app", one, theirs, "update", { ...plain, generated, build });
 
           const train = yield* mirror.train(
             "app",
@@ -511,8 +516,7 @@ describe("Mirror", () => {
               { pr: 4, sha: edit },
               { pr: 5, sha: clash },
             ],
-            ["generated", "summary"],
-            build,
+            { ...plain, generated: ["generated", "summary"], build },
           );
 
           return {
@@ -558,8 +562,8 @@ describe("Mirror", () => {
         expect(results.broken).toEqual({
           refused: "generating broken failed: error: builder for broken failed",
         });
-        expect(results.plain).toEqual({ refused: "it conflicts in gen/list" });
-        expect(results.deleted).toEqual({ refused: "it conflicts in gen/count" });
+        expect(results.plain).toEqual({ conflicts: ["gen/list"] });
+        expect(results.deleted).toEqual({ conflicts: ["gen/count"] });
         expect(results.escape).toEqual({ refused: "the output of escape is no directory" });
         expect(results.collide).toEqual({
           refused: "collide would change in/a, in/b, in/m, in/y, in/z, which it holds no file for",
@@ -569,8 +573,163 @@ describe("Mirror", () => {
         expect(results.cr).toEqual({
           refused: "the output of cr holds gen/a\r, which are no files Calder takes",
         });
-        expect(results.renamed).toEqual({ refused: "it conflicts in gen/list, moved/b" });
+        expect(results.renamed).toEqual({ conflicts: ["gen/list", "moved/b"] });
         expect(readdirSync(join(state, "generated"))).toEqual([]);
+      }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect(
+    "runs a regenerated command only for a conflict in its files, and takes what it writes",
+    () =>
+      Effect.gen(function* () {
+        const state = mkdtempSync(join(tmpdir(), "calder-state-"));
+        const forge = mkdtempSync(join(tmpdir(), "calder-forge-"));
+        const work = join(forge, "work");
+        const remote = join(forge, "schnau", "app.git");
+        const mirrorDir = join(state, "mirrors", "app.git");
+
+        const git = (...args: ReadonlyArray<string>) =>
+          execFileSync("git", args, {
+            encoding: "utf8",
+            env: {
+              ...process.env,
+              GIT_CONFIG_GLOBAL: "/dev/null",
+              GIT_AUTHOR_NAME: "t",
+              GIT_AUTHOR_EMAIL: "t@t",
+              GIT_COMMITTER_NAME: "t",
+              GIT_COMMITTER_EMAIL: "t@t",
+            },
+          }).trim();
+
+        // `hash` pins `lock`, as nix/pnpm-deps.json pins pnpm-lock.yaml: two changes to the lock that merge
+        // cleanly each rewrite the hash, which then conflicts.
+        const commit = (files: Record<string, string>) => {
+          for (const [name, content] of Object.entries(files))
+            writeFileSync(join(work, name), content);
+          git("-C", work, "add", "-A");
+          git("-C", work, "commit", "-q", "-m", "commit");
+
+          return git("-C", work, "rev-parse", "HEAD");
+        };
+
+        git("init", "-q", "--bare", remote);
+        git("init", "-q", "-b", "main", work);
+        const base = commit({ a: "a\n", c: "c\n", lock: "1\n2\n3\n4\n5\n", hash: "h0\n" });
+
+        const branch = (name: string, files: Record<string, string>) => {
+          git("-C", work, "checkout", "-q", "-b", name, base);
+
+          return commit(files);
+        };
+
+        const one = branch("one", { a: "one\n", lock: "one\n2\n3\n4\n5\n", hash: "h1\n" });
+        const two = branch("two", { lock: "1\n2\n3\n4\ntwo\n", hash: "h2\n" });
+        // clash conflicts with one in a, which nothing regenerates, as well as in hash.
+        const clash = branch("clash", { a: "clash\n", hash: "h3\n" });
+        const three = branch("three", { c: "three\n" });
+        git(
+          "-C",
+          work,
+          "push",
+          "-q",
+          remote,
+          `${base}:refs/heads/main`,
+          "one",
+          "two",
+          "clash",
+          "three",
+        );
+
+        const ran: Array<string> = [];
+
+        const show = (rev: string, file: string) =>
+          git("--git-dir", mirrorDir, "show", `${rev}:${file}`);
+
+        const regenerate =
+          (broken: boolean): Mirror.Regenerate =>
+          (sha, r) =>
+            Effect.gen(function* () {
+              const markers = show(sha, "hash").startsWith("<<<<<<< ");
+              ran.push(`${r.run} ${markers ? "on the conflict" : "on no conflict"}`);
+
+              if (broken) return yield* Effect.fail("exited with 1");
+              const lock = show(sha, "lock");
+
+              return {
+                hash: {
+                  content: Buffer.from(`of ${lock.split("\n").join(" ")}\n`).toString("base64"),
+                  executable: false,
+                },
+              };
+            });
+
+        const generation = (broken = false): Mirror.Generation => ({
+          ...plain,
+          regenerated: [{ files: ["hash"], run: "update-hash" }],
+          regenerate: regenerate(broken),
+        });
+
+        const projects = Layer.succeed(Projects)({
+          get: (name) => ({
+            name,
+            repo: "schnau/app",
+            defaultBranch: "main",
+            targets: null,
+            secrets: {},
+          }),
+          all: () => [],
+          byRepo: () => Effect.die("unused"),
+          moved: () => Effect.die("unused"),
+        });
+
+        const processes = BunChildProcessSpawner.layer.pipe(
+          Layer.provide([BunFileSystem.layer, BunPath.layer]),
+        );
+
+        const results = yield* Effect.gen(function* () {
+          const mirror = yield* Mirror.Mirror;
+          yield* mirror.fetch("app");
+
+          const merge = (theirs: string, broken = false) =>
+            mirror.merge("app", one, theirs, "update", generation(broken));
+
+          return {
+            settled: yield* merge(two),
+            elsewhere: yield* merge(clash),
+            clean: yield* merge(three),
+            broken: yield* merge(two, true),
+            // A commit the mirror hasn't fetched yet is no conflict (fleet #325).
+            unfetched: yield* merge("1".repeat(40)).pipe(Effect.flip),
+            asked: yield* mirror.conflicts("app", one, clash),
+          };
+        }).pipe(
+          Effect.provide(
+            Mirror.layer.pipe(
+              Layer.provide([
+                config({
+                  stateDir: state,
+                  gitea: { url: `file://${forge}`, tokenFile: "", webhookSecretFile: "" },
+                }),
+                projects,
+                processes,
+              ]),
+            ),
+          ),
+        );
+
+        // The command ran on the merge with Git's conflict in hash, and its hash pins the merged lock.
+        expect("sha" in results.settled && show(results.settled.sha, "hash")).toBe(
+          "of one 2 3 4 two",
+        );
+        expect("sha" in results.settled && show(results.settled.sha, "lock")).toBe(
+          "one\n2\n3\n4\ntwo",
+        );
+        expect(results.elsewhere).toEqual({ conflicts: ["a"] });
+        expect("sha" in results.clean && show(results.clean.sha, "hash")).toBe("h1");
+        expect(results.broken).toEqual({ refused: "regenerating hash failed: exited with 1" });
+        expect(results.unfetched._tag).toBe("CommandFailed");
+        expect(results.asked).toEqual(["a", "hash"]);
+        expect(ran).toEqual(["update-hash on the conflict", "update-hash on the conflict"]);
       }).pipe(Effect.provide(sqlite)),
   );
 

@@ -715,6 +715,7 @@ export const drive = ({
         byUrl: () => ({ "ssh://git@gitea.test/schnau/lib.git": "/state/mirrors/lib.git" }),
         train: unused,
         merge: unused,
+        conflicts: unused,
         trainOf: unused,
         push: unused,
       }),
@@ -755,7 +756,6 @@ export const drive = ({
         fullName: unused,
         pull: unused,
         mergedPull: unused,
-        updatePull: unused,
         mergePull: unused,
         openPulls: unused,
         closedPulls: unused,
@@ -778,9 +778,11 @@ export const drive = ({
                   ? job.step
                   : job._tag === "Generate"
                     ? "generate"
-                    : job.rules === true
-                      ? "rules"
-                      : "plan",
+                    : job._tag === "Regenerate"
+                      ? "regenerate"
+                      : job.rules === true
+                        ? "rules"
+                        : "plan",
               pool: options.pool,
               ...(job._tag === "Step" ? { secrets: job.secrets } : {}),
             });

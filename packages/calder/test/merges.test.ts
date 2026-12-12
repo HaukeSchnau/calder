@@ -28,8 +28,9 @@ vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
 /**
  * Pull requests of app, up to date with main unless `contained` is false, whose head branch is `pr-<n>`.
- * Returns what Gitea merged, updated and was told, the trains Calder built, pushed and ran, the merges it
- * pushed to pull requests' branches, and the `generated` each of its merges and trains was given.
+ * Returns what Gitea merged and was told, the pull requests Calder updated, the trains it built, pushed and
+ * ran, the merges it pushed to pull requests' branches, and the `generated` each of its merges and trains
+ * was given.
  */
 const setup = (
   options: {
@@ -39,6 +40,8 @@ const setup = (
     readonly generated?: ReadonlyArray<string>;
     /** Pull requests whose head doesn't merge with the base when Calder merges the base into it. */
     readonly updateConflicts?: ReadonlyArray<number>;
+    /** What `git merge-tree` of a head and the base says conflicts when `calder merge` asks again. */
+    readonly conflictsNow?: { files: ReadonlyArray<string> | null };
     /** Pushes to the pull requests' branches fail, and the head moves to this when set. */
     readonly branchRefused?: { readonly movedTo?: string };
     /** What a generate job answers: each update's merge then builds its first output with it. */
@@ -171,7 +174,7 @@ const setup = (
             pipelineDir: unused,
             flake: (_project, sha) => `git+file:///mirror?rev=${sha}`,
             byUrl: () => ({}),
-            merge: (_project, ours, _theirs, _message, attr, build) =>
+            merge: (_project, ours, _theirs, _message, { generated: attr, build }) =>
               Effect.gen(function* () {
                 generated.push(attr);
 
@@ -189,11 +192,12 @@ const setup = (
                 }
 
                 return (options.updateConflicts ?? []).some((pr) => ours === `sha-${pr}`)
-                  ? { refused: "it conflicts in fleet.ts" }
+                  ? { conflicts: ["fleet.ts"] }
                   : { sha: `update-${ours}` };
               }),
+            conflicts: () => Effect.sync(() => options.conflictsNow?.files ?? null),
             // Train n's merge of its i-th member is train-n.i, and of its last train-n.
-            train: (_project, base, heads, attr) =>
+            train: (_project, base, heads, { generated: attr }) =>
               Effect.sync(() => {
                 generated.push(attr);
                 const sha = `train-${++built}`;
@@ -212,7 +216,7 @@ const setup = (
                   sha: kept.length === 0 ? null : sha,
                   conflicts: heads
                     .filter((h) => !kept.some((k) => k.pr === h.pr))
-                    .map((h) => ({ pr: h.pr, reason: "it conflicts in fleet.ts" })),
+                    .map((h) => ({ pr: h.pr, refusal: { conflicts: ["fleet.ts"] } })),
                 };
               }),
             trainOf: (_project, sha) => Effect.succeed(trains.get(sha)!),
@@ -236,8 +240,12 @@ const setup = (
                 : Effect.sync(() => {
                     const branch = /^refs\/heads\/pr-(\d+)$/.exec(ref);
 
-                    if (branch !== null)
+                    if (branch !== null) {
+                      updated.push(Number(branch[1]));
+
                       return void branches.push(`${sha} ${ref} from ${pushOptions?.lease}`);
+                    }
+
                     pushed.push(`${sha} ${ref}`);
 
                     if (ref === "refs/heads/main") {
@@ -292,7 +300,6 @@ const setup = (
             hasFile: unused,
             fullName: unused,
             mergedPull: unused,
-            updatePull: (_repo, pr) => Effect.sync(() => void updated.push(pr)),
             openPulls: unused,
             closedPulls: unused,
           }),
@@ -926,16 +933,59 @@ describe("the merge queue", () => {
       }).pipe(Effect.provide(layer));
       expect(generated).toEqual([named, named]);
       // Calder merged main into the branch itself, and pushed it only onto the head whose run passed.
-      expect(updated).toEqual([]);
+      expect(updated).toEqual([2]);
       expect(branches).toEqual(["update-sha-2 refs/heads/pr-2 from sha-2"]);
     }).pipe(Effect.provide(sqlite)),
   );
 
-  it.effect("ends the request with a comment when the base doesn't merge into it", () =>
+  it.effect(
+    "drops a pull request whose base conflicts with it, says so with the files, and keeps it out while it still conflicts",
+    () =>
+      Effect.gen(function* () {
+        const updateConflicts = [1];
+        const conflictsNow = { files: ["fleet.ts"] as ReadonlyArray<string> | null };
+
+        const { sql, comments, branches, layer } = yield* setup({
+          contained: false,
+          updateConflicts,
+          conflictsNow,
+        });
+
+        yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+        yield* sql`update runs set pr = 1`;
+        yield* sql`insert into merges (project, pr, base, status, message, requested_at) values ('app', 1, 'main', 'waiting', null, 1)`;
+
+        const [listed, again, requeued] = yield* Effect.gen(function* () {
+          const queue = yield* Merges;
+          yield* TestClock.adjust("1 second");
+          const listed = yield* queue.queue("app");
+          // Asked again while main still conflicts in that file, it stays out, and nothing runs.
+          const again = yield* queue.request("app", 1);
+          yield* TestClock.adjust("30 seconds");
+          // Once the conflict is gone, asking again queues it, and Calder merges main into it.
+          conflictsNow.files = null;
+          updateConflicts.length = 0;
+          const requeued = yield* queue.request("app", 1);
+          yield* TestClock.adjust("30 seconds");
+
+          return [listed, again, requeued] as const;
+        }).pipe(Effect.provide(layer));
+
+        const said =
+          "merging main conflicts in fleet.ts; push a merge or rebase, which queues it again";
+
+        expect(listed[0]?.requests).toMatchObject([{ pr: 1, status: "dropped", message: said }]);
+        expect(again).toMatchObject({ status: "dropped", message: said });
+        expect(requeued).toMatchObject({ status: "waiting", message: null });
+        expect(comments).toEqual([`#1: Calder took this out of the merge queue: ${said}.`]);
+        expect(branches).toEqual(["update-sha-1 refs/heads/pr-1 from sha-1"]);
+      }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("queues a dropped pull request again once a push moves its head", () =>
     Effect.gen(function* () {
-      const { sql, comments, branches, layer } = yield* setup({
+      const { sql, state, branches, layer } = yield* setup({
         contained: false,
-        generated: ["packages.aarch64-linux.generated"],
         updateConflicts: [1],
       });
 
@@ -943,22 +993,53 @@ describe("the merge queue", () => {
       yield* sql`update runs set pr = 1`;
       yield* sql`insert into merges (project, pr, base, status, message, requested_at) values ('app', 1, 'main', 'waiting', null, 1)`;
 
-      const request = yield* Effect.gen(function* () {
+      const requests = yield* Effect.gen(function* () {
         const queue = yield* Merges;
         yield* TestClock.adjust("1 second");
+        // The author merged main in by hand, and its run passed.
+        state.heads[1] = "sha-1b";
+        yield* insertRun("app-4", { at: 4, status: "passed", sha: "sha-1b" });
+        yield* sql`update runs set pr = 1 where id = 'app-4'`;
+        yield* TestClock.adjust("30 seconds");
 
-        return (yield* queue.list("app"))[0];
+        return yield* queue.list("app");
       }).pipe(Effect.provide(layer));
 
-      expect(branches).toEqual([]);
-      expect(request).toMatchObject({
-        status: "failed",
-        message: "merging main into it failed: it conflicts in fleet.ts",
-      });
-      expect(comments).toEqual([
-        "#1: Calder didn't merge this: merging main into it failed: it conflicts in fleet.ts",
-      ]);
+      expect(requests).toMatchObject([{ pr: 1, status: "updating", message: null }]);
+      expect(branches).toEqual(["update-sha-1b refs/heads/pr-1 from sha-1b"]);
     }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect(
+    "drops a pull request that conflicts with the base itself when it forms a train, rather than leaving it waiting",
+    () =>
+      Effect.gen(function* () {
+        const { sql, comments, layer } = yield* setup({ contained: false, conflicts: [1] });
+
+        for (const pr of [1, 2])
+          yield* insertRun(`app-${pr}`, { at: pr, status: "passed", sha: `sha-${pr}` });
+        yield* sql`update runs set pr = substr(id, 5)`;
+        yield* sql`insert into merges (project, pr, base, status, message, requested_at)
+        values ('app', 1, 'main', 'waiting', null, 1), ('app', 2, 'main', 'waiting', null, 2), ('app', 3, 'main', 'waiting', null, 3)`;
+        yield* insertRun("app-3", { at: 3, status: "passed", sha: "sha-3" });
+        yield* sql`update runs set pr = 3 where id = 'app-3'`;
+
+        const requests = yield* Effect.gen(function* () {
+          const queue = yield* Merges;
+          yield* TestClock.adjust("1 second");
+
+          return yield* queue.list("app");
+        }).pipe(Effect.provide(layer));
+
+        expect(Object.fromEntries(requests.map((r) => [r.pr, r.status]))).toEqual({
+          1: "dropped",
+          2: "waiting",
+          3: "waiting",
+        });
+        expect(comments.filter((c) => c.startsWith("#1"))).toEqual([
+          "#1: Calder took this out of the merge queue: merging main conflicts in fleet.ts; push a merge or rebase, which queues it again.",
+        ]);
+      }).pipe(Effect.provide(sqlite)),
   );
 
   it.effect(

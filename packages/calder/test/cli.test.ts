@@ -185,11 +185,16 @@ describe("calder merge", () => {
     waiting,
   });
 
-  const request = (pr: number, status: "waiting" | "updating", r: Domain.QueueRun) => ({
+  const request = (
+    pr: number,
+    status: "waiting" | "updating" | "dropped",
+    r: Domain.QueueRun,
+    message: string | null = null,
+  ) => ({
     project: "studienbuch",
     pr,
     status,
-    message: null,
+    message,
     requestedAt: pr,
     run: r,
   });
@@ -203,22 +208,32 @@ describe("calder merge", () => {
       requests: [
         request(200, "updating", slot),
         request(198, "waiting", run("studienbuch-2020", "passed")),
+        request(
+          394,
+          "dropped",
+          run("studienbuch-2010", "passed"),
+          "merging main conflicts in nix/pnpm-deps.json; push a merge or rebase, which queues it again",
+        ),
       ],
     },
   ];
 
   it("says what a pull request waits behind, and lists the queue", () => {
     expect(Cli.position(queue, 198)).toBe(
-      "#198 waiting, 2 of 2 for main, behind #200 (updating: run studienbuch-2028 running, check waits for a task slot); its run studienbuch-2020 passed",
+      "#198 waiting, 2 of 3 for main, behind #200 (updating: run studienbuch-2028 running, check waits for a task slot); its run studienbuch-2020 passed",
     );
     expect(Cli.position(queue, 200)).toBe(
-      "#200 updating, 1 of 2 for main, it holds main while its update runs; its run studienbuch-2028 running, check waits for a task slot",
+      "#200 updating, 1 of 3 for main, it holds main while its update runs; its run studienbuch-2028 running, check waits for a task slot",
+    );
+    expect(Cli.position(queue, 394)).toBe(
+      "#394 dropped: merging main conflicts in nix/pnpm-deps.json; push a merge or rebase, which queues it again",
     );
     expect(Cli.position(queue, 7)).toBeNull();
     expect(Cli.mergeQueue(queue)).toEqual([
       "main: waits for #200 (updating: run studienbuch-2028 running, check waits for a task slot)",
       "  1  #200  updating  run studienbuch-2028 running, check waits for a task slot",
       "  2  #198  waiting   run studienbuch-2020 passed",
+      "  3  #394  dropped   merging main conflicts in nix/pnpm-deps.json; push a merge or rebase, which queues it again",
     ]);
   });
 });

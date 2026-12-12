@@ -11,12 +11,21 @@ import * as Exec from "#/Exec.ts";
 import { Gitea } from "./Gitea.ts";
 import { Config } from "./Config.ts";
 import { Jobs } from "./Jobs.ts";
-import { type Build, Mirror, type TrainHead, type TrainMember } from "./Mirror.ts";
+import {
+  type Build,
+  type Generation,
+  Mirror,
+  type Regenerate,
+  said,
+  type TrainHead,
+  type TrainMember,
+} from "./Mirror.ts";
 import { Projects } from "./Projects.ts";
 import * as Rows from "./Rows.ts";
+import type { Regenerated } from "#/Protocol.ts";
 import { Runs } from "./Workflow.ts";
 
-export type MergeStatus = "waiting" | "updating" | "merged" | "failed" | "closed";
+export type MergeStatus = "waiting" | "updating" | "dropped" | "merged" | "failed" | "closed";
 
 export interface MergeRequest {
   readonly project: string;
@@ -37,11 +46,13 @@ export interface MergeRequest {
  * branch, which starts a run that only repeats what the update can affect. Calder makes each merge itself;
  * when the base's pipeline names `generated` outputs, each merge takes the generated files from those
  * outputs built for it (Mirror `merge`), so two pull requests that each regenerated them don't leave them
- * stale or conflicting when they merge together. While a train's or an update's run is pending, requests
- * for the same base wait, so that none of them merges in between and makes it stale. A failed
- * run keeps the request, with one comment on the pull request, until a rerun of it or the run of a new
- * push passes. A conflict or a refused merge ends the request with a comment. Any other error, such as a
- * branch or repository that is gone, ends only that request, and the queue goes on.
+ * stale or conflicting when they merge together; a conflict only in files its `regenerated` names runs their
+ * command instead. While a train's or an update's run is pending, requests for the same base wait, so that
+ * none of them merges in between and makes it stale. A failed run keeps the request, with one comment on the
+ * pull request, until a rerun of it or the run of a new push passes. A head that conflicts with its base is
+ * dropped, with one comment naming the files, until a push moves it, or `calder merge` finds the conflict
+ * gone. A refused merge ends the request with a comment. Any other error, such as a branch or repository
+ * that is gone, ends only that request, and the queue goes on.
  */
 export class MergeRefused extends Schema.TaggedError<MergeRefused>("calder/MergeRefused")(
   "MergeRefused",
@@ -65,8 +76,13 @@ interface Row {
   readonly status: MergeStatus;
   readonly message: string | null;
   readonly requested_at: number;
-  /** The head a failed train singled out, which waits until the pull request moves or is requested again. */
+  /**
+   * The head a failed train singled out, or that conflicts with the base (`dropped`), which waits until the
+   * pull request moves or is requested again.
+   */
   readonly aside: string | null;
+  /** A dropped request's files that conflict, as JSON. */
+  readonly conflicts: string | null;
 }
 
 /** A request whose pull request is green but behind its base. */
@@ -83,6 +99,10 @@ type Hold =
   | { readonly _tag: "Making" }
   | { readonly _tag: "Train"; readonly run: string; readonly prs: ReadonlyArray<number> }
   | { readonly _tag: "Update"; readonly pr: number; readonly run: string | null };
+
+/** What a request dropped for a conflict says, and its pull request's comment. */
+export const dropped = (base: string, conflicts: ReadonlyArray<string>) =>
+  `merging ${base} conflicts${conflicts.length === 0 ? "" : ` in ${conflicts.join(", ")}`}; push a merge or rebase, which queues it again`;
 
 const toRequest = (row: Row): MergeRequest => ({
   project: row.project,
@@ -109,7 +129,7 @@ export const layer = Layer.effect(Merges)(
     /** A request that already ended keeps its outcome. */
     const settle = (row: Row, status: MergeStatus, message: string | null) =>
       db(sql`update merges set status = ${status}, message = ${message}
-      where project = ${row.project} and pr = ${row.pr} and status in ('waiting', 'updating')`);
+      where project = ${row.project} and pr = ${row.pr} and status in ('waiting', 'updating', 'dropped')`);
 
     const contains = (project: string, ancestor: string, head: string) =>
       Exec.exec([
@@ -154,18 +174,21 @@ export const layer = Layer.effect(Merges)(
 
         // A retargeted pull request merges into its new base, from the next tick on.
         if (pull.base !== row.base) {
-          yield* db(sql`update merges set base = ${pull.base}
-          where project = ${row.project} and pr = ${row.pr} and status in ('waiting', 'updating')`);
+          yield* db(sql`update merges set base = ${pull.base}, aside = null, conflicts = null,
+            status = case when status = 'dropped' then 'waiting' else status end
+          where project = ${row.project} and pr = ${row.pr} and status in ('waiting', 'updating', 'dropped')`);
 
           return null;
         }
 
         if (row.aside === pull.sha) return null;
 
+        // A push queues it again.
         if (row.aside !== null)
-          yield* db(
-            sql`update merges set aside = null where project = ${row.project} and pr = ${row.pr}`,
-          );
+          yield* db(sql`update merges set aside = null, conflicts = null,
+            status = case when status = 'dropped' then 'waiting' else status end,
+            message = case when status = 'dropped' then null else message end
+          where project = ${row.project} and pr = ${row.pr}`);
         const holds = `${row.project}/${pull.base}`;
 
         const fail = (message: string) =>
@@ -256,59 +279,84 @@ export const layer = Layer.effect(Merges)(
       });
 
     /**
-     * The attribute paths of the flake outputs with the generated files (`Calder.project`'s `generated`), as
-     * the base's pipeline says in the newest plan of the base's own runs: its pushes, schedules and manual runs.
+     * The attribute paths of the flake outputs with the generated files and the regenerated files with their
+     * commands (`Calder.project`'s `generated` and `regenerated`), as the base's pipeline says in the newest
+     * plan of the base's own runs: its pushes, schedules and manual runs.
      */
-    const generatedOf = (project: string, base: string) =>
+    const declaredOf = (project: string, base: string) =>
       db(
         sql<{
           generated: string;
-        }>`select generated from pipeline_generated where project = ${project} and branch = ${base}`,
+          regenerated: string;
+        }>`select generated, regenerated from pipeline_generated where project = ${project} and branch = ${base}`,
       ).pipe(
-        Effect.map((rows): ReadonlyArray<string> =>
-          rows[0] === undefined ? [] : JSON.parse(rows[0].generated),
+        Effect.map(
+          (
+            rows,
+          ): {
+            readonly generated: ReadonlyArray<string>;
+            readonly regenerated: ReadonlyArray<Regenerated>;
+          } =>
+            rows[0] === undefined
+              ? { generated: [], regenerated: [] }
+              : {
+                  generated: JSON.parse(rows[0].generated),
+                  regenerated: JSON.parse(rows[0].regenerated),
+                },
         ),
       );
 
     /**
-     * Builds a `generated` output of a merge in a pull-request worker, since the flake is the pull request's
-     * code, and roots the store path it reports, which evaluates nothing.
+     * Runs a job for a merge in a pull-request worker, since the merge holds the pull request's code. It takes
+     * no slot, but this host's memory has to have room for it.
      */
+    const mergeJob = (
+      project: string,
+      base: string,
+      sha: string,
+      job:
+        | { readonly _tag: "Generate"; readonly attr: string }
+        | { readonly _tag: "Regenerate"; readonly regenerated: Regenerated },
+    ) =>
+      Effect.map(
+        runs.local(
+          {
+            project,
+            expected: 0,
+            run: 0,
+            label: `${project}'s merge of ${base}`,
+          },
+          jobs.run(
+            {
+              ...job,
+              run: {
+                id: `${project}-merge`,
+                project,
+                number: 0,
+                revision: sha,
+                branch: base,
+                trust: "pr",
+                event: { _tag: "Check", ref: `calder/merge/${base}`, base },
+                flake: mirror.flake(project, sha),
+                mirror: mirror.path(project),
+                mirrors: mirror.byUrl(),
+                pipelineDir: "",
+                system: config.system,
+              },
+            },
+            // A job that hangs, such as on a download, ends rather than holding its base's merges.
+            { pool: "pr", onEvent: () => Effect.void, timeout: 20 * 60_000 },
+          ),
+        ),
+        ({ result }) => result,
+      );
+
+    /** Builds a `generated` output of a merge and roots the store path it reports, which evaluates nothing. */
     const build =
       (project: string, base: string): Build =>
       (sha, attr, link) =>
         Effect.gen(function* () {
-          // It takes no slot, but this host's memory has to have room for it.
-          const { result } = yield* runs.local(
-            {
-              project,
-              expected: 0,
-              run: 0,
-              label: `${project}'s merge of ${base}`,
-            },
-            jobs.run(
-              {
-                _tag: "Generate",
-                attr,
-                run: {
-                  id: `${project}-merge`,
-                  project,
-                  number: 0,
-                  revision: sha,
-                  branch: base,
-                  trust: "pr",
-                  event: { _tag: "Check", ref: `calder/merge/${base}`, base },
-                  flake: mirror.flake(project, sha),
-                  mirror: mirror.path(project),
-                  mirrors: mirror.byUrl(),
-                  pipelineDir: "",
-                  system: config.system,
-                },
-              },
-              // A build that hangs, such as on a download, ends rather than holding its base's merges.
-              { pool: "pr", onEvent: () => Effect.void, timeout: 20 * 60_000 },
-            ),
-          );
+          const result = yield* mergeJob(project, base, sha, { _tag: "Generate", attr });
 
           if (result._tag !== "Generated")
             return yield* Effect.fail("message" in result ? result.message : result._tag);
@@ -342,40 +390,82 @@ export const layer = Layer.effect(Merges)(
             return yield* Effect.fail(`keeping ${result.output} rooted ${rootedAt}`);
         });
 
+    /** Runs a `regenerated` command on a merge and returns the files it names. */
+    const regenerate =
+      (project: string, base: string): Regenerate =>
+      (sha, regenerated) =>
+        Effect.gen(function* () {
+          const result = yield* mergeJob(project, base, sha, { _tag: "Regenerate", regenerated });
+
+          if (result._tag !== "Regenerated")
+            return yield* Effect.fail("message" in result ? result.message : result._tag);
+          const named = Object.keys(result.files);
+
+          // Only the files it declares, so nothing else of the merge's tree comes from the job.
+          if (
+            named.length !== regenerated.files.length ||
+            regenerated.files.some((f) => !named.includes(f))
+          )
+            return yield* Effect.fail(
+              `its worker reported ${named.join(", ")}, not ${regenerated.files.join(", ")}`,
+            );
+
+          return result.files;
+        });
+
+    /** How the merges into a base make the files its pipeline generates. */
+    const generationOf = (project: string, base: string) =>
+      Effect.map(declaredOf(project, base), ({ generated, regenerated }): Generation => ({
+        generated,
+        build: build(project, base),
+        regenerated,
+        regenerate: regenerate(project, base),
+      }));
+
     /**
-     * Merges the base into one pull request's branch, the way without a train: through Gitea, or, when the
-     * base's pipeline names `generated` outputs, as a train merges it, pushed to the branch.
+     * Takes a request whose head conflicts with its base out of the queue until a push moves it, with one
+     * comment naming the files.
      */
-    const update = ({ row, repo, head, branch }: Stale) =>
+    const drop = (stale: Stale, conflicts: ReadonlyArray<string>) =>
       Effect.gen(function* () {
+        const { row, repo } = stale;
+        const message = dropped(row.base, conflicts);
+        yield* db(sql`update merges set status = 'dropped', aside = ${stale.head.sha},
+          conflicts = ${JSON.stringify(conflicts)}, message = ${message}
+        where project = ${row.project} and pr = ${row.pr} and status in ('waiting', 'updating')`);
+        yield* gitea.comment(
+          repo,
+          row.pr,
+          `Calder took this out of the merge queue: ${message}.`,
+          null,
+        );
+      });
+
+    /**
+     * Merges the base into one pull request's branch, the way without a train, as a train merges it, and
+     * pushes it to the branch.
+     */
+    const update = (stale: Stale) =>
+      Effect.gen(function* () {
+        const { row, repo, head, branch } = stale;
+
         const fail = (message: string) =>
           Effect.gen(function* () {
             yield* settle(row, "failed", message);
             yield* gitea.comment(repo, row.pr, `Calder didn't merge this: ${message}`, null);
           });
 
-        const generated = yield* generatedOf(row.project, row.base);
-
-        if (generated.length === 0) {
-          const updated = yield* gitea.updatePull(repo, row.pr).pipe(
-            Effect.as(null),
-            Effect.catch((message) => Effect.succeed(message)),
-          );
-
-          if (updated !== null)
-            return yield* fail(`merging ${row.base} into it failed: ${updated}`);
-
-          return yield* settle(row, "updating", null);
-        }
+        const base = yield* gitea.head(repo, row.base);
+        // The base may have moved since the tick fetched, such as by a merge of this tick's.
+        yield* mirror.fetch(row.project).pipe(Effect.orDie);
 
         const merged = yield* mirror
           .merge(
             row.project,
             head.sha,
-            yield* gitea.head(repo, row.base),
+            base,
             `Merge branch '${row.base}' into ${branch}`,
-            generated,
-            build(row.project, row.base),
+            yield* generationOf(row.project, row.base),
           )
           .pipe(Effect.orDie);
 
@@ -383,6 +473,8 @@ export const layer = Layer.effect(Merges)(
         const now = yield* gitea.pull(repo, row.pr);
 
         if (!now.open || now.base !== row.base || now.sha !== head.sha) return;
+
+        if ("conflicts" in merged) return yield* drop(stale, merged.conflicts);
 
         if ("refused" in merged)
           return yield* fail(`merging ${row.base} into it failed: ${merged.refused}`);
@@ -674,16 +766,14 @@ export const layer = Layer.effect(Merges)(
         const { repo } = stale[0]!;
         const last = yield* lastTrain(project, base);
         const baseSha = yield* gitea.head(repo, base);
-
-        const generated = yield* generatedOf(project, base);
+        yield* mirror.fetch(project).pipe(Effect.orDie);
 
         const built = yield* mirror
           .train(
             project,
             baseSha,
             stale.map((s) => s.head),
-            generated,
-            build(project, base),
+            yield* generationOf(project, base),
           )
           .pipe(Effect.orDie);
 
@@ -704,17 +794,23 @@ export const layer = Layer.effect(Merges)(
           );
         }
 
-        for (const { pr, reason } of built.conflicts) {
+        for (const { pr, refusal } of built.conflicts) {
           const s = stale.find((o) => o.head.pr === pr)!;
 
           const before = members
             .filter((o) => o.row.requested_at < s.row.requested_at)
             .map((o) => o.head.pr);
 
+          // Merged onto the base alone, it conflicts with the base itself.
+          if (before.length === 0 && "conflicts" in refusal) {
+            yield* drop(s, refusal.conflicts);
+            continue;
+          }
+
           const why =
             before.length === 0
-              ? `${reason} with ${base}`
-              : `${reason} after ${list(before)}; it goes again once those landed`;
+              ? `${said(refusal)} with ${base}`
+              : `${said(refusal)} after ${list(before)}; it goes again once those landed`;
 
           const message = `a train left it out: ${why}`;
 
@@ -780,7 +876,7 @@ export const layer = Layer.effect(Merges)(
       const holds = new Map<string, Hold>();
 
       const pending = yield* db(
-        sql<Row>`select * from merges where status in ('waiting', 'updating') order by requested_at`,
+        sql<Row>`select * from merges where status in ('waiting', 'updating', 'dropped') order by requested_at`,
       );
 
       for (const key of new Set(pending.map((row) => `${row.project}/${row.base}`))) {
@@ -863,9 +959,35 @@ export const layer = Layer.effect(Merges)(
             return yield* MergeRefused.make({
               reason: `pull request #${pr} is ${pull.merged ? "merged" : "closed"}`,
             });
+
+          const before = (yield* db(
+            sql<Row>`select * from merges where project = ${project} and pr = ${pr}`,
+          ))[0];
+
+          // Dropped for a conflict at this head: it stays out while the merge still conflicts in a file it did.
+          if (
+            before?.status === "dropped" &&
+            before.aside === pull.sha &&
+            before.base === pull.base
+          ) {
+            const head = yield* gitea.head(repo, pull.base);
+            yield* mirror.fetch(project).pipe(Effect.ignore);
+
+            // A check that can't run queues it, and the queue's own merge decides.
+            const now = yield* mirror
+              .conflicts(project, pull.sha, head)
+              .pipe(Effect.orElseSucceed(() => null));
+
+            const was: ReadonlyArray<string> = JSON.parse(before.conflicts ?? "[]");
+
+            if (now !== null && (was.length === 0 || now.some((f) => was.includes(f))))
+              return toRequest(before);
+          }
+
           yield* db(sql`insert into merges (project, pr, base, status, message, requested_at)
           values (${project}, ${pr}, ${pull.base}, 'waiting', null, ${Date.now()})
           on conflict (project, pr) do update set base = excluded.base, message = null, aside = null,
+            conflicts = null,
             status = case when merges.status = 'updating' then 'updating' else 'waiting' end,
             requested_at = case when merges.status in ('waiting', 'updating') and merges.aside is null
               then merges.requested_at else excluded.requested_at end`);
@@ -879,7 +1001,7 @@ export const layer = Layer.effect(Merges)(
       queue: (project) =>
         Effect.gen(function* () {
           const rows = yield* db(sql<Row>`select * from merges
-          where project = ${project} and status in ('waiting', 'updating') order by requested_at`);
+          where project = ${project} and status in ('waiting', 'updating', 'dropped') order by requested_at`);
 
           const read = (id: string) =>
             Effect.gen(function* () {

@@ -108,7 +108,6 @@ const scheduler = (
           fullName: unused,
           pull: unused,
           mergedPull: unused,
-          updatePull: unused,
           mergePull: unused,
         }),
       ]),
