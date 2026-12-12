@@ -37,7 +37,7 @@ interface Connection {
   readonly evaluates: boolean;
   /**
    * Takes only jobs of other platforms that may run on its own (`also`), and those of its own that every
-   * other agent of it is too small for (`outgrows`).
+   * plain agent of it is too small for (`outgrows`).
    */
   readonly portableOnly: boolean;
   /** Its egress proxies admit a job's `reach`; older agents' don't, and get no job that reaches hosts. */
@@ -902,15 +902,15 @@ export const make = (
             : [waiter.platform, ...waiter.also].includes(c.platform));
 
   /**
-   * Whether the waiter's expected peak is larger than the `memory` of every agent seen that runs its
-   * platform's own jobs of its pool, while there is one: an agent that takes only other systems' tasks
-   * then takes it too. Otherwise it runs alone on a smaller agent, beside what else its host runs: Play's
+   * Whether the waiter's expected peak is larger than the `memory` of every plain agent seen that offers
+   * slots and runs its kind of job on its own platform, while there is one: an agent that takes only other
+   * systems' tasks then takes it too, and must have what the job needs. Otherwise it runs alone on a smaller agent, beside what else its host runs: Play's
    * 9.7 GiB on the tower's 5.5 GiB, beside T3's agents and the pool's emulators, swapped at load 35 to 47
    * (12 Dec).
    */
   const outgrows = (waiter: Kind) => {
     const own = [...seen.values()].filter(
-      (a) => !a.portableOnly && a.compatibility === version && runsKind(a, waiter),
+      (a) => !a.portableOnly && a.slots > 0 && a.compatibility === version && runsKind(a, waiter),
     );
 
     return (

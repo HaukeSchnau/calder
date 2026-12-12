@@ -1919,12 +1919,18 @@ describe("an agent with memory", () => {
         yield* ticks;
         expect(started(dev)).toEqual(["play", "play-2"]);
 
-        // A plain agent that says nothing of its memory may hold any job, so none goes past it.
-        const unsized = yield* connect(agents, { name: "unsized", platform: "x86_64-linux" });
+        // An agent that offers no slots, such as one that only deploys, runs no job, so it doesn't count.
+        yield* connect(agents, { name: "deploys", platform: "x86_64-linux", slots: 0 });
         yield* run("play-3", 9.7 * GiB);
         yield* ticks;
+        expect(started(dev)).toEqual(["play", "play-2", "play-3"]);
+
+        // A plain agent that says nothing of its memory may hold any job, so none goes past it.
+        const unsized = yield* connect(agents, { name: "unsized", platform: "x86_64-linux" });
+        yield* run("play-4", 9.7 * GiB);
+        yield* ticks;
         expect(started(unsized)).toEqual(["small-2"]);
-        expect(started(dev)).toEqual(["play", "play-2"]);
+        expect(started(dev)).toEqual(["play", "play-2", "play-3"]);
       }),
   );
 
