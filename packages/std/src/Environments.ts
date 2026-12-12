@@ -57,6 +57,8 @@ export interface Options<A> {
   readonly planDeploys?: boolean;
   /** More rules of the project, such as a mobile pipeline's. */
   readonly rules?: ReadonlyArray<On.Rule<"pr" | "trusted", any>>;
+  /** Files the merge queue regenerates with a command when merges conflict only in them (`Calder.project`). */
+  readonly regenerated?: ReadonlyArray<Calder.Regenerated>;
 }
 
 export interface Previews<A> {
@@ -174,6 +176,7 @@ const checkProject = strict<Options<any>>("Environments.project", {
   nightly: true,
   planDeploys: true,
   rules: true,
+  regenerated: true,
 });
 
 const checkPreviews = strict<Previews<any>>("Environments.project previews", {
@@ -263,6 +266,7 @@ export const project = <A = void>(options: Options<A>): Calder.Project => {
 
   return Calder.project({
     ...(options.shared === undefined ? {} : { shared: options.shared }),
+    ...(options.regenerated === undefined ? {} : { regenerated: options.regenerated }),
     rules: [
       On.pullRequest([...checks, ...artifacts]),
       ...previews,
