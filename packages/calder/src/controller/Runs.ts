@@ -1712,8 +1712,8 @@ export const layerCore = Layer.effect(RunsCore)(
         return false;
       const pool = poolOf(run);
 
-      // As Agents `takes` places it: a portable-only agent takes no job of its own platform, and one of
-      // another compatibility version none at all.
+      // As Agents `takes` places it: a portable-only agent takes a job of its own platform only where a
+      // plain agent of it runs the pool (`outgrows`), and one of another compatibility version none at all.
       const theirs = agents
         .usage()
         .filter((a) => a.platform === platform && a.current && !a.evaluator && !a.portableOnly);

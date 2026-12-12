@@ -691,8 +691,8 @@ export class AgentRpcs extends RpcGroup.make(
        */
       evaluates: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
       /**
-       * Takes only tasks of other systems that may run on its own (`calder agent --portable-only`), none
-       * of its platform's own jobs. Older agents send none.
+       * Takes only tasks of other systems that may run on its own (`calder agent --portable-only`), and
+       * of its platform's own jobs only those too large for its other agents. Older agents send none.
        */
       portableOnly: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
       /**

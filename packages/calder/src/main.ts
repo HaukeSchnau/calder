@@ -149,7 +149,7 @@ const agent = Command.make(
     ),
     portableOnly: Flag.Boolean("portable-only").pipe(
       Flag.withDescription(
-        "Take only tasks of other systems that may run on this one, none of this platform's own jobs, such as those that need what only another host of it has",
+        "Take only tasks of other systems that may run on this one, and of this platform's own jobs only those larger than every plain agent of it holds, which then need what they use on this host too",
       ),
       Flag.withDefault(false),
     ),
