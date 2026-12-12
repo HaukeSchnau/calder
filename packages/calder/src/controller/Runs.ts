@@ -456,6 +456,7 @@ export const layerCore = Layer.effect(RunsCore)(
     const adoptedClaims = new Map<string, InFlight.Claim>();
     /** Derivations a build job builds right now, in any run: a build of the same one waits for it without a slot. */
     const builds = InFlight.make();
+    /** This host's slots in use, by `<pool>/<project>`; each agent numbers its own (Agents `run`'s `workspaces`). */
     const workspaces = new Map<string, Set<number>>();
 
     /**
@@ -490,11 +491,11 @@ export const layerCore = Layer.effect(RunsCore)(
       }
 
       const index =
-        spec.workspace === null
+        spec.workspace === null || placement !== null
           ? null
           : Number(/slot-(\d+)$/.exec(spec.workspace)?.[1] ?? Number.NaN);
 
-      const key = `${placement === null ? "local" : "agent"}/${pool}/${spec.run.project}`;
+      const key = `${pool}/${spec.run.project}`;
 
       if (index !== null && !Number.isNaN(index)) {
         workspaces.set(key, (workspaces.get(key) ?? new Set<number>()).add(index));
@@ -572,9 +573,9 @@ export const layerCore = Layer.effect(RunsCore)(
       );
     }
 
-    /** An agent's worker gets the path relative to its agent's workspace directory. */
-    const workspace = (pool: Pool, project: string, remote: boolean) => {
-      const key = `${remote ? "agent" : "local"}/${pool}/${project}`;
+    /** A slot on this host, the lowest free one, until the scope closes. */
+    const workspace = (pool: Pool, project: string) => {
+      const key = `${pool}/${project}`;
 
       return Effect.acquireRelease(
         Effect.sync(() => {
@@ -584,15 +585,11 @@ export const layerCore = Layer.effect(RunsCore)(
 
           while (used.has(i)) i++;
           used.add(i);
-          const relative = join(pool, project, `slot-${i}`);
 
-          return {
-            index: i,
-            path: remote ? relative : join(config.stateDir, "workspaces", relative),
-          };
+          return i;
         }),
-        (slot) => Effect.sync(() => workspaces.get(key)?.delete(slot.index)),
-      );
+        (i) => Effect.sync(() => workspaces.get(key)?.delete(i)),
+      ).pipe(Effect.map((i) => join(config.stateDir, "workspaces", pool, project, `slot-${i}`)));
     };
 
     const db = <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
@@ -2437,9 +2434,11 @@ export const layerCore = Layer.effect(RunsCore)(
               return yield* Effect.never;
             }
 
-            const ws = options.workspace
-              ? (yield* workspace(pool, run.project, options.remote === true)).path
-              : null;
+            // An agent's job gets its slot from the agent that takes it (Agents `run`'s `workspaces`).
+            const ws =
+              options.workspace && options.remote !== true
+                ? yield* workspace(pool, run.project)
+                : null;
 
             // Once it has its slot, so a build that waits for one holds none of the agent's room meanwhile.
             // While it waits for the room, other builds take its slot (`aside`).
@@ -2475,6 +2474,9 @@ export const layerCore = Layer.effect(RunsCore)(
               platform: options.platform ?? null,
               large: options.evaluates === true && largeEvaluations(run),
               agent: options.remote === true,
+              ...(options.workspace && options.remote === true
+                ? { workspaces: join(pool, run.project) }
+                : {}),
               offload: options.offload === true,
               systems: options.systems ?? [],
               evaluation: options.evaluation === true,

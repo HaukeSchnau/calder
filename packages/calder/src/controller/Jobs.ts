@@ -238,6 +238,11 @@ export class Jobs extends Context.Service<
         readonly memory?: number | null;
         /** Agents that go first among those that may take it, such as the one with its prepared workspace. */
         readonly prefer?: ReadonlyArray<string>;
+        /**
+         * For a step that runs on an agent: the directory within the agent's workspaces, such as `pr/t3code`,
+         * whose slot its spec's `workspace` names once an agent took it (Agents `run`'s `workspaces`).
+         */
+        readonly workspaces?: string;
         /** How it goes among the jobs that wait for an agent, as its claim does in the controller's pools (Agents `rank`). */
         readonly rank?: Slots.Rank;
         /** Hears the agent that took it. */
@@ -661,7 +666,14 @@ export const layer = Layer.effect(Jobs)(
     for (const row of rows) {
       const spec = JSON.parse(row.spec) as Job;
       const template = row.template ?? templateOf(row.pool, false);
-      const placement = row.placed === null ? null : (JSON.parse(row.placed) as Placement);
+      const placed = row.placed === null ? null : (JSON.parse(row.placed) as Placement);
+
+      // Its spec names the slot it holds on its agent.
+      const placement =
+        placed === null || spec._tag !== "Step" || spec.workspace === null
+          ? placed
+          : { ...placed, workspace: spec.workspace };
+
       const finished = row.result === null ? null : (JSON.parse(row.result) as JobResult);
 
       // An agent's job no agent took has no worker; a local one's unit may have ended since. One whose worker
@@ -1024,7 +1036,11 @@ export const layer = Layer.effect(Jobs)(
               assigned: (agent) => {
                 if (options.evaluation !== true && agent.platform !== job.spec.run.system)
                   job.spec = { ...job.spec, run: { ...job.spec.run, system: agent.platform } };
+
+                if (agent.workspace !== null && job.spec._tag === "Step")
+                  job.spec = { ...job.spec, workspace: agent.workspace };
               },
+              ...(options.workspaces === undefined ? {} : { workspaces: options.workspaces }),
               evaluation: options.evaluation === true,
               background: options.background === true,
               ...(options.host === undefined ? {} : { host: options.host }),

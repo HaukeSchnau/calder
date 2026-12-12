@@ -486,6 +486,15 @@ export const drive = ({
     /** The timeout the controller enforced on each step's last job (Jobs `timeout`). */
     const timeouts = new Map<string, number | undefined>();
 
+    /**
+     * Each step's last job's slot: the path its spec names, or for an agent's job the directory whose slot
+     * its agent picks (Jobs `workspaces`).
+     */
+    const workspaces = new Map<
+      string,
+      { readonly workspace: string | null; readonly workspaces: string | undefined }
+    >();
+
     /** Where each step's last job went: to an agent, and which other systems' agents could take it. */
     const placements = new Map<
       string,
@@ -809,6 +818,10 @@ export const drive = ({
                 ...(options.reach === undefined ? {} : { reach: options.reach }),
               });
               prefers.set(job.step, options.prefer ?? []);
+              workspaces.set(job.step, {
+                workspace: job.workspace,
+                workspaces: options.workspaces,
+              });
               timeouts.set(job.step, options.timeout);
               yield* before(job.step).pipe(
                 Effect.provideService(SqlClient.SqlClient, sql),
@@ -965,6 +978,7 @@ export const drive = ({
       background,
       placements,
       prefers,
+      workspaces,
       timeouts,
       roused,
       records,

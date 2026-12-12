@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
@@ -211,6 +212,8 @@ const noProcesses = ChildProcessSpawner.make(() =>
 const controller = (
   spawner: ChildProcessSpawner.ChildProcessSpawner["Service"] = noProcesses,
   mode: "systemd" | "process" = "process",
+  /** Writes the journal an earlier controller left, before this one reads it. */
+  seed: (sql: SqlClient.SqlClient) => Effect.Effect<unknown, unknown> = () => Effect.void,
 ) =>
   Effect.gen(function* () {
     const runtimeDir = mkdtempSync(join(tmpdir(), "calder-jobs-"));
@@ -218,6 +221,12 @@ const controller = (
       Effect.sync(() => rmSync(runtimeDir, { recursive: true, force: true })),
     );
     const agents = Agents.make("secret", 1);
+
+    const sql = yield* Layer.build(sqlite).pipe(
+      Effect.map((context) => Context.get(context, SqlClient.SqlClient)),
+    );
+
+    yield* Effect.orDie(seed(sql));
 
     const jobs = yield* Layer.build(
       Jobs.layer.pipe(
@@ -229,21 +238,21 @@ const controller = (
             }),
             Layer.succeed(Agents.Agents)(agents),
             Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(spawner),
-            sqlite,
+            Layer.succeed(SqlClient.SqlClient)(sql),
           ),
         ),
       ),
     ).pipe(Effect.map((context) => Context.get(context, Jobs.Jobs)));
 
     /** Connects `tower`, which says it still runs the workers of `running`. */
-    const connect = (running: ReadonlyArray<string> = []) =>
+    const connect = (running: ReadonlyArray<string> = [], slots = 1) =>
       Effect.gen(function* () {
         const orders: Array<AgentOrder> = [];
 
         const fiber = yield* agents
           .connect(
             { token: "secret", name: "tower" },
-            { platform: "x86_64-linux", slots: 1, running, build: "b1", compatibility: 1 },
+            { platform: "x86_64-linux", slots, running, build: "b1", compatibility: 1 },
           )
           .pipe(
             Stream.runForEach((order) => Effect.sync(() => orders.push(order))),
@@ -255,7 +264,7 @@ const controller = (
         return { orders, fiber };
       });
 
-    return { jobs, agents, connect };
+    return { jobs, agents, connect, sql };
   });
 
 const testServer = {
@@ -389,6 +398,73 @@ describe("a job on an agent", () => {
       yield* Fiber.interrupt(job);
       expect(authorized).toBe(false);
     }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "works in the slot its agent has free, which its journaled spec names before its worker reads it",
+    () =>
+      Effect.gen(function* () {
+        const { jobs, connect, sql } = yield* controller();
+        const tower = yield* connect();
+
+        yield* Effect.forkChild(
+          jobs.run({ ...testServer, workspace: null } as Job, {
+            pool: "trusted",
+            agent: true,
+            adoptable: true,
+            workspaces: "trusted/t3code",
+            onEvent: () => Effect.void,
+          }),
+        );
+        yield* ticks;
+
+        const start = tower.orders[0] as Extract<AgentOrder, { _tag: "Start" }>;
+        expect(jobs.get(start.job)?.spec).toMatchObject({ workspace: "trusted/t3code/slot-0" });
+
+        const [row] = yield* sql<{ spec: string; placed: string }>`select spec, placed from jobs`;
+        expect(JSON.parse(row!.spec)).toMatchObject({ workspace: "trusted/t3code/slot-0" });
+        expect(JSON.parse(row!.placed)).toMatchObject({ agent: "tower" });
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "leaves the slot of a worker an earlier controller placed, which its spec names, to that worker",
+    () =>
+      Effect.gen(function* () {
+        const earlier = { ...testServer, workspace: "trusted/t3code/slot-0" };
+
+        const placed = {
+          agent: "tower",
+          at: 1,
+          deploy: false,
+          build: false,
+          background: false,
+          evaluation: false,
+          reserves: 0,
+        };
+
+        const { jobs, connect } = yield* controller(
+          noProcesses,
+          "process",
+          (sql) => sql`insert into jobs (id, token_hash, pool, spec, created_at, remote, placed)
+            values ('earlier', 'hash', 'trusted', ${JSON.stringify(earlier)}, 1, 1, ${JSON.stringify(placed)})`,
+        );
+
+        const tower = yield* connect(["earlier"], 2);
+
+        yield* Effect.forkChild(
+          jobs.run({ ...testServer, workspace: null } as Job, {
+            pool: "trusted",
+            agent: true,
+            workspaces: "trusted/t3code",
+            onEvent: () => Effect.void,
+          }),
+        );
+        yield* ticks;
+
+        const start = tower.orders[0] as Extract<AgentOrder, { _tag: "Start" }>;
+        expect(jobs.get(start.job)?.spec).toMatchObject({ workspace: "trusted/t3code/slot-1" });
+      }).pipe(Effect.scoped),
   );
 });
 
