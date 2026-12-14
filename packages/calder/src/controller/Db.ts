@@ -609,11 +609,15 @@ export const layer = Layer.unwrap(
     // The client runs in WAL mode, where a power loss can drop the last commits but never corrupts the
     // database. The default (full) syncs every commit, and every statement waits for each sync. So would
     // they for the checkpoints a commit runs, which Checkpoints.ts runs on its own connection instead.
+    // SQLite keeps the WAL file at the largest size it ever reached, 1.35 GB on srv-2 after one large
+    // transaction, unless the commit that restarts it after a checkpoint truncates it to a limit. A minute
+    // of srv-2's commits writes a few MB, so 64 MiB truncates only after transactions far larger than that.
     const synchronous = Layer.effectDiscard(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         yield* sql`pragma synchronous = normal`;
         yield* sql`pragma wal_autocheckpoint = 0`;
+        yield* sql`pragma journal_size_limit = 67108864`;
 
         const worker = yield* Effect.acquireRelease(
           Effect.sync(() => new Worker(new URL("./Checkpoints.ts", import.meta.url).href)),
