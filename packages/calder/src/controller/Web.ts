@@ -16,6 +16,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Config } from "./Config.ts";
+import { serve } from "./Http.ts";
 import * as Ui from "./Ui.ts";
 
 const sessionCookie = "calder_session";
@@ -307,10 +308,9 @@ export const layer = Layer.unwrap(
         : HttpStaticServer.layer({ root: config.ui, spa: true, prefix }),
     );
 
-    return HttpRouter.serve(routes, { disableLogger: true }).pipe(
-      Layer.provide(
-        BunHttpServer.layer({ port: web.listen.port, hostname: web.listen.host, idleTimeout: 0 }),
-      ),
+    return serve(
+      routes,
+      BunHttpServer.layer({ port: web.listen.port, hostname: web.listen.host, idleTimeout: 0 }),
     );
   }),
 );

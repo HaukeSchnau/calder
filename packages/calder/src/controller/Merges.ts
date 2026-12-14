@@ -62,7 +62,10 @@ export class MergeRefused extends Schema.TaggedError<MergeRefused>("calder/Merge
 export class Merges extends Context.Service<
   Merges,
   {
-    readonly request: (project: string, pr: number) => Effect.Effect<MergeRequest, MergeRefused>;
+    readonly request: (
+      project: string,
+      pr: number,
+    ) => Effect.Effect<Domain.MergeRequested, MergeRefused>;
     readonly list: (project: string) => Effect.Effect<ReadonlyArray<MergeRequest>>;
     readonly queue: (project: string) => Effect.Effect<Domain.MergeQueue>;
   }
@@ -99,6 +102,8 @@ type Hold =
   | { readonly _tag: "Making" }
   | { readonly _tag: "Train"; readonly run: string; readonly prs: ReadonlyArray<number> }
   | { readonly _tag: "Update"; readonly pr: number; readonly run: string | null };
+
+const fromFork = "Calder merges pull requests from this repository only";
 
 /** What a request dropped for a conflict says, and its pull request's comment. */
 export const dropped = (base: string, conflicts: ReadonlyArray<string>) =>
@@ -165,12 +170,7 @@ export const layer = Layer.effect(Merges)(
 
         if (!pull.open) return yield* settle(row, "closed", null).pipe(Effect.as(null));
 
-        if (pull.fork)
-          return yield* settle(
-            row,
-            "failed",
-            "Calder merges pull requests from this repository only",
-          ).pipe(Effect.as(null));
+        if (pull.fork) return yield* settle(row, "failed", fromFork).pipe(Effect.as(null));
 
         // A retargeted pull request merges into its new base, from the next tick on.
         if (pull.base !== row.base) {
@@ -798,6 +798,13 @@ export const layer = Layer.effect(Merges)(
 
         const run = yield* runTrain(project, base, built.sha);
         const members = stale.filter((s) => !built.conflicts.some((c) => c.pr === s.head.pr));
+
+        // What Calder said of a member before, such as a train leaving it out, is past, and asking again
+        // keeps it (`request`).
+        for (const s of members)
+          if (s.row.message !== null)
+            yield* db(sql`update merges set message = null
+            where project = ${project} and pr = ${s.head.pr} and status in ('waiting', 'updating')`);
         // Those the train before had at the same head heard of it then, as when that one's base moved.
         const told = new Set(last?.heads.map((h) => `${h.pr} ${h.sha}`) ?? []);
 
@@ -978,6 +985,8 @@ export const layer = Layer.effect(Merges)(
               reason: `pull request #${pr} is ${pull.merged ? "merged" : "closed"}`,
             });
 
+          if (pull.fork) return yield* MergeRefused.make({ reason: fromFork });
+
           const before = (yield* db(
             sql<Row>`select * from merges where project = ${project} and pr = ${pr}`,
           ))[0];
@@ -1002,10 +1011,12 @@ export const layer = Layer.effect(Merges)(
               return toRequest(before);
           }
 
+          // A request that waits keeps what Calder said of it, which the next tick would only say again.
           yield* db(sql`insert into merges (project, pr, base, status, message, requested_at)
           values (${project}, ${pr}, ${pull.base}, 'waiting', null, ${Date.now()})
-          on conflict (project, pr) do update set base = excluded.base, message = null, aside = null,
-            conflicts = null,
+          on conflict (project, pr) do update set base = excluded.base, aside = null, conflicts = null,
+            message = case when merges.status in ('waiting', 'updating') and merges.aside is null
+              then merges.message end,
             status = case when merges.status = 'updating' then 'updating' else 'waiting' end,
             requested_at = case when merges.status in ('waiting', 'updating') and merges.aside is null
               then merges.requested_at else excluded.requested_at end`);
@@ -1014,7 +1025,14 @@ export const layer = Layer.effect(Merges)(
             sql<Row>`select * from merges where project = ${project} and pr = ${pr}`,
           );
 
-          return toRequest(rows[0]!);
+          const refused =
+            before !== undefined &&
+            before.message !== null &&
+            (before.status === "failed" || before.status === "dropped" || before.aside !== null)
+              ? before.message
+              : undefined;
+
+          return { ...toRequest(rows[0]!), ...(refused === undefined ? {} : { refused }) };
         }),
       queue: (project) =>
         Effect.gen(function* () {

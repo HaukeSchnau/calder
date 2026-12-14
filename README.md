@@ -769,7 +769,8 @@ calder rerun <run> [--force]           # runs the run's failed steps again in th
                                      # steps are reused by their key as in any new run of its event
 calder merge <project> <pr>            # merges the pull request once its run on its head passes and the head
                                      # contains its base, and says where it waits and behind what, or that
-                                     # it was dropped because main conflicts with it, in which files
+                                     # it was dropped because main conflicts with it, in which files; one it
+                                     # queues again it had refused or set aside says why it had
 calder merge <project>                 # lists the merge queue: each base, what holds it, its requests in order
 calder cancel <run>                    # run ids look like studienbuch-12
 calder audit <project>                 # checks the footprint records the default branch head's plan would take
@@ -1028,7 +1029,9 @@ a new push does. Meanwhile the request doesn't hold its base, so other requests 
 conflicts with is dropped: `calder merge` lists it as `dropped`, with the files, and one comment on the pull
 request says so. A push to it queues it again. Asked to merge it again at the same head, Calder checks the
 conflict anew and keeps it dropped while the base still conflicts in one of those files. A merge Gitea refuses
-ends the request with a comment. While a train's run or an update's run
+ends the request with a comment. `calder merge` on a pull request Calder dropped, set aside or refused queues
+it again and first says what Calder said then; asked again for one that waits, it keeps its place and what
+Calder said of it. A pull request from a fork is refused at once. While a train's run or an update's run
 is pending, it holds its base, and the base's other requests wait for it. `calder merge` says what holds each
 base, as the queue's last tick found it, with the first step of that run that waits and what for, and each
 request's newest run.

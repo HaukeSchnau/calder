@@ -236,6 +236,27 @@ describe("calder merge", () => {
       "  3  #394  dropped   merging main conflicts in nix/pnpm-deps.json; push a merge or rebase, which queues it again",
     ]);
   });
+
+  it("says what Calder last refused before where a request queued again waits", () => {
+    const dropped = queue[0]!.requests[2]!;
+
+    expect(Cli.requested("studienbuch", dropped, Cli.position(queue, 394))).toEqual([
+      "studienbuch #394 dropped: merging main conflicts in nix/pnpm-deps.json; push a merge or rebase, which queues it again",
+    ]);
+    expect(
+      Cli.requested(
+        "studienbuch",
+        { ...request(198, "waiting", slot), refused: "Gitea refused the merge: not allowed" },
+        Cli.position(queue, 198),
+      ),
+    ).toEqual([
+      "studienbuch #198 was out of the queue: Gitea refused the merge: not allowed",
+      "studienbuch #198 waiting, 2 of 2 for main, behind #200 (updating: run studienbuch-2028 running, check waits for a task slot); its run studienbuch-2020 passed; Calder merges it once it is green and up to date",
+    ]);
+    expect(Cli.requested("studienbuch", request(7, "waiting", slot), undefined)).toEqual([
+      "studienbuch #7 waiting; Calder merges it once it is green and up to date (the controller didn't say where it waits)",
+    ]);
+  });
 });
 
 describe("calder rerun", () => {

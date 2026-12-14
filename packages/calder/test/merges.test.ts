@@ -53,6 +53,8 @@ const setup = (
     readonly protected?: boolean;
     /** Pull requests whose head has no .calder/ci.ts. */
     readonly noPipeline?: ReadonlyArray<number>;
+    /** Pull requests from a fork. */
+    readonly forks?: ReadonlyArray<number>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -286,7 +288,7 @@ const setup = (
                 sha: state.heads[pr] ?? `sha-${pr}`,
                 head: `pr-${pr}`,
                 base: (options.retargeted ?? []).includes(pr) ? "release" : "main",
-                fork: false,
+                fork: (options.forks ?? []).includes(pr),
               }),
             head: () => Effect.sync(() => state.base),
             mergePull: (_repo, pr) => Effect.sync(() => void merged.push(pr)),
@@ -384,6 +386,47 @@ describe("the merge queue", () => {
       }).pipe(Effect.provide(layer));
 
       expect(request).toMatchObject({ status: "updating", requestedAt: 1 });
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.live(
+    "says what Calder last refused when asking again queues a pull request, and keeps what it said of one that waits",
+    () =>
+      Effect.gen(function* () {
+        const { sql, layer } = yield* setup();
+        yield* sql`insert into merges (project, pr, base, status, message, requested_at, aside)
+        values ('app', 1, 'main', 'failed', 'Gitea refused the merge: not allowed', 1, null),
+          ('app', 2, 'main', 'waiting', 'set aside: merged into main alone, it fails app-t1', 2, 'sha-2'),
+          ('app', 3, 'main', 'waiting', 'its run app-3 failed; Calder merges this once a rerun of it or a run of a new push passes', 3, null)`;
+
+        const requests = yield* Effect.gen(function* () {
+          const queue = yield* Merges;
+
+          return yield* Effect.forEach([1, 2, 3], (pr) => queue.request("app", pr));
+        }).pipe(Effect.provide(layer));
+
+        expect(requests).toMatchObject([
+          { status: "waiting", message: null, refused: "Gitea refused the merge: not allowed" },
+          {
+            status: "waiting",
+            message: null,
+            refused: "set aside: merged into main alone, it fails app-t1",
+          },
+          { status: "waiting", message: expect.stringContaining("its run app-3 failed") },
+        ]);
+        expect(requests[2]).not.toHaveProperty("refused");
+      }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.live("refuses a pull request from a fork when it is requested", () =>
+    Effect.gen(function* () {
+      const { layer } = yield* setup({ forks: [1] });
+
+      const refused = yield* Effect.gen(function* () {
+        return yield* Effect.flip((yield* Merges).request("app", 1));
+      }).pipe(Effect.provide(layer));
+
+      expect(refused.reason).toBe("Calder merges pull requests from this repository only");
     }).pipe(Effect.provide(sqlite)),
   );
 
@@ -571,6 +614,31 @@ describe("the merge queue", () => {
           "#2: Calder left this out of train app-t1: it conflicts in fleet.ts after #1; it goes again once those landed.",
         ]);
       }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("forgets that a train left a pull request out once a train takes it", () =>
+    Effect.gen(function* () {
+      const { sql, layer } = yield* setup({ contained: false });
+
+      for (const pr of [1, 2])
+        yield* insertRun(`app-${pr}`, { at: pr, status: "passed", sha: `sha-${pr}` });
+      yield* sql`update runs set pr = substr(id, 5)`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at)
+        values ('app', 1, 'main', 'waiting', 'a train left it out: it conflicts in fleet.ts after #3; it goes again once those landed', 1),
+          ('app', 2, 'main', 'waiting', null, 2)`;
+
+      const requests = yield* Effect.gen(function* () {
+        const queue = yield* Merges;
+        yield* TestClock.adjust("1 second");
+
+        return yield* queue.list("app");
+      }).pipe(Effect.provide(layer));
+
+      expect(requests.map((r) => [r.pr, r.message]).toSorted()).toEqual([
+        [1, null],
+        [2, null],
+      ]);
+    }).pipe(Effect.provide(sqlite)),
   );
 
   it.effect(
@@ -976,7 +1044,7 @@ describe("the merge queue", () => {
 
         expect(listed[0]?.requests).toMatchObject([{ pr: 1, status: "dropped", message: said }]);
         expect(again).toMatchObject({ status: "dropped", message: said });
-        expect(requeued).toMatchObject({ status: "waiting", message: null });
+        expect(requeued).toMatchObject({ status: "waiting", message: null, refused: said });
         expect(comments).toEqual([`#1: Calder took this out of the merge queue: ${said}.`]);
         expect(branches).toEqual(["update-sha-1 refs/heads/pr-1 from sha-1"]);
       }).pipe(Effect.provide(sqlite)),
