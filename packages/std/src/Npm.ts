@@ -96,11 +96,11 @@ case "$version" in *-*) tag=next ;; *) tag=latest ;; esac
 "\${packer[@]}" "$pack"
 if [ "\${packer[0]}" = bun ]; then
   dropped=$(tar -xzOf "$pack"/*.tgz package/package.json | node -e '
-    const overrides = ["bin", "main", "exports", "types", "typings", "module", "browser", "esnext", "es2015", "unpkg", "umd:main", "typesVersions", "cpu", "os"]
+    const overrides = ["name", "bin", "main", "exports", "imports", "types", "typings", "module", "browser", "esnext", "es2015", "unpkg", "umd:main", "typesVersions", "type", "engines", "cpu", "os", "libc", "directory"]
     const publishConfig = JSON.parse(require("fs").readFileSync(0, "utf8")).publishConfig ?? {}
     process.stdout.write(overrides.filter((field) => field in publishConfig).join(", "))')
   if [ -n "$dropped" ]; then
-    echo "bun pm pack leaves publishConfig's $dropped out of the package, where pnpm pack moves them in: set them in the package's own fields" >&2
+    echo "bun pm pack leaves publishConfig's $dropped out of the package, where pnpm pack applies them: set them in the package's own fields, and point dir at the directory to publish" >&2
     exit 1
   fi
 fi
