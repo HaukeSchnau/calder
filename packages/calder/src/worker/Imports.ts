@@ -38,6 +38,7 @@ interface Package {
   readonly name: string;
   readonly exports: unknown;
   readonly main: string | undefined;
+  readonly imports: unknown;
 }
 
 /** Every path an `exports` value can point at, whatever the conditions. */
@@ -49,12 +50,6 @@ const targets = (value: unknown): ReadonlyArray<string> =>
       : value !== null && typeof value === "object"
         ? Object.values(value).flatMap(targets)
         : [];
-
-/**
- * Orders the manifests that contain a file, nearest last. Of two such directories the inner one is the
- * longer path; the root, ".", is shallower than any, also than a one-letter one.
- */
-const depth = (dir: string) => (dir === "." ? 0 : dir.length);
 
 /** Where a key of an `exports` or `imports` map points: its own entry, or else every `*` pattern it matches. */
 const mapped = (map: Record<string, unknown>, key: string): ReadonlyArray<string> =>
@@ -116,8 +111,6 @@ export const make = (repo: Repo, workspace: ReadonlyArray<string>) =>
 
     const texts = yield* repo.read(manifests);
     const packages: Array<Package> = [];
-    /** Every manifest's `imports`, named package or not: Node resolves `#` specifiers through the nearest one. */
-    const scopes: Array<{ readonly dir: string; readonly imports: unknown }> = [];
 
     for (const [path, text] of texts) {
       const json = (() => {
@@ -128,10 +121,7 @@ export const make = (repo: Repo, workspace: ReadonlyArray<string>) =>
         }
       })();
 
-      if (json === undefined) continue;
-      scopes.push({ dir: posix.dirname(path), imports: json.imports });
-
-      if (typeof json.name !== "string") continue;
+      if (json === undefined || typeof json.name !== "string") continue;
       packages.push({
         dir: posix.dirname(path),
         name: json.name,
@@ -142,25 +132,24 @@ export const make = (repo: Repo, workspace: ReadonlyArray<string>) =>
             : typeof json.main === "string"
               ? json.main
               : undefined,
+        imports: json.imports,
       });
     }
 
     const byName = new Map(packages.map((p) => [p.name, p]));
+    const byDir = new Map(packages.map((p) => [p.dir, p]));
+
+    /** The package of the nearest directory above a file that has a manifest. */
+    const nearest = (path: string) => {
+      for (let dir = posix.dirname(path); ; dir = posix.dirname(dir)) {
+        const pkg = byDir.get(dir);
+
+        if (pkg !== undefined || dir === ".") return pkg;
+      }
+    };
 
     /** The package a file belongs to: the deepest directory with a manifest, or the root. */
-    const packageOf = (path: string) => {
-      let best: Package | undefined;
-
-      for (const pkg of packages) {
-        if (
-          (pkg.dir === "." || path.startsWith(`${pkg.dir}/`)) &&
-          (best === undefined || depth(pkg.dir) > depth(best.dir))
-        )
-          best = pkg;
-      }
-
-      return best?.dir ?? ".";
-    };
+    const packageOf = (path: string) => nearest(path)?.dir ?? ".";
 
     const file = (base: string): string | undefined => {
       const path = posix.normalize(base);
@@ -199,18 +188,10 @@ export const make = (repo: Repo, workspace: ReadonlyArray<string>) =>
      * dependency's exports don't explain counts the whole dependency.
      */
     const subpathImport = (from: string, spec: string, aliases: Aliases): ReadonlyArray<string> => {
-      let scope: (typeof scopes)[number] | undefined;
+      const pkg = nearest(from);
 
-      for (const s of scopes) {
-        if (
-          (s.dir === "." || from.startsWith(`${s.dir}/`)) &&
-          (scope === undefined || depth(s.dir) > depth(scope.dir))
-        )
-          scope = s;
-      }
-
-      if (scope === undefined) return ["."];
-      const { dir, imports } = scope;
+      if (pkg === undefined) return ["."];
+      const { dir, imports } = pkg;
 
       const hits =
         imports !== null && typeof imports === "object" && !Array.isArray(imports)
