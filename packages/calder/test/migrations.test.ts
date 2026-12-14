@@ -20,6 +20,18 @@ const migrate = (upTo: string) =>
   }).pipe(Effect.orDie);
 
 describe("migrations", () => {
+  // The migrator drops names without a number and runs only migrations numbered above the last one
+  // applied (0 on a new database), so an unnumbered migration, or one added below the newest, never runs and
+  // nothing says so. A duplicate number stops the controller as it starts.
+  it("are numbered and their numbers strictly increase", () => {
+    const names = Object.keys(migrations);
+    expect(names.filter((name) => !/^\d+_.+$/.test(name))).toEqual([]);
+
+    const numbers = names.map((name) => Number(name.split("_")[0]));
+    const outOfOrder = names.filter((_, i) => numbers[i]! <= (numbers[i - 1] ?? 0));
+    expect(outOfOrder).toEqual([]);
+  });
+
   it.effect("0026 moves each run's plan out of runs and keeps it", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
