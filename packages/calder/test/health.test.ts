@@ -382,6 +382,7 @@ describe("hostGauges", () => {
             agent: "srv-1",
             system: { running: sys(1), profile: sys(1) },
             reportedAt: 0,
+            sampledAt: null,
           },
         ],
         600_000,

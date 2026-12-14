@@ -460,6 +460,12 @@ export const JobEvent = Schema.Union([
 
 export type JobEvent = typeof JobEvent.Type;
 
+/**
+ * An apply's: when it ended, by its host's clock, which its agent's reports of the host are ordered against
+ * (Hosts `driftSince`). Older workers send none.
+ */
+const hostEnded = Schema.optional(Schema.Number);
+
 export const JobResult = Schema.Union([
   Schema.TaggedStruct("Planned", { plan: PlanSpec }),
   Schema.TaggedStruct("PlanFailed", { message: Schema.String }),
@@ -469,6 +475,7 @@ export const JobResult = Schema.Union([
     outputs: Schema.Record(Schema.String, Schema.String),
     /** Builds: the derivation, the step's key. */
     key: Schema.NullOr(Schema.String),
+    endedAt: hostEnded,
   }),
   Schema.TaggedStruct("Failed", {
     error: Schema.Unknown,
@@ -480,6 +487,7 @@ export const JobResult = Schema.Union([
      * finish without it; required once every worker is newer than this field.
      */
     outputs: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+    endedAt: hostEnded,
   }),
   /** A step job's `evaluate`: the builds' derivations by step, null for one that threw or failed. */
   Schema.TaggedStruct("Evaluated", {
@@ -795,7 +803,7 @@ export class AgentRpcs extends RpcGroup.make(
       system: Schema.NullOr(HostSystem).pipe(
         Schema.withDecodingDefaultKey(Effect.succeed<HostSystem | null>(null)),
       ),
-      /** When it read `system`, by its clock (as `system`'s `at`). Older agents send none. */
+      /** When it began to read `system`, by its clock (as `system`'s `at`). Older agents send none. */
       systemAt: newer,
       /**
        * Bytes its jobs may hold together (`calder agent --memory`): it takes a job only while the job's
@@ -846,9 +854,10 @@ export class AgentRpcs extends RpcGroup.make(
   }),
   /**
    * What the host an agent deploys runs and boots now, as `work`'s `system` says on connecting, sent every
-   * `systemEvery` (Agent.ts). `at` is when the agent read it, by its clock: a reading from during a switch
-   * can arrive after the switch ended, as across srv-2's own restart. Older agents send none. Older
-   * controllers don't know the call, and the agent ignores their refusal.
+   * `systemEvery` (Agent.ts). `at` is when the agent began to read it, by its clock: a reading from during a
+   * switch can arrive after the switch ended, as across srv-2's own restart, and the switch's worker says
+   * when it ended by the same clock. Older agents send none. Older controllers don't know the call, and the
+   * agent ignores their refusal.
    */
   Rpc.make("system", {
     payload: {

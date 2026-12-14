@@ -2056,6 +2056,7 @@ export const make = (
                   agent: auth.name,
                   system: agent.system ?? null,
                   reportedAt: Math.min(agent.systemAt ?? now, now),
+                  sampledAt: agent.systemAt ?? null,
                 });
             }),
           );
@@ -2083,6 +2084,7 @@ export const make = (
                 agent: auth.name,
                 system,
                 reportedAt: Math.min(at ?? now, now),
+                sampledAt: at ?? null,
               });
           }),
         ),

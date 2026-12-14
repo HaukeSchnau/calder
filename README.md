@@ -281,7 +281,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   minutes, and the next attempt finds what the host runs; one that failed, because its worker said the
   switch or a probe did, never runs again: only a newer promotion goes on. After a trial the reconciler
   applies the newest generation again, which on a host that went back only runs the probes. An Apply job
-  may run 90 minutes beyond its probes' time. A restarted controller puts each host's pin back on its newest
+  may run 6 hours 20 minutes plus twice its probes' time before the controller stops it: once to switch and
+  once to go back, each an hour to realise the system, the switch command's own 2-hour deadline plus 10
+  minutes, and the probes. A restarted controller puts each host's pin back on its newest
   generation's system, since a promotion it cut off may have pinned another; an agent older than the
   reconcilers (before Calder #250) can't read an Apply job, which then dies and runs again after its backoff
   until the agent follows the controller's build.
@@ -292,7 +294,8 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   another, and its step stops waiting unless its switch started. `Deploy.promote` passes at once with
   `Promoted { host, generation, system }`, so its run waits for no host; `calder hosts` and the UI's Hosts
   section say whether each host runs its newest generation and since when it hasn't, from its last
-  switch's own outcome or a newer report of its agent, which `calder.host.drift_seconds` exports beside
+  switch's own outcome or a report its agent read after that switch ended, by the host's clock where the
+  switch's worker said when it ended, which `calder.host.drift_seconds` exports beside
   `calder.host.generation` and `calder.host.apply_failed`.
   While a waiting `Deploy.host`, and the steps after it, are all a run waits for, `calder runs`, `calder
   status` and the UI say so: `running: waits for mbp (offline since 21:30); nothing else failed`. Such a run

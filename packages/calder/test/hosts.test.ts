@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -29,6 +30,9 @@ import * as Agents from "#/controller/Agents.ts";
 import { migrations } from "#/controller/Db.ts";
 import { hostGauges } from "#/controller/Health.ts";
 import * as Hosts from "#/controller/Hosts.ts";
+import * as Live from "#/controller/Live.ts";
+import * as StepLog from "#/controller/StepLog.ts";
+import type { Telemetry } from "#/controller/Telemetry.ts";
 import { agentHandlers } from "#/controller/Remote.ts";
 import { agentToken } from "#/Keys.ts";
 import { AgentRpcs, type ApplyJob, type JobResult } from "#/Protocol.ts";
@@ -60,66 +64,80 @@ const system = (n: number) => {
   return { running: path, profile: path };
 };
 
+/** The controller's agent routes and Agents layer, on a migrated database that says each time a host's state is written. */
+const agentRoutes = Effect.gen(function* () {
+  const dir = mkdtempSync(join(tmpdir(), "calder-hosts-"));
+  writeFileSync(join(dir, "key"), "key");
+
+  const db = new DatabaseSync(":memory:");
+  yield* Effect.addFinalizer(() => Effect.sync(() => db.close()));
+  yield* Migrator.make({})({
+    loader: Migrator.fromRecord(migrations),
+    table: "calder_migrations",
+  }).pipe(Effect.provideService(SqlClient.SqlClient, yield* clientOf(db)), Effect.orDie);
+  const written = yield* Queue.unbounded<void>();
+
+  const sql = yield* clientOf(db, {
+    around: (text, statement) =>
+      text.includes("into host_states")
+        ? Effect.tap(statement, () => Queue.offer(written, undefined))
+        : statement,
+  });
+
+  const context = yield* Layer.build(
+    agentHandlers.pipe(
+      Layer.provideMerge(Agents.layer),
+      Layer.provide(
+        config({
+          agents: {
+            keyFile: join(dir, "key"),
+            wake: [],
+            deploys: {
+              tower: { agent: "tower", projects: ["fleet"] },
+              mbp: { agent: "mbp", projects: ["fleet"] },
+            },
+          },
+        }),
+      ),
+      Layer.provide(Layer.succeed(SqlClient.SqlClient)(sql)),
+      Layer.provide(
+        Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(
+          {} as ChildProcessSpawner.ChildProcessSpawner["Service"],
+        ),
+      ),
+    ),
+  );
+
+  const client = yield* RpcTest.makeClient(AgentRpcs).pipe(Effect.provide(context));
+
+  return {
+    client,
+    agents: Context.get(context, Agents.Agents),
+    /** Waits for the next write of a host's state. */
+    written: Queue.take(written),
+    states: Hosts.list.pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+    connect: (payload: Work) => client.work(payload).pipe(Stream.runDrain, Effect.forkScoped),
+    as: (name: string) => ({ token: agentToken("key", name), name }),
+  };
+});
+
 describe("host states", () => {
   it.live(
     "come from the deploying agent's connect, say unknown for an older agent, and ignore another agent's claim",
     () =>
       Effect.gen(function* () {
-        const dir = mkdtempSync(join(tmpdir(), "calder-hosts-"));
-        writeFileSync(join(dir, "key"), "key");
-
-        // A migrated database that says each time a host's state is written.
-        const db = new DatabaseSync(":memory:");
-        yield* Effect.addFinalizer(() => Effect.sync(() => db.close()));
-        yield* Migrator.make({})({
-          loader: Migrator.fromRecord(migrations),
-          table: "calder_migrations",
-        }).pipe(Effect.provideService(SqlClient.SqlClient, yield* clientOf(db)), Effect.orDie);
-        const written = yield* Queue.unbounded<void>();
-
-        const sql = yield* clientOf(db, {
-          around: (text, statement) =>
-            text.includes("into host_states")
-              ? Effect.tap(statement, () => Queue.offer(written, undefined))
-              : statement,
-        });
-
-        // The controller's agent routes and Agents layer, on that database.
-        const context = yield* Layer.build(
-          agentHandlers.pipe(
-            Layer.provideMerge(Agents.layer),
-            Layer.provide(
-              config({
-                agents: {
-                  keyFile: join(dir, "key"),
-                  wake: [],
-                  deploys: {
-                    tower: { agent: "tower", projects: ["fleet"] },
-                    mbp: { agent: "mbp", projects: ["fleet"] },
-                  },
-                },
-              }),
-            ),
-            Layer.provide(Layer.succeed(SqlClient.SqlClient)(sql)),
-            Layer.provide(
-              Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(
-                {} as ChildProcessSpawner.ChildProcessSpawner["Service"],
-              ),
-            ),
-          ),
-        );
-
-        const client = yield* RpcTest.makeClient(AgentRpcs).pipe(Effect.provide(context));
-        const agents = Context.get(context, Agents.Agents);
-        const states = Hosts.list.pipe(Effect.provideService(SqlClient.SqlClient, sql));
-
-        const connect = (payload: Work) =>
-          client.work(payload).pipe(Stream.runDrain, Effect.forkScoped);
+        const { client, agents, written, states, connect, as } = yield* agentRoutes;
 
         const tower = yield* connect(sent({ name: "tower", deploys: "tower", system: system(1) }));
-        yield* Queue.take(written);
+        yield* written;
         expect(yield* states).toEqual([
-          { host: "tower", agent: "tower", system: system(1), reportedAt: expect.any(Number) },
+          {
+            host: "tower",
+            agent: "tower",
+            system: system(1),
+            reportedAt: expect.any(Number),
+            sampledAt: null,
+          },
         ]);
 
         // Its token proves only its name, and the config gives tower to the agent named tower: the next
@@ -127,15 +145,14 @@ describe("host states", () => {
         yield* connect(sent({ name: "intruder", deploys: "tower", system: system(9) }));
         yield* Fiber.interrupt(tower);
         const again = yield* connect(sent({ name: "tower", deploys: "tower", system: system(2) }));
-        yield* Queue.take(written);
+        yield* written;
         expect((yield* states).map((s) => s.system)).toEqual([system(2)]);
 
         // Between connects the agent says again what its host runs, as after a switch by other means; another
         // agent's word changes nothing, so the next write is tower's.
-        const as = (name: string) => ({ token: agentToken("key", name), name });
         yield* client.system({ ...as("intruder"), system: system(8) });
         yield* client.system({ ...as("tower"), system: system(3) });
-        yield* Queue.take(written);
+        yield* written;
         expect((yield* states).map((s) => s.system)).toEqual([system(3)]);
 
         // A reading keeps the time the agent took it, as one taken mid-switch that arrives once the switch
@@ -143,15 +160,15 @@ describe("host states", () => {
         // one sent before a reconnect that arrives after it, changes nothing.
         const taken = Date.now();
         yield* client.system({ ...as("tower"), system: system(4), at: taken });
-        yield* Queue.take(written);
+        yield* written;
         expect(yield* states).toEqual([
-          { host: "tower", agent: "tower", system: system(4), reportedAt: taken },
+          { host: "tower", agent: "tower", system: system(4), reportedAt: taken, sampledAt: taken },
         ]);
         yield* client.system({ ...as("tower"), system: system(5), at: taken - 10_000 });
-        yield* Queue.take(written);
+        yield* written;
         expect((yield* states).map((s) => s.system)).toEqual([system(4)]);
         yield* client.system({ ...as("tower"), system: system(6), at: taken + 3_600_000 });
-        yield* Queue.take(written);
+        yield* written;
         expect((yield* states)[0]!.reportedAt).toBeLessThan(taken + 60_000);
 
         // An agent from before this change sends no system: it still connects, and its host's row says unknown.
@@ -159,7 +176,7 @@ describe("host states", () => {
         const older = sent({ name: "tower", deploys: "tower" });
         expect(older.system).toBeNull();
         yield* connect(older);
-        yield* Queue.take(written);
+        yield* written;
         expect((yield* states).map((s) => s.system)).toEqual([null]);
 
         const now = Date.now();
@@ -177,9 +194,93 @@ describe("host states", () => {
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
+  it.live(
+    "are ordered against the host's last switch by the host's own clock, however far it is off",
+    () =>
+      Effect.gen(function* () {
+        const { client, written, states, connect, as } = yield* agentRoutes;
+        // The switch ended a second ago by the controller's clock; its worker said when by the host's.
+        const ended = Date.now() - 1_000;
+
+        const stateOf = (host: string) =>
+          Effect.map(states, (all) => all.find((s) => s.host === host));
+
+        const want = (host: string): Hosts.Desired => ({
+          host,
+          generation: 1,
+          system: system(1).running,
+          probes,
+          run: "fleet-1",
+          number: 1,
+          step: `deploy-${host}`,
+          at: ended - 5_000,
+        });
+
+        const applied = (byHost: number): ReadonlyArray<Hosts.Switch> => [
+          {
+            id: 1,
+            kind: "apply",
+            generation: 1,
+            system: system(1).running,
+            status: "applied",
+            reason: "",
+            run: "fleet-1",
+            step: "deploy-tower",
+            startedAt: ended - 5_000,
+            endedAt: ended,
+            result: {
+              _tag: "Passed",
+              value: { value: { host: "tower", current: system(1).running } },
+              outputs: {},
+              key: null,
+              endedAt: byHost,
+            },
+          },
+        ];
+
+        // tower's clock is 2 s ahead. A reading it began 500 ms before its switch ended, held up until the
+        // controller had recorded the end, says nothing of the host now: it runs what the switch left.
+        const ahead = 2_000;
+        yield* connect(sent({ name: "tower", deploys: "tower" }));
+        yield* written;
+        yield* client.system({ ...as("tower"), system: system(2), at: ended + ahead - 500 });
+        yield* written;
+        expect(
+          Hosts.driftSince(want("tower"), applied(ended + ahead), yield* stateOf("tower")),
+        ).toBeNull();
+
+        // One it began a second after the end says the host runs something else since. The held-up one,
+        // arriving again after it, changes nothing.
+        yield* client.system({ ...as("tower"), system: system(3), at: ended + ahead + 1_000 });
+        yield* written;
+        yield* client.system({ ...as("tower"), system: system(2), at: ended + ahead - 500 });
+        yield* written;
+        expect((yield* stateOf("tower"))!.system).toEqual(system(3));
+        expect(
+          Hosts.driftSince(want("tower"), applied(ended + ahead), yield* stateOf("tower")),
+        ).toBe(ended);
+
+        // mbp's clock is 2 s behind. A reading from 500 ms after its switch ended says it runs something else
+        // since; one from 500 ms before ended still says nothing.
+        const behind = -2_000;
+        yield* connect(
+          sent({ name: "mbp", deploys: "mbp", system: system(2), systemAt: ended + behind - 500 }),
+        );
+        yield* written;
+        expect(
+          Hosts.driftSince(want("mbp"), applied(ended + behind), yield* stateOf("mbp")),
+        ).toBeNull();
+        yield* client.system({ ...as("mbp"), system: system(2), at: ended + behind + 500 });
+        yield* written;
+        expect(Hosts.driftSince(want("mbp"), applied(ended + behind), yield* stateOf("mbp"))).toBe(
+          ended,
+        );
+      }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
   it("show what a host runs and boots, and no report from an agent the config no longer names", () => {
     const now = 10 * 60_000;
-    const report = { host: "tower", agent: "tower", reportedAt: now - 60_000 };
+    const report = { host: "tower", agent: "tower", reportedAt: now - 60_000, sampledAt: null };
     const at = { name: "tower", connected: false, leftAt: now - 120_000 };
 
     expect(
@@ -268,6 +369,15 @@ const passed = (system: string): JobResult => ({
   key: null,
 });
 
+const timedOut: JobResult = {
+  _tag: "Failed",
+  error: null,
+  tag: "TimedOut",
+  message: "timed out after 6h 30m",
+  key: null,
+  outputs: {},
+};
+
 const failed: JobResult = {
   _tag: "Failed",
   error: { value: { host: "tower", current: sys(0) } },
@@ -302,6 +412,8 @@ const reconcilers = (wait: (died: number) => number = Hosts.backoff) =>
     const pinned: Array<string> = [];
     /** The adopted jobs the reconcilers let go of (Jobs `abandon`). */
     const abandoned: Array<string> = [];
+    /** Where the steps' logs go: nowhere until a test says. */
+    let log: Hosts.World["log"] = () => () => Effect.void;
 
     const world = (
       adopted: ReadonlyArray<{ readonly id: string; readonly spec: ApplyJob }> = [],
@@ -353,7 +465,7 @@ const reconcilers = (wait: (died: number) => number = Hosts.backoff) =>
       abandon: (id) => Effect.sync(() => void abandoned.push(id)),
       pin: (_host, system) => Effect.sync(() => void pinned.push(system)),
       deploying: () => [],
-      log: () => () => Effect.void,
+      log: (run, step) => log(run, step),
     });
 
     let scope = yield* Scope.make();
@@ -423,6 +535,9 @@ const reconcilers = (wait: (died: number) => number = Hosts.backoff) =>
       promote,
       generation,
       waitFor,
+      logTo: (to: Hosts.World["log"]) => {
+        log = to;
+      },
     };
   });
 
@@ -1041,6 +1156,113 @@ describe("host promotions", () => {
     expect(Hosts.applyTimeout(spec)).toBeGreaterThan(2 * (60 + 120) * 60_000 + 2 * probes.withinMs);
   });
 
+  it.live(
+    "record how an apply ended once SQLite takes the write again, and end the wait for it",
+    () => {
+      const refused = Deferred.makeUnsafe<void>();
+
+      return Effect.gen(function* () {
+        const { sql, asked, generation, waitFor } = yield* reconcilers(() => 0);
+        const first = yield* generation(1);
+        const waiting = yield* waitFor(first);
+        const apply = yield* Queue.take(asked);
+        yield* apply.place;
+
+        // For a while SQLite refuses to record how the switch ended, as on a full disk.
+        yield* sql`create trigger full before update of status on host_applies
+        begin select raise(abort, 'database or disk is full'); end`;
+        yield* apply.end(passed(sys(1)));
+        yield* Deferred.await(refused);
+        yield* sql`drop trigger full`;
+
+        expect(yield* Fiber.join(waiting)).toEqual(passed(sys(1)));
+        expect(yield* sql`select status from host_applies`).toEqual([{ status: "applied" }]);
+      }).pipe(
+        Effect.provide(
+          Logger.layer([
+            Logger.make(({ message }) => {
+              if (
+                String([message].flat()[0]).startsWith("recording how a host's switch ended failed")
+              )
+                Deferred.doneUnsafe(refused, Exit.void);
+            }),
+          ]),
+        ),
+        Effect.scoped,
+        Effect.provide(Reactivity.layer),
+      );
+    },
+  );
+
+  it.live("keep a step's live log finished while its generation's apply runs on", () =>
+    Effect.gen(function* () {
+      const live = yield* Live.Live;
+      const told: Array<string> = [];
+
+      const telemetry = {
+        log: (line: { readonly text: string }) => Effect.sync(() => void told.push(line.text)),
+      } as unknown as Telemetry["Service"];
+
+      const { sql, asked, generation, waitFor, logTo } = yield* reconcilers(() => 0);
+      logTo(Hosts.stepLog(sql, StepLog.logTo(live, telemetry)));
+
+      for (const run of [1, 2]) {
+        yield* sql`insert into runs (id, project, number, event, sha, commit_title, author, commit_time, trust,
+          status, created_at, trace_id, span_id) values (${`fleet-${run}`}, 'fleet', ${run}, '{}', 'r', 't', 'h', 1,
+          'trusted', 'running', 1, 't', 's')`;
+        yield* sql`insert into steps (run_id, name, kind, status, spec, position, span_id)
+          values (${`fleet-${run}`}, 'deploy-tower', 'deploy', 'running', '{}', 0, 's')`;
+      }
+
+      const lines = (run: string) => live.lines(run, "deploy-tower").map((line) => line.text);
+
+      const first = yield* generation(1);
+      const waiting = yield* waitFor(first);
+
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const hung = yield* Queue.take(asked);
+        yield* hung.place;
+        yield* hung.end(timedOut);
+      }
+
+      expect(yield* Fiber.join(waiting)).toEqual({ _tag: "Died", message: timedOut.message });
+      const fourth = yield* Queue.take(asked);
+      expect(lines("fleet-1")).toContain(
+        `tower's reconciler applies generation ${first}, attempt 4`,
+      );
+
+      // Its step ends Died: Live finished it, as before its row says so, which the apply's next lines may
+      // come between.
+      live.finish("fleet-1", "deploy-tower");
+      yield* fourth.place;
+      yield* fourth.end(timedOut);
+      yield* Queue.take(asked);
+
+      expect(told).toContain(`tower's reconciler applies generation ${first}, attempt 5`);
+      expect(lines("fleet-1")).not.toContain(
+        `tower's reconciler applies generation ${first}, attempt 5`,
+      );
+      expect(live.running("fleet-1", "deploy-tower")).toBe(false);
+      expect(
+        Exit.isSuccess(
+          yield* live
+            .follow("fleet-1", "deploy-tower")
+            .pipe(Stream.runDrain, Effect.timeout("1 second"), Effect.exit),
+        ),
+      ).toBe(true);
+
+      // A step that ended where Live kept nothing of it, as a promotion that doesn't wait after a restart,
+      // gets nothing live of its apply.
+      yield* sql`update steps set status = 'passed' where run_id = 'fleet-2'`;
+      const second = yield* generation(2);
+      yield* Queue.take(asked);
+
+      expect(told).toContain(`tower's reconciler applies generation ${second}`);
+      expect(lines("fleet-2")).toEqual([]);
+      expect(live.running("fleet-2")).toBe(false);
+    }).pipe(Effect.provide(Live.layer), Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
   it.live("give a retried step a new generation", () =>
     Effect.gen(function* () {
       const { sql, generation } = yield* reconcilers();
@@ -1102,6 +1324,7 @@ describe("a host's drift", () => {
     agent: "tower",
     system: { running, profile: running },
     reportedAt,
+    sampledAt: null,
   });
 
   it("is none once the generation applied, whatever an older report said", () => {

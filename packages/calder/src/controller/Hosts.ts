@@ -7,6 +7,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -33,21 +34,28 @@ export interface Report {
   readonly host: string;
   readonly agent: string;
   readonly system: HostSystem | null;
+  /** When the agent read it, by the controller's clock as far as it knows: never ahead of it. */
   readonly reportedAt: number;
+  /** When the agent began to read it, by its own clock, or null when it didn't say, as an older one. */
+  readonly sampledAt: number | null;
 }
 
 /** Records what `agent`, the one that deploys `host`, reported on connecting. */
 export const report = (state: Report) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const { host, agent, system, reportedAt } = state;
+    const { host, agent, system, reportedAt, sampledAt } = state;
 
-    // A reading older than the one kept, as one sent before a reconnect that arrives after it, says nothing new.
-    yield* sql`insert into host_states (host, running, profile, agent, reported_at)
-      values (${host}, ${system?.running ?? null}, ${system?.profile ?? null}, ${agent}, ${reportedAt})
+    // A reading older than the one kept, as one sent before a reconnect that arrives after it, says nothing
+    // new: by the agent's own clock where both readings have it.
+    yield* sql`insert into host_states (host, running, profile, agent, reported_at, sampled_at)
+      values (${host}, ${system?.running ?? null}, ${system?.profile ?? null}, ${agent}, ${reportedAt}, ${sampledAt})
       on conflict (host) do update set running = excluded.running, profile = excluded.profile,
-        agent = excluded.agent, reported_at = excluded.reported_at
-      where excluded.reported_at >= host_states.reported_at or excluded.agent != host_states.agent`;
+        agent = excluded.agent, reported_at = excluded.reported_at, sampled_at = excluded.sampled_at
+      where excluded.agent != host_states.agent or case
+        when excluded.sampled_at is null or host_states.sampled_at is null
+          then excluded.reported_at >= host_states.reported_at
+        else excluded.sampled_at >= host_states.sampled_at end`;
   });
 
 /** A host's newest promotion: what it should run. */
@@ -207,11 +215,28 @@ const leftOn = (result: JobResult | null) =>
       : null;
 
 /**
+ * Whether the agent read its host after the host's last switch ended. Both clocks are the host's where its
+ * worker said when the switch ended; a switch whose worker never said, as a lost one, goes by the
+ * controller's.
+ */
+const readSince = (reported: Report, last: Switch | undefined) => {
+  const ended =
+    last?.result?._tag === "Passed" || last?.result?._tag === "Failed"
+      ? last.result.endedAt
+      : undefined;
+
+  return ended !== undefined && reported.sampledAt !== null
+    ? reported.sampledAt > ended
+    : reported.reportedAt > (last?.endedAt ?? 0);
+};
+
+/**
  * Since when a host hasn't run what it should, or null while it does or should run nothing: since its newest
  * promotion, or since that generation's switch last applied. What the host runs is its last switch's own
- * outcome, or its agent's report when that is newer: a report taken while a switch ran, or before the last
- * one ended, can name a system the host ran only for seconds, such as a drill's before it went back. An
- * agent that reports only on connecting, as an older one does, so never makes a host look drifted.
+ * outcome, or its agent's report when the agent read the host after that: a report taken while a switch
+ * ran, or before the last one ended, can name a system the host ran only for seconds, such as a drill's
+ * before it went back. An agent that reports only on connecting, as an older one does, so never makes a
+ * host look drifted.
  */
 export const driftSince = (
   want: Desired | undefined,
@@ -223,7 +248,7 @@ export const driftSince = (
   const switching = newest[0]?.status === "applying";
 
   const told = reported?.system ?? null;
-  const fresh = told !== null && !switching && (reported?.reportedAt ?? 0) > (last?.endedAt ?? 0);
+  const fresh = reported !== undefined && told !== null && !switching && readSince(reported, last);
   const left = leftOn(last?.result ?? null);
   const runs = fresh ? told.running : (left?.running ?? null);
   const boots = fresh ? told.profile : (left?.profile ?? null);
@@ -311,7 +336,8 @@ export const list = Effect.gen(function* () {
     profile: string | null;
     agent: string;
     reported_at: number;
-  }>`select host, running, profile, agent, reported_at from host_states order by host`;
+    sampled_at: number | null;
+  }>`select host, running, profile, agent, reported_at, sampled_at from host_states order by host`;
 
   return rows.map((r): Report => ({
     host: r.host,
@@ -319,6 +345,7 @@ export const list = Effect.gen(function* () {
     system:
       r.running === null || r.profile === null ? null : { running: r.running, profile: r.profile },
     reportedAt: r.reported_at,
+    sampledAt: r.sampled_at,
   }));
 });
 
@@ -487,6 +514,12 @@ const diedAttempts = 3;
 /** How long a desired generation whose apply died waits before it runs again: 30 s, doubling to 30 minutes. */
 export const backoff = (died: number) => Math.min(30_000 * 2 ** Math.max(0, died - 1), 1_800_000);
 
+/** How often a switch's outcome is written again while SQLite refuses it: from 100 ms, doubling to 30 s. */
+const endedAgain = Schedule.min([
+  Schedule.exponential("100 millis"),
+  Schedule.spaced("30 seconds"),
+]);
+
 /** What a host's reconciler does next. */
 export type Next =
   | { readonly _tag: "Idle" }
@@ -578,6 +611,19 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
 
     const db = <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
       effect.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
+
+    /**
+     * Writes how a switch ended, again until it lands, as once SQLite failed for a while: the step that waits
+     * reads it there, and the host's reconciler goes on from it.
+     */
+    const ended = <A>(write: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
+      write.pipe(
+        Effect.tapError((error) =>
+          Effect.logWarning("recording how a host's switch ended failed; trying again", error),
+        ),
+        Effect.retry(endedAgain),
+        db,
+      );
 
     interface Host {
       readonly lock: Semaphore.Semaphore;
@@ -687,7 +733,7 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
         const outcome: JobResult = status === "died" ? { _tag: "Died", message: reason } : result;
 
         const now = yield* Clock.currentTimeMillis;
-        yield* db(sql`update host_applies set status = ${status}, reason = ${reason}, result = ${JSON.stringify(outcome)},
+        yield* ended(sql`update host_applies set status = ${status}, reason = ${reason}, result = ${JSON.stringify(outcome)},
           ended_at = ${now} where job = ${job}`);
         yield* world.forget(job);
 
@@ -753,8 +799,8 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
 
     /**
      * The outcome of an attempt whose own work failed, as when the jobs journal can't be written on a full
-     * disk: died, so its step ends rather than waits, and so does its row where it can still be written. A
-     * stopping controller's interruption stays one.
+     * disk: died, so its step ends rather than waits, and so does its row. A stopping controller's
+     * interruption stays one.
      */
     const broke =
       (failed: Attempt) =>
@@ -766,10 +812,8 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
         return Effect.gen(function* () {
           if (failed.job === undefined) return outcome;
           const now = yield* Clock.currentTimeMillis;
-          yield* sql`update host_applies set status = 'died', reason = ${reason}, result = ${JSON.stringify(outcome)},
-            ended_at = ${now} where job = ${failed.job} and status = 'applying'`.pipe(
-            Effect.ignoreCause,
-          );
+          yield* ended(sql`update host_applies set status = 'died', reason = ${reason}, result = ${JSON.stringify(outcome)},
+            ended_at = ${now} where job = ${failed.job} and status = 'applying'`);
 
           return outcome;
         });
@@ -923,8 +967,8 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
             );
         });
 
-        // An apply whose own work failed after its agent took it, as on a full disk, ends died where its row
-        // can still be written, so it neither stays open nor keeps its step waiting until a restart.
+        // An apply whose own work failed after its agent took it, as on a full disk, ends died, so it neither
+        // stays open nor keeps its step waiting until a restart.
         yield* ran.pipe(
           Effect.tapCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
@@ -933,9 +977,9 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
                 if (placed === undefined) return;
                 const reason = `the host's reconciler failed: ${Cause.pretty(cause).split("\n")[0]}`;
                 const now = yield* Clock.currentTimeMillis;
-                yield* sql`update host_applies set status = 'died', reason = ${reason},
+                yield* ended(sql`update host_applies set status = 'died', reason = ${reason},
                   result = ${JSON.stringify({ _tag: "Died", message: reason })}, ended_at = ${now}
-                  where job = ${placed} and status = 'applying'`.pipe(Effect.ignoreCause);
+                  where job = ${placed} and status = 'applying'`);
               }),
           ),
         );
@@ -1375,16 +1419,42 @@ const switchWithin = Duration.minutes(130);
 export const applyTimeout = (spec: ApplyJob) =>
   2 * (Duration.toMillis(realiseWithin) + Duration.toMillis(switchWithin) + spec.probes.withinMs);
 
+/**
+ * Writes the events of a generation's applies into the log of the step that promoted it (StepLog `logTo`),
+ * live only while that step runs: an apply runs on after its step ended, as after a wait that gave up on
+ * it, or a promotion that doesn't wait for it.
+ */
+export const stepLog =
+  (sql: SqlClient.SqlClient, logTo: ReturnType<typeof StepLog.logTo>) =>
+  (runId: string, step: string) => {
+    const runs = sql<Pick<Rows.StepRow, "status">>`select status from steps
+      where run_id = ${runId} and name = ${step}`.pipe(
+      Effect.map(([row]) => row !== undefined && !Rows.terminal(row.status)),
+      Effect.orElseSucceed(() => false),
+    );
+
+    /** Null once the run turned out to be gone. */
+    let write: ((event: JobEvent) => Effect.Effect<void>) | null | undefined;
+
+    return (event: JobEvent) =>
+      Effect.gen(function* () {
+        if (write === undefined) {
+          const run = yield* Rows.loadRun(runId);
+          const row = run === undefined ? undefined : yield* Rows.loadStep(runId, step);
+          write =
+            run === undefined ? null : logTo(run, step, row?.span_id ?? run.span_id, null, runs);
+        }
+
+        if (write !== null) yield* write(event);
+      }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+  };
+
 /** The reconcilers of the controller's hosts, on Jobs. */
 export const layer = Layer.effect(Hosts)(
   Effect.gen(function* () {
     const jobs = yield* Jobs;
     const cache = yield* Cache;
     const sql = yield* SqlClient.SqlClient;
-    const logTo = StepLog.logTo(yield* Live, yield* Telemetry);
-
-    const db = <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
-      effect.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
 
     return yield* make({
       run: (spec, options) =>
@@ -1426,25 +1496,7 @@ export const layer = Layer.effect(Hosts)(
               ? [{ host: a.spec.deploy.host, done: jobs.settled(a.id) }]
               : [],
           ),
-      log: (runId, step) => {
-        const target = Effect.cached(
-          Effect.gen(function* () {
-            const run = yield* db(Rows.loadRun(runId));
-            const row = run === undefined ? undefined : yield* db(Rows.loadStep(runId, step));
-
-            return run === undefined
-              ? undefined
-              : logTo(run, step, row?.span_id ?? run.span_id, null);
-          }),
-        );
-
-        return (event) =>
-          Effect.gen(function* () {
-            const write = yield* yield* target;
-
-            if (write !== undefined) yield* write(event);
-          });
-      },
+      log: stepLog(sql, StepLog.logTo(yield* Live, yield* Telemetry)),
     });
   }),
 );

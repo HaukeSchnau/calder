@@ -9,10 +9,20 @@ import type { Telemetry } from "./Telemetry.ts";
 export const plain = (text: string) =>
   text.replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
 
-/** Writes a job's log lines into a step's log: its run's live view and the telemetry logs under the step's span. */
+/**
+ * Writes a job's log lines into a step's log: its run's live view and the telemetry logs under the step's
+ * span. Work that can outlive its step, as a host's apply, says whether the step still `runs`: once it
+ * doesn't, or Live finished its lines, they go only to telemetry, so the step's live log stays finished.
+ */
 export const logTo =
   (live: Live["Service"], telemetry: Telemetry["Service"]) =>
-  (run: Rows.RunRow, step: string, spanId: string, shard: number | null) =>
+  (
+    run: Rows.RunRow,
+    step: string,
+    spanId: string,
+    shard: number | null,
+    runs?: Effect.Effect<boolean>,
+  ) =>
   (event: JobEvent) =>
     Effect.gen(function* () {
       if (event._tag !== "Log") return;
@@ -25,14 +35,16 @@ export const logTo =
             ? "error"
             : "info";
 
-      live.append(run.id, {
-        step,
-        shard,
-        stream: event.stream,
-        level,
-        timestamp: event.timestamp,
-        text,
-      });
+      // Read after `runs`, with nothing between, as the step's end finishes Live after its row.
+      if (runs === undefined || ((yield* runs) && !live.finished(run.id, step)))
+        live.append(run.id, {
+          step,
+          shard,
+          stream: event.stream,
+          level,
+          timestamp: event.timestamp,
+          text,
+        });
       yield* telemetry.log({
         parent: { traceId: run.trace_id, spanId },
         timestamp: event.timestamp,

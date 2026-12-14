@@ -1170,6 +1170,7 @@ export const simulate = (scenario: Scenario) =>
           changes: Stream.empty,
           append: () => undefined,
           finish: () => undefined,
+          finished: () => false,
           lines: () => [],
           follow: () => Stream.empty,
           running: () => false,
