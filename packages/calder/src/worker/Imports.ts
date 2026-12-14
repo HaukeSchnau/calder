@@ -50,6 +50,12 @@ const targets = (value: unknown): ReadonlyArray<string> =>
         ? Object.values(value).flatMap(targets)
         : [];
 
+/**
+ * Orders the manifests that contain a file, nearest last. Of two such directories the inner one is the
+ * longer path; the root, ".", is shallower than any, also than a one-letter one.
+ */
+const depth = (dir: string) => (dir === "." ? 0 : dir.length);
+
 /** Where a key of an `exports` or `imports` map points: its own entry, or else every `*` pattern it matches. */
 const mapped = (map: Record<string, unknown>, key: string): ReadonlyArray<string> =>
   Object.hasOwn(map, key)
@@ -148,7 +154,7 @@ export const make = (repo: Repo, workspace: ReadonlyArray<string>) =>
       for (const pkg of packages) {
         if (
           (pkg.dir === "." || path.startsWith(`${pkg.dir}/`)) &&
-          (best === undefined || pkg.dir.length > best.dir.length)
+          (best === undefined || depth(pkg.dir) > depth(best.dir))
         )
           best = pkg;
       }
@@ -198,7 +204,7 @@ export const make = (repo: Repo, workspace: ReadonlyArray<string>) =>
       for (const s of scopes) {
         if (
           (s.dir === "." || from.startsWith(`${s.dir}/`)) &&
-          (scope === undefined || s.dir.length > scope.dir.length)
+          (scope === undefined || depth(s.dir) > depth(scope.dir))
         )
           scope = s;
       }
