@@ -355,7 +355,9 @@ export const make = (world: World) =>
       );
 
     // Apply jobs whose workers ran on while the controller restarted: followed before anything else may
-    // switch their hosts. A row whose worker none runs any more ended unseen.
+    // switch their hosts. A row whose worker none runs any more ended unseen, such as one the controller died
+    // over just after its worker was lost or never started it: retired, so its step runs it again, which an
+    // Apply survives in whatever state it left the host (worker/Deploy.ts `pending`).
     const adopted = world.adopted();
     const now = yield* Clock.currentTimeMillis;
 
@@ -365,7 +367,8 @@ export const make = (world: World) =>
 
     for (const { job } of open.filter((o) => !adopted.some((a) => a.id === o.job)))
       yield* db(sql`update host_applies set status = 'died', ended_at = ${now},
-        reason = 'the controller restarted, and no agent runs its worker any more' where job = ${job}`);
+        reason = 'the controller restarted, and no agent runs its worker any more', retired = 1
+        where job = ${job}`);
 
     // One permit per host, however many of its workers ran on, so the restart never waits on itself. Each is
     // known before the layer is up, so a step that asks finds its trial.
@@ -495,10 +498,17 @@ export const make = (world: World) =>
               const outcome = yield* ended(trial.run, trial.step);
 
               if (outcome !== undefined) return outcome;
-              const unpublished = yield* trial.publish;
 
-              if (unpublished !== undefined)
-                return { _tag: "Died", message: unpublished } satisfies JobResult;
+              // A run that stopped, or stops meanwhile, gets no trial, whatever the publish says.
+              const published = yield* Effect.raceFirst(
+                Effect.as(trial.stop, undefined),
+                Effect.map(trial.publish, (unpublished) => ({ unpublished })),
+              );
+
+              if (published === undefined) return null;
+
+              if (published.unpublished !== undefined)
+                return { _tag: "Died", message: published.unpublished } satisfies JobResult;
               followed = yield* start(trial, key);
             } else {
               followed.started = trial.onStart;

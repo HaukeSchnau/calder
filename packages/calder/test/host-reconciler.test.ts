@@ -8,6 +8,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Queue from "effect/Queue";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import * as Scope from "effect/Scope";
 import * as Migrator from "effect/sql/Migrator";
@@ -631,7 +632,7 @@ describe("the host reconciler", () => {
   );
 
   it.live(
-    "runs a trial again whose worker a restart left never started it, unless its run was cancelled",
+    "runs a trial again that a restart left without a worker, unless its run stopped meanwhile",
     () =>
       Effect.gen(function* () {
         const db = new DatabaseSync(":memory:");
@@ -651,17 +652,23 @@ describe("the host reconciler", () => {
           trial: { run, step: "drill-tower" },
         });
 
+        // A row whose job the controller lost track of as it died: its worker's journal row went first.
+        yield* sql`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at)
+          values ('tower', 'trial', 0, ${apply("fleet-3").system}, 'job-forgotten', 'fleet-3', 'drill-tower', 'applying', 0)`;
+
         // Two workers the last controller placed, which asked for their jobs only after the restart.
         const neverStarted = Deferred.makeUnsafe<null>();
-        const asked = Deferred.makeUnsafe<Deferred.Deferred<JobResult>>();
+        const asked: Array<Deferred.Deferred<JobResult>> = [];
+        const started = yield* Queue.unbounded<string>();
 
         const hosts = yield* Hosts.make({
-          run: () =>
+          run: (spec) =>
             Effect.gen(function* () {
               const done = Deferred.makeUnsafe<JobResult>();
-              yield* Deferred.succeed(asked, done);
+              asked.push(done);
+              yield* Queue.offer(started, spec.trial!.run);
 
-              return { result: yield* Deferred.await(done), id: "job-new" };
+              return { result: yield* Deferred.await(done), id: `job-${spec.trial!.run}` };
             }),
           adopted: () => [
             { id: "job-old", spec: apply("fleet-1") },
@@ -676,29 +683,52 @@ describe("the host reconciler", () => {
           Effect.provideService(SqlClient.SqlClient, sql),
         );
 
-        const step = yield* hosts
-          .trial({
-            host: "tower",
-            system: apply("fleet-1").system,
-            probes: apply("fleet-1").probes,
-            run: "fleet-1",
-            step: "drill-tower",
-            publish: Effect.undefined,
-            onEvent: () => Effect.void,
-            onStart: Effect.void,
-            onWaiting: () => Effect.void,
-            stop: Effect.never,
-          })
-          .pipe(Effect.forkChild);
+        const trial = (run: string, overrides: Partial<Hosts.Trial> = {}) =>
+          hosts
+            .trial({
+              host: "tower",
+              system: apply(run).system,
+              probes: apply(run).probes,
+              run,
+              step: "drill-tower",
+              publish: Effect.undefined,
+              onEvent: () => Effect.void,
+              onStart: Effect.void,
+              onWaiting: () => Effect.void,
+              stop: Effect.never,
+              ...overrides,
+            })
+            .pipe(Effect.forkChild);
 
+        const first = yield* trial("fleet-1");
         const cancelled = yield* hosts.settled("fleet-2", "drill-tower").pipe(Effect.forkChild);
         yield* Deferred.succeed(neverStarted, null);
 
         // The cancelled run's step gets nothing, and the other runs its trial afresh.
         expect(yield* Fiber.join(cancelled)).toBeUndefined();
-        yield* Deferred.succeed(yield* Deferred.await(asked), passed);
-        expect(yield* Fiber.join(step)).toEqual(passed);
-        expect(yield* sql`select job from host_applies`).toEqual([]);
+        expect(yield* Queue.take(started)).toBe("fleet-1");
+        yield* Deferred.succeed(asked[0]!, passed);
+        expect(yield* Fiber.join(first)).toEqual(passed);
+
+        // The forgotten one runs again too.
+        const third = yield* trial("fleet-3");
+        expect(yield* Queue.take(started)).toBe("fleet-3");
+        yield* Deferred.succeed(asked[1]!, failed);
+        expect(yield* Fiber.join(third)).toEqual(failed);
+
+        // A run that stops while its system is published gets no trial, though the publish then fails.
+        const stop = Deferred.makeUnsafe<void>();
+        const publishing = Deferred.makeUnsafe<string | undefined>();
+
+        const fourth = yield* trial("fleet-4", {
+          publish: Deferred.await(publishing),
+          stop: Deferred.await(stop),
+        });
+
+        yield* Deferred.succeed(stop, undefined);
+        yield* Deferred.succeed(publishing, "the binary cache doesn't answer");
+        expect(yield* Fiber.join(fourth)).toBeNull();
+        expect(asked).toHaveLength(2);
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 });

@@ -312,7 +312,8 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   holds the lease, and a deploy that got the lease waits while a trial switches. The step waits for its
   trial and takes its `Deployed` or `DeployFailed`, and a trial whose worker was lost ends the step as died,
   with what the host runs then. A trial runs once per attempt of its step: a restart finds the one the step
-  has, and only a retry of the step runs it again. A run cancelled before the host's agent took its trial
+  has, and runs it again only if it left it without a worker, as when the worker never fetched its job;
+  otherwise only a retry of the step runs it again. A run cancelled before the host's agent took its trial
   withdraws it, and one that started finishes, also across a restart. A restarted controller follows the
   Apply jobs its agents still run before it starts any switch, so two never run on a host at once. A trial
   is no deploy of its run's, so a schedule that only runs one doesn't count as deploying.
