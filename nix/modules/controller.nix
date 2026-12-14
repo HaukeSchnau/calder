@@ -612,6 +612,10 @@ in
         wantedBy = [ "multi-user.target" ];
         after = [ "network-online.target" ];
         wants = [ "network-online.target" ];
+        # A switch restarts it after activation instead of stopping it before: on srv-2 the switch ran on for
+        # 8 to 60 s between the stop and the start, while no agent could reach a controller. Its start, which
+        # writes agents.json and loads its secrets, still comes after activation.
+        stopIfChanged = false;
         path = tools;
         environment = {
           HOME = stateDir;
