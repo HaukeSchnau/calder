@@ -437,6 +437,11 @@ export class Agents extends Context.Service<
          * once the worker runs knows it and takes it over (`adopt`).
          */
         readonly placing?: (placement: Placement) => Effect.Effect<void>;
+        /**
+         * Completes once the job is no longer wanted: one that still waits gives up with -2, and one an
+         * agent took meanwhile runs.
+         */
+        readonly withdraw?: Effect.Effect<void>;
       },
     ) => Effect.Effect<number>;
     /**
@@ -497,6 +502,11 @@ export class Agents extends Context.Service<
       auth: { readonly token: string; readonly name: string },
       job: string,
       code: number,
+    ) => Effect.Effect<void, Unauthorized>;
+    /** What the host a connected agent deploys runs and boots now, which `report` records. */
+    readonly system: (
+      auth: { readonly token: string; readonly name: string },
+      system: HostSystem | null,
     ) => Effect.Effect<void, Unauthorized>;
     /** `refusing` says why the agent's host admits no job now; it then takes only deploys. */
     readonly offer: (
@@ -1734,6 +1744,7 @@ export const make = (
 
         const given = Deferred.await(waiter.abandoned).pipe(
           options?.within === undefined ? (e) => e : Effect.raceFirst(stalled(options.within)),
+          Effect.raceFirst(options?.withdraw ?? Effect.never),
           Effect.as(undefined),
         );
 
@@ -2049,6 +2060,22 @@ export const make = (
           Effect.suspend(() =>
             placed.get(job)?.agent === auth.name ? finish(job, code) : Effect.void,
           ),
+        ),
+      ),
+    system: (auth, system) =>
+      check(auth).pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            const deploys = connections.get(auth.name)?.deploys ?? null;
+
+            if (deploys !== null)
+              yield* report({
+                host: deploys,
+                agent: auth.name,
+                system,
+                reportedAt: yield* Clock.currentTimeMillis,
+              });
+          }),
         ),
       ),
     offer: (auth, slots, room, refusing = null) =>

@@ -160,7 +160,10 @@ export const handlers = UiRpcs.toLayer(
                   since: status?.since ?? last[0]?.at ?? null,
                   healthy: status?.healthy ?? null,
                   url: null,
-                  deployingRun: holderJob?.spec.run.id ?? null,
+                  deployingRun:
+                    holderJob === undefined || holderJob.spec._tag === "Apply"
+                      ? null
+                      : holderJob.spec.run.id,
                 } satisfies Domain.Deployment;
               }),
             { concurrency: "unbounded" },
@@ -424,7 +427,12 @@ export const handlers = UiRpcs.toLayer(
               buildsMax: config.jobs.slots.builds,
             },
             agents: usage,
-            hosts: Hosts.view(config.agents?.deploys ?? {}, yield* db(Hosts.list), usage),
+            hosts: Hosts.view(
+              config.agents?.deploys ?? {},
+              yield* db(Hosts.list),
+              usage,
+              yield* db(Hosts.lastApplies),
+            ),
           } satisfies Domain.Overview;
         }),
       changes: () => live.changes,

@@ -115,7 +115,8 @@ export function HostSlots({
 
 /**
  * The hosts agents deploy: whether each one's agent is connected, the system it runs, the one it boots
- * when that differs, and when its agent reported them. Absent from older controllers.
+ * when that differs, when its agent reported them, and the last switch its reconciler started. Absent from
+ * older controllers.
  */
 export function Hosts({ hosts }: { readonly hosts: ReadonlyArray<Domain.HostState> }) {
   const now = useNow();
@@ -124,7 +125,7 @@ export function Hosts({ hosts }: { readonly hosts: ReadonlyArray<Domain.HostStat
     <section className="recent" aria-label="Hosts">
       <header className="osec-h">
         <h2>Hosts</h2>
-        <span className="dim">what each host runs, as its agent reported on connecting</span>
+        <span className="dim">what each host runs, as its agent last reported</span>
       </header>
       {hosts.map((h) => (
         <div key={h.host} className="hrow">
@@ -157,6 +158,18 @@ export function Hosts({ hosts }: { readonly hosts: ReadonlyArray<Domain.HostStat
           </span>
           <span className="h-at dim tnum">
             {h.reportedAt === null ? "" : ago(h.reportedAt, now)}
+          </span>
+          <span
+            className={h.apply?.status === "died" ? "h-apply heat" : "h-apply dim"}
+            data-tip={
+              h.apply === null || h.apply === undefined || h.apply.reason === ""
+                ? undefined
+                : h.apply.reason
+            }
+          >
+            {h.apply === null || h.apply === undefined
+              ? ""
+              : `${h.apply.kind}${h.apply.step === null ? "" : ` ${h.apply.step}`} ${h.apply.status} ${ago(h.apply.endedAt ?? h.apply.startedAt, now)}`}
           </span>
         </div>
       ))}

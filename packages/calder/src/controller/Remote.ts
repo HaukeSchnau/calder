@@ -23,6 +23,7 @@ export const agentHandlers = AgentRpcs.toLayer(
     return {
       work: ({ token, name, ...agent }) => agents.connect({ token, name }, agent),
       exited: ({ token, name, job, code }) => agents.exited({ token, name }, job, code),
+      system: ({ token, name, system }) => agents.system({ token, name }, system),
       offer: ({ token, name, slots, room, refusing }) =>
         agents.offer({ token, name }, slots, room, refusing),
     };
@@ -83,7 +84,7 @@ export const cgi = <E>(stdout: Stream.Stream<Uint8Array, E>) =>
  * from disk through `RunInfo.mirrors`.
  */
 export const readable = (spec: Job, project: string, known: ReadonlySet<string>) =>
-  project === spec.run.project ||
+  (spec._tag !== "Apply" && project === spec.run.project) ||
   (spec._tag === "Step" && spec.evaluate !== undefined && known.has(project));
 
 /**

@@ -2219,7 +2219,7 @@ a.cell.host:hover .heat {
 
 .hrow {
   display: grid;
-  grid-template-columns: 132px 160px minmax(0, 1fr) minmax(0, 0.8fr) 52px;
+  grid-template-columns: 132px 160px minmax(0, 1fr) minmax(0, 0.8fr) 52px minmax(0, 1fr);
   column-gap: 12px;
   align-items: center;
   height: 27px;
@@ -2986,7 +2986,8 @@ a.sb:hover {
     height: 32px;
   }
   .hrow .h-agent,
-  .hrow .h-boot {
+  .hrow .h-boot,
+  .hrow .h-apply {
     display: none;
   }
   .jrow .jn,

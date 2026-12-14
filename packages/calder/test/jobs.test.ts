@@ -683,7 +683,8 @@ describe("a build evaluation on an evaluator agent of another platform", () => {
 
         const [start] = orders;
         expect(start?._tag).toBe("Start");
-        expect(jobs.get((start as { job: string }).job)?.spec.run.system).toBe("aarch64-linux");
+        const spec = jobs.get((start as { job: string }).job)?.spec;
+        expect(spec?._tag === "Step" && spec.run.system).toBe("aarch64-linux");
       }).pipe(Effect.scoped),
   );
 });

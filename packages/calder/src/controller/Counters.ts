@@ -29,3 +29,12 @@ export const nextAtLeast = (name: string, min: number) =>
 
     return rows[0]!.value;
   });
+
+/** A counter's value without incrementing it: 0 for one that never counted. */
+export const current = (name: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{ value: number }>`select value from counters where name = ${name}`;
+
+    return rows[0]?.value ?? 0;
+  });

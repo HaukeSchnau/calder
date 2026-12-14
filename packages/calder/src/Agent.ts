@@ -60,6 +60,12 @@ export const hostSystem = (
   }
 };
 
+/**
+ * How often an agent that deploys a host tells the controller what the host runs and boots, beside its
+ * connect: a switch by other means, or a report the controller failed to record, shows within this.
+ */
+const systemEvery = "1 minute";
+
 /** How often an agent with an admission command asks whether its host admits jobs (`refusal`). */
 const admissionEvery = "30 seconds";
 
@@ -774,6 +780,15 @@ export const run = (options: Options) =>
         Effect.forkScoped,
       );
     }
+
+    // An older controller doesn't know the call, and answers with a defect.
+    if (options.deploys !== null)
+      yield* Effect.suspend(() => client.system({ ...auth, system: hostSystem() })).pipe(
+        Effect.ignoreCause,
+        Effect.repeat(Schedule.spaced(systemEvery)),
+        Effect.delay(systemEvery),
+        Effect.forkScoped,
+      );
 
     // Every round, not only on a change: an offer before the controller took the connection is lost.
     if (options.admission !== null) {

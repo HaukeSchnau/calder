@@ -16,8 +16,10 @@ import { type AgentUsage, Agents, make as makeAgents } from "#/controller/Agents
 import { Cache } from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
 import type { Config } from "#/controller/Config.ts";
-import { Gitea } from "#/controller/Gitea.ts";
 import type { Gate } from "#/controller/Gate.ts";
+import { Estimates } from "#/controller/Estimates.ts";
+import { Gitea } from "#/controller/Gitea.ts";
+import { Hosts } from "#/controller/Hosts.ts";
 import { type Adopted, Jobs } from "#/controller/Jobs.ts";
 import * as Live from "#/controller/Live.ts";
 import { Mirror } from "#/controller/Mirror.ts";
@@ -51,6 +53,15 @@ import { config } from "./config.ts";
 import { insertRun, insertStep, layer as sqlite } from "./sqlite.ts";
 
 export const unused = () => Effect.die(new Error("not used by these tests"));
+
+/** No step has an estimate yet. */
+export const noEstimates: Layer.Layer<Estimates> = Layer.succeed(Estimates)({
+  steps: () => Effect.succeed(new Map()),
+} as unknown as Estimates["Service"]);
+
+/** Hosts whose reconcilers run no trial, so `Deploy.host`'s lease never waits for one. */
+export const noTrials = (trial: Hosts["Service"]["trial"] = unused): Layer.Layer<Hosts> =>
+  Layer.succeed(Hosts)({ trial, settled: () => Effect.undefined, idle: () => Effect.void });
 
 /** `app-2`'s commit. */
 export const sha = "5".repeat(40);
@@ -139,11 +150,18 @@ export interface Drive {
     readonly unanswered?: number;
   };
   /** The controller's `agents.deploys`: who deploys each host, and which projects may. None by default. */
+  /** Runs the trials the run's steps ask for (Hosts `trial`). */
+  readonly trials?: Hosts["Service"]["trial"];
   readonly deploys?: Readonly<
     Record<string, { readonly agent: string; readonly projects: ReadonlyArray<string> }>
   >;
   /** The controller's `untrustedBranches`, none by default. */
   readonly untrustedBranches?: ReadonlyArray<string>;
+  /**
+   * A run Calder doesn't trust whatever its event, as Workflow `create` makes a fork's rerun or a push to a
+   * branch `untrustedBranches` lists: trust `pr`, run as a fork's.
+   */
+  readonly untrusted?: boolean;
   /** Whether the controller publishes to the binary cache (Config `cache.publish`), which agents' builds need. */
   readonly publishes?: boolean;
   /** How long Gitea takes to take a commit status, none by default. */
@@ -245,6 +263,7 @@ export const drive = ({
   steps: planned,
   passed = [],
   cache = { has: () => Effect.succeed(false), publish: unused },
+  trials,
   value = () => null,
   work = () => Effect.void,
   result = () => undefined,
@@ -264,6 +283,7 @@ export const drive = ({
   defaultBranchLater,
   meanwhile = Effect.void,
   untrustedBranches,
+  untrusted = false,
   publishes = false,
   deploys,
   defaultBranch,
@@ -292,7 +312,10 @@ export const drive = ({
 }: Drive) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const trust = event._tag === "PullRequest" || event._tag === "Check" ? "pr" : "trusted";
+
+    const trust =
+      untrusted || event._tag === "PullRequest" || event._tag === "Check" ? "pr" : "trusted";
+
     const pr = event._tag === "PullRequest" ? event.number : null;
 
     const plan: PlanSpec = {
@@ -325,7 +348,7 @@ export const drive = ({
         yield* sql`insert into lease_steps (project, step, run) values ('app', ${s.name}, ${s.lease})`;
     }
 
-    const fork = event._tag === "PullRequest" && event.fork ? 1 : 0;
+    const fork = untrusted || (event._tag === "PullRequest" && event.fork) ? 1 : 0;
     yield* sql`insert into runs (id, project, number, event, sha, branch, pr, commit_title, author, commit_time, trust, status, created_at,
         started_at, trace_id, span_id, rerun_of, fork, reuse, app, shells)
       values ('app-2', 'app', ${number}, ${JSON.stringify(event)}, ${sha}, 'main', ${pr}, 'title', 'hauke', 2, ${trust}, ${unplanned ? "queued" : "running"},
@@ -760,9 +783,12 @@ export const drive = ({
         openPulls: unused,
         closedPulls: unused,
       }),
+      noTrials(trials),
       Layer.succeed(Jobs)({
         run: (job, options) =>
           Effect.gen(function* () {
+            if (job._tag === "Apply") return yield* unused();
+
             if (job._tag === "Step" && options.offload === true && !(yield* takes(job.step))) {
               return {
                 result: { _tag: "Lost", message: "no agent had a free slot" },
@@ -868,6 +894,8 @@ export const drive = ({
             const job = adopted.find((a) => a.id === id)!;
             adopted.splice(adopted.indexOf(job), 1);
             const spec = job.spec;
+
+            if (spec._tag === "Apply") return yield* unused();
             const usage = { cpuSeconds: null, memoryPeakBytes: null };
 
             if (spec._tag === "Plan") {
@@ -897,7 +925,7 @@ export const drive = ({
 
             if (job === undefined) return;
             adopted.splice(adopted.indexOf(job), 1);
-            jobs.push(`${job.spec._tag === "Plan" ? "plan" : job.spec.step} (abandoned)`);
+            jobs.push(`${job.spec._tag === "Step" ? job.spec.step : "plan"} (abandoned)`);
             yield* Deferred.succeed(settledOf(id), undefined);
           }),
         authorize: unused,

@@ -25,6 +25,7 @@ import { type JobResult, WorkerRpcs } from "#/Protocol.ts";
 import { layerClient } from "#/worker/Client.ts";
 import { config } from "./config.ts";
 import { layer as sqlite } from "./sqlite.ts";
+import { noEstimates, noTrials } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -68,7 +69,7 @@ describe("the worker server", () => {
         Layer.succeed(Jobs)({ authorize: () => Effect.succeed(job) } as unknown as Jobs["Service"]),
         Layer.succeed(Leases)({} as unknown as Leases["Service"]),
         Layer.succeed(Fleet)({} as unknown as Fleet["Service"]),
-        Layer.succeed(Live)({} as unknown as Live["Service"]),
+        Layer.succeed(Live)({ publish: () => Effect.void } as unknown as Live["Service"]),
         // Gitea answers the worker's ask for its branch's head only once the publish died.
         Layer.succeed(Gitea)({ head: () => Deferred.await(head) } as unknown as Gitea["Service"]),
         Layer.succeed(Projects)({
@@ -82,6 +83,8 @@ describe("the worker server", () => {
         } as unknown as Projects["Service"]),
         Layer.succeed(Cache)({} as unknown as Cache["Service"]),
         Layer.succeed(Comments)({} as unknown as Comments["Service"]),
+        noTrials(),
+        noEstimates,
         Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(
           {} as unknown as ChildProcessSpawner.ChildProcessSpawner["Service"],
         ),

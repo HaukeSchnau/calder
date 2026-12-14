@@ -24,7 +24,9 @@ export const busy = (
           ? `${job.spec.run.id} plan`
           : job.spec._tag === "Generate"
             ? `${job.spec.run.project}'s merge generating ${job.spec.attr}`
-            : `${job.spec.run.project}'s merge regenerating ${job.spec.regenerated.files.join(", ")}`;
+            : job.spec._tag === "Regenerate"
+              ? `${job.spec.run.project}'s merge regenerating ${job.spec.regenerated.files.join(", ")}`
+              : `${job.spec.host}'s ${job.spec.trial === null ? "apply" : "trial"} of ${job.spec.system}`;
 
     if (job.lease !== undefined) return [`${what} holds the deploy lease ${job.lease.project}`];
 

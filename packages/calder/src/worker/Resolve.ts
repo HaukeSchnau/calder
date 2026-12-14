@@ -2539,6 +2539,7 @@ export const resolve = (
                     urls: [...def.probes.urls],
                     withinMs: Duration.toMillis(def.probes.within),
                   },
+                  ...(def.trial === true ? { trial: true } : {}),
                 },
               };
             case "Action":
