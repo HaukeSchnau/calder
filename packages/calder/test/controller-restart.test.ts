@@ -32,6 +32,7 @@ import * as Leases from "#/controller/Leases.ts";
 import { Live } from "#/controller/Live.ts";
 import { Projects } from "#/controller/Projects.ts";
 import { handlers } from "#/controller/WorkerServer.ts";
+import { agentToken } from "#/Keys.ts";
 import { type AgentOrder, compatibility, type Job, type JobEvent, WorkerRpcs } from "#/Protocol.ts";
 import { reconnecting } from "#/worker/Client.ts";
 import { config } from "./config.ts";
@@ -529,7 +530,7 @@ const m1 = (agents: Agents["Service"], running: ReadonlyArray<string>) =>
 
     const fiber = yield* agents
       .connect(
-        { token: "secret", name: "m1" },
+        { token: agentToken("key", "m1"), name: "m1" },
         { platform: "aarch64-darwin", slots: 2, running, build: "b", compatibility },
       )
       .pipe(
@@ -555,7 +556,7 @@ const restartOnM1 = <E>(
   gate?: Gate.Gate,
 ) =>
   Effect.gen(function* () {
-    const { start, client } = yield* controllers("process", () => makeAgents("secret"));
+    const { start, client } = yield* controllers("process", () => makeAgents("key"));
     const before = yield* start;
     const mac = yield* m1(before.agents, []);
 
@@ -597,7 +598,7 @@ const restartedOnM1 = restartOnM1(() => Effect.void);
 describe("a controller restart under an agent's worker", () => {
   it.effect("is no cancel, which waits for an action on an agent to finish", () =>
     Effect.gen(function* () {
-      const { start, client } = yield* controllers("process", () => makeAgents("secret"));
+      const { start, client } = yield* controllers("process", () => makeAgents("key"));
       const before = yield* start;
       const mac = yield* m1(before.agents, []);
 
@@ -860,7 +861,7 @@ describe("a controller restart under an agent's worker", () => {
   it.effect("drops a job that still waited for an agent, which no worker runs", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      const { start } = yield* controllers("process", () => makeAgents("secret"));
+      const { start } = yield* controllers("process", () => makeAgents("key"));
       const before = yield* start;
 
       yield* before.jobs

@@ -537,7 +537,7 @@ export const drive = ({
 
     const services = Layer.mergeAll(
       config({
-        ...(deploys === undefined ? {} : { agents: { tokenFile: "", wake: [], deploys } }),
+        ...(deploys === undefined ? {} : { agents: { wake: [], deploys } }),
         ...(placementKey === undefined ? {} : { placementKey }),
         ...(untrustedBranches === undefined ? {} : { untrustedBranches }),
         ...(publishes
