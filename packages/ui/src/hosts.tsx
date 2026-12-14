@@ -160,11 +160,7 @@ export function Hosts({ hosts }: { readonly hosts: ReadonlyArray<Domain.HostStat
             {h.reportedAt === null ? "" : ago(h.reportedAt, now)}
           </span>
           <span
-            className={
-              h.apply?.status === "failed" || h.apply?.status === "died"
-                ? "h-apply heat"
-                : "h-apply dim"
-            }
+            className={h.apply?.status === "died" ? "h-apply heat" : "h-apply dim"}
             data-tip={
               h.apply === null || h.apply === undefined || h.apply.reason === ""
                 ? undefined

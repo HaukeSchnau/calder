@@ -151,8 +151,6 @@ export const handlers = WorkerRpcs.toLayer(
     const deployer = (job: string, token: string) =>
       Effect.gen(function* () {
         const active = yield* trusted(job, token);
-
-        if (active.spec._tag !== "Step") return yield* refuse("not a step");
         const row = yield* db(Rows.loadStep(active.spec.run.id, active.spec.step));
         const spec = row === undefined ? undefined : Rows.spec(row);
 
@@ -297,7 +295,7 @@ export const handlers = WorkerRpcs.toLayer(
             return yield* Effect.die(new Error(`not a store path: ${path}`));
           const lease = active.lease;
 
-          if (lease === undefined || active.spec._tag !== "Step")
+          if (lease === undefined)
             return yield* refuse(
               "publishing a release needs the project's lease (Fleet.deploying)",
             );
@@ -417,8 +415,6 @@ export const handlers = WorkerRpcs.toLayer(
       fleetAcquire: ({ job, token, project }) =>
         Effect.gen(function* () {
           const active = yield* deployer(job, token);
-
-          if (active.spec._tag !== "Step") return yield* refuse("not a step");
           const { run, step } = active.spec;
 
           if (project !== run.project)

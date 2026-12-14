@@ -3,7 +3,6 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
@@ -130,6 +129,11 @@ export interface Trial {
   readonly probes: Probes;
   readonly run: string;
   readonly step: string;
+  /**
+   * Puts the system where the host's agent realises it, or says why it couldn't, which ends the trial as
+   * died. Runs only before a trial starts, not for one the step already has.
+   */
+  readonly publish: Effect.Effect<string | undefined>;
   /** Hears the trial's log. */
   readonly onEvent: (event: JobEvent) => Effect.Effect<void>;
   /** Runs once the host's agent took the trial, or at once for one it already runs. */
@@ -153,12 +157,17 @@ export class Hosts extends Context.Service<
   Hosts,
   {
     /**
-     * Runs a trial once no other switch of its host runs, under the fence the host already has, and waits
-     * for its outcome: the worker's result, Died for a worker that was lost, or null for one withdrawn
-     * (`stop`). The same step asking again, as after a restart, waits for the same trial or gets its
-     * outcome. Interrupting the wait withdraws a trial no agent took yet; one that started finishes.
+     * Runs a trial once no other switch of its host runs, and waits for its outcome: the worker's result,
+     * Died for a worker that was lost, or null for one withdrawn (`stop`). The same step asking again, as
+     * after a restart, waits for the same trial or gets its outcome, until a retry of the step retires it
+     * (`retire`). A step that stops waiting withdraws a trial no agent took yet; one that started finishes.
      */
     readonly trial: (trial: Trial) => Effect.Effect<JobResult | null>;
+    /**
+     * The outcome of a step's trial without starting one: waits for the one under way, or undefined when
+     * the step has none, as for a cancelled run that a restart left.
+     */
+    readonly settled: (run: string, step: string) => Effect.Effect<JobResult | undefined>;
     /**
      * Waits until the host's reconciler runs no switch, running `waiting` first if it would wait.
      * `Deploy.host` waits for it while it holds the host's lease, which the reconciler waits for in turn,
@@ -178,6 +187,8 @@ export interface World {
       /** Runs once the agent took the job, before it hears of it. */
       readonly onPlacing: (job: string) => Effect.Effect<void>;
       readonly onWaiting: (reason: string) => Effect.Effect<void>;
+      /** Completes once the job is no longer wanted: one no agent took yet ends without a worker. */
+      readonly withdraw: Effect.Effect<void>;
     },
   ) => Effect.Effect<{ readonly result: JobResult; readonly id: string }>;
   /** The Apply jobs whose workers ran on while the controller restarted (Jobs `adopted`). */
@@ -222,6 +233,14 @@ const statusOf = (result: JobResult) =>
       ? { status: "failed", reason: result.message }
       : { status: "died", reason: "message" in result ? result.message : result._tag };
 
+/** Retires the trials of a run's steps that ended, so the steps' retry runs them again (Runs `retry`). */
+export const retire = (run: string, steps: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`update host_applies set retired = 1 where run_id = ${run} and ${sql.in("step", steps)}
+      and status != 'applying'`;
+  });
+
 export const make = (world: World) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -245,14 +264,23 @@ export const make = (world: World) =>
     };
 
     interface Attempt {
-      readonly outcome: Deferred.Deferred<JobResult>;
+      /** The trial's outcome, or null once it was withdrawn before its agent took it. */
+      readonly outcome: Deferred.Deferred<JobResult | null>;
+      readonly withdraw: Deferred.Deferred<void>;
       readonly listener: ReturnType<typeof listener>;
       /** Its agent took it, so it finishes whoever waits. */
       placed: boolean;
       /** The step that waits: told once the agent took it. */
       started: Effect.Effect<void>;
-      fiber: Fiber.Fiber<void> | undefined;
     }
+
+    const attempt = (placed: boolean, started: Effect.Effect<void>): Attempt => ({
+      outcome: Deferred.makeUnsafe(),
+      withdraw: Deferred.makeUnsafe(),
+      listener: listener(),
+      placed,
+      started,
+    });
 
     // The trials this controller follows, by run and step.
     const attempts = new Map<string, Attempt>();
@@ -297,6 +325,22 @@ export const make = (world: World) =>
         return outcome;
       });
 
+    /** A step's trial that ended, and wasn't retired by a retry of the step. */
+    const ended = (run: string, step: string) =>
+      Effect.map(
+        db(sql<{
+          reason: string;
+          result: string | null;
+        }>`select reason, result from host_applies where run_id = ${run} and step = ${step}
+          and status != 'applying' and retired = 0 order by id desc limit 1`),
+        ([row]): JobResult | undefined =>
+          row === undefined
+            ? undefined
+            : row.result === null
+              ? { _tag: "Died", message: row.reason }
+              : (JSON.parse(row.result) as JobResult),
+      );
+
     // Apply jobs whose workers ran on while the controller restarted: followed before anything else may
     // switch their hosts. A row whose worker none runs any more ended unseen.
     const adopted = world.adopted();
@@ -310,61 +354,60 @@ export const make = (world: World) =>
       yield* db(sql`update host_applies set status = 'died', ended_at = ${now},
         reason = 'the controller restarted, and no agent runs its worker any more' where job = ${job}`);
 
-    for (const { id, spec } of adopted) {
-      yield* opened(spec, id);
-      yield* lock(spec.host).take(1);
+    // One permit per host, however many of its workers ran on, so the restart never waits on itself.
+    for (const host of new Set(adopted.map((a) => a.spec.host))) {
+      yield* lock(host).take(1);
 
-      const attempt: Attempt = {
-        outcome: Deferred.makeUnsafe(),
-        listener: listener(),
-        placed: true,
-        started: Effect.void,
-        fiber: undefined,
-      };
+      const follow = ({ id, spec }: (typeof adopted)[number]) =>
+        Effect.gen(function* () {
+          yield* opened(spec, id);
+          const followed = attempt(true, Effect.void);
+          const key = spec.trial === null ? undefined : keyOf(spec.trial.run, spec.trial.step);
 
-      const key = spec.trial === null ? undefined : keyOf(spec.trial.run, spec.trial.step);
+          if (key !== undefined) attempts.set(key, followed);
 
-      if (key !== undefined) attempts.set(key, attempt);
-      attempt.fiber = yield* world.reattach(id, attempt.listener.emit).pipe(
-        Effect.flatMap((result) => closed(spec, id, result)),
-        Effect.flatMap((outcome) => Deferred.succeed(attempt.outcome, outcome)),
-        Effect.ensuring(
-          lock(spec.host)
-            .release(1)
-            .pipe(Effect.andThen(Effect.sync(() => key !== undefined && attempts.delete(key)))),
-        ),
-        Effect.asVoid,
-        Effect.forkIn(scope),
-      );
+          yield* world.reattach(id, followed.listener.emit).pipe(
+            Effect.flatMap((result) => closed(spec, id, result)),
+            Effect.flatMap((outcome) => Deferred.succeed(followed.outcome, outcome)),
+            Effect.ensuring(Effect.sync(() => key !== undefined && attempts.delete(key))),
+          );
+        });
+
+      yield* Effect.forEach(
+        adopted.filter((a) => a.spec.host === host),
+        follow,
+        { concurrency: "unbounded", discard: true },
+      ).pipe(Effect.ensuring(lock(host).release(1)), Effect.forkIn(scope));
     }
 
     const start = (trial: Trial, key: string) =>
       Effect.gen(function* () {
-        const attempt: Attempt = {
-          outcome: Deferred.makeUnsafe(),
-          listener: listener(),
-          placed: false,
-          started: trial.onStart,
-          fiber: undefined,
-        };
-
+        const started = attempt(false, trial.onStart);
+        const withdrawn = Deferred.await(started.withdraw);
         const one = lock(trial.host);
         let held = false;
 
+        /** Waits for `wait`, unless the trial is withdrawn first: then false. */
+        const unless = (wait: Effect.Effect<unknown>) =>
+          Effect.raceFirst(Effect.as(wait, true), Effect.as(withdrawn, false));
+
         const body = Effect.gen(function* () {
-          // `Deploy.host` switches under the host's lease until it promotes instead: the two take turns.
+          // `Deploy.host` switches under the host's lease until it promotes instead: the two take turns. The
+          // permit is taken only where nothing can interrupt in between, so a withdrawn trial never keeps it.
           while (!held) {
             if (world.leased(trial.host))
               yield* trial.onWaiting(`${trial.host}'s deploy lease, which a deploy holds`);
-            yield* world.unleased(trial.host);
-            yield* trial.onWaiting(null);
-            yield* one.take(1);
-            held = !world.leased(trial.host);
 
-            if (!held) yield* one.release(1);
+            if (!(yield* unless(world.unleased(trial.host)))) return null;
+            yield* trial.onWaiting(null);
+
+            if (!(yield* unless(one.withPermits(1)(Effect.void)))) return null;
+            held = !world.leased(trial.host) && (yield* one.takeIfAvailable(1));
           }
 
-          // The host's own fence: a trial never draws one, or the host would refuse what it should run next.
+          if (Deferred.isDoneUnsafe(started.withdraw)) return null;
+
+          // The fence the host's newest deploy drew: a trial never draws one.
           const fence = yield* db(Counters.current(fenceOf(trial.host)));
 
           const spec: ApplyJob = {
@@ -377,17 +420,21 @@ export const make = (world: World) =>
           };
 
           const { result, id } = yield* world.run(spec, {
-            onEvent: attempt.listener.emit,
+            onEvent: started.listener.emit,
             onPlacing: (job) =>
               opened(spec, job).pipe(
-                Effect.andThen(Effect.sync(() => (attempt.placed = true))),
-                Effect.andThen(Effect.suspend(() => attempt.started)),
+                Effect.andThen(Effect.sync(() => (started.placed = true))),
+                Effect.andThen(Effect.suspend(() => started.started)),
               ),
             onWaiting: trial.onWaiting,
+            withdraw: withdrawn,
           });
 
-          yield* Deferred.succeed(attempt.outcome, yield* closed(spec, id, result));
+          if (!started.placed && Deferred.isDoneUnsafe(started.withdraw)) return null;
+
+          return yield* closed(spec, id, result);
         }).pipe(
+          Effect.flatMap((outcome) => Deferred.succeed(started.outcome, outcome)),
           Effect.ensuring(
             Effect.suspend(() => (held ? one.release(1) : Effect.void)).pipe(
               Effect.andThen(Effect.sync(() => attempts.delete(key))),
@@ -395,60 +442,51 @@ export const make = (world: World) =>
           ),
         );
 
-        attempts.set(key, attempt);
-        // The reconciler's, not the step's: a step that stops waiting leaves a started switch to finish.
-        attempt.fiber = yield* Effect.forkIn(body, scope);
+        attempts.set(key, started);
+        // The reconciler's, not the step's: a step that stops waiting only withdraws it.
+        yield* Effect.forkIn(body, scope);
 
-        return attempt;
+        return started;
       });
 
     return Hosts.of({
       trial: (trial) =>
         Effect.gen(function* () {
           const key = keyOf(trial.run, trial.step);
-          let attempt = attempts.get(key);
+          let followed = attempts.get(key);
 
-          if (attempt === undefined) {
-            const [ended] = yield* db(sql<{
-              reason: string;
-              result: string | null;
-            }>`select reason, result from host_applies where run_id = ${trial.run} and step = ${trial.step}
-              and status != 'applying' order by id desc limit 1`);
+          if (followed === undefined) {
+            const outcome = yield* ended(trial.run, trial.step);
 
-            if (ended !== undefined)
-              return ended.result === null
-                ? ({ _tag: "Died", message: ended.reason } satisfies JobResult)
-                : (JSON.parse(ended.result) as JobResult);
-            attempt = yield* start(trial, key);
+            if (outcome !== undefined) return outcome;
+            const unpublished = yield* trial.publish;
+
+            if (unpublished !== undefined)
+              return { _tag: "Died", message: unpublished } satisfies JobResult;
+            followed = yield* start(trial, key);
           } else {
-            attempt.started = trial.onStart;
+            followed.started = trial.onStart;
 
-            if (attempt.placed) yield* trial.onStart;
+            if (followed.placed) yield* trial.onStart;
           }
 
-          const followed = attempt;
+          const withdraw = Deferred.succeed(followed.withdraw, undefined);
           yield* followed.listener.listen(trial.onEvent);
 
-          // Withdraws it unless its agent took it.
-          const withdraw = Effect.suspend(() =>
-            followed.placed || followed.fiber === undefined
-              ? Effect.void
-              : Fiber.interrupt(followed.fiber),
+          // Its own outcome says what came of a withdrawal: null, or the result of one its agent took.
+          return yield* Effect.raceFirst(Deferred.await(followed.outcome), trial.stop).pipe(
+            Effect.andThen(withdraw),
+            Effect.andThen(Deferred.await(followed.outcome)),
+            Effect.onInterrupt(() => withdraw),
           );
+        }),
+      settled: (run, step) =>
+        Effect.suspend(() => {
+          const followed = attempts.get(keyOf(run, step));
 
-          const outcome = Deferred.await(followed.outcome);
-
-          const first = yield* Effect.raceFirst(
-            Effect.map(outcome, (result) => ({ result })),
-            Effect.as(trial.stop, undefined),
-          ).pipe(Effect.onInterrupt(() => withdraw));
-
-          if (first !== undefined) return first.result;
-
-          if (followed.placed) return yield* outcome.pipe(Effect.onInterrupt(() => withdraw));
-          yield* withdraw;
-
-          return null;
+          return followed === undefined
+            ? ended(run, step)
+            : Effect.map(Deferred.await(followed.outcome), (outcome) => outcome ?? undefined);
         }),
       idle: (host, waiting) =>
         Effect.gen(function* () {
@@ -479,6 +517,7 @@ export const layer = Layer.effect(Hosts)(
           onEvent: options.onEvent,
           onPlacing: options.onPlacing,
           onWaiting: options.onWaiting,
+          withdraw: options.withdraw,
         }),
       adopted: () =>
         jobs

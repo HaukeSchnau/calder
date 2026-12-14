@@ -781,10 +781,10 @@ export const run = (options: Options) =>
       );
     }
 
-    // An older controller doesn't know the call, and refuses it.
+    // An older controller doesn't know the call, and answers with a defect.
     if (options.deploys !== null)
       yield* Effect.suspend(() => client.system({ ...auth, system: hostSystem() })).pipe(
-        Effect.ignore,
+        Effect.ignoreCause,
         Effect.repeat(Schedule.spaced(systemEvery)),
         Effect.delay(systemEvery),
         Effect.forkScoped,

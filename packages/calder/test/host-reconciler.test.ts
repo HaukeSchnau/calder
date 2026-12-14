@@ -61,6 +61,7 @@ const events = [
   "switch lost",
   "restart",
   "lease deploy",
+  "retry",
 ] as const;
 
 type Event = (typeof events)[number];
@@ -90,6 +91,7 @@ const trace = (seed: number, steps: number) =>
     const broken: Array<string> = [];
     const starts = new Map<string, number>();
     const ended = new Map<string, How>();
+    const trialFences: Array<number> = [];
     let drawn = 0;
     let jobs = 0;
     let leases = 0;
@@ -100,6 +102,10 @@ const trace = (seed: number, steps: number) =>
     // The steps that asked for trials: what each got, and how each is cancelled.
     const asked: Array<string> = [];
     const outcomes = new Map<string, JobResult | null>();
+    const retries = new Map<string, number>();
+    // How often each trial's job was placed, and how often when its step was last retried.
+    const placements = new Map<string, number>();
+    const retriedAt = new Map<string, number>();
     const cancels = new Map<string, Deferred.Deferred<void>>();
 
     interface Incarnation {
@@ -144,22 +150,34 @@ const trace = (seed: number, steps: number) =>
         return;
       }
 
-      host.fence = worker.spec.fence;
-
-      // Each trial is its own run's.
+      // Each trial is its own run's, and leaves the host's fence as it was.
       const trial = worker.spec.trial?.run ?? null;
+
+      if (trial === null) host.fence = worker.spec.fence;
+      else trialFences.push(worker.spec.fence);
 
       if (trial !== null) starts.set(trial, (starts.get(trial) ?? 0) + 1);
       host.switching = { job: id, system: worker.spec.system, trial };
     };
 
+    /** Agents journals the placement, then tells the reconciler, then the agent: a withdrawal may come between. */
+    const placing = (id: string, onPlacing: (job: string) => Effect.Effect<void>) =>
+      Effect.gen(function* () {
+        const worker = journal.get(id)!;
+        worker.placed = true;
+
+        if (worker.spec.trial !== null)
+          placements.set(worker.spec.trial.run, (placements.get(worker.spec.trial.run) ?? 0) + 1);
+        yield* Effect.yieldNow;
+        yield* onPlacing(id);
+        begin(id);
+      });
+
     const place = (now: Incarnation) =>
       Effect.gen(function* () {
         while (connected && now.waiting.length > 0) {
           const { id, onPlacing } = now.waiting.shift()!;
-          journal.get(id)!.placed = true;
-          yield* onPlacing(id);
-          begin(id);
+          yield* placing(id, onPlacing);
         }
 
         yield* deliver(now);
@@ -185,17 +203,25 @@ const trace = (seed: number, steps: number) =>
             now.waiting.push({ id, onPlacing: options.onPlacing });
             yield* place(now);
 
-            // A job no agent took has no worker, and the next controller drops it (Jobs.ts adoption).
-            const result = yield* Deferred.await(done).pipe(
-              Effect.onInterrupt(() =>
-                Effect.sync(() => {
-                  const at = now.waiting.findIndex((w) => w.id === id);
+            // A job no agent took has no worker, and the next controller drops it (Jobs.ts adoption); one
+            // withdrawn while it waits ends so too, and one an agent took meanwhile runs.
+            const drop = Effect.sync(() => {
+              const at = now.waiting.findIndex((w) => w.id === id);
 
-                  if (at >= 0) now.waiting.splice(at, 1);
+              if (at >= 0) now.waiting.splice(at, 1);
 
-                  if (journal.get(id)?.placed === false) journal.delete(id);
-                }),
+              if (journal.get(id)?.placed === false) journal.delete(id);
+            });
+
+            const gaveUp = options.withdraw.pipe(
+              Effect.andThen(
+                Effect.suspend(() => (journal.get(id)?.placed === true ? Effect.never : drop)),
               ),
+              Effect.as<JobResult>({ _tag: "Lost", message: "withdrawn" }),
+            );
+
+            const result = yield* Effect.raceFirst(Deferred.await(done), gaveUp).pipe(
+              Effect.onInterrupt(() => drop),
             );
 
             return { result, id };
@@ -240,6 +266,7 @@ const trace = (seed: number, steps: number) =>
           probes: { units: [], urls: [], withinMs: 1000 },
           run: key,
           step: "drill",
+          publish: Effect.undefined,
           onEvent: () => Effect.void,
           onStart: Effect.void,
           onWaiting: () => Effect.void,
@@ -350,6 +377,25 @@ const trace = (seed: number, steps: number) =>
             return;
           }
 
+          case "retry": {
+            // As Runs `retry` resets an ended step in its run: its trial runs again.
+            const done = asked.filter((key) => outcomes.has(key));
+
+            if (done.length === 0) return;
+            const key = done[random(done.length)]!;
+            yield* Hosts.retire(key, ["drill"]).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+              Effect.orDie,
+            );
+            outcomes.delete(key);
+            ended.delete(key);
+            retries.set(key, (retries.get(key) ?? 0) + 1);
+            retriedAt.set(key, placements.get(key) ?? 0);
+            cancels.set(key, Deferred.makeUnsafe<void>());
+
+            return yield* ask(key);
+          }
+
           case "lease deploy":
             if (lease !== null) return;
             lease = { holder: `lease-${++leases}`, switching: false };
@@ -367,8 +413,13 @@ const trace = (seed: number, steps: number) =>
       if (host.fence > drawn)
         found.push(`the host's fence ${host.fence} is newer than any deploy drew (${drawn})`);
 
+      for (const fence of trialFences)
+        if (fence > drawn)
+          found.push(`a trial ran under fence ${fence}, which no deploy drew (${drawn})`);
+
       for (const [key, count] of starts)
-        if (count > 1) found.push(`${key}'s trial started ${count} times`);
+        if (count > 1 + (retries.get(key) ?? 0))
+          found.push(`${key}'s trial started ${count} times`);
 
       for (const [key, outcome] of outcomes) {
         const how = ended.get(key);
@@ -378,6 +429,9 @@ const trace = (seed: number, steps: number) =>
 
         if (outcome?._tag === "Failed" && how !== "fail")
           found.push(`${key} failed, but its switch ended ${how ?? "never"}`);
+
+        if (outcome !== null && (placements.get(key) ?? 0) === retriedAt.get(key))
+          found.push(`${key}'s retry got an outcome without a new trial`);
       }
 
       return found.length === 0 ? [] : [`${found.join("; ")} after ${history.join(" > ")}`];

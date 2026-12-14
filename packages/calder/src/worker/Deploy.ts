@@ -230,8 +230,8 @@ export const host = (job: StepJob, deploy: Spec, on: Host | string = thisHost())
 /**
  * Makes the host this worker's agent deploys run `spec.system`: realises it with a root, switches, and runs
  * the probes. When the switch exits with anything but 0 or 4, or a probe still fails at its deadline, the
- * host goes back to the system it ran. The host refuses a fence older than the newest it deployed with, and
- * takes the same one again, so a trial under the fence the host has leaves it the same.
+ * host goes back to the system it ran. The host refuses a fence older than the newest it deployed with and
+ * takes the same one again; a trial leaves that record as it was.
  */
 export const apply = (spec: ApplyJob, on: Host | string = thisHost()) =>
   Effect.gen(function* () {
@@ -260,10 +260,10 @@ export const apply = (spec: ApplyJob, on: Host | string = thisHost()) =>
 
     if (last > spec.fence)
       return died(`${spec.host} deployed with fence ${last} already, newer than ${spec.fence}`);
-    writeFileSync(fenceFile, String(spec.fence));
 
-    if (spec.trial !== null)
-      yield* log(`a trial of ${spec.system} under ${spec.host}'s fence ${spec.fence}`);
+    // A trial leaves the record alone, so it never refuses what the host should run next.
+    if (spec.trial === null) writeFileSync(fenceFile, String(spec.fence));
+    else yield* log(`a trial of ${spec.system} under ${spec.host}'s fence ${spec.fence}`);
 
     // An earlier attempt at a deploy that didn't end, such as one whose agent restarted in its switch, left
     // the system the host ran before it: going back goes there, whatever the host runs now.

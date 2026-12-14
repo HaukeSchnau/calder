@@ -252,6 +252,8 @@ export class Jobs extends Context.Service<
          * the job's id: a controller that dies after it adopts the worker.
          */
         readonly onPlacing?: (id: string) => Effect.Effect<void>;
+        /** For a job that waits for an agent: completes once it is no longer wanted (Agents `run`'s `withdraw`). */
+        readonly withdraw?: Effect.Effect<void>;
         /**
          * A step or a plan whose worker may outlive a restart of the controller, which adopts it instead of
          * stopping it: on this host where workers run in systemd units, and on any agent.
@@ -1057,6 +1059,7 @@ export const layer = Layer.effect(Jobs)(
               ...((options.reach?.length ?? 0) === 0 ? {} : { reach: options.reach }),
               memory: options.memory ?? null,
               prefer: options.prefer ?? [],
+              ...(options.withdraw === undefined ? {} : { withdraw: options.withdraw }),
               ...(options.rank === undefined ? {} : { rank: options.rank }),
               // The controller evaluates what no agent takes soon, as it did before agents evaluated.
               ...(options.evaluation === true ? { within: evaluatorWait } : {}),

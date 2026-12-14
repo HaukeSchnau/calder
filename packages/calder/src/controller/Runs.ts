@@ -49,7 +49,7 @@ import * as Estimates from "./Estimates.ts";
 import * as Gate from "./Gate.ts";
 import * as InFlight from "./InFlight.ts";
 import { Gitea, type StatusState } from "./Gitea.ts";
-import { Hosts } from "./Hosts.ts";
+import * as Hosts from "./Hosts.ts";
 import { type Pool, Jobs, notStarted, type Usage } from "./Jobs.ts";
 import { Live } from "./Live.ts";
 import { Mirror } from "./Mirror.ts";
@@ -306,7 +306,7 @@ export const layerCore = Layer.effect(RunsCore)(
     const projects = yield* Projects;
     const spawner = yield* Exec.SpawnerTag;
     const cache = yield* Cache;
-    const hosts = yield* Hosts;
+    const hosts = yield* Hosts.Hosts;
     const comments = yield* Comments;
     const estimates = yield* Estimates.Estimates;
     const infrastructureRetries = yield* InfrastructureRetries;
@@ -4139,13 +4139,6 @@ export const layerCore = Layer.effect(RunsCore)(
             );
 
             if (again !== undefined) return yield* settle(run, row, again);
-            const unpublished = yield* publishSystem(run, deploy.host, path);
-
-            if (unpublished !== undefined)
-              return yield* settle(run, row, {
-                status: "died",
-                error: { tag: "Died", message: unpublished, json: null },
-              });
 
             const result = yield* hosts.trial({
               host: deploy.host,
@@ -4153,6 +4146,7 @@ export const layerCore = Layer.effect(RunsCore)(
               probes: deploy.probes,
               run: run.id,
               step: name,
+              publish: publishSystem(run, deploy.host, path),
               onEvent: logTo(run, name, row.span_id, null),
               onStart: markRunning(run, name),
               onWaiting: (reason) => waiting(run.id, name, reason),
@@ -5340,6 +5334,27 @@ export const layerCore = Layer.effect(RunsCore)(
           (name) => finishAdopted(run, name),
           { concurrency: "unbounded", discard: true },
         );
+
+        // A trial that started finishes, like an adopted deploy, and its step takes its outcome.
+        const trials = (yield* db(Rows.loadSteps(runId))).filter(
+          (r) => !Rows.terminal(r.status) && Rows.spec(r).deploy?.trial === true,
+        );
+
+        yield* Effect.forEach(
+          trials,
+          (row) =>
+            Effect.gen(function* () {
+              const result = yield* hosts.settled(runId, row.name);
+
+              if (result !== undefined)
+                yield* settle(
+                  run,
+                  row,
+                  fromResult(result, { cpuSeconds: null, memoryPeakBytes: null }, { attempts: 1 }),
+                );
+            }),
+          { concurrency: "unbounded", discard: true },
+        );
       });
 
     // ----------------------------------------------------------------------------------------- finish
@@ -5576,6 +5591,7 @@ export const layerCore = Layer.effect(RunsCore)(
             attempts = 0
           where run_id = ${runId} and ${sql.in("name", picked)}`;
               yield* sql`delete from tests where run_id = ${runId} and ${sql.in("step", picked)}`;
+              yield* Hosts.retire(runId, picked);
               yield* sql`delete from shards where run_id = ${runId} and ${sql.in("step", picked)} and status != 'passed'`;
 
               return rows;

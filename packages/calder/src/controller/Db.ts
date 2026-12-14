@@ -469,11 +469,12 @@ export const migrations = {
     const sql = yield* SqlClient.SqlClient;
     // Each switch a host's reconciler started (Hosts.ts), from the moment its agent took the job: a trial
     // (`Deploy.trial`) names the run and step that wait for it. `generation` is the fence it ran under,
-    // `result` its worker's JobResult, which the step that waits reads after a restart.
+    // `result` its worker's JobResult, which the step that waits reads after a restart, until a retry of
+    // the step retires it.
     yield* sql`create table host_applies (id integer primary key, host text not null, kind text not null,
       generation integer not null, system text not null, job text not null unique, run_id text, step text,
       status text not null, reason text not null default '', result text,
-      started_at integer not null, ended_at integer)`;
+      started_at integer not null, ended_at integer, retired integer not null default 0)`;
     yield* sql`create index host_applies_host on host_applies (host, id)`;
     yield* sql`create index host_applies_trial on host_applies (run_id, step)`;
   }),

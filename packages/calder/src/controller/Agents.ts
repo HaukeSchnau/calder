@@ -437,6 +437,11 @@ export class Agents extends Context.Service<
          * once the worker runs knows it and takes it over (`adopt`).
          */
         readonly placing?: (placement: Placement) => Effect.Effect<void>;
+        /**
+         * Completes once the job is no longer wanted: one that still waits gives up with -2, and one an
+         * agent took meanwhile runs.
+         */
+        readonly withdraw?: Effect.Effect<void>;
       },
     ) => Effect.Effect<number>;
     /**
@@ -1739,6 +1744,7 @@ export const make = (
 
         const given = Deferred.await(waiter.abandoned).pipe(
           options?.within === undefined ? (e) => e : Effect.raceFirst(stalled(options.within)),
+          Effect.raceFirst(options?.withdraw ?? Effect.never),
           Effect.as(undefined),
         );
 

@@ -55,7 +55,7 @@ export const unused = () => Effect.die(new Error("not used by these tests"));
 
 /** Hosts whose reconcilers run no trial, so `Deploy.host`'s lease never waits for one. */
 export const noTrials = (trial: Hosts["Service"]["trial"] = unused): Layer.Layer<Hosts> =>
-  Layer.succeed(Hosts)({ trial, idle: () => Effect.void });
+  Layer.succeed(Hosts)({ trial, settled: () => Effect.undefined, idle: () => Effect.void });
 
 /** `app-2`'s commit. */
 export const sha = "5".repeat(40);
