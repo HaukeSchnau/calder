@@ -18,6 +18,7 @@ import { Comments } from "./Comments.ts";
 import { Config } from "./Config.ts";
 import * as Fleet from "./Fleet.ts";
 import { Gitea } from "./Gitea.ts";
+import { Hosts } from "./Hosts.ts";
 import { type ActiveJob, Jobs, notStarted, workersGroup } from "./Jobs.ts";
 import { Leases } from "./Leases.ts";
 import { Live } from "./Live.ts";
@@ -100,6 +101,11 @@ export const pullRequestStale = (
       ? `pull request #${number} moved on to ${pull.sha.slice(0, 12)}`
       : undefined;
 
+/** A step's job, which the calls of steps take. */
+type StepJob = ActiveJob & { spec: Extract<ActiveJob["spec"], { readonly _tag: "Step" }> };
+
+const isStep = (active: ActiveJob): active is StepJob => active.spec._tag === "Step";
+
 /** Lists each worker call in a stopping controller's report while the call runs. */
 export class Tracked extends RpcMiddleware.Service<Tracked>()(
   "calder/controller/WorkerServer/Tracked",
@@ -115,6 +121,7 @@ export const handlers = WorkerRpcs.toLayer(
     const config = yield* Config;
     const jobs = yield* Jobs;
     const leases = yield* Leases;
+    const hosts = yield* Hosts;
     const fleet = yield* Fleet.Fleet;
     const live = yield* Live;
     const gitea = yield* Gitea;
@@ -134,7 +141,7 @@ export const handlers = WorkerRpcs.toLayer(
       Effect.gen(function* () {
         const active = yield* jobs.authorize(job, token);
 
-        if (active.spec._tag !== "Step" || active.spec.run.trust !== "trusted")
+        if (!isStep(active) || active.spec.run.trust !== "trusted")
           return yield* refuse("only steps of trusted runs may do this");
 
         return active;
@@ -159,7 +166,7 @@ export const handlers = WorkerRpcs.toLayer(
         return active;
       });
 
-    const runOf = (active: ActiveJob) => active.spec.run;
+    const runOf = (active: StepJob) => active.spec.run;
 
     const holding = (active: ActiveJob) => {
       const lease = active.lease;
@@ -396,7 +403,7 @@ export const handlers = WorkerRpcs.toLayer(
         Effect.gen(function* () {
           const active = yield* jobs.authorize(job, token);
 
-          if (active.spec._tag !== "Step") return yield* refuse("not a step");
+          if (!isStep(active)) return yield* refuse("not a step");
           const run = runOf(active);
           const event = run.event as Domain.Event;
 
@@ -496,6 +503,13 @@ export const handlers = WorkerRpcs.toLayer(
           if (reason !== null) yield* waits(null);
 
           if (grant._tag !== "Held") return grant;
+
+          // The host's reconciler runs trials (Hosts.ts), which wait for this lease: one that started
+          // switches the host first.
+          if (host !== null)
+            yield* hosts
+              .idle(host.host, waits(`a trial of ${host.host}, which runs first`))
+              .pipe(Effect.andThen(waits(null)));
 
           // A task deploys through its own tool, such as an Alchemy stack, so the promotion endpoints don't
           // matter to it: asking them would wait up to a minute for one that doesn't answer.

@@ -36,7 +36,7 @@ import { agentToken } from "#/Keys.ts";
 import { type AgentOrder, compatibility, type Job, type JobEvent, WorkerRpcs } from "#/Protocol.ts";
 import { reconnecting } from "#/worker/Client.ts";
 import { config } from "./config.ts";
-import { step } from "./drive.ts";
+import { noTrials, step } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -131,7 +131,7 @@ const deployStep = (run: number, name: string) =>
       derivation: null,
       deps: null,
       files: null,
-    } as Job;
+    } as Extract<Job, { _tag: "Step" }>;
   });
 
 /**
@@ -222,6 +222,7 @@ const controllers = (
                 } as unknown as Projects["Service"]),
                 Layer.succeed(Cache)(cache as unknown as Cache["Service"]),
                 Layer.succeed(Comments)({} as unknown as Comments["Service"]),
+                noTrials(),
               ),
             ),
           ),

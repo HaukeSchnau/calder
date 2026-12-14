@@ -192,6 +192,8 @@ export type Def =
       readonly probes: Probes;
       readonly after: ReadonlyArray<Step.Any>;
       readonly afterEnded: ReadonlyArray<Step.Any>;
+      /** A trial (`Deploy.trial`): the host's reconciler runs it, and it never becomes what the host should run. */
+      readonly trial?: true;
     };
 
 /**

@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type * as Exec from "#/Exec.ts";
 import type { Job as JobSpec, JobResult } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
 import { Job } from "#/worker/Client.ts";
@@ -137,28 +138,62 @@ exit "$code"
     run: { project: "infra", revision, branch: "main", event: { _tag: "Push", branch: "main" } },
   } as unknown as Extract<JobSpec, { _tag: "Step" }>;
 
-  const deploy = (probes: { units?: ReadonlyArray<string>; urls?: ReadonlyArray<string> } = {}) =>
-    Deploy.host(
-      job,
-      {
-        host: "tower",
-        system: next,
-        probes: { units: probes.units ?? [], urls: probes.urls ?? [], withinMs: 300 },
-      },
-      host,
-    ).pipe(
+  let fenceLeft = "";
+
+  const ran = (effect: Effect.Effect<JobResult, never, Job | Exec.Spawner>) =>
+    effect.pipe(
       Effect.provideService(Job, self),
       Effect.provide(BunServices.layer),
       Effect.ensuring(
         Effect.sync(() => {
           kept = switched();
           pendingLeft = existsSync(join(dir, "pending"));
+          fenceLeft = existsSync(join(dir, "fence"))
+            ? readFileSync(join(dir, "fence"), "utf8")
+            : "";
           rmSync(dir, { recursive: true, force: true });
         }),
       ),
     );
 
-  return { deploy, calls, rpc, log, pendingLeft: () => pendingLeft };
+  const deploy = (probes: { units?: ReadonlyArray<string>; urls?: ReadonlyArray<string> } = {}) =>
+    ran(
+      Deploy.host(
+        job,
+        {
+          host: "tower",
+          system: next,
+          probes: { units: probes.units ?? [], urls: probes.urls ?? [], withinMs: 300 },
+        },
+        host,
+      ),
+    );
+
+  /** A trial of `next` under `fence`, as the host's reconciler starts one. */
+  const trial = (fence: number) =>
+    ran(
+      Deploy.apply(
+        {
+          _tag: "Apply",
+          host: "tower",
+          fence,
+          system: next,
+          probes: { units: [], urls: [], withinMs: 300 },
+          trial: { run: "fleet-7", step: "drill-tower" },
+        },
+        host,
+      ),
+    );
+
+  return {
+    deploy,
+    trial,
+    calls,
+    rpc,
+    log,
+    pendingLeft: () => pendingLeft,
+    fence: () => fenceLeft,
+  };
 };
 
 const value = (result: JobResult) =>
@@ -316,9 +351,37 @@ describe("a host deploy on the host's agent", () => {
 
       expect(result).toEqual({
         _tag: "Died",
-        message: "tower deployed with fence 10 already, newer than this run's 9",
+        message: "tower deployed with fence 10 already, newer than 9",
       });
       expect(t.calls()).toEqual([]);
+    }),
+  );
+
+  it.live(
+    "takes the fence the host deployed with again, so a trial under it leaves it as it was",
+    () =>
+      Effect.gen(function* () {
+        const t = tower({ fence: 10 });
+        const result = yield* t.trial(10);
+
+        expect(result._tag).toBe("Passed");
+        expect(t.calls()).toEqual([next]);
+        expect(t.fence()).toBe("10");
+        expect(t.rpc).toEqual([]);
+        expect(t.log).toContain(`a trial of ${next} under tower's fence 10`);
+      }),
+  );
+
+  it.live("refuses a trial under a fence older than the host's", () =>
+    Effect.gen(function* () {
+      const t = tower({ fence: 11 });
+
+      expect(yield* t.trial(10)).toEqual({
+        _tag: "Died",
+        message: "tower deployed with fence 11 already, newer than 10",
+      });
+      expect(t.calls()).toEqual([]);
+      expect(t.fence()).toBe("11");
     }),
   );
 

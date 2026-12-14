@@ -151,9 +151,18 @@ export const delivery = (d: Domain.Delivery | null | undefined, now: number) => 
     : `${behind}, retry ${d.retry.attempt} in ${span(d.retry.at - now)}`;
 };
 
+/** A host's last switch its reconciler started, for people: `trial fleet-12 drill-tower failed 3m ago`. */
+export const lastSwitch = (a: Domain.HostApply | null | undefined, now: number) =>
+  a === null || a === undefined
+    ? ""
+    : `${a.kind}${a.run === null ? "" : ` ${a.run} ${a.step}`} ${a.status} ${
+        a.endedAt === null ? `for ${span(now - a.startedAt)}` : ago(now - a.endedAt)
+      }`;
+
 /**
- * A host's row for people: its agent's connection, what it runs and boots, and when its agent said so.
- * `unknown` when its agent sent no system, as one from before agents reported it.
+ * A host's row for people: its agent's connection, what it runs and boots, when its agent said so, and its
+ * last switch its reconciler started. `unknown` when its agent sent no system, as one from before agents
+ * reported it.
  */
 export const hostRow = (h: Domain.HostState, now: number) => [
   h.host,
@@ -168,6 +177,7 @@ export const hostRow = (h: Domain.HostState, now: number) => [
           h.profile === h.running ? "boots it" : `boots ${h.profile}`,
           `reported ${ago(now - h.reportedAt)}`,
         ]),
+  lastSwitch(h.apply, now),
 ];
 
 /** A duration for people: `12 s`, `1m 52s`. */

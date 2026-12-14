@@ -29,6 +29,7 @@ import { handlers } from "#/controller/WorkerServer.ts";
 import { type JobResult, WorkerRpcs } from "#/Protocol.ts";
 import { config } from "./config.ts";
 import { layer as sqlite } from "./sqlite.ts";
+import { noTrials } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -148,6 +149,7 @@ const publish = (fetch: "substitutes" | "fails" | "stalls") =>
         publish: (path) => Effect.sync(() => void published.push(path)),
       }),
       Layer.succeed(Comments)({} as unknown as Comments["Service"]),
+      noTrials(),
       Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(nix),
     );
 

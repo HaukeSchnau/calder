@@ -1,8 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { vi } from "vite-plus/test";
-import type { PlannedStep } from "#/Protocol.ts";
-import { drive, step } from "./drive.ts";
+import type { Trial } from "#/controller/Hosts.ts";
+import type { JobResult, PlannedStep } from "#/Protocol.ts";
+import { drive, step, unused } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -109,6 +110,91 @@ describe("a host deploy in a run", () => {
 
       expect(jobs).toEqual(["tower"]);
       expect(steps.get("deploy-tower")).toMatchObject({
+        status: "failed",
+        error: { tag: "DeployRefused", message: "only app's default branch deploys tower" },
+      });
+    }),
+  );
+});
+
+const drill: PlannedStep = {
+  ...deploy,
+  name: "drill-tower",
+  deploy: { ...deploy.deploy!, trial: true },
+};
+
+const rolledBack: JobResult = {
+  _tag: "Failed",
+  error: null,
+  tag: "DeployFailed",
+  message: "sshd.service isn't active; tower went back to /nix/store/old",
+  key: null,
+  outputs: {},
+};
+
+describe("a trial in a run", () => {
+  it.live(
+    "asks the host's reconciler with the store path its build passed with, and takes its outcome",
+    () =>
+      Effect.gen(function* () {
+        const asked: Array<Trial> = [];
+
+        const { jobs, steps } = yield* drive({
+          steps: [build, drill],
+          value: (name) => (name === "tower" ? system : null),
+          deploys,
+          // In the binary cache already, as an agent's build is.
+          cache: { has: () => Effect.succeed(true), publish: unused },
+          trials: (trial) =>
+            Effect.sync(() => asked.push(trial)).pipe(
+              Effect.andThen(trial.onStart),
+              Effect.as(rolledBack),
+            ),
+        });
+
+        // The reconciler starts the trial's job, not the run.
+        expect(jobs).not.toContain("drill-tower");
+        expect(asked).toMatchObject([
+          {
+            host: "tower",
+            system,
+            probes: deploy.deploy!.probes,
+            run: "app-2",
+            step: "drill-tower",
+          },
+        ]);
+        expect(steps.get("drill-tower")).toMatchObject({
+          status: "failed",
+          error: { tag: "DeployFailed", message: rolledBack.message },
+        });
+      }),
+  );
+
+  it.live("ends cancelled when the reconciler withdrew it", () =>
+    Effect.gen(function* () {
+      const { steps } = yield* drive({
+        steps: [build, drill],
+        value: (name) => (name === "tower" ? system : null),
+        deploys,
+        cache: { has: () => Effect.succeed(true), publish: unused },
+        trials: () => Effect.succeed(null),
+      });
+
+      expect(steps.get("drill-tower")?.status).toBe("cancelled");
+    }),
+  );
+
+  it.live("comes only from the project's default branch", () =>
+    Effect.gen(function* () {
+      const { steps } = yield* drive({
+        steps: [build, drill],
+        value: (name) => (name === "tower" ? system : null),
+        deploys,
+        event: { _tag: "Push", branch: "experiment" },
+        trials: unused,
+      });
+
+      expect(steps.get("drill-tower")).toMatchObject({
         status: "failed",
         error: { tag: "DeployRefused", message: "only app's default branch deploys tower" },
       });

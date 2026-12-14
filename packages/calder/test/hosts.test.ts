@@ -1,3 +1,4 @@
+import type { Domain } from "@calder-ci/api";
 import { describe, expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -124,6 +125,14 @@ describe("host states", () => {
         yield* Queue.take(written);
         expect((yield* states).map((s) => s.system)).toEqual([system(2)]);
 
+        // Between connects the agent says again what its host runs, as after a switch by other means; another
+        // agent's word changes nothing, so the next write is tower's.
+        const as = (name: string) => ({ token: agentToken("key", name), name });
+        yield* client.system({ ...as("intruder"), system: system(8) });
+        yield* client.system({ ...as("tower"), system: system(3) });
+        yield* Queue.take(written);
+        expect((yield* states).map((s) => s.system)).toEqual([system(3)]);
+
         // An agent from before this change sends no system: it still connects, and its host's row says unknown.
         yield* Fiber.interrupt(again);
         const older = sent({ name: "tower", deploys: "tower" });
@@ -141,8 +150,8 @@ describe("host states", () => {
             agents.usage(),
           ).map((h) => Cli.hostRow(h, now)),
         ).toEqual([
-          ["mbp", "mbp", "away", "never reported", "", ""],
-          ["tower", "tower", "connected", "unknown", "", "reported 0s ago"],
+          ["mbp", "mbp", "away", "never reported", "", "", ""],
+          ["tower", "tower", "connected", "unknown", "", "reported 0s ago", ""],
         ]);
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
@@ -166,12 +175,42 @@ describe("host states", () => {
         system(1).running,
         `boots ${system(2).running}`,
         "reported 1m ago",
+        "",
       ],
     ]);
     expect(
       Hosts.view({ tower: { agent: "tower-2" } }, [{ ...report, system: system(1) }], [at])[0]!
         .reportedAt,
     ).toBeNull();
+  });
+
+  it("show the last switch the host's reconciler started", () => {
+    const now = 10 * 60_000;
+
+    const trial = {
+      host: "tower",
+      kind: "trial" as const,
+      system: system(2).running,
+      generation: 7,
+      run: "fleet-12",
+      step: "drill-tower",
+      startedAt: now - 180_000,
+    };
+
+    const row = (apply: Domain.HostApply & { readonly host: string }) =>
+      Cli.hostRow(Hosts.view({ tower: { agent: "tower" } }, [], [], [apply])[0]!, now).at(-1);
+
+    expect(row({ ...trial, status: "applying", reason: "", endedAt: null })).toBe(
+      "trial fleet-12 drill-tower applying for 3m",
+    );
+    expect(
+      row({
+        ...trial,
+        status: "failed",
+        reason: "sshd.service isn't active",
+        endedAt: now - 60_000,
+      }),
+    ).toBe("trial fleet-12 drill-tower failed 1m ago");
   });
 
   it("are read through the host's links, and are none where a link is missing", () => {

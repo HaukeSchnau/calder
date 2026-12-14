@@ -19,7 +19,7 @@ import { Projects } from "#/controller/Projects.ts";
 import { handlers } from "#/controller/WorkerServer.ts";
 import { type JobResult, WorkerRpcs } from "#/Protocol.ts";
 import { config } from "./config.ts";
-import { step } from "./drive.ts";
+import { noTrials, step } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -138,6 +138,7 @@ describe("a task with a named lease", () => {
           } as unknown as Projects["Service"]),
           Layer.succeed(Cache)({ has: unused, publish: unused } as unknown as Cache["Service"]),
           Layer.succeed(Comments)({} as unknown as Comments["Service"]),
+          noTrials(),
           Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(ChildProcessSpawner.make(unused)),
         );
 

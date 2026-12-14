@@ -107,7 +107,7 @@ export interface Usage {
 export interface Adopted {
   readonly id: string;
   /** Its job without what the worker fetched as it started, such as secrets and records (`journaled`). */
-  readonly spec: Extract<Job, { readonly _tag: "Step" | "Plan" }>;
+  readonly spec: Extract<Job, { readonly _tag: "Step" | "Plan" | "Apply" }>;
   readonly pool: Pool;
   readonly startedAt: number;
   /** Where it runs on an agent, or null on this host. */
@@ -247,6 +247,11 @@ export class Jobs extends Context.Service<
         readonly rank?: Slots.Rank;
         /** Hears the agent that took it. */
         readonly onAgent?: (agent: string) => Effect.Effect<void>;
+        /**
+         * Runs once an agent took the adoptable job and it is journaled, before the agent hears of it, with
+         * the job's id: a controller that dies after it adopts the worker.
+         */
+        readonly onPlacing?: (id: string) => Effect.Effect<void>;
         /**
          * A step or a plan whose worker may outlive a restart of the controller, which adopts it instead of
          * stopping it: on this host where workers run in systemd units, and on any agent.
@@ -1036,6 +1041,8 @@ export const layer = Layer.effect(Jobs)(
               // and its footprint records count for the controller's plans only under the controller's
               // context (Resolve.ts `evaluationContext`), which the system is part of.
               assigned: (agent) => {
+                if (job.spec._tag === "Apply") return;
+
                 if (options.evaluation !== true && agent.platform !== job.spec.run.system)
                   job.spec = { ...job.spec, run: { ...job.spec.run, system: agent.platform } };
 
@@ -1060,7 +1067,7 @@ export const layer = Layer.effect(Jobs)(
                       db(
                         sql`update jobs set placed = ${JSON.stringify(placement)}, spec = ${journaled(job.spec)},
                         created_at = ${Date.now()} where id = ${id}`,
-                      ),
+                      ).pipe(Effect.andThen(options.onPlacing?.(id) ?? Effect.void)),
                   }
                 : {}),
               onPlaced: (agent) =>
@@ -1074,7 +1081,7 @@ export const layer = Layer.effect(Jobs)(
                         ? log(`evaluating on ${agent}`)
                         : options.build !== undefined
                           ? log(`building on ${agent}`)
-                          : job.spec.run.system !== platform
+                          : job.spec._tag !== "Apply" && job.spec.run.system !== platform
                             ? log(
                                 `running on ${agent}, a ${job.spec.run.system} agent, in its dev shell`,
                               )

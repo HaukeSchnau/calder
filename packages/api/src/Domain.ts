@@ -470,6 +470,24 @@ export const Project = Schema.Struct({
 
 export type Project = typeof Project.Type;
 
+/** A switch a host's reconciler started: a trial (`Deploy.trial`) for now. */
+export const HostApply = Schema.Struct({
+  kind: Schema.Literals(["apply", "trial"]),
+  system: Schema.String,
+  /** The fence it ran under. */
+  generation: Schema.Number,
+  status: Schema.Literals(["applying", "applied", "failed", "died"]),
+  /** Why it failed or died, or "". */
+  reason: Schema.String,
+  /** A trial's run and step. */
+  run: Schema.NullOr(Schema.String),
+  step: Schema.NullOr(Schema.String),
+  startedAt: Schema.Number,
+  endedAt: Schema.NullOr(Schema.Number),
+});
+
+export type HostApply = typeof HostApply.Type;
+
 /** A host agents deploy (`agents.deploys`), and what its deploying agent last reported it runs. */
 export const HostState = Schema.Struct({
   host: Schema.String,
@@ -484,6 +502,8 @@ export const HostState = Schema.Struct({
   profile: Schema.NullOr(Schema.String),
   /** When its agent last reported, or null if it never did. */
   reportedAt: Schema.NullOr(Schema.Number),
+  /** The last switch its reconciler started, or null. Older controllers send none. */
+  apply: Schema.optional(Schema.NullOr(HostApply)),
 });
 
 export type HostState = typeof HostState.Type;

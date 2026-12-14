@@ -16,8 +16,9 @@ import { type AgentUsage, Agents, make as makeAgents } from "#/controller/Agents
 import { Cache } from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
 import type { Config } from "#/controller/Config.ts";
-import { Gitea } from "#/controller/Gitea.ts";
 import type { Gate } from "#/controller/Gate.ts";
+import { Gitea } from "#/controller/Gitea.ts";
+import { Hosts } from "#/controller/Hosts.ts";
 import { type Adopted, Jobs } from "#/controller/Jobs.ts";
 import * as Live from "#/controller/Live.ts";
 import { Mirror } from "#/controller/Mirror.ts";
@@ -51,6 +52,10 @@ import { config } from "./config.ts";
 import { insertRun, insertStep, layer as sqlite } from "./sqlite.ts";
 
 export const unused = () => Effect.die(new Error("not used by these tests"));
+
+/** Hosts whose reconcilers run no trial, so `Deploy.host`'s lease never waits for one. */
+export const noTrials = (trial: Hosts["Service"]["trial"] = unused): Layer.Layer<Hosts> =>
+  Layer.succeed(Hosts)({ trial, idle: () => Effect.void });
 
 /** `app-2`'s commit. */
 export const sha = "5".repeat(40);
@@ -139,6 +144,8 @@ export interface Drive {
     readonly unanswered?: number;
   };
   /** The controller's `agents.deploys`: who deploys each host, and which projects may. None by default. */
+  /** Runs the trials the run's steps ask for (Hosts `trial`). */
+  readonly trials?: Hosts["Service"]["trial"];
   readonly deploys?: Readonly<
     Record<string, { readonly agent: string; readonly projects: ReadonlyArray<string> }>
   >;
@@ -245,6 +252,7 @@ export const drive = ({
   steps: planned,
   passed = [],
   cache = { has: () => Effect.succeed(false), publish: unused },
+  trials,
   value = () => null,
   work = () => Effect.void,
   result = () => undefined,
@@ -760,9 +768,12 @@ export const drive = ({
         openPulls: unused,
         closedPulls: unused,
       }),
+      noTrials(trials),
       Layer.succeed(Jobs)({
         run: (job, options) =>
           Effect.gen(function* () {
+            if (job._tag === "Apply") return yield* unused();
+
             if (job._tag === "Step" && options.offload === true && !(yield* takes(job.step))) {
               return {
                 result: { _tag: "Lost", message: "no agent had a free slot" },
@@ -868,6 +879,8 @@ export const drive = ({
             const job = adopted.find((a) => a.id === id)!;
             adopted.splice(adopted.indexOf(job), 1);
             const spec = job.spec;
+
+            if (spec._tag === "Apply") return yield* unused();
             const usage = { cpuSeconds: null, memoryPeakBytes: null };
 
             if (spec._tag === "Plan") {
@@ -897,7 +910,7 @@ export const drive = ({
 
             if (job === undefined) return;
             adopted.splice(adopted.indexOf(job), 1);
-            jobs.push(`${job.spec._tag === "Plan" ? "plan" : job.spec.step} (abandoned)`);
+            jobs.push(`${job.spec._tag === "Step" ? job.spec.step : "plan"} (abandoned)`);
             yield* Deferred.succeed(settledOf(id), undefined);
           }),
         authorize: unused,

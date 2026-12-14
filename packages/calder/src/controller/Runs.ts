@@ -1,5 +1,6 @@
 import type { Domain } from "@calder-ci/api";
 import { Event, Flake, On } from "@calder-ci/core";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -48,6 +49,7 @@ import * as Estimates from "./Estimates.ts";
 import * as Gate from "./Gate.ts";
 import * as InFlight from "./InFlight.ts";
 import { Gitea, type StatusState } from "./Gitea.ts";
+import { Hosts } from "./Hosts.ts";
 import { type Pool, Jobs, notStarted, type Usage } from "./Jobs.ts";
 import { Live } from "./Live.ts";
 import { Mirror } from "./Mirror.ts";
@@ -304,6 +306,7 @@ export const layerCore = Layer.effect(RunsCore)(
     const projects = yield* Projects;
     const spawner = yield* Exec.SpawnerTag;
     const cache = yield* Cache;
+    const hosts = yield* Hosts;
     const comments = yield* Comments;
     const estimates = yield* Estimates.Estimates;
     const infrastructureRetries = yield* InfrastructureRetries;
@@ -480,8 +483,8 @@ export const layerCore = Layer.effect(RunsCore)(
     for (const adopted of jobs.adopted()) {
       const { spec, pool, placement } = adopted;
 
-      // One whose worker reported its result runs nothing.
-      if (adopted.finished) continue;
+      // One whose worker reported its result runs nothing, and a host's reconciler follows an apply.
+      if (adopted.finished || spec._tag === "Apply") continue;
 
       // Taken before any run is driven again, or the run would claim the same slots for new jobs.
       if (spec._tag === "Plan") {
@@ -644,6 +647,19 @@ export const layerCore = Layer.effect(RunsCore)(
         Effect.logWarning("could not drop the derivation roots of ended runs", e),
       ),
     );
+
+    /** Marks a step running whose work started outside `execute`, such as a trial its host's agent took. */
+    const markRunning = (run: Rows.RunRow, name: string) =>
+      Effect.gen(function* () {
+        const started =
+          yield* db(sql`update steps set status = 'running', started_at = coalesce(started_at, ${Date.now()}),
+          attempts = max(attempts, 1), waiting = null where run_id = ${run.id} and name = ${name}
+          and status in ('pending', 'queued', 'running') returning name`);
+
+        if (started.length === 0) return;
+        yield* publishStep(run.id, name);
+        yield* status(run, `calder/${name}`, "pending", "running");
+      });
 
     /** Records what a step waits for, or that it no longer waits (null). */
     const waiting = (runId: string, name: string, reason: string | null) =>
@@ -4114,6 +4130,44 @@ export const layerCore = Layer.effect(RunsCore)(
               error: { tag: "DeployRefused", message: refused ?? "", json: null },
             });
 
+          if (deploy.trial === true) {
+            const again = yield* fromRerun(
+              run,
+              name,
+              { inputs },
+              { secrets: {}, lease: undefined },
+            );
+
+            if (again !== undefined) return yield* settle(run, row, again);
+            const unpublished = yield* publishSystem(run, deploy.host, path);
+
+            if (unpublished !== undefined)
+              return yield* settle(run, row, {
+                status: "died",
+                error: { tag: "Died", message: unpublished, json: null },
+              });
+
+            const result = yield* hosts.trial({
+              host: deploy.host,
+              system: path,
+              probes: deploy.probes,
+              run: run.id,
+              step: name,
+              onEvent: logTo(run, name, row.span_id, null),
+              onStart: markRunning(run, name),
+              onWaiting: (reason) => waiting(run.id, name, reason),
+              stop: stopping(run),
+            });
+
+            return yield* settle(
+              run,
+              row,
+              result === null
+                ? { status: "cancelled" }
+                : fromResult(result, { cpuSeconds: null, memoryPeakBytes: null }, { attempts: 1 }),
+            );
+          }
+
           const lease = hostLeaseOf(info, deploy.host, name);
 
           const again = yield* fromRerun(
@@ -5000,6 +5054,33 @@ export const layerCore = Layer.effect(RunsCore)(
         return false;
       });
 
+    /**
+     * Puts a host's system in the binary cache, where the host's agent realises it, as a host deploy's worker
+     * asks (WorkerServer `cachePublish`), or says why it couldn't. The controller's own host has it.
+     */
+    const publishSystem = (run: Rows.RunRow, host: string, path: string) =>
+      Effect.gen(function* () {
+        if (host === config.host || (!existsSync(path) && (yield* cache.has(path))))
+          return undefined;
+
+        if (!existsSync(path))
+          yield* Outputs.realiseBuilt(config.stateDir, run.id, path).pipe(
+            Effect.provideService(Exec.SpawnerTag, spawner),
+            Effect.timeout("5 minutes"),
+          );
+        yield* cache.publish(path, { urgent: true });
+
+        return (yield* cache.has(path))
+          ? undefined
+          : `${path} is not in the binary cache after publishing`;
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.succeed(
+            `publishing ${path} to the binary cache failed: ${Cause.pretty(cause).split("\n")[0]}`,
+          ),
+        ),
+      );
+
     /** Whether a build output exists here or in the binary cache, which means its derivation built before. */
     const available = (out: string) =>
       Effect.gen(function* () {
@@ -5239,7 +5320,11 @@ export const layerCore = Layer.effect(RunsCore)(
     const settleAdopted = (runId: string, options: { readonly stop?: boolean } = {}) =>
       Effect.gen(function* () {
         const run = yield* db(Rows.loadRun(runId));
-        const adopted = jobs.adopted().filter((a) => a.spec.run.id === runId);
+
+        const adopted = jobs
+          .adopted()
+          .filter((a) => a.spec._tag !== "Apply" && a.spec.run.id === runId);
+
         const stops = run === undefined || options.stop === true;
 
         yield* Effect.forEach(

@@ -69,10 +69,21 @@ const check = strict<Options>("Deploy.host", {
   name: true,
 });
 
-const checkProbes = strict<NonNullable<Options["probes"]>>("Deploy.host probes", {
-  units: true,
-  urls: true,
-  within: true,
+const probeOptions = { units: true, urls: true, within: true } as const;
+const checkProbes = strict<NonNullable<Options["probes"]>>("Deploy.host probes", probeOptions);
+
+const checkTrialProbes = strict<NonNullable<Options["probes"]>>(
+  "Deploy.trial probes",
+  probeOptions,
+);
+
+const checkTrial = strict<TrialOptions>("Deploy.trial", {
+  host: true,
+  system: true,
+  probes: true,
+  after: true,
+  afterEnded: true,
+  name: true,
 });
 
 /**
@@ -100,5 +111,38 @@ export const host = (options: Options): Step<Deployed, DeployFailed> => {
     },
     after: options.after ?? [],
     afterEnded: options.afterEnded ?? [],
+  }) as Step<Deployed, DeployFailed>;
+};
+
+export interface TrialOptions extends Omit<Options, "name"> {
+  /** `trial-<host>` by default. */
+  readonly name?: string;
+}
+
+/**
+ * Switches a host to a system and probes it like `Deploy.host`, going back when the switch or a probe
+ * fails, without making it what the host should run: a drill, such as one that proves a host goes back from
+ * a broken system. The controller's reconciler for the host runs it once no other switch of the host runs,
+ * under the fence the host already has, and the step waits for it, also while the host is away. A cancelled
+ * run's trial that started finishes. Trusted runs of the default branch only.
+ */
+export const trial = (options: TrialOptions): Step<Deployed, DeployFailed> => {
+  const name = options.name ?? `trial-${options.host}`;
+  checkTrial(options, name);
+
+  if (options.probes !== undefined) checkTrialProbes(options.probes, name);
+
+  return makeStep("deploy", name, {
+    _tag: "Deploy",
+    host: options.host,
+    system: options.system,
+    probes: {
+      units: options.probes?.units ?? [],
+      urls: options.probes?.urls ?? [],
+      within: Duration.fromInputUnsafe(options.probes?.within ?? "3 minutes"),
+    },
+    after: options.after ?? [],
+    afterEnded: options.afterEnded ?? [],
+    trial: true,
   }) as Step<Deployed, DeployFailed>;
 };

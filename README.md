@@ -285,9 +285,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   system, which `/run/current-system` and the system profile both name, only runs the probes; one whose
   profile names another system switches again, since a reboot would undo the deploy, and a switch counts
   only once both name the system. Pull-request rules refuse deploys.
-  Each time the agent that deploys a host connects, it reports the systems those two paths name, and the
-  controller keeps the latest report per host, which `calder hosts` and the UI's Hosts section show. An
-  agent of another name that says it deploys the host changes nothing there.
+  The agent that deploys a host reports the systems those two paths name each time it connects and every
+  minute after, and the controller keeps the latest report per host, which `calder hosts` and the UI's
+  Hosts section show. An agent of another name that says it deploys the host changes nothing there.
 
   ```ts
   const tower = Nix.build(Flake.attr("checks.x86_64-linux.tower"), { name: "tower" });
@@ -297,6 +297,26 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
     after: checks,
     probes: { units: ["calder-agent.service"] },
   });
+  ```
+
+- **trial** (`Deploy.trial`): switches a host and probes it like `Deploy.host`, going back when the switch
+  or a probe fails, as a drill that proves a host goes back from a broken system does. It takes the same
+  options and is named `trial-<host>` by default. It runs where `Deploy.host` may, from the
+  default branch of a project the controller's config lets deploy the host. The controller runs one
+  reconciler per host, which starts every such switch as an Apply job on the agent that deploys the host,
+  one at a time per host, and records each in the `host_applies` table from the moment the agent took it;
+  `calder hosts` shows the last one. A trial runs under the fence the host already has and never draws a new
+  one, so the host keeps taking what it should run next, and the host takes the same fence again. While
+  `Deploy.host` still switches under the host's lease, the two take turns: a trial waits while a deploy
+  holds the lease, and a deploy that got the lease waits while a trial switches. The step waits for its
+  trial and takes its `Deployed` or `DeployFailed`, and a trial whose worker was lost ends the step as died,
+  with what the host runs then; a trial is never started twice. A run cancelled before the host's agent
+  took its trial withdraws it, and one that started finishes. A restarted controller follows the Apply
+  jobs its agents still run before it starts any switch, so two never run on a host at once.
+
+  ```ts
+  const broken = Nix.build(Flake.attr("checks.x86_64-linux.tower-broken"), { name: "broken" });
+  const drill = Deploy.trial({ host: "tower", system: broken, name: "drill-tower" });
   ```
 
 Steps wait for a slot of their kind: plans, builds, tasks and actions each have a number the controller's
@@ -755,9 +775,10 @@ calder runs [project] [--limit n]      # recent runs with their status (and fail
                                      # and the away hosts a run only waits for), event, commit and age
 calder projects                        # the projects, the latest run of each default branch, and how far a
                                      # deploying one's deploy is behind it
-calder hosts                           # the hosts agents deploy, whether each one's agent is connected, and
-                                     # the system it runs and boots as that agent last reported, "unknown"
-                                     # from an agent too old to say, or "never reported"
+calder hosts                           # the hosts agents deploy, whether each one's agent is connected, the
+                                     # system it runs and boots as that agent last reported, "unknown"
+                                     # from an agent too old to say, or "never reported", and the last
+                                     # switch its reconciler started, such as a trial, and how it ended
 calder status <run>                    # a run's steps, how long each waited for a slot and ran, what waiting
                                      # ones wait for, why failed ones failed, and links to outputs
 calder logs <run> [step] [-f] [--all]  # a step's output, or every step's with its name in front; of a failed

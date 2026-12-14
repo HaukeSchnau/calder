@@ -13,6 +13,11 @@ describe("an option inside an option", () => {
     ).toThrow(`Deploy.host probes("deploy-tower"): this Calder doesn't know the option "url"`);
 
     expect(() =>
+      // @ts-expect-error: `unit` is a misspelling of `units`
+      Deploy.trial({ host: "tower", system, probes: { unit: ["sshd.service"] } }),
+    ).toThrow(`Deploy.trial probes("trial-tower"): this Calder doesn't know the option "unit"`);
+
+    expect(() =>
       // @ts-expect-error: `splits` is a misspelling of `split`
       Task.make("test", { run: cmd`true`, shards: { count: 2, splits: Files.all() } }),
     ).toThrow(`Task.make shards("test"): this Calder doesn't know the option "splits"`);
