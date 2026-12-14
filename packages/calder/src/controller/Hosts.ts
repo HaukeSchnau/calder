@@ -10,7 +10,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { ApplyJob, HostSystem, JobEvent, JobResult, Probes } from "#/Protocol.ts";
 import * as Counters from "./Counters.ts";
-import { Jobs } from "./Jobs.ts";
+import { Jobs, notStarted } from "./Jobs.ts";
 import { Leases } from "./Leases.ts";
 
 /** What a host's deploying agent last reported: null `system` when it sent none. */
@@ -193,11 +193,14 @@ export interface World {
   ) => Effect.Effect<{ readonly result: JobResult; readonly id: string }>;
   /** The Apply jobs whose workers ran on while the controller restarted (Jobs `adopted`). */
   readonly adopted: () => ReadonlyArray<{ readonly id: string; readonly spec: ApplyJob }>;
-  /** Follows an adopted Apply job to its result (Jobs `reattach`). */
+  /**
+   * Follows an adopted Apply job to its result (Jobs `reattach`), or null when its worker never started it:
+   * it asked for its job only after the restart (Jobs `notStarted`).
+   */
   readonly reattach: (
     id: string,
     onEvent: (event: JobEvent) => Effect.Effect<void>,
-  ) => Effect.Effect<JobResult>;
+  ) => Effect.Effect<JobResult | null>;
   /** Drops an Apply job's result from the journal once its outcome is recorded (Jobs `keepsResult`). */
   readonly forget: (id: string) => Effect.Effect<void>;
   /** Whether a `Deploy.host` holds the host's lease. */
@@ -264,7 +267,7 @@ export const make = (world: World) =>
     };
 
     interface Attempt {
-      /** The trial's outcome, or null once it was withdrawn before its agent took it. */
+      /** The trial's outcome, or null when no switch ran: it was withdrawn, or its worker never started it. */
       readonly outcome: Deferred.Deferred<JobResult | null>;
       readonly withdraw: Deferred.Deferred<void>;
       readonly listener: ReturnType<typeof listener>;
@@ -285,6 +288,16 @@ export const make = (world: World) =>
     // The trials this controller follows, by run and step.
     const attempts = new Map<string, Attempt>();
     const keyOf = (run: string, step: string) => `${run}\0${step}`;
+
+    /** Lets go of an attempt, unless its step started another since. */
+    const drop = (key: string | undefined, attempt: Attempt) =>
+      Effect.sync(() => {
+        if (key !== undefined && attempts.get(key) === attempt) attempts.delete(key);
+      });
+
+    /** Gone from `attempts` before its step hears of it, so a step that asks again starts afresh. */
+    const decided = (key: string | undefined, attempt: Attempt, outcome: JobResult | null) =>
+      drop(key, attempt).pipe(Effect.andThen(Deferred.succeed(attempt.outcome, outcome)));
 
     const opened = (spec: ApplyJob, job: string) =>
       Effect.gen(function* () {
@@ -367,11 +380,19 @@ export const make = (world: World) =>
 
         if (key !== undefined) attempts.set(key, followed);
 
+        // One whose worker never started it switched nothing, and leaves no row.
         follows.push(
           world.reattach(id, followed.listener.emit).pipe(
-            Effect.flatMap((result) => closed(spec, id, result)),
-            Effect.flatMap((outcome) => Deferred.succeed(followed.outcome, outcome)),
-            Effect.ensuring(Effect.sync(() => key !== undefined && attempts.delete(key))),
+            Effect.flatMap((result) =>
+              result === null
+                ? db(sql`delete from host_applies where job = ${id}`).pipe(
+                    Effect.andThen(world.forget(id)),
+                    Effect.as(null),
+                  )
+                : closed(spec, id, result),
+            ),
+            Effect.flatMap((outcome) => decided(key, followed, outcome)),
+            Effect.ensuring(drop(key, followed)),
           ),
         );
       }
@@ -446,10 +467,10 @@ export const make = (world: World) =>
 
           return yield* closed(spec, id, result);
         }).pipe(
-          Effect.flatMap((outcome) => Deferred.succeed(started.outcome, outcome)),
+          Effect.flatMap((outcome) => decided(key, started, outcome)),
           Effect.ensuring(
             Effect.suspend(() => (held ? one.release(1) : Effect.void)).pipe(
-              Effect.andThen(Effect.sync(() => attempts.delete(key))),
+              Effect.andThen(drop(key, started)),
             ),
           ),
         );
@@ -465,32 +486,44 @@ export const make = (world: World) =>
       trial: (trial) =>
         Effect.gen(function* () {
           const key = keyOf(trial.run, trial.step);
-          let followed = attempts.get(key);
 
-          if (followed === undefined) {
-            const outcome = yield* ended(trial.run, trial.step);
+          // Again while a worker a restart left never started its trial, which then switched nothing.
+          while (true) {
+            let followed = attempts.get(key);
 
-            if (outcome !== undefined) return outcome;
-            const unpublished = yield* trial.publish;
+            if (followed === undefined) {
+              const outcome = yield* ended(trial.run, trial.step);
 
-            if (unpublished !== undefined)
-              return { _tag: "Died", message: unpublished } satisfies JobResult;
-            followed = yield* start(trial, key);
-          } else {
-            followed.started = trial.onStart;
+              if (outcome !== undefined) return outcome;
+              const unpublished = yield* trial.publish;
 
-            if (followed.placed) yield* trial.onStart;
+              if (unpublished !== undefined)
+                return { _tag: "Died", message: unpublished } satisfies JobResult;
+              followed = yield* start(trial, key);
+            } else {
+              followed.started = trial.onStart;
+
+              if (followed.placed) yield* trial.onStart;
+            }
+
+            const current = followed;
+            const withdraw = Deferred.succeed(current.withdraw, undefined);
+            yield* current.listener.listen(trial.onEvent);
+
+            const first = yield* Effect.raceFirst(
+              Effect.map(Deferred.await(current.outcome), (outcome) => ({ outcome })),
+              Effect.as(trial.stop, undefined),
+            ).pipe(Effect.onInterrupt(() => withdraw));
+
+            // Its own outcome says what came of a withdrawal: null, or the result of one its agent took.
+            if (first === undefined)
+              return yield* withdraw.pipe(
+                Effect.andThen(Deferred.await(current.outcome)),
+                Effect.onInterrupt(() => withdraw),
+              );
+
+            if (first.outcome !== null) return first.outcome;
           }
-
-          const withdraw = Deferred.succeed(followed.withdraw, undefined);
-          yield* followed.listener.listen(trial.onEvent);
-
-          // Its own outcome says what came of a withdrawal: null, or the result of one its agent took.
-          return yield* Effect.raceFirst(Deferred.await(followed.outcome), trial.stop).pipe(
-            Effect.andThen(withdraw),
-            Effect.andThen(Deferred.await(followed.outcome)),
-            Effect.onInterrupt(() => withdraw),
-          );
         }),
       settled: (run, step) =>
         Effect.suspend(() => {
@@ -535,7 +568,10 @@ export const layer = Layer.effect(Hosts)(
         jobs
           .adopted()
           .flatMap((a) => (a.spec._tag === "Apply" ? [{ id: a.id, spec: a.spec }] : [])),
-      reattach: (id, onEvent) => Effect.map(jobs.reattach(id, onEvent), (done) => done.result),
+      reattach: (id, onEvent) =>
+        Effect.map(jobs.reattach(id, onEvent), (done) =>
+          done.result === notStarted ? null : done.result,
+        ),
       forget: (id) => sql`delete from jobs where id = ${id}`.pipe(Effect.orDie, Effect.asVoid),
       leased,
       unleased: (host) =>

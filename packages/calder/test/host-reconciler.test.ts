@@ -629,4 +629,76 @@ describe("the host reconciler", () => {
         expect(rows).toEqual([{ job: "job-0", status: "applied" }]);
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
+
+  it.live(
+    "runs a trial again whose worker a restart left never started it, unless its run was cancelled",
+    () =>
+      Effect.gen(function* () {
+        const db = new DatabaseSync(":memory:");
+        yield* Effect.addFinalizer(() => Effect.sync(() => db.close()));
+        const sql = yield* clientOf(db);
+        yield* Migrator.make({})({
+          loader: Migrator.fromRecord(migrations),
+          table: "calder_migrations",
+        }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
+
+        const apply = (run: string): ApplyJob => ({
+          _tag: "Apply",
+          host: "tower",
+          fence: 0,
+          system: `/nix/store/${"b".repeat(32)}-nixos-system-tower-broken`,
+          probes: { units: [], urls: [], withinMs: 1000 },
+          trial: { run, step: "drill-tower" },
+        });
+
+        // Two workers the last controller placed, which asked for their jobs only after the restart.
+        const neverStarted = Deferred.makeUnsafe<null>();
+        const asked = Deferred.makeUnsafe<Deferred.Deferred<JobResult>>();
+
+        const hosts = yield* Hosts.make({
+          run: () =>
+            Effect.gen(function* () {
+              const done = Deferred.makeUnsafe<JobResult>();
+              yield* Deferred.succeed(asked, done);
+
+              return { result: yield* Deferred.await(done), id: "job-new" };
+            }),
+          adopted: () => [
+            { id: "job-old", spec: apply("fleet-1") },
+            { id: "job-cancelled", spec: apply("fleet-2") },
+          ],
+          reattach: () => Deferred.await(neverStarted),
+          forget: () => Effect.void,
+          leased: () => false,
+          unleased: () => Effect.void,
+        }).pipe(
+          Effect.provideService(Scope.Scope, yield* Scope.Scope),
+          Effect.provideService(SqlClient.SqlClient, sql),
+        );
+
+        const step = yield* hosts
+          .trial({
+            host: "tower",
+            system: apply("fleet-1").system,
+            probes: apply("fleet-1").probes,
+            run: "fleet-1",
+            step: "drill-tower",
+            publish: Effect.undefined,
+            onEvent: () => Effect.void,
+            onStart: Effect.void,
+            onWaiting: () => Effect.void,
+            stop: Effect.never,
+          })
+          .pipe(Effect.forkChild);
+
+        const cancelled = yield* hosts.settled("fleet-2", "drill-tower").pipe(Effect.forkChild);
+        yield* Deferred.succeed(neverStarted, null);
+
+        // The cancelled run's step gets nothing, and the other runs its trial afresh.
+        expect(yield* Fiber.join(cancelled)).toBeUndefined();
+        yield* Deferred.succeed(yield* Deferred.await(asked), passed);
+        expect(yield* Fiber.join(step)).toEqual(passed);
+        expect(yield* sql`select job from host_applies`).toEqual([]);
+      }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
 });
