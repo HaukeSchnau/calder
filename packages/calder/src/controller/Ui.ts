@@ -10,6 +10,7 @@ import { Config } from "./Config.ts";
 import { Delivery } from "./Delivery.ts";
 import * as Fleet from "./Fleet.ts";
 import { Gitea } from "./Gitea.ts";
+import * as Hosts from "./Hosts.ts";
 import { type ActiveJob, Jobs, unitOf } from "./Jobs.ts";
 import { Leases } from "./Leases.ts";
 import { combine, Live } from "./Live.ts";
@@ -404,6 +405,7 @@ export const handlers = UiRpcs.toLayer(
           );
 
           const running = jobs.active();
+          const usage = agents.usage();
 
           return {
             seq,
@@ -421,7 +423,8 @@ export const handlers = UiRpcs.toLayer(
               ).length,
               buildsMax: config.jobs.slots.builds,
             },
-            agents: agents.usage(),
+            agents: usage,
+            hosts: Hosts.view(config.agents?.deploys ?? {}, yield* db(Hosts.list), usage),
           } satisfies Domain.Overview;
         }),
       changes: () => live.changes,

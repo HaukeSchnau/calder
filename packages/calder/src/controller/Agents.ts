@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import type * as Scope from "effect/Scope";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import { readFileSync } from "node:fs";
 import * as Exec from "#/Exec.ts";
@@ -16,11 +17,13 @@ import {
   type AgentOrder,
   compatibility,
   type EgressPolicy,
+  type HostSystem,
   type Pool,
   sandboxed,
   Unauthorized,
 } from "#/Protocol.ts";
 import { Config } from "./Config.ts";
+import * as Hosts from "./Hosts.ts";
 import * as Slots from "./Slots.ts";
 
 interface Connection {
@@ -479,6 +482,7 @@ export class Agents extends Context.Service<
         readonly reachesHosts?: boolean;
         readonly pools?: ReadonlyArray<Pool>;
         readonly deploys?: string | null;
+        readonly system?: HostSystem | null;
         readonly memory?: number | null;
         readonly each?: number | null;
         readonly host?: string | null;
@@ -543,6 +547,8 @@ export const make = (
   egress: EgressPolicy | null = null,
   /** The agent that deploys each host (Config `agents.deploys`): only it gets the host's deploys. */
   deployers: Readonly<Record<string, string>> = {},
+  /** Records what the agent that deploys a host reported of its system on connecting (Hosts `report`). */
+  report: (state: Hosts.Report) => Effect.Effect<void> = () => Effect.void,
 ): Agents["Service"] & {
   /**
    * The controller started: evaluations wait for agents that evaluate for `evaluatorAbsence`, as after the
@@ -2023,6 +2029,15 @@ export const make = (
                   yield* away(auth.name, generation);
                 }),
               );
+
+              // After the finalizer, so an agent that drops while this writes still leaves.
+              if (deploys !== null)
+                yield* report({
+                  host: deploys,
+                  agent: auth.name,
+                  system: agent.system ?? null,
+                  reportedAt: yield* Clock.currentTimeMillis,
+                });
             }),
           );
         }),
@@ -2143,6 +2158,7 @@ export const layer = Layer.effect(Agents)(
   Effect.gen(function* () {
     const config = yield* Config;
     const spawner = yield* Exec.SpawnerTag;
+    const sql = yield* SqlClient.SqlClient;
 
     if (config.agents === null) return make(null);
 
@@ -2163,6 +2179,13 @@ export const layer = Layer.effect(Agents)(
       sleepers,
       config.egress,
       Object.fromEntries(Object.entries(config.agents.deploys).map(([host, d]) => [host, d.agent])),
+      (state) =>
+        Hosts.report(state).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.catchCause((cause) =>
+            Effect.logWarning(`couldn't record what ${state.host} runs`, cause),
+          ),
+        ),
     );
 
     yield* agents.started;
