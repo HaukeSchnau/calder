@@ -340,7 +340,7 @@ const trace = (seed: number, steps: number) =>
           run: { id: key, number, revision: "r" },
           step: "deploy-tower",
           stale: Effect.undefined,
-          pin: Effect.undefined,
+          pin: () => Effect.undefined,
           stop: Effect.never,
         });
 

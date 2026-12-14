@@ -4162,34 +4162,35 @@ export const layerCore = Layer.effect(RunsCore)(
 
           // The cache drops what it was sent after about a day, too soon for a host away longer, such as a
           // sleeping laptop: 9 of mbp's 10 dead deploys from 30 Nov to 14 Dec couldn't fetch their system.
-          const pinned = Effect.gen(function* () {
-            const pinning = Date.now();
+          const pinned = (system: string) =>
+            Effect.gen(function* () {
+              const pinning = Date.now();
 
-            const failed = yield* cache.pin(pin, path).pipe(
-              Effect.flatMap((kept) =>
-                // A controller that only reads the cache pins nothing.
-                kept
-                  ? say(
-                      `the binary cache keeps ${path} as ${pin} (${Duration.format(Duration.millis(Date.now() - pinning))})`,
-                    )
-                  : Effect.void,
-              ),
-              Effect.as(undefined),
-              Effect.catch((reason) => Effect.succeed(reason)),
-            );
+              const failed = yield* cache.pin(pin, system).pipe(
+                Effect.flatMap((kept) =>
+                  // A controller that only reads the cache pins nothing.
+                  kept
+                    ? say(
+                        `the binary cache keeps ${system} as ${pin} (${Duration.format(Duration.millis(Date.now() - pinning))})`,
+                      )
+                    : Effect.void,
+                ),
+                Effect.as(undefined),
+                Effect.catch((reason) => Effect.succeed(reason)),
+              );
 
-            if (failed === undefined) return undefined;
-            const message = `keeping ${path} in the binary cache as ${pin} failed: ${failed.reason}`;
+              if (failed === undefined) return undefined;
+              const message = `keeping ${system} in the binary cache as ${pin} failed: ${failed.reason}`;
 
-            const inThisStore = deploy.host === config.host;
+              const inThisStore = deploy.host === config.host;
 
-            if (!failed.served && !inThisStore) return message;
-            yield* say(
-              `${message}; it deploys anyway, and the cache keeps the system only for its retention`,
-            );
+              if (!failed.served && !inThisStore) return message;
+              yield* say(
+                `${message}; it deploys anyway, and the cache keeps the system only for its retention`,
+              );
 
-            return undefined;
-          });
+              return undefined;
+            });
 
           const branch = run.branch;
 
@@ -4226,24 +4227,15 @@ export const layerCore = Layer.effect(RunsCore)(
                 status: "died",
                 error: { tag: "Died", message: promoted.reason, json: null },
               });
-            case "Replaced":
-            case "Stale": {
-              const reason =
-                promoted._tag === "Stale"
-                  ? promoted.reason
-                  : `#${promoted.by} promoted ${name} of ${deploy.host} since, so this older run doesn't deploy`;
+            case "Skipped":
+              yield* say(promoted.reason);
 
-              yield* say(reason);
-
-              return yield* settle(run, row, fromResult({ _tag: "Skipped", reason }, noUsage));
-            }
-
+              return yield* settle(run, row, fromResult(promoted, noUsage));
             case "Promoted":
               break;
           }
 
-          if (promoted.fresh)
-            yield* say(`${deploy.host}'s generation ${promoted.generation} is ${path}`);
+          yield* say(`${deploy.host}'s generation ${promoted.generation} is ${path}`);
 
           if (deploy.promote === true)
             return yield* settle(

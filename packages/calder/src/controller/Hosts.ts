@@ -301,21 +301,20 @@ export interface Promotion {
   /** Why the run no longer deploys what it was for, such as its branch having moved on, or undefined. */
   readonly stale: Effect.Effect<string | undefined>;
   /**
-   * Keeps the system in the binary cache as the host's, or says why the host couldn't fetch it, which
-   * promotes nothing. Runs only for a promotion the step doesn't have yet, as `stale` does.
+   * Keeps a system in the binary cache as the host's, or says why the host couldn't fetch it, which
+   * promotes nothing: the step's, and the host's newest again when the branch moved on meanwhile. Runs only
+   * for a promotion the step doesn't have yet, as `stale` does.
    */
-  readonly pin: Effect.Effect<string | undefined>;
+  readonly pin: (system: string) => Effect.Effect<string | undefined>;
   /** Completes once the run no longer wants the promotion, as when it is cancelled. */
   readonly stop: Effect.Effect<void>;
 }
 
 export type Promoted =
-  /** The host's generation the step promoted, now or before (`fresh` false), as before a restart. */
-  | { readonly _tag: "Promoted"; readonly generation: number; readonly fresh: boolean }
-  /** A newer run, `by`, promoted the same step of the host. */
-  | { readonly _tag: "Replaced"; readonly by: number }
-  /** The run no longer deploys what it was for: `reason`. */
-  | { readonly _tag: "Stale"; readonly reason: string }
+  /** The host's generation the step promoted, now or before a restart. */
+  | { readonly _tag: "Promoted"; readonly generation: number }
+  /** The run deploys nothing: a newer run promoted the same step of the host, or its branch moved on. */
+  | { readonly _tag: "Skipped"; readonly reason: string }
   /** The pin failed, so the host couldn't fetch the system: `reason`. */
   | { readonly _tag: "Unpinned"; readonly reason: string }
   /** The run stopped before it promoted. */
@@ -416,6 +415,7 @@ export interface World {
    */
   readonly reattach: (
     id: string,
+    spec: ApplyJob,
     onEvent: (event: JobEvent) => Effect.Effect<void>,
   ) => Effect.Effect<JobResult | null>;
   /** Drops an Apply job's result from the journal once its outcome is recorded (Jobs `keepsResult`). */
@@ -574,6 +574,11 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
         ([row]) => (row === undefined ? undefined : desiredOf(row)),
       );
 
+    const pruned = (host: string) =>
+      db(sql`delete from host_applies where host = ${host} and status != 'applying'
+        and id < (select min(id) from (select id from host_applies where host = ${host}
+          order by id desc limit ${keptSwitches}))`);
+
     const opened = (spec: ApplyJob, job: string, step: { run: string; step: string } | null) =>
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
@@ -582,9 +587,28 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
           values (${spec.host}, ${spec.trial === null ? "apply" : "trial"}, ${spec.fence}, ${spec.system}, ${job},
             ${owner?.run ?? null}, ${owner?.step ?? null}, 'applying', ${now})
           on conflict (job) do nothing`);
-        yield* db(sql`delete from host_applies where host = ${spec.host} and status != 'applying'
-          and id < (select min(id) from (select id from host_applies where host = ${spec.host}
-            order by id desc limit ${keptSwitches}))`);
+        yield* pruned(spec.host);
+      });
+
+    /**
+     * Opens the row of a desired generation's apply as its agent takes it, unless a newer generation was
+     * promoted meanwhile, in one statement, so a promotion's wait never gives way to a switch that starts
+     * after it: the agent then never hears of the job.
+     */
+    const placedUnlessNewer = (spec: ApplyJob, job: string, step: { run: string; step: string }) =>
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+
+        const rows = yield* db(sql<{
+          id: number;
+        }>`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at)
+          select ${spec.host}, 'apply', ${spec.fence}, ${spec.system}, ${job}, ${step.run}, ${step.step}, 'applying', ${now}
+          where not exists (select 1 from host_generations where host = ${spec.host} and generation > ${spec.fence})
+          returning id`);
+
+        if (rows.length === 0)
+          return yield* Effect.die(new Error(`a newer generation of ${spec.host} was promoted`));
+        yield* pruned(spec.host);
       });
 
     /** Records the outcome of `job`, and what its step gets: a lost worker's says what the host runs. */
@@ -708,13 +732,18 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
               : (JSON.parse(row.result) as JobResult),
       );
 
-    // One permit per host, however many of its workers ran on, so the restart never waits on itself. Each is
-    // known before the layer is up, so a step that asks finds its trial.
-    for (const host of new Set(adopted.map((a) => a.spec.host))) {
+    // One permit per host, however many of its workers ran on, also steps' jobs of host deploys from before
+    // promotions, so the restart never waits on itself. Each is known before the layer is up, so a step that
+    // asks finds its trial.
+    const deploying = world.deploying();
+
+    for (const host of new Set(
+      [...adopted, ...deploying.map((d) => ({ spec: d }))].map((a) => a.spec.host),
+    )) {
       const h = hostOf(host);
       yield* h.lock.take(1);
       h.holder = `${host}'s switch from before the controller restarted`;
-      const follows: Array<Effect.Effect<void>> = [];
+      const follows = deploying.filter((d) => d.host === host).map((d) => d.done);
 
       for (const { id, spec } of adopted.filter((a) => a.spec.host === host)) {
         const want =
@@ -735,17 +764,14 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
         if (key !== undefined) attempts.set(key, followed);
 
         const log =
-          owner === null
+          spec.trial !== null
             ? followed.listener.emit
-            : (event: JobEvent) =>
-                Effect.andThen(
-                  world.log(owner.run, owner.step)(event),
-                  followed.listener.emit(event),
-                );
+            : owner === null
+              ? () => Effect.void
+              : world.log(owner.run, owner.step);
 
-        // One whose worker never started it switched nothing, and leaves no row.
         follows.push(
-          world.reattach(id, log).pipe(
+          world.reattach(id, spec, log).pipe(
             Effect.flatMap((result) =>
               result === null
                 ? db(sql`delete from host_applies where job = ${id}`).pipe(
@@ -762,22 +788,6 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
       }
 
       yield* Effect.all(follows, { concurrency: "unbounded", discard: true }).pipe(
-        Effect.ensuring(
-          Effect.sync(() => void (h.holder = null)).pipe(
-            Effect.andThen(h.lock.release(1)),
-            Effect.andThen(changed(host)),
-          ),
-        ),
-        Effect.forkIn(scope),
-      );
-    }
-
-    // Steps' jobs of host deploys from before promotions switch their hosts until they end.
-    for (const { host, done } of world.deploying()) {
-      const h = hostOf(host);
-      yield* h.lock.take(1);
-      h.holder = `${host}'s deploy from before the controller restarted`;
-      yield* done.pipe(
         Effect.ensuring(
           Effect.sync(() => void (h.holder = null)).pipe(
             Effect.andThen(h.lock.release(1)),
@@ -817,7 +827,7 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
           trial: null,
         };
 
-        let placed = false;
+        let placed: string | undefined;
         h.applying = { generation: want.generation, waiting: null };
         h.holder = `${want.host}'s apply of generation ${want.generation}`;
         yield* changed(want.host);
@@ -826,28 +836,48 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
           `${want.host}'s reconciler applies generation ${want.generation}${attempt > 1 ? `, attempt ${attempt}` : ""}`,
         );
 
-        const { result, id } = yield* world.run(spec, {
-          onEvent: log,
-          onPlacing: (job) =>
-            opened(spec, job, { run: want.run, step: want.step }).pipe(
-              Effect.andThen(Effect.sync(() => void (placed = true))),
-              Effect.andThen(changed(want.host)),
-            ),
-          onWaiting: (reason) =>
-            Effect.sync(() => {
-              if (h.applying !== null) h.applying.waiting = reason;
-            }).pipe(Effect.andThen(changed(want.host))),
-          withdraw: newer(want.host, want.generation),
+        const ran = Effect.gen(function* () {
+          const { result, id } = yield* world.run(spec, {
+            onEvent: log,
+            onPlacing: (job) =>
+              placedUnlessNewer(spec, job, { run: want.run, step: want.step }).pipe(
+                Effect.andThen(Effect.sync(() => void (placed = job))),
+                Effect.andThen(changed(want.host)),
+              ),
+            onWaiting: (reason) =>
+              Effect.sync(() => {
+                if (h.applying !== null) h.applying.waiting = reason;
+              }).pipe(Effect.andThen(changed(want.host))),
+            withdraw: newer(want.host, want.generation),
+          });
+
+          if (placed === undefined)
+            return yield* say(log, `a newer generation of ${want.host} replaced this one`);
+          const outcome = yield* closed(spec, id, result);
+
+          if (outcome._tag !== "Passed")
+            yield* say(
+              log,
+              `generation ${want.generation}'s apply ${statusOf(outcome).status}: ${statusOf(outcome).reason}`,
+            );
         });
 
-        if (!placed) return yield* say(log, `a newer generation of ${want.host} replaced this one`);
-        const outcome = yield* closed(spec, id, result);
-
-        if (outcome._tag !== "Passed")
-          yield* say(
-            log,
-            `generation ${want.generation}'s apply ${statusOf(outcome).status}: ${statusOf(outcome).reason}`,
-          );
+        // An apply whose own work failed after its agent took it, as on a full disk, ends died where its row
+        // can still be written, so it neither stays open nor keeps its step waiting until a restart.
+        yield* ran.pipe(
+          Effect.tapCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.gen(function* () {
+                if (placed === undefined) return;
+                const reason = `the host's reconciler failed: ${Cause.pretty(cause).split("\n")[0]}`;
+                const now = yield* Clock.currentTimeMillis;
+                yield* sql`update host_applies set status = 'died', reason = ${reason},
+                  result = ${JSON.stringify({ _tag: "Died", message: reason })}, ended_at = ${now}
+                  where job = ${placed} and status = 'applying'`.pipe(Effect.ignoreCause);
+              }),
+          ),
+        );
       }).pipe(
         Effect.ensuring(
           Effect.sync(() => {
@@ -1013,6 +1043,8 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
 
     const outcomeOf = (host: string, generation: number): Effect.Effect<Outcome> =>
       Effect.gen(function* () {
+        // The newest generation first: a newer promotion leaves no later apply of this one (`placedUnlessNewer`).
+        const want = yield* wantOf(host);
         const recent = yield* db(switches(host));
         const mine = recent.filter((s) => s.kind === "apply" && s.generation === generation);
         const done = mine.find((s) => s.status === "applied" || s.status === "failed");
@@ -1024,15 +1056,17 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
           };
 
         if (mine[0]?.status === "applying") return { _tag: "Started" };
-        const want = yield* wantOf(host);
 
         if (want !== undefined && want.generation > generation)
           return {
             _tag: "Ended",
-            result: {
-              _tag: "Skipped",
-              reason: `#${want.number} promoted a newer generation of ${host}`,
-            },
+            result:
+              mine[0] === undefined
+                ? {
+                    _tag: "Skipped",
+                    reason: `#${want.number} promoted a newer generation of ${host}`,
+                  }
+                : (mine[0].result ?? { _tag: "Died", message: mine[0].reason }),
           };
 
         const h = hostOf(host);
@@ -1055,14 +1089,10 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
         hostOf(promotion.host).pinsInOrder.withPermits(1)(
           Effect.gen(function* () {
             const { host, run, step } = promotion;
-
-            const [mine] = yield* db(sql<{
-              generation: number;
-            }>`select generation from host_generations where run_id = ${run.id} and step = ${step}
-              and retired = 0 order by generation desc limit 1`);
+            const mine = yield* db(promotionOf(run.id, step));
 
             if (mine !== undefined)
-              return { _tag: "Promoted", generation: mine.generation, fresh: false } as const;
+              return { _tag: "Promoted", generation: mine.generation } as const;
 
             const [newest] = yield* db(sql<{
               run: number | null;
@@ -1070,13 +1100,16 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
               and project = ${promotion.project} and step = ${step}`);
 
             if (newest?.run !== null && newest !== undefined && newest.run > run.number)
-              return { _tag: "Replaced", by: newest.run } as const;
+              return {
+                _tag: "Skipped",
+                reason: `#${newest.run} promoted ${step} of ${host} since, so this older run doesn't deploy`,
+              } as const;
             const stale = yield* promotion.stale;
 
-            if (stale !== undefined) return { _tag: "Stale", reason: stale } as const;
+            if (stale !== undefined) return { _tag: "Skipped", reason: stale } as const;
 
             const pinned = yield* Effect.raceFirst(
-              Effect.map(promotion.pin, (reason) => ({ reason })),
+              Effect.map(promotion.pin(promotion.system), (reason) => ({ reason })),
               Effect.as(promotion.stop, undefined),
             );
 
@@ -1084,6 +1117,19 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
 
             if (pinned.reason !== undefined)
               return { _tag: "Unpinned", reason: pinned.reason } as const;
+
+            // The branch may move on while a slow cache pins. Then the host's pin goes back to what the host
+            // should run, best effort.
+            const late = yield* promotion.stale;
+
+            if (late !== undefined) {
+              const want = yield* wantOf(host);
+
+              if (want !== undefined) yield* promotion.pin(want.system);
+
+              return { _tag: "Skipped", reason: late } as const;
+            }
+
             const now = yield* Clock.currentTimeMillis;
 
             const generation = yield* db(
@@ -1108,7 +1154,7 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
             yield* reconciling(host);
             yield* changed(host);
 
-            return { _tag: "Promoted", generation, fresh: true } as const;
+            return { _tag: "Promoted", generation } as const;
           }),
         ),
       applied: ({ host, generation, onStart, onWaiting, stop }) =>
@@ -1204,6 +1250,10 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
 /** How long an Apply job's switch may take beside realising its system and its probes. */
 const switchWithin = Duration.minutes(30);
 
+/** How long an Apply job may run, from when its worker started, before the controller stops it. */
+const applyTimeout = (spec: ApplyJob) =>
+  Duration.toMillis(realiseWithin) + Duration.toMillis(switchWithin) + spec.probes.withinMs;
+
 /** The reconcilers of the controller's hosts, on Jobs. */
 export const layer = Layer.effect(Hosts)(
   Effect.gen(function* () {
@@ -1221,10 +1271,7 @@ export const layer = Layer.effect(Hosts)(
           host: spec.host,
           adoptable: true,
           keepsResult: true,
-          timeout:
-            Duration.toMillis(realiseWithin) +
-            Duration.toMillis(switchWithin) +
-            spec.probes.withinMs,
+          timeout: applyTimeout(spec),
           onEvent: options.onEvent,
           onPlacing: options.onPlacing,
           onWaiting: options.onWaiting,
@@ -1234,8 +1281,8 @@ export const layer = Layer.effect(Hosts)(
         jobs
           .adopted()
           .flatMap((a) => (a.spec._tag === "Apply" ? [{ id: a.id, spec: a.spec }] : [])),
-      reattach: (id, onEvent) =>
-        Effect.map(jobs.reattach(id, onEvent), (done) =>
+      reattach: (id, spec, onEvent) =>
+        Effect.map(jobs.reattach(id, onEvent, applyTimeout(spec)), (done) =>
           neverStarted(done.result) ? null : done.result,
         ),
       forget: (id) => sql`delete from jobs where id = ${id}`.pipe(Effect.orDie, Effect.asVoid),

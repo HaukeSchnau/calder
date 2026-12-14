@@ -383,6 +383,31 @@ describe("a host deploy in a run", () => {
       }),
   );
 
+  it.live(
+    "starts with two deploys of one host from before promotions, and takes each one's result",
+    () =>
+      Effect.gen(function* () {
+        // One held the host's lease and switched, the other waited for it, as two close fleet runs leave them.
+        const second: PlannedStep = { ...deploy, name: "deploy-tower-2" };
+
+        const { status, steps } = yield* drive({
+          steps: [build, deploy, second],
+          value: (name) => (name === "tower" ? system : null),
+          deploys,
+          adoptedSteps: [
+            { step: "deploy-tower", keeps: true, deploys: "tower" },
+            { step: "deploy-tower-2", keeps: true, deploys: "tower" },
+          ],
+          cache: { has: () => Effect.succeed(true), publish: unused, pin: unused },
+          result: (name) => (name.startsWith("deploy-tower") ? passed : undefined),
+        });
+
+        expect(status).toBe("passed");
+        expect(steps.get("deploy-tower")?.status).toBe("passed");
+        expect(steps.get("deploy-tower-2")?.status).toBe("passed");
+      }),
+  );
+
   it.live("comes only from the project's default branch", () =>
     Effect.gen(function* () {
       const { jobs, steps } = yield* drive({

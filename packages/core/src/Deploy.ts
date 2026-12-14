@@ -80,35 +80,37 @@ const known = {
   name: true,
 } as const;
 
-const check = strict<Options>("Deploy.host", known);
-const checkPromote = strict<Options>("Deploy.promote", known);
 const probeOptions = { units: true, urls: true, within: true } as const;
-const checkProbes = strict<NonNullable<Options["probes"]>>("Deploy.host probes", probeOptions);
 
-const checkPromoteProbes = strict<NonNullable<Options["probes"]>>(
-  "Deploy.promote probes",
-  probeOptions,
-);
+/** The step `Deploy.<fn>` makes, once its options and probes are ones this Calder knows. */
+const deployStep = (
+  fn: "host" | "promote" | "trial",
+  options: Options,
+  name: string,
+  kind: { readonly trial?: true; readonly promote?: true } = {},
+) => {
+  strict<Options>(`Deploy.${fn}`, known)(options, name);
 
-const checkTrialProbes = strict<NonNullable<Options["probes"]>>(
-  "Deploy.trial probes",
-  probeOptions,
-);
+  if (options.probes !== undefined)
+    strict<NonNullable<Options["probes"]>>(`Deploy.${fn} probes`, probeOptions)(
+      options.probes,
+      name,
+    );
 
-const checkTrial = strict<TrialOptions>("Deploy.trial", known);
-
-const deployDef = (options: Options | TrialOptions) => ({
-  _tag: "Deploy" as const,
-  host: options.host,
-  system: options.system,
-  probes: {
-    units: options.probes?.units ?? [],
-    urls: options.probes?.urls ?? [],
-    within: Duration.fromInputUnsafe(options.probes?.within ?? "3 minutes"),
-  },
-  after: options.after ?? [],
-  afterEnded: options.afterEnded ?? [],
-});
+  return makeStep("deploy", name, {
+    _tag: "Deploy",
+    host: options.host,
+    system: options.system,
+    probes: {
+      units: options.probes?.units ?? [],
+      urls: options.probes?.urls ?? [],
+      within: Duration.fromInputUnsafe(options.probes?.within ?? "3 minutes"),
+    },
+    after: options.after ?? [],
+    afterEnded: options.afterEnded ?? [],
+    ...kind,
+  });
+};
 
 /**
  * Makes `system` what a host should run, from the default branch: the controller pins the system in the
@@ -120,14 +122,10 @@ const deployDef = (options: Options | TrialOptions) => ({
  * probes. A newer run's promotion of the same step replaces an older one's, which then promotes nothing, and
  * so does a run whose branch moved on. Trusted runs of the default branch only.
  */
-export const promote = (options: Options): Step<Promoted> => {
-  const name = options.name ?? `deploy-${options.host}`;
-  checkPromote(options, name);
-
-  if (options.probes !== undefined) checkPromoteProbes(options.probes, name);
-
-  return makeStep("deploy", name, { ...deployDef(options), promote: true }) as Step<Promoted>;
-};
+export const promote = (options: Options): Step<Promoted> =>
+  deployStep("promote", options, options.name ?? `deploy-${options.host}`, {
+    promote: true,
+  }) as Step<Promoted>;
 
 /**
  * `promote`, then waits for the host's reconciler to apply that generation: the step passes with what the
@@ -136,14 +134,11 @@ export const promote = (options: Options): Step<Promoted> => {
  * newer promotion of the host, by any run, ends the wait as skipped while this generation's switch hasn't
  * started; one that started is waited for. A cancelled run's promotion stays the host's until a newer one.
  */
-export const host = (options: Options): Step<Deployed, DeployFailed> => {
-  const name = options.name ?? `deploy-${options.host}`;
-  check(options, name);
-
-  if (options.probes !== undefined) checkProbes(options.probes, name);
-
-  return makeStep("deploy", name, deployDef(options)) as Step<Deployed, DeployFailed>;
-};
+export const host = (options: Options): Step<Deployed, DeployFailed> =>
+  deployStep("host", options, options.name ?? `deploy-${options.host}`) as Step<
+    Deployed,
+    DeployFailed
+  >;
 
 export interface TrialOptions extends Omit<Options, "name"> {
   /** `trial-<host>` by default. */
@@ -157,14 +152,8 @@ export interface TrialOptions extends Omit<Options, "name"> {
  * under the fence the host already has, and the step waits for it, also while the host is away. A cancelled
  * run's trial that started finishes. Trusted runs of the default branch only.
  */
-export const trial = (options: TrialOptions): Step<Deployed, DeployFailed> => {
-  const name = options.name ?? `trial-${options.host}`;
-  checkTrial(options, name);
-
-  if (options.probes !== undefined) checkTrialProbes(options.probes, name);
-
-  return makeStep("deploy", name, { ...deployDef(options), trial: true }) as Step<
+export const trial = (options: TrialOptions): Step<Deployed, DeployFailed> =>
+  deployStep("trial", options, options.name ?? `trial-${options.host}`, { trial: true }) as Step<
     Deployed,
     DeployFailed
   >;
-};

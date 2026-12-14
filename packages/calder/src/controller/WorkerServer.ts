@@ -142,11 +142,15 @@ export const handlers = WorkerRpcs.toLayer(
         const row = yield* db(Rows.loadStep(active.spec.run.id, active.spec.step));
         const spec = row === undefined ? undefined : Rows.spec(row);
 
-        // A host deploy's worker from before promotions asks for the host's lease, which none takes now.
-        if ((spec?.deploy ?? null) !== null)
+        // A host deploy's worker from before promotions asks for the host's lease first, before it switched
+        // anything: its step promotes instead (Runs' deploy branch takes it as never started).
+        if ((spec?.deploy ?? null) !== null) {
+          yield* Deferred.succeed(active.result, notStarted);
+
           return yield* refuse(
             `${active.spec.step} deploys its host through the host's reconciler`,
           );
+        }
 
         if (spec?.action?.deploy !== true && !Rows.leased(spec?.task))
           return yield* refuse(`${active.spec.step} has no deploy grant`);

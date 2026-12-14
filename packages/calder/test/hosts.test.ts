@@ -3,6 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
@@ -263,6 +264,8 @@ interface Asked {
   readonly spec: ApplyJob;
   readonly place: Effect.Effect<void>;
   readonly end: (result: JobResult) => Effect.Effect<void>;
+  /** Fails the controller's own work for the job, as a journal that can't be written does. */
+  readonly fail: Effect.Effect<void>;
   readonly withdrawn: Deferred.Deferred<void>;
 }
 
@@ -285,6 +288,7 @@ const reconcilers = (wait: (died: number) => number = Hosts.backoff) =>
           Effect.gen(function* () {
             const id = `job-${++jobs}`;
             const done = Deferred.makeUnsafe<JobResult>();
+            const broken = Deferred.makeUnsafe<void>();
             const withdrawn = Deferred.makeUnsafe<void>();
             let placed = false;
 
@@ -294,11 +298,17 @@ const reconcilers = (wait: (died: number) => number = Hosts.backoff) =>
                 .onPlacing(id)
                 .pipe(Effect.andThen(Effect.sync(() => void (placed = true)))),
               end: (result) => Deferred.succeed(done, result).pipe(Effect.asVoid),
+              fail: Deferred.succeed(broken, undefined).pipe(Effect.asVoid),
               withdrawn,
             });
 
             const result = yield* Effect.raceFirst(
-              Deferred.await(done),
+              Effect.raceFirst(
+                Deferred.await(done),
+                Deferred.await(broken).pipe(
+                  Effect.andThen(Effect.die(new Error("ENOSPC: no space left on device"))),
+                ),
+              ),
               options.withdraw.pipe(
                 Effect.andThen(
                   Effect.suspend(() =>
@@ -335,7 +345,7 @@ const reconcilers = (wait: (died: number) => number = Hosts.backoff) =>
         run: { id: `fleet-${run}`, number: run, revision: "r" },
         step: "deploy-tower",
         stale: Effect.undefined,
-        pin: Effect.undefined,
+        pin: () => Effect.undefined,
         stop: Effect.never,
         ...overrides,
       });
@@ -382,15 +392,14 @@ describe("host promotions", () => {
       Effect.gen(function* () {
         const { promote, generation } = yield* reconcilers();
         let pins = 0;
-        const pin = Effect.sync(() => void pins++);
+        const pin = () => Effect.sync(() => void pins++);
 
         const newer = yield* generation(5);
-        expect(yield* promote(4, { pin })).toEqual({ _tag: "Replaced", by: 5 });
-        expect(yield* promote(5, { pin })).toEqual({
-          _tag: "Promoted",
-          generation: newer,
-          fresh: false,
+        expect(yield* promote(4, { pin })).toEqual({
+          _tag: "Skipped",
+          reason: "#5 promoted deploy-tower of tower since, so this older run doesn't deploy",
         });
+        expect(yield* promote(5, { pin })).toEqual({ _tag: "Promoted", generation: newer });
         expect((yield* promote(3, { step: "deploy-tower-2", pin }))._tag).toBe("Promoted");
         expect(pins).toBe(1);
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
@@ -402,15 +411,15 @@ describe("host promotions", () => {
       Effect.gen(function* () {
         const { sql, asked, promote } = yield* reconcilers();
         let pins = 0;
-        const pin = Effect.sync(() => void pins++);
+        const pin = () => Effect.sync(() => void pins++);
 
         expect(
           yield* promote(1, { stale: Effect.succeed("main moved on to 666666666666"), pin }),
-        ).toEqual({ _tag: "Stale", reason: "main moved on to 666666666666" });
+        ).toEqual({ _tag: "Skipped", reason: "main moved on to 666666666666" });
         expect(
-          yield* promote(2, { pin: Effect.succeed("the binary cache doesn't serve it") }),
+          yield* promote(2, { pin: () => Effect.succeed("the binary cache doesn't serve it") }),
         ).toEqual({ _tag: "Unpinned", reason: "the binary cache doesn't serve it" });
-        expect(yield* promote(3, { pin: Effect.never, stop: Effect.void })).toEqual({
+        expect(yield* promote(3, { pin: () => Effect.never, stop: Effect.void })).toEqual({
           _tag: "Stopped",
         });
         expect(pins).toBe(0);
@@ -554,6 +563,86 @@ describe("host promotions", () => {
           yield* sql<{ value: number }>`select value from counters where name = 'fence:host:tower'`,
         ).toEqual([{ value: first }]);
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live(
+    "promote nothing once the branch moved on while the cache pinned, and pin the host's newest again",
+    () =>
+      Effect.gen(function* () {
+        const { sql, promote, generation } = yield* reconcilers();
+        yield* generation(1);
+        const pinned: Array<string> = [];
+        let asked = 0;
+
+        expect(
+          yield* promote(2, {
+            pin: (system) => Effect.sync(() => void pinned.push(system)),
+            // Current before the pin, moved on after it.
+            stale: Effect.sync(() => (asked++ === 0 ? undefined : "main moved on to 666666666666")),
+          }),
+        ).toEqual({ _tag: "Skipped", reason: "main moved on to 666666666666" });
+        expect(pinned).toEqual([sys(2), sys(1)]);
+        expect(
+          yield* sql<{ run_id: string }>`select run_id from host_generations order by generation`,
+        ).toEqual([{ run_id: "fleet-1" }]);
+      }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live("never start an older generation's apply once a newer one was promoted", () =>
+    Effect.gen(function* () {
+      const { asked, generation } = yield* reconcilers();
+
+      // tower's agent comes back just as the next generation is promoted, and takes the older one's job.
+      yield* generation(1);
+      const older = yield* Queue.take(asked);
+      yield* generation(2);
+
+      expect(Exit.isFailure(yield* Effect.exit(older.place))).toBe(true);
+      expect((yield* Queue.take(asked)).spec.system).toBe(sys(2));
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live("end a wait with its died switch once a newer generation was promoted", () =>
+    Effect.gen(function* () {
+      const { asked, generation, waitFor } = yield* reconcilers(() => 60_000);
+
+      const first = yield* generation(1);
+      const waiting = yield* waitFor(first);
+      const lost = yield* Queue.take(asked);
+      yield* lost.place;
+      yield* lost.end({ _tag: "Lost", message: "the agent lost the worker" });
+      yield* generation(2);
+
+      expect(yield* Fiber.join(waiting)).toEqual({
+        _tag: "Died",
+        message: "the agent lost the worker",
+      });
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live("end an apply died, and run it again, when the controller's work for it failed", () =>
+    Effect.gen(function* () {
+      const { sql, asked, generation } = yield* reconcilers(() => 0);
+
+      yield* generation(1);
+      const broken = yield* Queue.take(asked);
+      yield* broken.place;
+      yield* broken.fail;
+
+      const again = yield* Queue.take(asked);
+      expect(again.spec.system).toBe(sys(1));
+      expect(
+        yield* sql<{
+          status: string;
+          reason: string;
+        }>`select status, reason from host_applies order by id`,
+      ).toEqual([
+        {
+          status: "died",
+          reason: expect.stringContaining("ENOSPC: no space left on device"),
+        },
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
   it.live("give a retried step a new generation", () =>
