@@ -52,7 +52,7 @@ export interface MergeRequest {
  * pull request, until a rerun of it or the run of a new push passes. A head that conflicts with its base is
  * dropped, with one comment naming the files, until a push moves it, or `calder merge` finds the conflict
  * gone. A refused merge ends the request with a comment. Any other error, such as a branch or repository
- * that is gone, ends only that request, and the queue goes on.
+ * that is gone, ends only that request, with a comment, and the queue goes on.
  */
 export class MergeRefused extends Schema.TaggedError<MergeRefused>("calder/MergeRefused")(
   "MergeRefused",
@@ -936,11 +936,17 @@ export const layer = Layer.effect(Merges)(
           Effect.catchDefect((defect) =>
             Effect.gen(function* () {
               yield* Effect.logWarning(`merging ${row.project}#${row.pr} failed`, defect);
-              yield* settle(
-                row,
-                "failed",
-                defect instanceof Error ? defect.message : String(defect),
-              );
+              const message = defect instanceof Error ? defect.message : String(defect);
+              yield* settle(row, "failed", message);
+              const repo = projects.get(row.project)?.repo;
+
+              // Gitea may be what failed.
+              if (repo !== undefined)
+                yield* gitea
+                  .comment(repo, row.pr, `Calder didn't merge this: ${message}`, null)
+                  .pipe(
+                    Effect.catchCause((cause) => Effect.logWarning("commenting failed", cause)),
+                  );
 
               return null;
             }),

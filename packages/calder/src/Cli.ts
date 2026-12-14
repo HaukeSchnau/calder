@@ -476,7 +476,8 @@ export const position = (queue: Domain.MergeQueue, pr: number) => {
 
 /**
  * What `calder merge <project> <pr>` says: why a dropped request stays out, or where it waits (`position`,
- * undefined when the controller couldn't say), after what Calder last refused when asking again queued it.
+ * undefined when the controller couldn't say), after what Calder last refused when asking again queued it, and
+ * how its caller hears what happens next.
  */
 export const requested = (
   project: string,
@@ -490,4 +491,5 @@ export const requested = (
           ? []
           : [`${project} #${request.pr} was out of the queue: ${request.refused}`]),
         `${project} ${position ?? `#${request.pr} ${request.status}`}; Calder merges it once it is green and up to date${position === undefined ? " (the controller didn't say where it waits)" : ""}`,
+        `Calder comments on #${request.pr} whenever it holds, drops or refuses it, and #${request.pr} reads merged once it lands: watch the pull request instead of running calder merge again`,
       ];
