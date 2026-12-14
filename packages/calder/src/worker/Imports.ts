@@ -35,7 +35,8 @@ export type Follow = Pick<Imports, "aliases" | "types">;
 
 interface Package {
   readonly dir: string;
-  readonly name: string;
+  /** Absent for a manifest without one: it isn't a package, but `#` imports still resolve through it. */
+  readonly name: string | undefined;
   readonly exports: unknown;
   readonly main: string | undefined;
   readonly imports: unknown;
@@ -121,10 +122,10 @@ export const make = (repo: Repo, workspace: ReadonlyArray<string>) =>
         }
       })();
 
-      if (json === undefined || typeof json.name !== "string") continue;
+      if (json === undefined) continue;
       packages.push({
         dir: posix.dirname(path),
-        name: json.name,
+        name: typeof json.name === "string" ? json.name : undefined,
         exports: json.exports,
         main:
           typeof json.module === "string"
@@ -136,20 +137,25 @@ export const make = (repo: Repo, workspace: ReadonlyArray<string>) =>
       });
     }
 
-    const byName = new Map(packages.map((p) => [p.name, p]));
+    const byName = new Map(
+      packages.flatMap((p) => (p.name === undefined ? [] : [[p.name, p] as const])),
+    );
+
     const byDir = new Map(packages.map((p) => [p.dir, p]));
 
-    /** The package of the nearest directory above a file that has a manifest. */
-    const nearest = (path: string) => {
+    /** The manifest of the nearest directory above a file that has one `that` accepts. */
+    const nearest = (path: string, that: (pkg: Package) => boolean) => {
       for (let dir = posix.dirname(path); ; dir = posix.dirname(dir)) {
         const pkg = byDir.get(dir);
 
-        if (pkg !== undefined || dir === ".") return pkg;
+        if (pkg !== undefined && that(pkg)) return pkg;
+
+        if (dir === ".") return undefined;
       }
     };
 
-    /** The package a file belongs to: the deepest directory with a manifest, or the root. */
-    const packageOf = (path: string) => nearest(path)?.dir ?? ".";
+    /** The package a file belongs to: the deepest directory with a named manifest, or the root. */
+    const packageOf = (path: string) => nearest(path, (p) => p.name !== undefined)?.dir ?? ".";
 
     const file = (base: string): string | undefined => {
       const path = posix.normalize(base);
@@ -188,7 +194,7 @@ export const make = (repo: Repo, workspace: ReadonlyArray<string>) =>
      * dependency's exports don't explain counts the whole dependency.
      */
     const subpathImport = (from: string, spec: string, aliases: Aliases): ReadonlyArray<string> => {
-      const pkg = nearest(from);
+      const pkg = nearest(from, () => true);
 
       if (pkg === undefined) return ["."];
       const { dir, imports } = pkg;
