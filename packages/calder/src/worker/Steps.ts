@@ -1477,8 +1477,8 @@ export const download = (self: Job["Service"], path: string, file: string) =>
         return yield* Effect.die(new Error(`fetching ${path} failed: ${response.status}`));
       // A body the controller broke off fails the write.
       yield* Effect.tryPromise(() => Bun.write(file, response));
-    }).pipe(Effect.catch((e) => Effect.die(new Error(`fetching ${path} failed: ${e.cause}`)))),
-  );
+    }).pipe(Effect.mapError((e) => new Error(`fetching ${path} failed: ${e.cause}`))),
+  ).pipe(Effect.orDie);
 
 /**
  * Makes a task's artifacts valid on the controller's host before its command reads them: a build reused from
@@ -1537,8 +1537,9 @@ export const upload = (self: Job["Service"], name: string, path: string) =>
           );
 
         return text.trim();
-      }).pipe(Effect.catch((e) => Effect.die(new Error(`uploading ${name} failed: ${e.cause}`)))),
+      }).pipe(Effect.mapError((e) => new Error(`uploading ${name} failed: ${e.cause}`))),
     ).pipe(
+      Effect.orDie,
       Effect.ensuring(
         Effect.sync(() => rmSync(dirname(archive), { recursive: true, force: true })),
       ),

@@ -1,7 +1,8 @@
 // Run by transfers.test.ts under Bun, whose server and fetch the controller and its workers use and vitest's
 // Node lacks: an agent's worker fetches a revision, downloads an input and uploads an output through the
 // controller's own routes (controller/Remote.ts) while the controller is away for 16 s, as across a restart,
-// and downloads an input the controller's store no longer has. Prints how each transfer went.
+// downloads an input the controller's store no longer has, and uploads one it refuses. Prints how each
+// transfer went.
 import { BunHttpServer, BunServices } from "@effect/platform-bun";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -183,6 +184,7 @@ const transfers = Effect.gen(function* () {
         ),
       ),
       broken: timed(download(worker(up), gone, join(root, "gone.tar"))),
+      refused: timed(upload(worker(up), "a bad name", join(root, "out"))),
     },
     { concurrency: "unbounded" },
   );

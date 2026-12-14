@@ -104,9 +104,10 @@ const answers = (url: string) =>
 
 /**
  * Retries a transfer from or to the controller: a git fetch, an input's download or an output's upload.
- * While the controller answers, 3 times, since streams across the internet sometimes reset. While an
- * agent's worker can't reach it, for as long as `patience`: every srv-2 switch restarts the controller,
- * which then answered nothing for up to 86 s from 9 to 13 Dec.
+ * While an agent's worker can't reach the controller, for as long as `patience`: every srv-2 switch restarts
+ * it, and it then answered nothing for up to 86 s from 9 to 13 Dec. While it answers, a transfer that failed
+ * tries 3 more times, since streams across the internet sometimes reset; one that died, such as on the
+ * controller's own refusal of an upload of gigabytes, doesn't.
  */
 export const fetching = <A, E, R>(remote: Remote | null, transfer: Effect.Effect<A, E, R>) =>
   Effect.gen(function* () {
@@ -124,7 +125,7 @@ export const fetching = <A, E, R>(remote: Remote | null, transfer: Effect.Effect
         );
 
         if (Option.isNone(back)) return yield* exit;
-      } else if (resets < 3) {
+      } else if (resets < 3 && Cause.hasFails(exit.cause)) {
         yield* Effect.sleep(Duration.seconds(2 * 2 ** resets++));
       } else {
         return yield* exit;

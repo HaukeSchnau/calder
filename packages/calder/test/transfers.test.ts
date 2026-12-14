@@ -15,6 +15,7 @@ interface Transfers {
   readonly downloaded: Took;
   readonly uploaded: Took;
   readonly broken: Took;
+  readonly refused: Took;
 }
 
 // A URL, not a joined path, so that CI's test step follows the script's imports into the controller and
@@ -59,5 +60,11 @@ describe("an agent's worker, while the controller is away", () => {
     );
     // The controller says why.
     expect(stdout).toMatch(/tar of \/nix\/store\/0{32}-gone for job 0a1b exited 2: .*gone/);
+  });
+
+  // An output can be gigabytes: sending it again doesn't change the controller's answer.
+  it("fails an upload the controller refuses at once", () => {
+    expect(transfers.refused.error).toContain("uploading a bad name failed: 400 bad name");
+    expect(transfers.refused.ms).toBeLessThan(2_000);
   });
 });
