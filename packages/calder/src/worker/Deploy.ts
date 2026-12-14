@@ -6,13 +6,9 @@ import * as Exit from "effect/Exit";
 import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
-import type { ApplyJob, Job as JobSpec, JobResult, Probes } from "#/Protocol.ts";
+import type { ApplyJob, JobResult, Probes } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
-import { Job, reconnecting } from "./Client.ts";
-
-type StepJob = Extract<JobSpec, { readonly _tag: "Step" }>;
-
-type Spec = NonNullable<StepJob["deploy"]>;
+import { Job } from "./Client.ts";
 
 /** The host an agent deploys (`calder agent --deploys <host> --switch <command>`), and how. */
 export interface Host {
@@ -158,81 +154,11 @@ export const probe = (
   });
 
 /**
- * Deploys `deploy.system` to the host this worker's agent deploys: takes the host's lease and applies the
- * system under the lease's fence (`apply`). The controller pinned the system in the binary cache before it
- * placed the job.
- */
-export const host = (job: StepJob, deploy: Spec, on: Host | string = thisHost()) =>
-  Effect.gen(function* () {
-    const self = yield* Job;
-    const auth = { job: self.id, token: self.token };
-    const log = (text: string) => self.log("calder", text);
-    const died = (message: string) => ({ _tag: "Died", message }) satisfies JobResult;
-
-    if (typeof on === "string") return died(on);
-
-    if (on.name !== deploy.host) return died(`this agent deploys ${on.name}, not ${deploy.host}`);
-
-    if (!storePath.test(deploy.system))
-      return died(`${deploy.system} is not a store path, so ${deploy.host} can't run it`);
-
-    const skip = (reason: string) =>
-      log(reason).pipe(Effect.as({ _tag: "Skipped", reason } satisfies JobResult));
-
-    const lease = yield* Effect.acquireRelease(
-      Effect.orDie(reconnecting(self.client.fleetAcquire({ ...auth, project: job.run.project }))),
-      () => Effect.orDie(reconnecting(self.client.fleetRelease(auth))),
-    );
-
-    if (lease._tag === "Replaced")
-      return yield* skip(
-        `#${lease.by} took ${job.step}'s deploy lease, so this older run doesn't deploy`,
-      );
-
-    if (lease._tag === "Stale") return yield* skip(`${lease.reason}, so this run doesn't deploy`);
-    yield* log(`holding ${deploy.host}'s deploy lease, fence ${lease.fence}`);
-
-    const published = yield* Effect.exit(
-      reconnecting(self.client.cachePublish({ ...auth, path: deploy.system, artifact: "system" })),
-    );
-
-    if (Exit.isFailure(published)) {
-      const message = Cause.squash(published.cause);
-
-      return died(message instanceof Error ? message.message : String(message));
-    }
-
-    if (job.run.branch !== null) {
-      const head = yield* Effect.exit(
-        reconnecting(self.client.gitHead({ ...auth, branch: job.run.branch })).pipe(
-          Effect.timeout("10 seconds"),
-        ),
-      );
-
-      if (Exit.isSuccess(head) && head.value !== job.run.revision)
-        return yield* skip(
-          `${job.run.branch} moved on to ${head.value.slice(0, 12)}, so this run doesn't deploy`,
-        );
-    }
-
-    return yield* apply(
-      {
-        _tag: "Apply",
-        host: deploy.host,
-        fence: lease.fence,
-        system: deploy.system,
-        probes: deploy.probes,
-        trial: null,
-      },
-      on,
-    );
-  }).pipe(Effect.scoped);
-
-/**
  * Makes the host this worker's agent deploys run `spec.system`: realises it with a root, switches, and runs
  * the probes. When the switch exits with anything but 0 or 4, or a probe still fails at its deadline, the
  * host goes back to the system it ran. The host refuses a fence older than the newest it deployed with and
- * takes the same one again; a trial leaves that record as it was.
+ * takes the same one again, so an apply of the same generation runs again; a trial leaves that record as
+ * it was. The controller pinned the system in the binary cache before it promoted it.
  */
 export const apply = (spec: ApplyJob, on: Host | string = thisHost()) =>
   Effect.gen(function* () {

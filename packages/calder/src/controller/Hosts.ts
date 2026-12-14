@@ -4,15 +4,18 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { ApplyJob, HostSystem, JobEvent, JobResult, Probes } from "#/Protocol.ts";
 import * as Counters from "./Counters.ts";
 import { Jobs, neverStarted } from "./Jobs.ts";
-import { Leases } from "./Leases.ts";
+import { Live } from "./Live.ts";
+import * as Rows from "./Rows.ts";
+import * as StepLog from "./StepLog.ts";
+import { Telemetry } from "./Telemetry.ts";
 
 /** What a host's deploying agent last reported: null `system` when it sent none. */
 export interface Report {
@@ -34,9 +37,169 @@ export const report = (state: Report) =>
         agent = excluded.agent, reported_at = excluded.reported_at`;
   });
 
+/** A host's newest promotion: what it should run. */
+export interface Desired {
+  readonly host: string;
+  readonly generation: number;
+  readonly system: string;
+  readonly probes: Probes;
+  readonly run: string;
+  /** The run's number. */
+  readonly number: number;
+  readonly step: string;
+  readonly at: number;
+}
+
+interface GenerationRow {
+  host: string;
+  generation: number;
+  system: string;
+  probes: string;
+  run_id: string;
+  run: number;
+  step: string;
+  created_at: number;
+}
+
+const desiredOf = (row: GenerationRow): Desired => ({
+  host: row.host,
+  generation: row.generation,
+  system: row.system,
+  probes: JSON.parse(row.probes) as Probes,
+  run: row.run_id,
+  number: row.run,
+  step: row.step,
+  at: row.created_at,
+});
+
+/** Each host's newest promotion. */
+export const desired = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  const rows = yield* sql<GenerationRow>`select host, generation, system, probes, run_id, run, step,
+    created_at from host_generations g
+    where generation = (select max(generation) from host_generations where host = g.host)`;
+
+  return rows.map(desiredOf);
+});
+
+/** A step's promotion that no retry of the step replaced, as its host and generation. */
+export const promotionOf = (run: string, step: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    const [row] = yield* sql<{
+      host: string;
+      generation: number;
+    }>`select host, generation from host_generations where run_id = ${run} and step = ${step}
+      and retired = 0 order by generation desc limit 1`;
+
+    return row;
+  });
+
+/** A switch a host's reconciler started, as `host_applies` keeps it. */
+export interface Switch {
+  readonly id: number;
+  readonly kind: Domain.HostApply["kind"];
+  readonly generation: number;
+  readonly system: string;
+  readonly status: Domain.HostApply["status"];
+  readonly reason: string;
+  readonly run: string | null;
+  readonly step: string | null;
+  readonly result: JobResult | null;
+  readonly startedAt: number;
+  readonly endedAt: number | null;
+}
+
+interface SwitchRow {
+  id: number;
+  kind: Domain.HostApply["kind"];
+  generation: number;
+  system: string;
+  status: Domain.HostApply["status"];
+  reason: string;
+  run_id: string | null;
+  step: string | null;
+  result: string | null;
+  started_at: number;
+  ended_at: number | null;
+}
+
+const switchOf = (row: SwitchRow): Switch => ({
+  id: row.id,
+  kind: row.kind,
+  generation: row.generation,
+  system: row.system,
+  status: row.status,
+  reason: row.reason,
+  run: row.run_id,
+  step: row.step,
+  result: row.result === null ? null : (JSON.parse(row.result) as JobResult),
+  startedAt: row.started_at,
+  endedAt: row.ended_at,
+});
+
+/** A host's newest switches, newest first: as many as decide what its reconciler does next. */
+export const switches = (host: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    const rows =
+      yield* sql<SwitchRow>`select id, kind, generation, system, status, reason, run_id, step,
+      result, started_at, ended_at from host_applies where host = ${host} order by id desc limit 50`;
+
+    return rows.map(switchOf);
+  });
+
+/** The system a switch's worker said its host runs once it ended, or null when it said none, as a lost one. */
+const leftOn = (result: JobResult | null) => {
+  const encoded =
+    result?._tag === "Passed" ? result.value : result?._tag === "Failed" ? result.error : null;
+
+  const current = (encoded as { readonly value?: { readonly current?: unknown } } | null)?.value
+    ?.current;
+
+  return typeof current === "string" ? current : null;
+};
+
+/**
+ * Since when a host hasn't run what it should, or null while it does or should run nothing: since its newest
+ * promotion, or since that generation's switch last applied. What the host runs is its last switch's own
+ * outcome, or its agent's report when that is newer: a report taken while a switch ran, or before the last
+ * one ended, can name a system the host ran only for seconds, such as a drill's before it went back. An
+ * agent that reports only on connecting, as an older one does, so never makes a host look drifted.
+ */
+export const driftSince = (
+  want: Desired | undefined,
+  newest: ReadonlyArray<Switch>,
+  reported: Report | undefined,
+): number | null => {
+  if (want === undefined) return null;
+  const last = newest.find((s) => s.status !== "applying");
+  const switching = newest[0]?.status === "applying";
+
+  const fresh =
+    reported?.system !== null &&
+    reported !== undefined &&
+    !switching &&
+    (last?.endedAt === null || last === undefined || reported.reportedAt > last.endedAt);
+
+  const runs = fresh ? reported.system!.running : (leftOn(last?.result ?? null) ?? null);
+  const boots = fresh ? reported.system!.profile : runs;
+
+  if (runs === want.system && boots === runs) return null;
+
+  const applied = newest.find(
+    (s) => s.kind === "apply" && s.generation === want.generation && s.status === "applied",
+  );
+
+  return Math.max(want.at, applied?.endedAt ?? 0);
+};
+
 /**
  * Every host in `deploys` (Config `agents.deploys`), with its agent's connection as `agents` (Agents `usage`)
- * says, and the last switch its reconciler started (`applies`).
+ * says, what it should run (`wants`), since when it doesn't, and the last switch its reconciler started.
  */
 export const view = (
   deploys: Readonly<Record<string, { readonly agent: string }>>,
@@ -46,7 +209,8 @@ export const view = (
     readonly connected: boolean;
     readonly leftAt: number | null;
   }>,
-  applies: ReadonlyArray<Domain.HostApply & { readonly host: string }> = [],
+  newest: ReadonlyMap<string, ReadonlyArray<Switch>> = new Map(),
+  wants: ReadonlyArray<Desired> = [],
 ): ReadonlyArray<Domain.HostState> => {
   const reported = new Map(reports.map((r) => [r.host, r]));
 
@@ -56,6 +220,9 @@ export const view = (
       // A report from the agent that deployed the host before the config named another says nothing of now.
       const state = reported.get(host)?.agent === agent ? reported.get(host) : undefined;
       const usage = agents.find((a) => a.name === agent);
+      const want = wants.find((d) => d.host === host);
+      const recent = newest.get(host) ?? [];
+      const last = recent[0];
 
       return {
         host,
@@ -65,42 +232,34 @@ export const view = (
         running: state?.system?.running ?? null,
         profile: state?.system?.profile ?? null,
         reportedAt: state?.reportedAt ?? null,
-        apply: applies.find((a) => a.host === host) ?? null,
+        apply:
+          last === undefined
+            ? null
+            : {
+                kind: last.kind,
+                system: last.system,
+                generation: last.generation,
+                status: last.status,
+                reason: last.reason,
+                run: last.run,
+                step: last.step,
+                startedAt: last.startedAt,
+                endedAt: last.endedAt,
+              },
+        desired:
+          want === undefined
+            ? null
+            : {
+                generation: want.generation,
+                system: want.system,
+                run: want.run,
+                step: want.step,
+                at: want.at,
+              },
+        driftSince: driftSince(want, recent, state),
       };
     });
 };
-
-/** Each host's last switch its reconciler started. */
-export const lastApplies = Effect.gen(function* () {
-  const sql = yield* SqlClient.SqlClient;
-
-  const rows = yield* sql<{
-    host: string;
-    kind: Domain.HostApply["kind"];
-    system: string;
-    generation: number;
-    status: Domain.HostApply["status"];
-    reason: string;
-    run_id: string | null;
-    step: string | null;
-    started_at: number;
-    ended_at: number | null;
-  }>`select host, kind, system, generation, status, reason, run_id, step, started_at, ended_at
-    from host_applies where id in (select max(id) from host_applies group by host)`;
-
-  return rows.map((r) => ({
-    host: r.host,
-    kind: r.kind,
-    system: r.system,
-    generation: r.generation,
-    status: r.status,
-    reason: r.reason,
-    run: r.run_id,
-    step: r.step,
-    startedAt: r.started_at,
-    endedAt: r.ended_at,
-  }));
-});
 
 /** Every host's last report, by host. */
 export const list = Effect.gen(function* () {
@@ -122,6 +281,49 @@ export const list = Effect.gen(function* () {
     reportedAt: r.reported_at,
   }));
 });
+
+/** A promotion a run's step asks for (`Deploy.promote`, `Deploy.host`). */
+export interface Promotion {
+  readonly host: string;
+  readonly system: string;
+  readonly probes: Probes;
+  readonly project: string;
+  readonly run: { readonly id: string; readonly number: number; readonly revision: string };
+  readonly step: string;
+  /** Why the run no longer deploys what it was for, such as its branch having moved on, or undefined. */
+  readonly stale: Effect.Effect<string | undefined>;
+  /**
+   * Keeps the system in the binary cache as the host's, or says why the host couldn't fetch it, which
+   * promotes nothing. Runs only for a promotion the step doesn't have yet, as `stale` does.
+   */
+  readonly pin: Effect.Effect<string | undefined>;
+  /** Completes once the run no longer wants the promotion, as when it is cancelled. */
+  readonly stop: Effect.Effect<void>;
+}
+
+export type Promoted =
+  /** The host's generation the step promoted, now or before (`fresh` false), as before a restart. */
+  | { readonly _tag: "Promoted"; readonly generation: number; readonly fresh: boolean }
+  /** A newer run, `by`, promoted the same step of the host. */
+  | { readonly _tag: "Replaced"; readonly by: number }
+  /** The run no longer deploys what it was for: `reason`. */
+  | { readonly _tag: "Stale"; readonly reason: string }
+  /** The pin failed, so the host couldn't fetch the system: `reason`. */
+  | { readonly _tag: "Unpinned"; readonly reason: string }
+  /** The run stopped before it promoted. */
+  | { readonly _tag: "Stopped" };
+
+/** What a `Deploy.host` step waits for: its generation's apply. */
+export interface Wait {
+  readonly host: string;
+  readonly generation: number;
+  /** Runs once the generation's switch started, or at once for one that runs. */
+  readonly onStart: Effect.Effect<void>;
+  /** Hears what the generation's switch waits for, and null once it doesn't. */
+  readonly onWaiting: (reason: string | null) => Effect.Effect<void>;
+  /** Completes once the run no longer waits: a switch that started is still waited for. */
+  readonly stop: Effect.Effect<void>;
+}
 
 /** A trial a run's step asks for (`Deploy.trial`). */
 export interface Trial {
@@ -149,14 +351,26 @@ export interface Trial {
 }
 
 /**
- * One reconciler per host, the only place that starts a switch of a host other than `Deploy.host`'s:
- * an Apply job on the agent that deploys the host, one at a time per host, each recorded in `host_applies`
- * from the moment the agent took it. A restarted controller follows the Apply jobs its agents still run,
- * so a switch never starts beside another. Only trials (`Deploy.trial`) start them for now.
+ * One reconciler per host, the only place that starts a switch of a host: an Apply job on the agent that
+ * deploys the host, one at a time per host, each recorded in `host_applies` from the moment the agent took
+ * it. A promotion makes a generation the host's desired one, which its reconciler applies whenever the
+ * host's agent is connected; trials (`Deploy.trial`) take their turn. A restarted controller follows the
+ * Apply jobs its agents still run, so a switch never starts beside another.
  */
 export class Hosts extends Context.Service<
   Hosts,
   {
+    /**
+     * Makes a step's system its host's newest generation, once the system is pinned: refused when a newer
+     * run promoted the same step of the host. The same step asking again, as after a restart, gets the
+     * generation it has, until a retry of the step retires it (`retire`).
+     */
+    readonly promote: (promotion: Promotion) => Effect.Effect<Promoted>;
+    /**
+     * Waits for a generation's apply: the worker's result once it applied or failed, Skipped once a newer
+     * generation was promoted before its switch started, or null when the step stopped waiting first.
+     */
+    readonly applied: (wait: Wait) => Effect.Effect<JobResult | null>;
     /**
      * Runs a trial once no other switch of its host runs, and waits for its outcome: the worker's result,
      * Died for a worker that was lost, or null for one withdrawn (`stop`). The same step asking again, as
@@ -169,12 +383,6 @@ export class Hosts extends Context.Service<
      * the step has none, as for a cancelled run that a restart left.
      */
     readonly settled: (run: string, step: string) => Effect.Effect<JobResult | undefined>;
-    /**
-     * Waits until the host's reconciler runs no switch, running `waiting` first if it would wait.
-     * `Deploy.host` waits for it while it holds the host's lease, which the reconciler waits for in turn,
-     * so the two never switch a host at once.
-     */
-    readonly idle: (host: string, waiting: Effect.Effect<void>) => Effect.Effect<void>;
   }
 >()("calder/controller/Hosts") {}
 
@@ -204,14 +412,73 @@ export interface World {
   ) => Effect.Effect<JobResult | null>;
   /** Drops an Apply job's result from the journal once its outcome is recorded (Jobs `keepsResult`). */
   readonly forget: (id: string) => Effect.Effect<void>;
-  /** Whether a `Deploy.host` holds the host's lease. */
-  readonly leased: (host: string) => boolean;
-  /** Completes once no `Deploy.host` holds the host's lease. */
-  readonly unleased: (host: string) => Effect.Effect<void>;
+  /**
+   * Host deploys that a controller from before promotions placed as steps' jobs and a restart adopted, such
+   * as the one whose switch restarted the controller into this one: each switches its host until `done`.
+   */
+  readonly deploying: () => ReadonlyArray<{
+    readonly host: string;
+    readonly done: Effect.Effect<void>;
+  }>;
+  /** Writes into the log of a promotion's step, where the applies of its generation log. */
+  readonly log: (run: string, step: string) => (event: JobEvent) => Effect.Effect<void>;
 }
 
-/** The counter host leases draw their fences from (Leases), and so every fence a host deployed with. */
+/** The counter generations come from, which host leases drew their fences from: every fence a host saw is older. */
 const fenceOf = (host: string) => `fence:host:${host}`;
+
+/** Generations a host keeps, besides each step's newest. */
+const keptGenerations = 50;
+
+/** Switches a host keeps in `host_applies`. */
+const keptSwitches = 200;
+
+/** How long a desired generation whose apply died waits before it runs again: 30 s, doubling to 30 minutes. */
+export const backoff = (died: number) => Math.min(30_000 * 2 ** Math.max(0, died - 1), 1_800_000);
+
+/** What a host's reconciler does next. */
+export type Next =
+  | { readonly _tag: "Idle" }
+  /** The desired generation's apply died; it runs again `at`. */
+  | { readonly _tag: "Later"; readonly at: number; readonly reason: string }
+  | { readonly _tag: "Apply"; readonly attempt: number };
+
+/**
+ * What a host's reconciler does next, from its desired generation and its newest switches, newest first:
+ * nothing while the host applied it last, or it failed there (only a newer promotion goes on); apply it
+ * again once a died attempt's backoff passed; else apply it, as after a trial or a newer promotion.
+ */
+export const next = (
+  want: Desired | undefined,
+  newest: ReadonlyArray<Switch>,
+  now: number,
+  wait: (died: number) => number = backoff,
+): Next => {
+  if (want === undefined) return { _tag: "Idle" };
+
+  const mine = newest.filter((s) => s.kind === "apply" && s.generation === want.generation);
+
+  if (mine.some((s) => s.status === "failed")) return { _tag: "Idle" };
+  const last = newest[0];
+
+  if (last?.kind === "apply" && last.generation === want.generation) {
+    if (last.status !== "died") return { _tag: "Idle" };
+    let died = 1;
+
+    while (
+      newest[died]?.kind === "apply" &&
+      newest[died]?.generation === want.generation &&
+      newest[died]?.status === "died"
+    )
+      died++;
+
+    const at = (last.endedAt ?? now) + wait(died);
+
+    if (now < at) return { _tag: "Later", at, reason: last.reason };
+  }
+
+  return { _tag: "Apply", attempt: mine.length + 1 };
+};
 
 /** A step's events, kept until a step listens, as after a restart. */
 const listener = () => {
@@ -237,15 +504,19 @@ const statusOf = (result: JobResult) =>
       ? { status: "failed", reason: result.message }
       : { status: "died", reason: "message" in result ? result.message : result._tag };
 
-/** Retires the trials of a run's steps that ended, so the steps' retry runs them again (Runs `retry`). */
+/** Retires the trials and promotions of a run's steps that ended, so the steps' retry runs them again (Runs `retry`). */
 export const retire = (run: string, steps: ReadonlyArray<string>) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* sql`update host_applies set retired = 1 where run_id = ${run} and ${sql.in("step", steps)}
       and status != 'applying'`;
+    yield* sql`update host_generations set retired = 1 where run_id = ${run} and ${sql.in("step", steps)}`;
   });
 
-export const make = (world: World) =>
+const clock = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit" });
+
+/** `wait` is how long a died apply waits before it runs again (`backoff`). */
+export const make = (world: World, wait: (died: number) => number = backoff) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const scope = yield* Scope.Scope;
@@ -253,19 +524,115 @@ export const make = (world: World) =>
     const db = <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
       effect.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
 
-    // One switch at a time per host.
-    const locks = new Map<string, Semaphore.Semaphore>();
+    interface Host {
+      /** One switch at a time. */
+      readonly lock: Semaphore.Semaphore;
+      /** One promotion at a time, so the host's pin names its newest generation's system. */
+      readonly promoting: Semaphore.Semaphore;
+      /** Completed and replaced whenever what its reconciler or its waiting steps read changes. */
+      changed: Deferred.Deferred<void>;
+      /** The switch that holds `lock`, for those that wait for it. */
+      holder: string | null;
+      /** The generation whose apply the reconciler has an agent for, and what that waits for meanwhile. */
+      applying: { readonly generation: number; waiting: string | null } | null;
+      reconciling: boolean;
+    }
 
-    const lock = (host: string) => {
-      let one = locks.get(host);
+    const hosts = new Map<string, Host>();
 
-      if (one === undefined) {
-        one = Semaphore.makeUnsafe(1);
-        locks.set(host, one);
+    const hostOf = (host: string) => {
+      let h = hosts.get(host);
+
+      if (h === undefined) {
+        h = {
+          lock: Semaphore.makeUnsafe(1),
+          promoting: Semaphore.makeUnsafe(1),
+          changed: Deferred.makeUnsafe(),
+          holder: null,
+          applying: null,
+          reconciling: false,
+        };
+        hosts.set(host, h);
       }
 
-      return one;
+      return h;
     };
+
+    const changed = (host: string) =>
+      Effect.sync(() => {
+        const h = hostOf(host);
+        const was = h.changed;
+        h.changed = Deferred.makeUnsafe();
+        Deferred.doneUnsafe(was, Exit.void);
+      });
+
+    const wantOf = (host: string) =>
+      Effect.map(
+        db(sql<GenerationRow>`select host, generation, system, probes, run_id, run, step, created_at
+          from host_generations where host = ${host} order by generation desc limit 1`),
+        ([row]) => (row === undefined ? undefined : desiredOf(row)),
+      );
+
+    const opened = (spec: ApplyJob, job: string, step: { run: string; step: string } | null) =>
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        const owner = spec.trial ?? step;
+        yield* db(sql`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at)
+          values (${spec.host}, ${spec.trial === null ? "apply" : "trial"}, ${spec.fence}, ${spec.system}, ${job},
+            ${owner?.run ?? null}, ${owner?.step ?? null}, 'applying', ${now})
+          on conflict (job) do nothing`);
+        yield* db(sql`delete from host_applies where host = ${spec.host} and status != 'applying'
+          and id < (select min(id) from (select id from host_applies where host = ${spec.host}
+            order by id desc limit ${keptSwitches}))`);
+      });
+
+    /** Records the outcome of `job`, and what its step gets: a lost worker's says what the host runs. */
+    const closed = (spec: ApplyJob, job: string, result: JobResult) =>
+      Effect.gen(function* () {
+        const { status, reason: said } = statusOf(result);
+
+        const [state] =
+          result._tag === "Lost"
+            ? yield* db(
+                sql<{
+                  running: string | null;
+                }>`select running from host_states where host = ${spec.host}`,
+              )
+            : [];
+
+        const reason =
+          state?.running === null || state?.running === undefined
+            ? said
+            : `${said}; ${spec.host} runs ${state.running}`;
+
+        const outcome: JobResult =
+          result._tag === "Lost" ? { _tag: "Died", message: reason } : result;
+
+        const now = yield* Clock.currentTimeMillis;
+        yield* db(sql`update host_applies set status = ${status}, reason = ${reason}, result = ${JSON.stringify(outcome)},
+          ended_at = ${now} where job = ${job}`);
+        yield* world.forget(job);
+
+        return outcome;
+      });
+
+    // ---------------------------------------------------------------------------- adoption
+
+    // Apply jobs whose workers ran on while the controller restarted: followed before anything else may
+    // switch their hosts. A row whose worker none runs any more ended unseen.
+    const adopted = world.adopted();
+    const now = yield* Clock.currentTimeMillis;
+
+    const open = yield* db(
+      sql<{
+        job: string;
+        host: string;
+      }>`select job, host from host_applies where status = 'applying'`,
+    );
+
+    for (const { job } of open.filter((o) => !adopted.some((a) => a.id === o.job)))
+      yield* db(sql`update host_applies set status = 'died', ended_at = ${now},
+        reason = 'the controller restarted, and no agent runs its worker any more' where job = ${job}`);
 
     interface Attempt {
       /** The trial's outcome, or null when no switch ran: it was withdrawn, or its worker never started it. */
@@ -327,52 +694,13 @@ export const make = (world: World) =>
     const decided = (key: string | undefined, attempt: Attempt, outcome: JobResult | null) =>
       drop(key, attempt).pipe(Effect.andThen(Deferred.succeed(attempt.outcome, outcome)));
 
-    const opened = (spec: ApplyJob, job: string) =>
-      Effect.gen(function* () {
-        const now = yield* Clock.currentTimeMillis;
-        yield* db(sql`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at)
-          values (${spec.host}, ${spec.trial === null ? "apply" : "trial"}, ${spec.fence}, ${spec.system}, ${job},
-            ${spec.trial?.run ?? null}, ${spec.trial?.step ?? null}, 'applying', ${now})
-          on conflict (job) do nothing`);
-      });
-
-    /** Records the outcome of `job`, and what its step gets: a lost worker's says what the host runs. */
-    const closed = (spec: ApplyJob, job: string, result: JobResult) =>
-      Effect.gen(function* () {
-        const { status, reason: said } = statusOf(result);
-
-        const [state] =
-          result._tag === "Lost"
-            ? yield* db(
-                sql<{
-                  running: string | null;
-                }>`select running from host_states where host = ${spec.host}`,
-              )
-            : [];
-
-        const reason =
-          state?.running === null || state?.running === undefined
-            ? said
-            : `${said}; ${spec.host} runs ${state.running}`;
-
-        const outcome: JobResult =
-          result._tag === "Lost" ? { _tag: "Died", message: reason } : result;
-
-        const now = yield* Clock.currentTimeMillis;
-        yield* db(sql`update host_applies set status = ${status}, reason = ${reason}, result = ${JSON.stringify(outcome)},
-          ended_at = ${now} where job = ${job}`);
-        yield* world.forget(job);
-
-        return outcome;
-      });
-
-    /** A step's trial that ended, and wasn't retired by a retry of the step. */
+    /** A trial's step's own trial that ended, and wasn't retired by a retry of the step. */
     const ended = (run: string, step: string) =>
       Effect.map(
         db(sql<{
           reason: string;
           result: string | null;
-        }>`select reason, result from host_applies where run_id = ${run} and step = ${step}
+        }>`select reason, result from host_applies where kind = 'trial' and run_id = ${run} and step = ${step}
           and status != 'applying' and retired = 0 order by id desc limit 1`),
         ([row]): JobResult | undefined =>
           row === undefined
@@ -382,35 +710,44 @@ export const make = (world: World) =>
               : (JSON.parse(row.result) as JobResult),
       );
 
-    // Apply jobs whose workers ran on while the controller restarted: followed before anything else may
-    // switch their hosts. A row whose worker none runs any more ended unseen.
-    const adopted = world.adopted();
-    const now = yield* Clock.currentTimeMillis;
-
-    const open = yield* db(
-      sql<{ job: string }>`select job from host_applies where status = 'applying'`,
-    );
-
-    for (const { job } of open.filter((o) => !adopted.some((a) => a.id === o.job)))
-      yield* db(sql`update host_applies set status = 'died', ended_at = ${now},
-        reason = 'the controller restarted, and no agent runs its worker any more' where job = ${job}`);
-
     // One permit per host, however many of its workers ran on, so the restart never waits on itself. Each is
-    // known before the layer is up, so a step that asks finds its trial.
+    // known before the layer is up, so a step that asks finds its trial, and the host's reconciler waits.
     for (const host of new Set(adopted.map((a) => a.spec.host))) {
-      yield* lock(host).take(1);
+      const h = hostOf(host);
+      yield* h.lock.take(1);
+      h.holder = `${host}'s switch from before the controller restarted`;
       const follows: Array<Effect.Effect<void>> = [];
 
       for (const { id, spec } of adopted.filter((a) => a.spec.host === host)) {
-        yield* opened(spec, id);
+        const want =
+          spec.trial === null
+            ? yield* db(
+                sql<{
+                  run_id: string;
+                  step: string;
+                }>`select run_id, step from host_generations where host = ${host} and generation = ${spec.fence}`,
+              )
+            : [];
+
+        const owner = want[0] === undefined ? null : { run: want[0].run_id, step: want[0].step };
+        yield* opened(spec, id, owner);
         const followed = attempt(id, Effect.void);
         const key = spec.trial === null ? undefined : keyOf(spec.trial.run, spec.trial.step);
 
         if (key !== undefined) attempts.set(key, followed);
 
+        const log =
+          owner === null
+            ? followed.listener.emit
+            : (event: JobEvent) =>
+                Effect.andThen(
+                  world.log(owner.run, owner.step)(event),
+                  followed.listener.emit(event),
+                );
+
         // One whose worker never started it switched nothing, and leaves no row.
         follows.push(
-          world.reattach(id, followed.listener.emit).pipe(
+          world.reattach(id, log).pipe(
             Effect.flatMap((result) =>
               result === null
                 ? db(sql`delete from host_applies where job = ${id}`).pipe(
@@ -427,16 +764,181 @@ export const make = (world: World) =>
       }
 
       yield* Effect.all(follows, { concurrency: "unbounded", discard: true }).pipe(
-        Effect.ensuring(lock(host).release(1)),
+        Effect.ensuring(
+          Effect.sync(() => void (h.holder = null)).pipe(
+            Effect.andThen(h.lock.release(1)),
+            Effect.andThen(changed(host)),
+          ),
+        ),
         Effect.forkIn(scope),
       );
     }
+
+    // Steps' jobs of host deploys from before promotions switch their hosts until they end.
+    for (const { host, done } of world.deploying()) {
+      const h = hostOf(host);
+      yield* h.lock.take(1);
+      h.holder = `${host}'s deploy from before the controller restarted`;
+      yield* done.pipe(
+        Effect.ensuring(
+          Effect.sync(() => void (h.holder = null)).pipe(
+            Effect.andThen(h.lock.release(1)),
+            Effect.andThen(changed(host)),
+          ),
+        ),
+        Effect.forkIn(scope),
+      );
+    }
+
+    // ---------------------------------------------------------------------------- reconcilers
+
+    /** Completes once a generation newer than `generation` is the host's. */
+    const newer = (host: string, generation: number) =>
+      Effect.gen(function* () {
+        while (true) {
+          const signal = hostOf(host).changed;
+
+          if (((yield* wantOf(host))?.generation ?? 0) > generation) return;
+          yield* Deferred.await(signal);
+        }
+      });
+
+    const say = (log: (event: JobEvent) => Effect.Effect<void>, text: string) =>
+      Effect.flatMap(Clock.currentTimeMillis, (timestamp) =>
+        log({ _tag: "Log", stream: "calder", text, timestamp }),
+      );
+
+    /**
+     * Has the host's agent apply its desired generation, whose step's log hears it. One that an agent took
+     * runs to its end; one still waiting for the agent gives way to a newer promotion.
+     */
+    const apply = (want: Desired, attempt: number) =>
+      Effect.gen(function* () {
+        const h = hostOf(want.host);
+        const log = world.log(want.run, want.step);
+
+        const spec: ApplyJob = {
+          _tag: "Apply",
+          host: want.host,
+          fence: want.generation,
+          system: want.system,
+          probes: want.probes,
+          trial: null,
+        };
+
+        let placed = false;
+        h.applying = { generation: want.generation, waiting: null };
+        h.holder = `${want.host}'s apply of generation ${want.generation}`;
+        yield* changed(want.host);
+        yield* say(
+          log,
+          `${want.host}'s reconciler applies generation ${want.generation}${attempt > 1 ? `, attempt ${attempt}` : ""}`,
+        );
+
+        const { result, id } = yield* world.run(spec, {
+          onEvent: log,
+          onPlacing: (job) =>
+            opened(spec, job, { run: want.run, step: want.step }).pipe(
+              Effect.andThen(Effect.sync(() => void (placed = true))),
+              Effect.andThen(changed(want.host)),
+            ),
+          onWaiting: (reason) =>
+            Effect.sync(() => {
+              if (h.applying !== null) h.applying.waiting = reason;
+            }).pipe(Effect.andThen(changed(want.host))),
+          withdraw: newer(want.host, want.generation),
+        });
+
+        if (!placed) return yield* say(log, `a newer generation of ${want.host} replaced this one`);
+        const outcome = yield* closed(spec, id, result);
+
+        if (outcome._tag !== "Passed")
+          yield* say(
+            log,
+            `generation ${want.generation}'s apply ${statusOf(outcome).status}: ${statusOf(outcome).reason}`,
+          );
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            const h = hostOf(want.host);
+            h.applying = null;
+            h.holder = null;
+          }).pipe(Effect.andThen(changed(want.host))),
+        ),
+      );
+
+    /** Applies the host's desired generation whenever it should, one switch at a time with trials. */
+    const reconcile = (host: string) =>
+      Effect.gen(function* () {
+        const h = hostOf(host);
+
+        while (true) {
+          const signal = h.changed;
+
+          const waits = yield* h.lock
+            .withPermits(1)(
+              Effect.gen(function* () {
+                const want = yield* wantOf(host);
+
+                const decision = next(
+                  want,
+                  yield* db(switches(host)),
+                  yield* Clock.currentTimeMillis,
+                  wait,
+                );
+
+                if (decision._tag === "Apply") yield* apply(want!, decision.attempt);
+
+                return decision;
+              }),
+            )
+            .pipe(
+              // A broken database or journal doesn't end the host's reconciler: it tries again later.
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) =>
+                  Effect.logWarning(`${host}'s reconciler failed`, cause).pipe(
+                    Effect.as({ _tag: "Later", at: Date.now() + 30_000, reason: "" } as const),
+                  ),
+              ),
+            );
+
+          if (waits._tag === "Apply") continue;
+          const now = yield* Clock.currentTimeMillis;
+
+          yield* waits._tag === "Later"
+            ? Deferred.await(signal).pipe(
+                Effect.timeoutOrElse({
+                  duration: Math.max(0, waits.at - now),
+                  orElse: () => Effect.void,
+                }),
+              )
+            : Deferred.await(signal);
+        }
+      });
+
+    const reconciling = (host: string) =>
+      Effect.suspend(() => {
+        const h = hostOf(host);
+
+        if (h.reconciling) return Effect.void;
+        h.reconciling = true;
+
+        return Effect.asVoid(Effect.forkIn(reconcile(host), scope));
+      });
+
+    for (const { host } of yield* db(
+      sql<{ host: string }>`select distinct host from host_generations`,
+    ))
+      yield* reconciling(host);
+
+    // ---------------------------------------------------------------------------- trials
 
     const start = (trial: Trial, key: string) =>
       Effect.gen(function* () {
         const started = attempt(undefined, trial.onStart);
         const withdrawn = Deferred.await(started.withdraw);
-        const one = lock(trial.host);
+        const h = hostOf(trial.host);
         let held = false;
 
         /** Waits for `wait`, unless the trial is withdrawn first: then false. */
@@ -444,29 +946,20 @@ export const make = (world: World) =>
           Effect.raceFirst(Effect.as(wait, true), Effect.as(withdrawn, false));
 
         const body = Effect.gen(function* () {
-          // `Deploy.host` switches under the host's lease until it promotes instead: the two take turns. Each
-          // holds its own first and then looks at the other's: the lease, then the reconciler's permit
-          // (`idle`), against the permit, then the lease. The permit is taken only where nothing interrupts,
-          // so a withdrawn trial never keeps it.
+          // The permit is taken only where nothing interrupts, so a withdrawn trial never keeps it.
           while (!held) {
-            if (world.leased(trial.host))
-              yield* trial.onWaiting(`${trial.host}'s deploy lease, which a deploy holds`);
+            if (h.holder !== null) yield* trial.onWaiting(`${h.holder}, which runs first`);
 
-            if (!(yield* unless(world.unleased(trial.host)))) return null;
+            if (!(yield* unless(h.lock.withPermits(1)(Effect.void)))) return null;
             yield* trial.onWaiting(null);
-
-            if (!(yield* unless(one.withPermits(1)(Effect.void)))) return null;
-            held = yield* one.takeIfAvailable(1);
-
-            if (held && world.leased(trial.host)) {
-              yield* one.release(1);
-              held = false;
-            }
+            held = yield* h.lock.takeIfAvailable(1);
           }
 
           if (Deferred.isDoneUnsafe(started.withdraw)) return null;
+          h.holder = `a trial of ${trial.host} for ${trial.run} ${trial.step}`;
+          yield* changed(trial.host);
 
-          // The fence the host's newest deploy drew: a trial never draws one.
+          // The fence the host's newest generation drew: a trial never draws one.
           const fence = yield* db(Counters.current(fenceOf(trial.host)));
 
           const spec: ApplyJob = {
@@ -484,7 +977,7 @@ export const make = (world: World) =>
             onPlacing: (job) =>
               Deferred.isDoneUnsafe(started.withdraw)
                 ? Effect.die(new Error("the trial was withdrawn"))
-                : opened(spec, job).pipe(
+                : opened(spec, job, null).pipe(
                     Effect.andThen(
                       Effect.sync(() => {
                         started.placed = true;
@@ -504,9 +997,16 @@ export const make = (world: World) =>
           Effect.catchCause(broke(started)),
           Effect.flatMap((outcome) => decided(key, started, outcome)),
           Effect.ensuring(
-            Effect.suspend(() => (held ? one.release(1) : Effect.void)).pipe(
-              Effect.andThen(drop(key, started)),
-            ),
+            Effect.suspend(() =>
+              held
+                ? Effect.sync(() => void (h.holder = null)).pipe(
+                    Effect.andThen(h.lock.release(1)),
+                    // A trial leaves its host on the trial's system, or went back: its reconciler applies the
+                    // host's desired generation again either way.
+                    Effect.andThen(changed(trial.host)),
+                  )
+                : Effect.void,
+            ).pipe(Effect.andThen(drop(key, started))),
           ),
         );
 
@@ -517,7 +1017,144 @@ export const make = (world: World) =>
         return started;
       });
 
+    // ---------------------------------------------------------------------------- waits
+
+    type Outcome =
+      | { readonly _tag: "Ended"; readonly result: JobResult }
+      | { readonly _tag: "Started" }
+      | { readonly _tag: "Waiting"; readonly reason: string | null };
+
+    /** Where a generation's apply stands, for a step that waits for it. */
+    const outcomeOf = (host: string, generation: number): Effect.Effect<Outcome> =>
+      Effect.gen(function* () {
+        const recent = yield* db(switches(host));
+        const mine = recent.filter((s) => s.kind === "apply" && s.generation === generation);
+        const done = mine.find((s) => s.status === "applied" || s.status === "failed");
+
+        if (done !== undefined)
+          return {
+            _tag: "Ended",
+            result: done.result ?? { _tag: "Died", message: done.reason },
+          };
+
+        if (mine[0]?.status === "applying") return { _tag: "Started" };
+        const want = yield* wantOf(host);
+
+        if (want !== undefined && want.generation > generation)
+          return {
+            _tag: "Ended",
+            result: {
+              _tag: "Skipped",
+              reason: `#${want.number} promoted a newer generation of ${host}`,
+            },
+          };
+
+        const h = hostOf(host);
+        const decision = next(want, recent, yield* Clock.currentTimeMillis, wait);
+
+        const reason =
+          h.applying?.generation === generation
+            ? h.applying.waiting
+            : h.holder !== null
+              ? `${h.holder}, which runs first`
+              : decision._tag === "Later"
+                ? `its last apply died (${decision.reason}); it runs again at ${clock.format(decision.at)}`
+                : null;
+
+        return { _tag: "Waiting", reason };
+      });
+
     return Hosts.of({
+      promote: (promotion) =>
+        hostOf(promotion.host).promoting.withPermits(1)(
+          Effect.gen(function* () {
+            const { host, run, step } = promotion;
+
+            const [mine] = yield* db(sql<{
+              generation: number;
+            }>`select generation from host_generations where run_id = ${run.id} and step = ${step}
+              and retired = 0 order by generation desc limit 1`);
+
+            if (mine !== undefined)
+              return { _tag: "Promoted", generation: mine.generation, fresh: false } as const;
+
+            const [newest] = yield* db(sql<{
+              run: number | null;
+            }>`select max(run) as run from host_generations where host = ${host}
+              and project = ${promotion.project} and step = ${step}`);
+
+            if (newest?.run !== null && newest !== undefined && newest.run > run.number)
+              return { _tag: "Replaced", by: newest.run } as const;
+            const stale = yield* promotion.stale;
+
+            if (stale !== undefined) return { _tag: "Stale", reason: stale } as const;
+
+            const pinned = yield* Effect.raceFirst(
+              Effect.map(promotion.pin, (reason) => ({ reason })),
+              Effect.as(promotion.stop, undefined),
+            );
+
+            if (pinned === undefined) return { _tag: "Stopped" } as const;
+
+            if (pinned.reason !== undefined)
+              return { _tag: "Unpinned", reason: pinned.reason } as const;
+            const now = yield* Clock.currentTimeMillis;
+
+            const generation = yield* db(
+              sql.withTransaction(
+                Effect.gen(function* () {
+                  const generation = yield* Counters.nextAtLeast(fenceOf(host), now);
+                  yield* sql`insert into host_generations (host, generation, system, probes, project, run_id,
+                    run, step, revision, created_at) values (${host}, ${generation}, ${promotion.system},
+                    ${JSON.stringify(promotion.probes)}, ${promotion.project}, ${run.id}, ${run.number},
+                    ${step}, ${run.revision}, ${now})`;
+                  yield* sql`delete from host_generations where host = ${host}
+                    and generation < (select min(generation) from (select generation from host_generations
+                      where host = ${host} order by generation desc limit ${keptGenerations}))
+                    and generation not in (select max(generation) from host_generations where host = ${host}
+                      group by project, step)`;
+
+                  return generation;
+                }),
+              ),
+            );
+
+            yield* reconciling(host);
+            yield* changed(host);
+
+            return { _tag: "Promoted", generation, fresh: true } as const;
+          }),
+        ),
+      applied: ({ host, generation, onStart, onWaiting, stop }) =>
+        Effect.gen(function* () {
+          let stopped = false;
+          let started = false;
+          let said: string | null | undefined;
+
+          while (true) {
+            const signal = hostOf(host).changed;
+            const outcome = yield* outcomeOf(host, generation);
+
+            if (outcome._tag === "Ended") return outcome.result;
+
+            if (outcome._tag === "Started") {
+              if (!started) yield* onStart;
+              started = true;
+            } else {
+              if (stopped) return null;
+
+              if (outcome.reason !== said) yield* onWaiting(outcome.reason);
+              said = outcome.reason;
+            }
+
+            if (stopped) yield* Deferred.await(signal);
+            else
+              stopped = yield* Effect.raceFirst(
+                Effect.as(Deferred.await(signal), false),
+                Effect.as(stop, true),
+              );
+          }
+        }),
       trial: (trial) =>
         Effect.gen(function* () {
           const key = keyOf(trial.run, trial.step);
@@ -575,24 +1212,24 @@ export const make = (world: World) =>
             ? ended(run, step)
             : Effect.map(Deferred.await(followed.outcome), (outcome) => outcome ?? undefined);
         }),
-      idle: (host, waiting) =>
-        Effect.gen(function* () {
-          const one = lock(host);
-
-          if (Option.isSome(yield* one.withPermitsIfAvailable(1)(Effect.void))) return;
-          yield* waiting;
-          yield* one.withPermits(1)(Effect.void);
-        }),
     });
   });
 
-/** The reconcilers of the controller's hosts, on Jobs and the hosts' leases. */
+/**
+ * How long an Apply job may run past its probes' time before the controller stops it: realising the system
+ * may take an hour (worker/Deploy.ts `realise`), and the switch runs on in its own unit.
+ */
+const applyTimeout = 90 * 60_000;
+
+/** The reconcilers of the controller's hosts, on Jobs. */
 export const layer = Layer.effect(Hosts)(
   Effect.gen(function* () {
     const jobs = yield* Jobs;
-    const leases = yield* Leases;
     const sql = yield* SqlClient.SqlClient;
-    const leased = (host: string) => leases.holder(`host:${host}`) !== undefined;
+    const logTo = StepLog.logTo(yield* Live, yield* Telemetry);
+
+    const db = <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
+      effect.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
 
     return yield* make({
       run: (spec, options) =>
@@ -601,6 +1238,7 @@ export const layer = Layer.effect(Hosts)(
           host: spec.host,
           adoptable: true,
           keepsResult: true,
+          timeout: applyTimeout + spec.probes.withinMs,
           onEvent: options.onEvent,
           onPlacing: options.onPlacing,
           onWaiting: options.onWaiting,
@@ -615,11 +1253,33 @@ export const layer = Layer.effect(Hosts)(
           neverStarted(done.result) ? null : done.result,
         ),
       forget: (id) => sql`delete from jobs where id = ${id}`.pipe(Effect.orDie, Effect.asVoid),
-      leased,
-      unleased: (host) =>
-        Effect.gen(function* () {
-          while (leased(host)) yield* Effect.sleep("2 seconds");
-        }),
+      deploying: () =>
+        jobs
+          .adopted()
+          .flatMap((a) =>
+            a.spec._tag === "Step" && a.spec.deploy !== undefined
+              ? [{ host: a.spec.deploy.host, done: jobs.settled(a.id) }]
+              : [],
+          ),
+      log: (runId, step) => {
+        const target = Effect.cached(
+          Effect.gen(function* () {
+            const run = yield* db(Rows.loadRun(runId));
+            const row = run === undefined ? undefined : yield* db(Rows.loadStep(runId, step));
+
+            return run === undefined
+              ? undefined
+              : logTo(run, step, row?.span_id ?? run.span_id, null);
+          }),
+        );
+
+        return (event) =>
+          Effect.gen(function* () {
+            const write = yield* yield* target;
+
+            if (write !== undefined) yield* write(event);
+          });
+      },
     });
   }),
 );

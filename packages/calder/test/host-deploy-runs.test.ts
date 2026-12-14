@@ -1,11 +1,14 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
+import { Deploy } from "@calder-ci/core";
 import { vi } from "vite-plus/test";
 import type { Trial } from "#/controller/Hosts.ts";
 import { notStarted } from "#/controller/Jobs.ts";
 import { RunsCore } from "#/controller/Runs.ts";
 import type { JobResult, PlannedStep } from "#/Protocol.ts";
+import * as Values from "#/Values.ts";
 import { drive, step, unused } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -44,46 +47,119 @@ const deploys = { tower: { agent: "tower", projects: ["app"] } };
 
 const passed: JobResult = { _tag: "Passed", value: null, outputs: {}, key: null };
 
-const lost: JobResult = { _tag: "Lost", message: "the agent lost the worker" };
+/** The generations `app-2` promoted, oldest first. */
+const generations = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  return yield* sql<{
+    host: string;
+    generation: number;
+    system: string;
+    run_id: string;
+    step: string;
+  }>`select host, generation, system, run_id, step from host_generations order by generation`;
+});
+
+const failedApply: JobResult = {
+  _tag: "Failed",
+  error: Values.encode(
+    Deploy.DeployFailed.make({
+      host: "tower",
+      previous: "/nix/store/old",
+      current: "/nix/store/old",
+      reason: "sshd.service isn't active",
+      rolledBack: true,
+    }),
+  ),
+  tag: "DeployFailed",
+  message: "sshd.service isn't active; tower went back to /nix/store/old",
+  key: null,
+  outputs: {},
+};
 
 describe("a host deploy in a run", () => {
-  it.live("goes to the host's agent with the store path its build passed with", () =>
+  it.live(
+    "promotes the system its build passed with, and passes once the host's reconciler applied it",
+    () =>
+      Effect.gen(function* () {
+        const { status, jobs, applied, steps, read, logs } = yield* drive({
+          steps: [build, deploy],
+          value: (name) => (name === "tower" ? system : null),
+          deploys,
+          read: generations,
+        });
+
+        expect(status).toBe("passed");
+        // The run starts no job of its own for the deploy: the host's reconciler does.
+        expect(jobs).toEqual(["tower", "apply tower"]);
+        const [promoted] = read as ReadonlyArray<{ readonly generation: number }>;
+
+        expect(promoted).toMatchObject({
+          host: "tower",
+          system,
+          run_id: "app-2",
+          step: "deploy-tower",
+        });
+        expect(applied).toEqual([
+          {
+            _tag: "Apply",
+            host: "tower",
+            fence: promoted!.generation,
+            system,
+            probes: deploy.deploy!.probes,
+            trial: null,
+          },
+        ]);
+        expect(steps.get("deploy-tower")).toMatchObject({
+          status: "passed",
+          value: { type: "@calder-ci/core/Deployed", json: { value: { current: system } } },
+        });
+        expect(logs).toContain(
+          `app-2 deploy-tower: tower's reconciler applies generation ${promoted!.generation}`,
+        );
+      }),
+  );
+
+  it.live("passes at once as a promotion, which the host's reconciler applies after", () =>
     Effect.gen(function* () {
-      const { status, jobs, placements, steps } = yield* drive({
-        steps: [build, deploy],
+      const promote: PlannedStep = { ...deploy, deploy: { ...deploy.deploy!, promote: true } };
+
+      const { steps, applied, read } = yield* drive({
+        steps: [build, promote],
         value: (name) => (name === "tower" ? system : null),
         deploys,
+        // The host's switch outlasts the run.
+        applies: () => Effect.never,
+        read: generations,
       });
 
-      expect(status).toBe("passed");
-      expect(jobs).toEqual(["tower", "deploy-tower"]);
-      expect(placements.get("deploy-tower")).toEqual({
-        remote: true,
-        offload: false,
-        systems: [],
-        host: "tower",
-        deploy: { host: "tower", system, probes: deploy.deploy!.probes },
+      const [promoted] = read as ReadonlyArray<{ readonly generation: number }>;
+
+      expect(steps.get("deploy-tower")).toMatchObject({
+        status: "passed",
+        value: {
+          type: "@calder-ci/core/Promoted",
+          json: { value: { host: "tower", generation: promoted!.generation, system } },
+        },
       });
-      expect(steps.get("deploy-tower")?.status).toBe("passed");
+      expect(applied.map((a) => a.fence)).toEqual([promoted!.generation]);
     }),
   );
 
-  it.live("runs again when the agent lost it, as when the agent restarted in it", () =>
+  it.live("fails with the host's DeployFailed when its apply failed and the host went back", () =>
     Effect.gen(function* () {
-      let tries = 0;
-
-      const { status, jobs } = yield* drive({
+      const { status, steps } = yield* drive({
         steps: [build, deploy],
         value: (name) => (name === "tower" ? system : null),
         deploys,
-        result: (name) =>
-          name === "deploy-tower" && tries++ === 0
-            ? { _tag: "Lost", message: "the agent lost the worker" }
-            : undefined,
+        applies: () => Effect.succeed(failedApply),
       });
 
-      expect(status).toBe("passed");
-      expect(jobs).toEqual(["tower", "deploy-tower", "deploy-tower"]);
+      expect(status).toBe("failed");
+      expect(steps.get("deploy-tower")).toMatchObject({
+        status: "failed",
+        error: { tag: "DeployFailed", message: failedApply.message },
+      });
     }),
   );
 
@@ -106,7 +182,7 @@ describe("a host deploy in a run", () => {
     }),
   );
 
-  it.live("pins the host's system in the binary cache before the host's agent takes it", () =>
+  it.live("pins the host's system in the binary cache before it promotes it", () =>
     Effect.gen(function* () {
       const order: Array<string> = [];
 
@@ -119,17 +195,18 @@ describe("a host deploy in a run", () => {
           publish: unused,
           pin: (name, path) => Effect.sync(() => order.push(`pin ${name} ${path}`) > 0),
         },
-        work: (name) => Effect.sync(() => void order.push(name)),
+        applies: (spec) =>
+          Effect.sync(() => order.push(`apply ${spec.system}`)).pipe(Effect.as(passed)),
       });
 
       expect(status).toBe("passed");
-      expect(order).toEqual([`pin host-tower ${system}`, "deploy-tower"]);
+      expect(order).toEqual([`pin host-tower ${system}`, `apply ${system}`]);
     }),
   );
 
-  it.live("dies with the reason, and goes to no agent, when the cache can't keep the system", () =>
+  it.live("dies with the reason, and promotes nothing, when the cache can't keep the system", () =>
     Effect.gen(function* () {
-      const { jobs, steps } = yield* drive({
+      const { jobs, steps, read } = yield* drive({
         steps: [build, deploy],
         value: (name) => (name === "tower" ? system : null),
         deploys,
@@ -142,9 +219,11 @@ describe("a host deploy in a run", () => {
               served: false,
             }),
         },
+        read: generations,
       });
 
       expect(jobs).toEqual(["tower"]);
+      expect(read).toEqual([]);
       expect(steps.get("deploy-tower")).toMatchObject({
         status: "died",
         error: {
@@ -171,7 +250,7 @@ describe("a host deploy in a run", () => {
         });
 
         expect(status).toBe("passed");
-        expect(jobs).toContain("deploy-tower");
+        expect(jobs).toContain("apply tower");
       }),
   );
 
@@ -196,16 +275,16 @@ describe("a host deploy in a run", () => {
       });
 
       expect(status).toBe("passed");
-      expect(jobs).toContain("deploy-test");
+      expect(jobs).toContain("apply test");
     }),
   );
 
-  it.live("stops pinning when its run is cancelled, and goes to no agent", () =>
+  it.live("stops pinning when its run is cancelled, and promotes nothing", () =>
     Effect.gen(function* () {
       const asked = yield* Deferred.make<void>();
       const interrupted = yield* Deferred.make<void>();
 
-      const { jobs, steps } = yield* drive({
+      const { jobs, steps, read } = yield* drive({
         steps: [build, deploy],
         value: (name) => (name === "tower" ? system : null),
         deploys,
@@ -223,38 +302,90 @@ describe("a host deploy in a run", () => {
           yield* Deferred.await(asked);
           yield* (yield* RunsCore).cancel("app-2", "cancelled by hauke");
         }),
+        read: generations,
       });
 
-      expect(jobs).not.toContain("deploy-tower");
+      expect(jobs).not.toContain("apply tower");
+      expect(read).toEqual([]);
       expect(steps.get("deploy-tower")?.status).toBe("cancelled");
       expect(Deferred.isDoneUnsafe(interrupted)).toBe(true);
     }),
   );
 
-  it.live("takes an adopted deploy's result, and places it again, without pinning again", () =>
+  it.live("is skipped once a newer run promoted the same step of the host", () =>
     Effect.gen(function* () {
-      // The earlier controller pinned before it placed the job; a pin now could only replace a newer run's.
-      for (const first of [passed, lost, notStarted]) {
-        let tries = 0;
+      const { applied, steps } = yield* drive({
+        steps: [build, deploy],
+        value: (name) => (name === "tower" ? system : null),
+        deploys,
+        cache: { has: () => Effect.succeed(true), publish: unused, pin: unused },
+        seed: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`insert into host_generations (host, generation, system, probes, project, run_id, run,
+            step, revision, created_at) values ('tower', 5, '/nix/store/newer', ${JSON.stringify(deploy.deploy!.probes)},
+            'app', 'app-3', 3, 'deploy-tower', 'r', 1)`;
+        }),
+      });
 
-        const { status, jobs } = yield* drive({
-          steps: [build, deploy],
-          value: (name) => (name === "tower" ? system : null),
-          deploys,
-          // The controller restarted while the agent deployed: srv-2's own switch restarts it.
-          adoptedSteps: [{ step: "deploy-tower", keeps: true }],
-          cache: { has: () => Effect.succeed(true), publish: unused, pin: unused },
-          result: (name) => (name !== "deploy-tower" ? undefined : tries++ === 0 ? first : passed),
-        });
-
-        expect(status).toBe("passed");
-        expect(jobs).toEqual(
-          first === passed
-            ? ["deploy-tower (adopted)"]
-            : ["deploy-tower (adopted)", "deploy-tower"],
-        );
-      }
+      // The host's reconciler applies the newer run's generation, and only that.
+      expect(applied.every((a) => a.system === "/nix/store/newer")).toBe(true);
+      expect(steps.get("deploy-tower")).toMatchObject({
+        status: "skipped",
+        error: {
+          message: "#3 promoted deploy-tower of tower since, so this older run doesn't deploy",
+        },
+      });
     }),
+  );
+
+  it.live("waits for the generation it promoted before a restart, without pinning again", () =>
+    Effect.gen(function* () {
+      const { status, applied } = yield* drive({
+        steps: [build, deploy],
+        value: (name) => (name === "tower" ? system : null),
+        deploys,
+        // The earlier controller pinned and promoted; a pin now could only replace a newer run's.
+        cache: { has: () => Effect.succeed(true), publish: unused, pin: unused },
+        seed: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`insert into host_generations (host, generation, system, probes, project, run_id, run,
+            step, revision, created_at) values ('tower', 7, ${system}, ${JSON.stringify(deploy.deploy!.probes)},
+            'app', 'app-2', 2, 'deploy-tower', 'r', 1)`;
+        }),
+      });
+
+      expect(status).toBe("passed");
+      expect(applied.map((a) => a.fence)).toEqual([7]);
+    }),
+  );
+
+  it.live(
+    "takes the result of a deploy a controller from before promotions placed, and promotes only one that never started",
+    () =>
+      Effect.gen(function* () {
+        // The controller restarted while the agent deployed: srv-2's own switch restarts it.
+        for (const first of [passed, notStarted]) {
+          const { status, jobs } = yield* drive({
+            steps: [build, deploy],
+            value: (name) => (name === "tower" ? system : null),
+            deploys,
+            adoptedSteps: [{ step: "deploy-tower", keeps: true, deploys: "tower" }],
+            cache: {
+              has: () => Effect.succeed(true),
+              publish: unused,
+              pin: () => Effect.succeed(true),
+            },
+            result: (name) => (name === "deploy-tower" ? first : undefined),
+          });
+
+          expect(status).toBe("passed");
+          expect(jobs).toEqual(
+            first === passed
+              ? ["deploy-tower (adopted)"]
+              : ["deploy-tower (adopted)", "apply tower"],
+          );
+        }
+      }),
   );
 
   it.live("comes only from the project's default branch", () =>

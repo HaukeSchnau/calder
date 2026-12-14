@@ -182,4 +182,30 @@ describe("migrations", () => {
         ),
       ),
   );
+
+  it.effect("0043 drops the host leases' rows and keeps every other lease's", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* migrate("0042_host_applies");
+      // As srv-2 had them on 14 Dec: host leases' steps named by project, and a task's lease.
+      yield* sql`insert into lease_steps (project, step, run) values
+        ('host:tower', 'fleet/deploy-tower', 2666), ('host:tower', 'infra/drill-tower', 2751),
+        ('studienbuch#testflight', 'testflight', 40)`;
+      yield* sql`insert into lease_holders (project, job, run, step, fence) values
+        ('host:mbp', 'job-1', 2618, 'fleet/deploy-mbp', 1797258994300),
+        ('studienbuch#testflight', 'job-2', 40, 'testflight', 3)`;
+      yield* migrate("0043_host_generations");
+
+      expect(yield* sql`select project, step, run from lease_steps`).toEqual([
+        { project: "studienbuch#testflight", step: "testflight", run: 40 },
+      ]);
+      expect(yield* sql`select project, job from lease_holders`).toEqual([
+        { project: "studienbuch#testflight", job: "job-2" },
+      ]);
+    }).pipe(
+      Effect.provide(
+        Layer.effect(SqlClient.SqlClient)(client).pipe(Layer.provide(Reactivity.layer)),
+      ),
+    ),
+  );
 });

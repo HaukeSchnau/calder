@@ -37,6 +37,17 @@ export class DeployFailed extends Failure<DeployFailed>("@calder-ci/core")("Depl
   }
 }
 
+/** What a promotion did: the generation it made the system the host should run, which its reconciler applies. */
+export class Promoted extends Result<Promoted>("@calder-ci/core")(
+  "Promoted",
+  {
+    host: Schema.String,
+    generation: Schema.Number,
+    system: Schema.String,
+  },
+  { render: "text", label: "promoted" },
+) {}
+
 export interface Options {
   /** The host, by the name its agent deploys it under (`calder agent --deploys <host>`). */
   readonly host: string;
@@ -60,39 +71,70 @@ export interface Options {
   readonly name?: string;
 }
 
-const check = strict<Options>("Deploy.host", {
+const known = {
   host: true,
   system: true,
   probes: true,
   after: true,
   afterEnded: true,
   name: true,
-});
+} as const;
 
+const check = strict<Options>("Deploy.host", known);
+const checkPromote = strict<Options>("Deploy.promote", known);
 const probeOptions = { units: true, urls: true, within: true } as const;
 const checkProbes = strict<NonNullable<Options["probes"]>>("Deploy.host probes", probeOptions);
+
+const checkPromoteProbes = strict<NonNullable<Options["probes"]>>(
+  "Deploy.promote probes",
+  probeOptions,
+);
 
 const checkTrialProbes = strict<NonNullable<Options["probes"]>>(
   "Deploy.trial probes",
   probeOptions,
 );
 
-const checkTrial = strict<TrialOptions>("Deploy.trial", {
-  host: true,
-  system: true,
-  probes: true,
-  after: true,
-  afterEnded: true,
-  name: true,
+const checkTrial = strict<TrialOptions>("Deploy.trial", known);
+
+const deployDef = (options: Options | TrialOptions) => ({
+  _tag: "Deploy" as const,
+  host: options.host,
+  system: options.system,
+  probes: {
+    units: options.probes?.units ?? [],
+    urls: options.probes?.urls ?? [],
+    within: Duration.fromInputUnsafe(options.probes?.within ?? "3 minutes"),
+  },
+  after: options.after ?? [],
+  afterEnded: options.afterEnded ?? [],
 });
 
 /**
- * Deploys a host from the default branch: the controller pins the system in the binary cache as
- * `host-<host>`, hands the step to the agent that deploys `host`, and waits while that agent is away, such as
- * on a host that sleeps, without waking it. The agent takes the host's deploy lease, which every project's
- * deploys of the host share (latest wins per step), realises the system with a garbage collector root,
- * switches through the host's switch command, runs the probes, and goes back to the system it ran when the
- * switch or a probe fails. A host that already runs the system only runs the probes. Trusted runs only.
+ * Makes `system` what a host should run, from the default branch: the controller pins the system in the
+ * binary cache as `host-<host>`, records it as the host's newest generation, and the step passes. The host's
+ * reconciler in the controller then has the agent that deploys `host` apply it, once no other switch of the
+ * host runs and whenever that agent is connected, such as after a sleeping host wakes: it realises the system
+ * with a garbage collector root, switches through the host's switch command, runs the probes, and goes back
+ * to the system it ran when the switch or a probe fails. A host that already runs the system only runs the
+ * probes. A newer run's promotion of the same step replaces an older one's, which then promotes nothing, and
+ * so does a run whose branch moved on. Trusted runs of the default branch only.
+ */
+export const promote = (options: Options): Step<Promoted> => {
+  const name = options.name ?? `deploy-${options.host}`;
+  checkPromote(options, name);
+
+  if (options.probes !== undefined) checkPromoteProbes(options.probes, name);
+
+  return makeStep("deploy", name, { ...deployDef(options), promote: true }) as Step<Promoted>;
+};
+
+/**
+ * `promote`, then waits for the host's reconciler to apply that generation: the step passes with what the
+ * host ran before and runs now, or fails when the switch or a probe did and the host went back. It waits
+ * while the host's agent is away without waking it, and while another switch of the host runs first. A
+ * newer promotion of the host, by any run, ends the wait as skipped while this generation's switch hasn't
+ * started; one that started is waited for. A cancelled run's promotion stays the host's until a newer one.
  */
 export const host = (options: Options): Step<Deployed, DeployFailed> => {
   const name = options.name ?? `deploy-${options.host}`;
@@ -100,18 +142,7 @@ export const host = (options: Options): Step<Deployed, DeployFailed> => {
 
   if (options.probes !== undefined) checkProbes(options.probes, name);
 
-  return makeStep("deploy", name, {
-    _tag: "Deploy",
-    host: options.host,
-    system: options.system,
-    probes: {
-      units: options.probes?.units ?? [],
-      urls: options.probes?.urls ?? [],
-      within: Duration.fromInputUnsafe(options.probes?.within ?? "3 minutes"),
-    },
-    after: options.after ?? [],
-    afterEnded: options.afterEnded ?? [],
-  }) as Step<Deployed, DeployFailed>;
+  return makeStep("deploy", name, deployDef(options)) as Step<Deployed, DeployFailed>;
 };
 
 export interface TrialOptions extends Omit<Options, "name"> {
@@ -132,17 +163,8 @@ export const trial = (options: TrialOptions): Step<Deployed, DeployFailed> => {
 
   if (options.probes !== undefined) checkTrialProbes(options.probes, name);
 
-  return makeStep("deploy", name, {
-    _tag: "Deploy",
-    host: options.host,
-    system: options.system,
-    probes: {
-      units: options.probes?.units ?? [],
-      urls: options.probes?.urls ?? [],
-      within: Duration.fromInputUnsafe(options.probes?.within ?? "3 minutes"),
-    },
-    after: options.after ?? [],
-    afterEnded: options.afterEnded ?? [],
-    trial: true,
-  }) as Step<Deployed, DeployFailed>;
+  return makeStep("deploy", name, { ...deployDef(options), trial: true }) as Step<
+    Deployed,
+    DeployFailed
+  >;
 };

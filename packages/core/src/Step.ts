@@ -194,6 +194,8 @@ export type Def =
       readonly afterEnded: ReadonlyArray<Step.Any>;
       /** A trial (`Deploy.trial`): the host's reconciler runs it, and it never becomes what the host should run. */
       readonly trial?: true;
+      /** A promotion that doesn't wait for the host's reconciler to apply it (`Deploy.promote`). */
+      readonly promote?: true;
     };
 
 /**

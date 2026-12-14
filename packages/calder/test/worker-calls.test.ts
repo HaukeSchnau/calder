@@ -25,7 +25,7 @@ import { type JobResult, WorkerRpcs } from "#/Protocol.ts";
 import { layerClient } from "#/worker/Client.ts";
 import { config } from "./config.ts";
 import { layer as sqlite } from "./sqlite.ts";
-import { noEstimates, noTrials } from "./drive.ts";
+import { noEstimates, noHosts } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -83,7 +83,7 @@ describe("the worker server", () => {
         } as unknown as Projects["Service"]),
         Layer.succeed(Cache)({} as unknown as Cache["Service"]),
         Layer.succeed(Comments)({} as unknown as Comments["Service"]),
-        noTrials(),
+        noHosts,
         noEstimates,
         Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(
           {} as unknown as ChildProcessSpawner.ChildProcessSpawner["Service"],
