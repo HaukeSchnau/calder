@@ -158,8 +158,9 @@ export const probe = (
   });
 
 /**
- * Deploys `deploy.system` to the host this worker's agent deploys: takes the host's lease, puts the system
- * in the binary cache, and applies it under the lease's fence (`apply`).
+ * Deploys `deploy.system` to the host this worker's agent deploys: takes the host's lease and applies the
+ * system under the lease's fence (`apply`). The controller pinned the system in the binary cache before it
+ * placed the job.
  */
 export const host = (job: StepJob, deploy: Spec, on: Host | string = thisHost()) =>
   Effect.gen(function* () {

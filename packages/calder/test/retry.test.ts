@@ -11,7 +11,7 @@ import { vi } from "vite-plus/test";
 import { retryable, RunsCore } from "#/controller/Runs.ts";
 import * as Workflow from "#/controller/Workflow.ts";
 import type { JobResult, PlannedStep } from "#/Protocol.ts";
-import { drive, step } from "./drive.ts";
+import { drive, step, unused } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -252,7 +252,7 @@ describe("a rerun in place", () => {
         const { status } = yield* drive({
           steps: [task("a"), b, action("x")],
           result: failingOnce("a"),
-          cache: { has: () => Effect.sync(() => cached), publish: () => Effect.void },
+          cache: { has: () => Effect.sync(() => cached), publish: () => Effect.void, pin: unused },
           // a's second job runs until b settled; x keeps the run going, so its driver retries in place.
           work: (name) =>
             name === "a" && as++ > 0
@@ -365,6 +365,7 @@ describe("a rerun in place of a step that reads a build", () => {
         cache: {
           has: (path) => Effect.succeed(path === out && cached),
           publish: () => Effect.void,
+          pin: unused,
         },
         valid: (path) => path === out && out === held && forget.rootable !== false,
         value: (s) => (s === "bundle" ? out : null),
@@ -493,6 +494,7 @@ describe("a rerun in place of a step that reads a build", () => {
           cache: {
             has: (path) => Effect.succeed(path === lost && cached),
             publish: () => Effect.void,
+            pin: unused,
           },
           value: (s) => (s === "bundle" ? lost : null),
           result: (s) => (s === "deploy" && deploys++ === 0 ? failed : undefined),

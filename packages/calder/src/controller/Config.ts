@@ -91,7 +91,8 @@ export const ConfigSchema = Schema.Struct({
     url: Schema.String,
     /**
      * argv that copies store paths, appended, into the cache. `--pin <name>` before the path also keeps it as
-     * that name's release. Null when this controller only reads the cache.
+     * that name's release, and `--pin-only <name>` does only that, for a path the cache has (fleet's
+     * nix-cache-publish). Null when this controller only reads the cache.
      */
     publish: Schema.NullOr(Schema.Array(Schema.String)),
   }),

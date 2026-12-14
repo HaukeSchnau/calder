@@ -41,7 +41,7 @@ import {
   holdsWhole,
   reservation,
 } from "./Agents.ts";
-import { Cache, hashOf } from "./Cache.ts";
+import { Cache, hashOf, pinName } from "./Cache.ts";
 import { Comments } from "./Comments.ts";
 import { Config } from "./Config.ts";
 import * as Each from "./Each.ts";
@@ -4171,6 +4171,75 @@ export const layerCore = Layer.effect(RunsCore)(
           );
 
           if (again !== undefined) return yield* settle(run, row, again);
+
+          // A job the controller adopted after a restart was pinned before the earlier controller placed it, and
+          // its result stands whatever the cache says now: srv-2's own switch restarts the controller. Pinning
+          // again when it is placed again could only replace a newer run's pin.
+          const adopted = jobs
+            .adopted()
+            .some(
+              (a) => a.spec._tag === "Step" && a.spec.run.id === run.id && a.spec.step === name,
+            );
+
+          // The cache drops what it was sent after about a day, too soon for a host away longer, such as a
+          // sleeping laptop: 9 of mbp's 10 dead deploys from 30 Nov to 14 Dec couldn't fetch their system.
+          if (!adopted) {
+            const pin = pinName(`host-${deploy.host}`);
+            const pinning = Date.now();
+
+            // Raced like every wait before placement: a slow publish or a stalled cache holds the pin's
+            // permit, which the next run's deploy of the host waits for.
+            const unpinned = yield* Effect.raceFirst(
+              cache.pin(pin, path).pipe(
+                Effect.flatMap((kept) =>
+                  // A controller that only reads the cache pins nothing.
+                  kept
+                    ? logTo(
+                        run,
+                        name,
+                        row.span_id,
+                        null,
+                      )({
+                        _tag: "Log",
+                        stream: "calder",
+                        text: `the binary cache keeps ${path} as ${pin} (${Duration.format(Duration.millis(Date.now() - pinning))})`,
+                        timestamp: Date.now(),
+                      })
+                    : Effect.void,
+                ),
+                Effect.as(undefined),
+                Effect.catch((reason) => Effect.succeed(reason)),
+              ),
+              stopping(run).pipe(Effect.as("stopped" as const)),
+            );
+
+            if (unpinned === "stopped") return yield* settle(run, row, { status: "cancelled" });
+
+            if (unpinned !== undefined) {
+              const message = `keeping ${path} in the binary cache as ${pin} failed: ${unpinned.reason}`;
+
+              // Only a host that can't fetch its system dies: the controller's own host has it in this store,
+              // and a broken publisher there must not keep out the deploy that fixes it.
+              if (!unpinned.served && deploy.host !== config.host)
+                return yield* settle(run, row, {
+                  status: "died",
+                  error: { tag: "Died", message, json: null },
+                });
+
+              yield* logTo(
+                run,
+                name,
+                row.span_id,
+                null,
+              )({
+                _tag: "Log",
+                stream: "calder",
+                text: `${message}; it deploys anyway, and the cache keeps the system only for its retention`,
+                timestamp: Date.now(),
+              });
+            }
+          }
+
           const built = byName.get(deploy.system);
 
           const platform =

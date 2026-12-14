@@ -87,10 +87,10 @@ const checkTrial = strict<TrialOptions>("Deploy.trial", {
 });
 
 /**
- * Deploys a host from the default branch: the controller hands the step to the agent that deploys `host`,
- * and waits while that agent is away, such as on a host that sleeps, without waking it. The agent takes
- * the host's deploy lease, which every project's deploys of the host share (latest wins per step), puts the
- * system in the binary cache unless the host is the controller's, realises it with a garbage collector root,
+ * Deploys a host from the default branch: the controller pins the system in the binary cache as
+ * `host-<host>`, hands the step to the agent that deploys `host`, and waits while that agent is away, such as
+ * on a host that sleeps, without waking it. The agent takes the host's deploy lease, which every project's
+ * deploys of the host share (latest wins per step), realises the system with a garbage collector root,
  * switches through the host's switch command, runs the probes, and goes back to the system it ran when the
  * switch or a probe fails. A host that already runs the system only runs the probes. Trusted runs only.
  */

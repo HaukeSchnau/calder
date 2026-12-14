@@ -256,6 +256,13 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   the agent on that host. The controller's config (`agents.deploys`) names, per host, the agent that
   deploys it and the projects that may; only their default branch's runs deploy, and a deploy of any
   other host, project or branch dies before it starts, since the host runs the system it gets as root.
+  Before the agent gets the step, the controller pins the system in the binary cache as `host-<host>`
+  until the host's next deploy pins another (only the pin when the cache serves the system, otherwise a
+  publish from the controller's store), so a host away longer than the cache keeps what it was sent, about
+  a day, still finds it. When the cache doesn't serve the system and publishing it fails, the step dies with
+  the reason, unless the host is the controller's own, which has the system in its store; any other failed
+  pin is logged and the deploy goes on. A job the controller adopted after a restart doesn't pin again, and
+  trials (`Deploy.trial`) never pin.
   The controller hands the step only to that agent (`calder agent --deploys <host> --switch <command>`;
   an agent of another name that says it deploys the host gets nothing), in no slot of the agent's, and
   while the agent is away the step waits without waking its host, so a laptop or a sleeping desktop
@@ -267,8 +274,7 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   The agent's worker runs as the agent's user, runs no `.calder/` code and gets everything with its job.
   It takes the host's deploy lease, `host:<host>`, which every project's deploys of the host share, so one
   switch runs at a time (latest wins per step and project, as for other leases), and refuses a fence older
-  than the newest the host deployed with. Then it puts the system in the binary cache, unless the host is
-  the controller's, looks at the branch's head once more, realises the system with a garbage collector
+  than the newest the host deployed with. Then it looks at the branch's head once more, realises the system with a garbage collector
   root under `<workspaces>/.deploys`, and runs `<command> <system>`. The command makes the host run the
   system and exits 0, or 4 when it does but some units failed, as NixOS's `switch-to-configuration` does;
   it must finish the switch when the worker goes away, so on NixOS it starts a unit that switches. Then

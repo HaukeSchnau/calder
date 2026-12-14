@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 import * as HttpClient from "effect/http/HttpClient";
+import { existsSync } from "node:fs";
 import * as Exec from "#/Exec.ts";
 import { Config } from "./Config.ts";
 import { hostOf } from "./Fleet.ts";
@@ -20,6 +21,12 @@ export const pinName = (text: string) =>
 /** Whether a release for these promotion endpoints goes to a host other than `host`. */
 export const leavesHost = (targets: ReadonlyArray<string>, host: string) =>
   targets.some((t) => hostOf(t) !== host);
+
+/** Why a pin failed, and whether the cache serves the path anyway, so that only the pin's retention is missing. */
+export interface PinFailed {
+  readonly reason: string;
+  readonly served: boolean;
+}
 
 /** The fleet's binary cache, which the hosts substitute from. */
 export class Cache extends Context.Service<
@@ -39,6 +46,13 @@ export class Cache extends Context.Service<
       path: string,
       options?: { readonly pin?: string; readonly urgent?: boolean },
     ) => Effect.Effect<void, Exec.ExecError>;
+    /**
+     * Keeps the path in the cache as `name`'s release until the next pin of `name`, past the cache's retention:
+     * only the pin when the cache serves the path, else a publish of it from this store with the pin. Pins of a
+     * name run one at a time, in the order they were asked, so a slow publish can't replace a later pin. Without
+     * a publish command, nothing happens and it says false.
+     */
+    readonly pin: (name: string, path: string) => Effect.Effect<boolean, PinFailed>;
   }
 >()("calder/controller/Cache") {}
 
@@ -51,51 +65,79 @@ export const layer = Layer.effect(Cache)(
     const command = config.cache.publish;
     // Builds finish in bursts; copying their closures one after another keeps the disks and the link calm.
     const one = Semaphore.makeUnsafe(1);
+    const pins = new Map<string, Semaphore.Semaphore>();
+
+    const has = (path: string) => {
+      const hash = hashOf(path);
+
+      if (hash === undefined) return Effect.succeed(false);
+
+      return http.head(`${url}/${hash}.narinfo`).pipe(
+        Effect.map((r) => r.status === 200),
+        Effect.timeout("20 seconds"),
+        Effect.orElseSucceed(() => false),
+      );
+    };
+
+    const send = (argv: ReadonlyArray<string>, urgent: boolean) => {
+      const queue = urgent
+        ? <A, E, R>(effect: Effect.Effect<A, E, R>) => effect
+        : one.withPermits(1);
+
+      return queue(
+        Exec.run(argv).pipe(
+          Effect.provideService(Exec.SpawnerTag, spawner),
+          Effect.catchIf(Exec.stopped, () => Effect.interrupt),
+          Effect.timeoutOrElse({
+            duration: "30 minutes",
+            orElse: () =>
+              Effect.fail(
+                Exec.CommandFailed.make({
+                  command: argv.join(" "),
+                  exitCode: -1,
+                  stderr: "timed out after 30 minutes",
+                }),
+              ),
+          }),
+          Effect.asVoid,
+        ),
+      );
+    };
 
     return {
-      has: (path) => {
-        const hash = hashOf(path);
+      has,
+      publish: (path, options = {}) =>
+        command === null
+          ? Effect.void
+          : send(
+              [...command, ...(options.pin === undefined ? [] : ["--pin", options.pin]), path],
+              options.urgent === true,
+            ),
+      pin: (name, path) => {
+        if (command === null) return Effect.succeed(false);
+        const once = pins.get(name) ?? Semaphore.makeUnsafe(1);
+        pins.set(name, once);
 
-        if (hash === undefined) return Effect.succeed(false);
+        return once
+          .withPermits(1)(
+            Effect.gen(function* () {
+              const served = yield* has(path);
+              const failed = (e: Exec.ExecError) => ({ reason: e.message, served });
 
-        return http.head(`${url}/${hash}.narinfo`).pipe(
-          Effect.map((r) => r.status === 200),
-          Effect.timeout("20 seconds"),
-          Effect.orElseSucceed(() => false),
-        );
-      },
-      publish: (path, options = {}) => {
-        if (command === null) return Effect.void;
+              if (served)
+                return yield* send([...command, "--pin-only", name, path], true).pipe(
+                  Effect.mapError(failed),
+                );
 
-        const argv = [
-          ...command,
-          ...(options.pin === undefined ? [] : ["--pin", options.pin]),
-          path,
-        ];
-
-        const queue =
-          options.urgent === true
-            ? <A, E, R>(effect: Effect.Effect<A, E, R>) => effect
-            : one.withPermits(1);
-
-        return queue(
-          Exec.run(argv).pipe(
-            Effect.provideService(Exec.SpawnerTag, spawner),
-            Effect.catchIf(Exec.stopped, () => Effect.interrupt),
-            Effect.timeoutOrElse({
-              duration: "30 minutes",
-              orElse: () =>
-                Effect.fail(
-                  Exec.CommandFailed.make({
-                    command: argv.join(" "),
-                    exitCode: -1,
-                    stderr: "timed out after 30 minutes",
-                  }),
-                ),
+              if (!existsSync(path))
+                return yield* Effect.fail({
+                  reason: `the binary cache doesn't serve ${path}, and this host's store doesn't have it`,
+                  served,
+                });
+              yield* send([...command, "--pin", name, path], true).pipe(Effect.mapError(failed));
             }),
-            Effect.asVoid,
-          ),
-        );
+          )
+          .pipe(Effect.as(true));
       },
     };
   }),

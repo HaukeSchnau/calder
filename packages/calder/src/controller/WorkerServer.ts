@@ -309,15 +309,14 @@ export const handlers = WorkerRpcs.toLayer(
               "publishing a release needs the project's lease (Fleet.deploying)",
             );
 
-          // A host deploy publishes its system, which the controller's own host already has.
+          // A host deploy's system is in the cache already: the controller pinned it before it placed the job
+          // (Runs). Workers from before that still ask.
           const deploy = active.spec.deploy;
 
-          if (deploy !== undefined) {
-            if (path !== deploy.system)
-              return yield* refuse(`a deploy of ${deploy.host} publishes only its system`);
-
-            if (deploy.host === config.host) return;
-          }
+          if (deploy !== undefined)
+            return path === deploy.system
+              ? undefined
+              : yield* refuse(`a deploy of ${deploy.host} publishes only its system`);
 
           // A task's stack decides where it deploys, so the artifacts it declares always go to the cache,
           // each kept as that artifact's release of the step; a pull request's previews keep none. A
