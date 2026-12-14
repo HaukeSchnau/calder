@@ -35,6 +35,8 @@
         default = pkgs.mkShell {
           packages = builtins.attrValues (toolchain pkgs) ++ [
             pkgs.git
+            # What the package puts on the worker's PATH for its locks (nix/package.nix).
+            pkgs.flock
             # calder check's tests run it against a jj workspace.
             pkgs.jujutsu
           ];

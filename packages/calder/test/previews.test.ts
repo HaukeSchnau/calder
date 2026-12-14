@@ -120,6 +120,27 @@ describe("a pull request's preview", () => {
     }),
   );
 
+  it.live("task that runs on agents only dies as a preview's, whose secrets stay here", () =>
+    Effect.gen(function* () {
+      const { reach: _, ...task } = reaching.task!;
+
+      const { status, jobs, steps } = yield* drive({
+        steps: [{ ...reaching, task: { ...task, preview: true, agentsOnly: true } }],
+        event: pullRequest,
+      });
+
+      expect(status).toBe("failed");
+      expect(jobs).not.toContain("e2e");
+      expect(steps.get("e2e")).toMatchObject({
+        status: "died",
+        error: {
+          message:
+            "a preview task gets secrets, which stay on x86_64-linux, so it can't run on agents only",
+        },
+      });
+    }),
+  );
+
   it.live("task runs as any other in a trusted run, whose network reaches its hosts anyway", () =>
     Effect.gen(function* () {
       const { status, placements } = yield* drive({ steps: [reaching] });

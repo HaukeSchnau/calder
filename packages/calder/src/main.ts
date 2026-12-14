@@ -149,7 +149,7 @@ const agent = Command.make(
     ),
     portableOnly: Flag.Boolean("portable-only").pipe(
       Flag.withDescription(
-        "Take only tasks of other systems that may run on this one, none of this platform's own jobs, such as those that need what only another host of it has",
+        "Take only tasks of other systems that may run on this one, and of this platform's own jobs only those larger than every plain agent of it holds, which then need what they use on this host too",
       ),
       Flag.withDefault(false),
     ),
@@ -592,10 +592,12 @@ const runs = Command.make(
         );
       }
 
+      // A running run's failed steps too, which would otherwise show only once it ends.
       const failed = yield* Effect.forEach(
         listed.runs,
         (r) =>
-          r.status === "failed"
+          r.status === "failed" ||
+          (r.status === "running" && (r.counts["failed"] ?? 0) + (r.counts["died"] ?? 0) > 0)
             ? client.run({ id: r.id }).pipe(
                 Effect.map((d) => Cli.failedSteps(d.steps)),
                 Effect.orElseSucceed(() => []),
@@ -609,7 +611,7 @@ const runs = Command.make(
       for (const line of Cli.table(
         listed.runs.map((r, i) => [
           r.id,
-          failed[i]!.length > 0 ? `${r.status}: ${failed[i]!.join(", ")}` : r.status,
+          Cli.runStatus(r, failed[i]!, now),
           Event.describe(r.event),
           r.commit.sha.slice(0, 12),
           Cli.ago(now - r.createdAt),
@@ -647,6 +649,25 @@ const projects = Command.make("projects", { url }, ({ url }) =>
 ).pipe(
   Command.withDescription(
     "List the projects with the latest run of each default branch, and how far a deploying one's deploy is behind it",
+  ),
+);
+
+/** `calder hosts`: the hosts agents deploy and what each runs. */
+const hosts = Command.make("hosts", { url }, ({ url }) =>
+  Effect.gen(function* () {
+    const client = yield* Remote.client;
+    const overview = yield* client.overview();
+    const now = Date.now();
+
+    if (overview.hosts === undefined)
+      return yield* Effect.fail(new Error("the controller is too old to list hosts"));
+
+    for (const line of Cli.table(overview.hosts.map((h) => Cli.hostRow(h, now))))
+      yield* Console.log(line);
+  }).pipe(Effect.scoped, Effect.provide(Remote.layer(url))),
+).pipe(
+  Command.withDescription(
+    "List the hosts agents deploy with their agent, the system each runs and boots, and when its agent reported it",
   ),
 );
 
@@ -713,9 +734,7 @@ const merge = Command.make(
         Effect.catchCause(() => Effect.undefined),
       );
 
-      yield* Console.log(
-        `${project} ${position ?? `#${request.pr} ${request.status}`}; Calder merges it once it is green and up to date${position === undefined ? " (the controller didn't say where it waits)" : ""}`,
-      );
+      for (const line of Cli.requested(project, request, position)) yield* Console.log(line);
     }).pipe(Effect.scoped, Effect.provide(Remote.layer(url))),
 ).pipe(
   Command.withDescription(
@@ -731,10 +750,10 @@ const status = Command.make("status", { run: runId, url }, ({ run, url }) =>
     const r = detail.run;
     const now = Date.now();
     const total = Cli.took((r.finishedAt ?? now) - r.createdAt);
-    yield* Console.log(
-      `${r.project} #${r.number} ${r.status}${r.error ? `: ${r.error}` : ""}  ${r.commit.sha.slice(0, 12)} ${r.commit.title}`,
-    );
     const steps = detail.steps;
+    yield* Console.log(
+      `${r.project} #${r.number} ${(r.away?.length ?? 0) > 0 ? Cli.runStatus(r, Cli.failedSteps(steps), now) : r.status}${r.error ? `: ${r.error}` : ""}  ${r.commit.sha.slice(0, 12)} ${r.commit.title}`,
+    );
 
     const critical = steps.filter(
       (s) => s.critical === true && s.queuedAt !== null && s.startedAt !== null,
@@ -870,6 +889,7 @@ const subcommands = [
   audit,
   runs,
   projects,
+  hosts,
   status,
   logs,
   rerun,

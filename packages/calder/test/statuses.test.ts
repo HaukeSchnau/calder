@@ -47,7 +47,6 @@ describe("the status outbox", () => {
           fullName: unused,
           pull: unused,
           mergedPull: unused,
-          updatePull: unused,
           mergePull: unused,
           openPulls: unused,
           closedPulls: unused,

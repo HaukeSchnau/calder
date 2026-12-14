@@ -4,6 +4,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
@@ -29,13 +30,64 @@ import * as Exec from "./Exec.ts";
 import { groupId } from "./Groups.ts";
 import * as HostMemory from "./HostMemory.ts";
 import * as Publish from "./Publish.ts";
-import { type AgentOrder, AgentRpcs, compatibility, type Pool, sandboxed } from "./Protocol.ts";
+import {
+  type AgentOrder,
+  AgentRpcs,
+  compatibility,
+  type HostSystem,
+  type Pool,
+  sandboxed,
+} from "./Protocol.ts";
 
 /**
  * How often an agent with a headroom tells the controller its host's memory: a job that waits for room
  * starts within this of the room coming free, and one large job's growth shows within it.
  */
 const reportEvery = "5 seconds";
+
+/**
+ * The system the host runs and the one it boots, which NixOS and nix-darwin both link at these paths, or
+ * null where it has neither.
+ */
+export const hostSystem = (
+  running = "/run/current-system",
+  profile = "/nix/var/nix/profiles/system",
+): HostSystem | null => {
+  try {
+    return { running: realpathSync(running), profile: realpathSync(profile) };
+  } catch {
+    return null;
+  }
+};
+
+/** How often an agent with an admission command asks whether its host admits jobs (`refusal`). */
+const admissionEvery = "30 seconds";
+
+const blocked = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ blocked_reasons: Schema.Array(Schema.String) })),
+);
+
+/**
+ * Why the host admits no job now: the `blocked_reasons` that the admission command's `status` prints as
+ * JSON, as builder-control's does, or null. A status that fails, hangs or prints something else admits, and
+ * `lease` still holds each job back. On 28 Nov m1 sat below builder-control's disk floor for hours while
+ * its agent took jobs that then waited in `lease` without a line, and a merge train with them.
+ */
+export const refusal = (command: string) =>
+  Exec.exec([command, "status"]).pipe(
+    Effect.map(({ stdout, exitCode }) => {
+      const reasons = exitCode === 0 ? blocked(stdout) : undefined;
+
+      return reasons === undefined ||
+        reasons._tag === "None" ||
+        reasons.value.blocked_reasons.length === 0
+        ? null
+        : reasons.value.blocked_reasons.join("; ");
+    }),
+    // One that hangs admits too, so the agent goes on asking rather than keep an old answer.
+    Effect.timeoutOrElse({ duration: "30 seconds", orElse: () => Effect.succeed(null) }),
+    Effect.orElseSucceed(() => null),
+  );
 
 export interface Options {
   /** The controller's URL. */
@@ -83,7 +135,10 @@ export interface Options {
    * the store URL names, stays with the agent; one it starts itself pushes them on its own.
    */
   readonly evaluationStore: string | null;
-  /** Takes only tasks of other systems that may run on this one (PlannedStep `systems`), none of its platform's own. */
+  /**
+   * Takes only tasks of other systems that may run on this one (PlannedStep `systems`), and of its platform's
+   * own only those too large for its other agents.
+   */
   readonly portableOnly: boolean;
   /**
    * Starts each job's worker as the host's systemd unit of the job's pool (`unitOf`), which the host
@@ -491,7 +546,10 @@ export const run = (options: Options) =>
       }
     };
 
-    let offering = offered();
+    // Why the host admits no job, while it doesn't: the agent then offers no slots (`refusal`).
+    let refusing: string | null = null;
+    const offerNow = () => (refusing === null ? offered() : 0);
+    let offering = offerNow();
 
     // Whether it admits by its host's memory, as the controller decides it too.
     const headroom = HostMemory.headroomOf(options.headroom);
@@ -525,8 +583,12 @@ export const run = (options: Options) =>
               { signal },
             ).catch(() => ({ ok: false, message: "the job ended during the publish" }));
 
-    /** Holds an admission slot for the scope. */
-    const admitted = (command: string) =>
+    /**
+     * Holds an admission slot for the scope. With `giveBack`, a job still waiting once the host refuses
+     * dies, and the controller places it again, elsewhere or waiting with the reason. A build stays: one the
+     * controller places again builds through Nix's remote builders, which wait for the same admission.
+     */
+    const admitted = (command: string, giveBack: boolean) =>
       Effect.gen(function* () {
         const release = yield* Deferred.make<void>();
         yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
@@ -538,10 +600,16 @@ export const run = (options: Options) =>
           }),
         );
 
+        const refused = Effect.sync(() => refusing).pipe(
+          Effect.repeat({ until: (r) => r !== null, schedule: Schedule.spaced("2 seconds") }),
+          Effect.flatMap((r) => Effect.die(new Error(`the host admits no jobs: ${r}`))),
+        );
+
         const ready = yield* lease.stdout.pipe(
           Stream.decodeText,
           Stream.splitLines,
           Stream.runHead,
+          giveBack ? Effect.raceFirst(refused) : (e) => e,
         );
 
         if (ready._tag === "None" || ready.value !== "ready")
@@ -606,7 +674,7 @@ export const run = (options: Options) =>
 
           // A deploy runs Calder's own code, as this agent's user, whom the host lets switch it.
           if (options.admission !== null && order.deploy !== true)
-            yield* admitted(options.admission);
+            yield* admitted(options.admission, order.build === undefined);
 
           if (
             order.deploy !== true &&
@@ -695,16 +763,33 @@ export const run = (options: Options) =>
 
     if (options.slotsFile !== null || headroom !== null) {
       yield* Effect.gen(function* () {
-        const slots = offered();
+        const slots = offerNow();
 
         if (slots === offering && headroom === null) return;
-        yield* client.offer({ ...auth, slots, room: room() });
+        yield* client.offer({ ...auth, slots, room: room(), refusing });
         offering = slots;
       }).pipe(
         Effect.ignore,
         Effect.repeat(Schedule.spaced(headroom === null ? "10 seconds" : reportEvery)),
         Effect.forkScoped,
       );
+    }
+
+    // Every round, not only on a change: an offer before the controller took the connection is lost.
+    if (options.admission !== null) {
+      const command = options.admission;
+
+      yield* Effect.gen(function* () {
+        const now = yield* refusal(command);
+
+        if (now !== refusing)
+          yield* now === null
+            ? Effect.logInfo("the host admits jobs again")
+            : Effect.logWarning(`the host admits no jobs: ${now}`);
+        refusing = now;
+        offering = offerNow();
+        yield* client.offer({ ...auth, slots: offering, room: room(), refusing });
+      }).pipe(Effect.ignore, Effect.repeat(Schedule.spaced(admissionEvery)), Effect.forkScoped);
     }
 
     yield* Effect.logInfo(
@@ -719,10 +804,13 @@ export const run = (options: Options) =>
           : `, building ${options.builds} at once and publishing with ${options.publish}`),
     );
 
-    return yield* Effect.suspend(() => {
-      offering = offered();
+    return yield* Effect.gen(function* () {
+      // Asked before it connects, since a refusal that reaches the controller only by `offer` comes after
+      // the backlog that waited for the agent has landed on it.
+      if (options.admission !== null) refusing = yield* refusal(options.admission);
+      offering = offerNow();
 
-      return client
+      return yield* client
         .work({
           ...auth,
           platform: options.platform,
@@ -736,6 +824,7 @@ export const run = (options: Options) =>
           reachesHosts: true,
           pools,
           deploys: options.deploys?.host ?? null,
+          system: options.deploys === null ? null : hostSystem(),
           memory: options.memory,
           each: options.each,
           host: hostname(),
@@ -743,6 +832,7 @@ export const run = (options: Options) =>
           reach: options.reach,
           room: room(),
           builds: options.publish === null ? 0 : options.builds,
+          refusing,
         })
         .pipe(Stream.runForEach(obey));
     }).pipe(

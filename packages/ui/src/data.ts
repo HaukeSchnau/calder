@@ -247,7 +247,7 @@ export const overviewAtom = Calder.runtime
       apply: applyOverview,
       refresh: {
         every: "15 seconds",
-        merge: (current, fresh) => ({ ...current, slots: fresh.slots }),
+        merge: (current, fresh) => ({ ...current, slots: fresh.slots, hosts: fresh.hosts }),
       },
     }),
   )

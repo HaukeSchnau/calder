@@ -101,17 +101,38 @@ export class Rejected extends Failure<Rejected>("@calder-ci/core/Fleet")("Reject
   }
 }
 
+/** A host's `/status` of the project. Hosts older than these fields count as not updating and never failed. */
+export interface HostStatus {
+  /** The active revision. */
+  readonly revision: string | null;
+  /** The revision queued for activation. */
+  readonly pending: string | null;
+  /** The pre-deploy task the pending revision waits for, such as `wait-for-idle`. */
+  readonly deferred: { readonly task: string } | null;
+  /** False when the host found the release incompatible. */
+  readonly healthy: boolean | null;
+  /** An update is queued or running. */
+  readonly updating: boolean;
+  /** The last update that exited non-zero, until the next one starts. */
+  readonly lastFailure: { readonly revision: string; readonly exitCode: number } | null;
+}
+
 export interface Target {
   readonly host: string;
   /** The host's Nix system, which the store path it deploys must be built for. */
   readonly system: string;
   /** Checks the release contract against the host's bindings. */
   readonly preflight: (descriptor: unknown) => Effect.Effect<void, Rejected>;
-  /** Activates the release. The request carries the lease's fencing token. */
+  /**
+   * Hands the host the release. A current host queues it and answers at once; an older one answers once
+   * it activated. The request carries the lease's fencing token.
+   */
   readonly deploy: (release: {
     readonly revision: Sha;
     readonly storePath: StorePath;
   }) => Effect.Effect<void, Busy | Rejected>;
+  /** The host's status of the project, or null when it doesn't answer. */
+  readonly status: Effect.Effect<HostStatus | null>;
 }
 
 export type Lease =

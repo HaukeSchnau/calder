@@ -185,11 +185,16 @@ describe("calder merge", () => {
     waiting,
   });
 
-  const request = (pr: number, status: "waiting" | "updating", r: Domain.QueueRun) => ({
+  const request = (
+    pr: number,
+    status: "waiting" | "updating" | "dropped",
+    r: Domain.QueueRun,
+    message: string | null = null,
+  ) => ({
     project: "studienbuch",
     pr,
     status,
-    message: null,
+    message,
     requestedAt: pr,
     run: r,
   });
@@ -203,6 +208,12 @@ describe("calder merge", () => {
       requests: [
         request(200, "updating", slot),
         request(198, "waiting", run("studienbuch-2020", "passed")),
+        request(
+          394,
+          "dropped",
+          run("studienbuch-2010", "passed"),
+          "merging main conflicts in nix/pnpm-deps.json; push a merge or rebase, which queues it again",
+        ),
       ],
     },
   ];
@@ -214,11 +225,41 @@ describe("calder merge", () => {
     expect(Cli.position(queue, 200)).toBe(
       "#200 updating, 1 of 2 for main, it holds main while its update runs; its run studienbuch-2028 running, check waits for a task slot",
     );
+    expect(Cli.position(queue, 394)).toBe(
+      "#394 dropped: merging main conflicts in nix/pnpm-deps.json; push a merge or rebase, which queues it again",
+    );
     expect(Cli.position(queue, 7)).toBeNull();
     expect(Cli.mergeQueue(queue)).toEqual([
       "main: waits for #200 (updating: run studienbuch-2028 running, check waits for a task slot)",
       "  1  #200  updating  run studienbuch-2028 running, check waits for a task slot",
       "  2  #198  waiting   run studienbuch-2020 passed",
+      "  3  #394  dropped   merging main conflicts in nix/pnpm-deps.json; push a merge or rebase, which queues it again",
+    ]);
+  });
+
+  it("says what Calder last refused before where a request queued again waits, and how to hear back", () => {
+    const watch = (pr: number) =>
+      `Calder comments on #${pr} whenever it holds, drops or refuses it, and #${pr} reads merged once it lands: watch the pull request instead of running calder merge again`;
+
+    const dropped = queue[0]!.requests[2]!;
+
+    expect(Cli.requested("studienbuch", dropped, Cli.position(queue, 394))).toEqual([
+      "studienbuch #394 dropped: merging main conflicts in nix/pnpm-deps.json; push a merge or rebase, which queues it again",
+    ]);
+    expect(
+      Cli.requested(
+        "studienbuch",
+        { ...request(198, "waiting", slot), refused: "Gitea refused the merge: not allowed" },
+        Cli.position(queue, 198),
+      ),
+    ).toEqual([
+      "studienbuch #198 was out of the queue: Gitea refused the merge: not allowed",
+      "studienbuch #198 waiting, 2 of 2 for main, behind #200 (updating: run studienbuch-2028 running, check waits for a task slot); its run studienbuch-2020 passed; Calder merges it once it is green and up to date",
+      watch(198),
+    ]);
+    expect(Cli.requested("studienbuch", request(7, "waiting", slot), undefined)).toEqual([
+      "studienbuch #7 waiting; Calder merges it once it is green and up to date (the controller didn't say where it waits)",
+      watch(7),
     ]);
   });
 });
@@ -435,5 +476,51 @@ describe("a follow whose connection drops", () => {
       yield* TestClock.adjust("6 minutes");
       expect(Exit.isFailure(yield* Fiber.await(fiber))).toBe(true);
     }).pipe(Effect.provide([TestConsole.layer, layer]));
+  });
+});
+
+describe("a run's status for people", () => {
+  const at = (hour: number, minute: number) => new Date(2026, 11, 11, hour, minute).getTime();
+  const running: Domain.Run = { ...queued, status: "running" };
+  const now = at(23, 10);
+
+  it("names the steps that failed", () => {
+    expect(Cli.runStatus({ ...queued, status: "failed" }, ["publish-kit"], now)).toBe(
+      "failed: publish-kit",
+    );
+    expect(Cli.runStatus(running, [], now)).toBe("running");
+  });
+
+  it("says which away hosts a run only waits for, since when, and how the rest went", () => {
+    const away: Domain.Run = {
+      ...running,
+      away: [{ step: "deploy-mbp", host: "mbp", since: at(21, 30), left: true }],
+    };
+
+    expect(Cli.runStatus(away, [], now)).toBe(
+      "running: waits for mbp (offline since 21:30); nothing else failed",
+    );
+    // One host's two deploys name it once.
+    expect(
+      Cli.runStatus(
+        { ...away, away: [...away.away!, { ...away.away![0]!, step: "deploy-mbp-home" }] },
+        [],
+        now,
+      ),
+    ).toBe("running: waits for mbp (offline since 21:30); nothing else failed");
+    expect(Cli.runStatus(away, ["publish-kit"], now)).toBe(
+      "running: waits for mbp (offline since 21:30); publish-kit failed",
+    );
+    // Not seen since the controller started the day before.
+    expect(
+      Cli.runStatus(
+        {
+          ...running,
+          away: [{ step: "deploy-mbp", host: "mbp", since: at(21, 30) - 86_400_000, left: false }],
+        },
+        [],
+        now,
+      ),
+    ).toBe("running: waits for mbp (offline since at least 10 Dec 21:30); nothing else failed");
   });
 });

@@ -38,6 +38,7 @@ export {
   type PrBase,
   PullRequest,
   Rejected,
+  type HostStatus,
   type Target,
 } from "./Services.ts";
 

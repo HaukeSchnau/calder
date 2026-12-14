@@ -486,6 +486,15 @@ export const drive = ({
     /** The timeout the controller enforced on each step's last job (Jobs `timeout`). */
     const timeouts = new Map<string, number | undefined>();
 
+    /**
+     * Each step's last job's slot: the path its spec names, or for an agent's job the directory whose slot
+     * its agent picks (Jobs `workspaces`).
+     */
+    const workspaces = new Map<
+      string,
+      { readonly workspace: string | null; readonly workspaces: string | undefined }
+    >();
+
     /** Where each step's last job went: to an agent, and which other systems' agents could take it. */
     const placements = new Map<
       string,
@@ -506,7 +515,7 @@ export const drive = ({
     >();
 
     const statuses = new Map<string, string>();
-    /** The platforms whose sleeping agents' hosts the controller woke (Agents `rouse`). */
+    /** The platforms of the jobs for which the controller woke sleeping agents' hosts (Agents `rouse`). */
     const roused: Array<string> = [];
     /** Every commit status Calder reported, in order, as `context: state: description`. */
     const history: Array<string> = [];
@@ -528,7 +537,7 @@ export const drive = ({
 
     const services = Layer.mergeAll(
       config({
-        ...(deploys === undefined ? {} : { agents: { tokenFile: "", wake: [], deploys } }),
+        ...(deploys === undefined ? {} : { agents: { wake: [], deploys } }),
         ...(placementKey === undefined ? {} : { placementKey }),
         ...(untrustedBranches === undefined ? {} : { untrustedBranches }),
         ...(publishes
@@ -582,6 +591,8 @@ export const drive = ({
                   room: null,
                   first: false,
                   stale: false,
+                  refusing: null,
+                  leftAt: null,
                   live: false,
                   host: null,
                 },
@@ -590,7 +601,7 @@ export const drive = ({
           ...taskAgents(),
         ],
         evaluating: () => Effect.succeed(evaluator),
-        rouse: (platform) => Effect.sync(() => void roused.push(platform)),
+        rouse: (kind) => Effect.sync(() => void roused.push(kind.platform, ...kind.also)),
         ...(hold === undefined ? {} : { hold }),
       }),
       Layer.succeed(Cache)(cache),
@@ -704,6 +715,7 @@ export const drive = ({
         byUrl: () => ({ "ssh://git@gitea.test/schnau/lib.git": "/state/mirrors/lib.git" }),
         train: unused,
         merge: unused,
+        conflicts: unused,
         trainOf: unused,
         push: unused,
       }),
@@ -744,7 +756,6 @@ export const drive = ({
         fullName: unused,
         pull: unused,
         mergedPull: unused,
-        updatePull: unused,
         mergePull: unused,
         openPulls: unused,
         closedPulls: unused,
@@ -767,9 +778,11 @@ export const drive = ({
                   ? job.step
                   : job._tag === "Generate"
                     ? "generate"
-                    : job.rules === true
-                      ? "rules"
-                      : "plan",
+                    : job._tag === "Regenerate"
+                      ? "regenerate"
+                      : job.rules === true
+                        ? "rules"
+                        : "plan",
               pool: options.pool,
               ...(job._tag === "Step" ? { secrets: job.secrets } : {}),
             });
@@ -807,6 +820,10 @@ export const drive = ({
                 ...(options.reach === undefined ? {} : { reach: options.reach }),
               });
               prefers.set(job.step, options.prefer ?? []);
+              workspaces.set(job.step, {
+                workspace: job.workspace,
+                workspaces: options.workspaces,
+              });
               timeouts.set(job.step, options.timeout);
               yield* before(job.step).pipe(
                 Effect.provideService(SqlClient.SqlClient, sql),
@@ -963,6 +980,7 @@ export const drive = ({
       background,
       placements,
       prefers,
+      workspaces,
       timeouts,
       roused,
       records,

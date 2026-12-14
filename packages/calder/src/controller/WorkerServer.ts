@@ -579,6 +579,21 @@ export const handlers = WorkerRpcs.toLayer(
           yield* db(sql`insert into deployments ${sql.insert(row)}`);
           yield* live.publish({ _tag: "DeploymentRecorded", record: Rows.deployment(row) });
         }),
+      fleetStatus: ({ job, token, target }) =>
+        Effect.gen(function* () {
+          const active = yield* deployer(job, token);
+          const { project, app, targets } = yield* holding(active);
+          const url = targetUrl(targets, target);
+
+          if (url === undefined)
+            return yield* FleetRejected.make({
+              target,
+              status: 0,
+              reason: `${target} is not a target of ${project}`,
+            });
+
+          return yield* fleet.status(url, app);
+        }),
     };
 
     function stepSpan(runId: string, active: ActiveJob) {

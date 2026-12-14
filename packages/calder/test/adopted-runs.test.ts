@@ -13,6 +13,7 @@ import { RunsCore } from "#/controller/Runs.ts";
 import { taskKey } from "#/Keys.ts";
 import { compatibility, type JobResult, type PlannedStep } from "#/Protocol.ts";
 import { drive, sha, step } from "./drive.ts";
+import { insertRun, insertStep } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -85,6 +86,8 @@ const m1: AgentUsage = {
   live: false,
   first: false,
   stale: false,
+  refusing: null,
+  leftAt: null,
 };
 
 /** `app-2` was cancelled before the restart, with its step `running` still running. */
@@ -461,6 +464,9 @@ describe("a run whose workers ran on while the controller restarted", () => {
             yield* Effect.sync(() => starts).pipe(
               Effect.repeat({ until: (n) => n > 1, schedule: Schedule.spaced("5 millis") }),
             );
+            // The run that replaces it builds another app.
+            yield* insertRun("app-3", { at: 3, status: "running", branch: "main" });
+            yield* insertStep("app-3", "testflight", { status: "pending", key: "another" });
             yield* RunsCore.use((core) => core.supersede("app-2", "superseded by #3"));
             yield* finished;
           }).pipe(Effect.orDie),

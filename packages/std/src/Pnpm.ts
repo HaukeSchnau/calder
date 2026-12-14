@@ -1,4 +1,5 @@
 import { cmd, Files, type Flake, Setup, type Step } from "@calder-ci/core";
+import { strict } from "@calder-ci/core/Options";
 
 export interface InstallOptions {
   /** The step's name, `install` by default. Name a second install that needs another shell or `keep`. */
@@ -21,12 +22,22 @@ export interface InstallOptions {
   readonly keep?: ReadonlyArray<string>;
 }
 
+const check = strict<InstallOptions>("Pnpm.install", {
+  name: true,
+  shell: true,
+  platform: true,
+  dir: true,
+  args: true,
+  keep: true,
+});
+
 /**
  * `pnpm install` of the committed lockfile as a setup: current as long as manifests, the lockfile,
  * pnpm's configuration and the patches it applies are. `node_modules` (with the caches tools keep in
  * it) and TypeScript build info stay across tasks, and `node_modules/.bin` is on PATH.
  */
 export const install = (options: InstallOptions = {}) => {
+  check(options, options.name);
   const dir = options.dir ?? ".";
   const inDir = (path: string) => (dir === "." ? path : `${dir}/${path}`);
   const args = [...(options.args ?? [])];

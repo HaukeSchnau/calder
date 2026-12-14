@@ -4,6 +4,7 @@ import type * as Layer from "effect/Layer";
 import type { Files } from "./Files.ts";
 import type { FlakeRef } from "./Flake.ts";
 import type { Rule } from "./On.ts";
+import { strict } from "./Options.ts";
 import type { Base, PrBase } from "./Services.ts";
 
 export const StorePath = Schema.String.pipe(Schema.brand("@calder-ci/core/StorePath"));
@@ -147,16 +148,23 @@ export interface Project {
   readonly layer: Layer.Layer<never, unknown, Base> | undefined;
   readonly rules: ReadonlyArray<Rule<"pr" | "trusted", any>>;
   readonly generated: ReadonlyArray<FlakeRef>;
+  readonly regenerated: ReadonlyArray<Regenerated>;
+}
+
+/**
+ * Files the repository commits but regenerates with a command rather than a flake output, such as the
+ * hash of a lock file's dependencies, which only a fetch can tell. `run` is a bash command, run at the
+ * root of an export of the merged tree (no `.git`) in a pull-request sandbox, with Nix on its PATH.
+ */
+export interface Regenerated {
+  readonly files: ReadonlyArray<string>;
+  readonly run: string;
 }
 
 export const isProject = (u: unknown): u is Project =>
   typeof u === "object" && u !== null && ProjectTypeId in u;
 
-/**
- * A project's pipeline. Pull-request rules get `PrBase`, trusted rules get `Base`, and both get what
- * `layer` provides. `NoInfer` keeps the rules from inventing services the layer doesn't provide.
- */
-export const project = <ROut = never, E = never>(options: {
+export interface ProjectOptions<ROut, E> {
   readonly shared?: Files;
   readonly layer?: Layer.Layer<ROut, E, Base>;
   readonly rules: ReadonlyArray<
@@ -170,12 +178,45 @@ export const project = <ROut = never, E = never>(options: {
    * newest push, schedule or manual run has them.
    */
   readonly generated?: ReadonlyArray<FlakeRef>;
-}): Project => ({
-  [ProjectTypeId]: ProjectTypeId,
-  shared: options.shared,
-  layer: options.layer,
-  rules: options.rules,
-  generated: options.generated ?? [],
+  /**
+   * Files that a merge whose only conflicts are in them settles by running their command on the merged
+   * tree, conflict markers and all, and taking the files it leaves. A merge without such a conflict runs
+   * nothing, and a conflict in any other file still drops the pull request from the merge queue. The base
+   * branch's pipeline says them, as it says `generated`.
+   */
+  readonly regenerated?: ReadonlyArray<Regenerated>;
+}
+
+const check = strict<ProjectOptions<any, any>>("Calder.project", {
+  shared: true,
+  layer: true,
+  rules: true,
+  generated: true,
+  regenerated: true,
 });
+
+const checkRegenerated = strict<Regenerated>("Calder.project's regenerated", {
+  files: true,
+  run: true,
+});
+
+/**
+ * A project's pipeline. Pull-request rules get `PrBase`, trusted rules get `Base`, and both get what
+ * `layer` provides. `NoInfer` keeps the rules from inventing services the layer doesn't provide.
+ */
+export const project = <ROut = never, E = never>(options: ProjectOptions<ROut, E>): Project => {
+  check(options);
+
+  for (const entry of options.regenerated ?? []) checkRegenerated(entry);
+
+  return {
+    [ProjectTypeId]: ProjectTypeId,
+    shared: options.shared,
+    layer: options.layer,
+    rules: options.rules,
+    generated: options.generated ?? [],
+    regenerated: options.regenerated ?? [],
+  };
+};
 
 export { plan, PlanError, type Plan, type PlannedStep, universe } from "./Plan.ts";

@@ -1,9 +1,10 @@
 import { cmd, Files, type Flake, Secret, type Setup, type Step, Task } from "@calder-ci/core";
+import { strict } from "@calder-ci/core/Options";
 import * as Schema from "effect/Schema";
 
 /**
  * Releases of an Expo app: its runtime versions, over-the-air updates through EAS Update, TestFlight
- * and Google Play's internal track. Each is a step, so a pipeline puts them where it wants:
+ * and Google Play's tracks. Each is a step, so a pipeline puts them where it wants:
  *
  * ```ts
  * const ios = Expo.runtimeVersion("ios", { shell, setup: install })
@@ -12,6 +13,7 @@ import * as Schema from "effect/Schema";
  * const ota = Expo.publishUpdate({ shell, setup: install, update, channel: "production", token: "expo-token", runtimes: { ios, android } })
  * const testflight = Expo.testflight({ runtime: ios, appId: "6818526671", appStoreConnect })
  * const play = Expo.playInternal({ shell, runtime: android, keystore, password, serviceAccount })
+ * const production = Expo.playPromote({ package: "dev.example.hop", versionCode, track: "production", rollout: 0.2, serviceAccount })
  * ```
  *
  * The app's runtime version policy is `fingerprint`: Expo's hash of its native code, which store
@@ -31,12 +33,15 @@ import * as Schema from "effect/Schema";
  * Give every step of an app the same `env`: the runtime versions, the export, the publish and the
  * store builds evaluate the app config, and a variable one of them lacks can change what it computes.
  *
- * The publish and the store builds hold deploy leases of their own, `<project>#ota`, `#testflight`
- * and `#play`: each runs one at a time, a newer run's replaces an older one's that still waits, and a
- * run whose branch moved on skips it, so an older commit never ships last. None of them waits for the
- * project's environment deploys or holds them up, although a store build holds its lease for as long
- * as it builds. A superseded run's store build stops until it starts its upload, so the newer run's
- * takes the lease at once; once uploading it finishes, so Calder records what reached the store.
+ * The publish, the store builds and the promotion each hold a deploy lease named after the step,
+ * `<project>#<name>`, such as `#testflight` and `#play`, so steps of another channel, which take
+ * another name, never wait for them: each runs one at a time, a newer run's replaces an older one's
+ * that still waits, and a run whose branch moved on skips it, so an older commit never ships last.
+ * None of them waits for the project's environment deploys or holds them up, although a store build
+ * holds its lease for as long as it builds. A superseded run's store build stops until it starts its
+ * upload, once the newer run builds another key, and its lease goes to that run's build; otherwise it
+ * finishes, and a newer run of the same key takes its result. Once uploading it finishes, so Calder
+ * records what reached the store.
  */
 
 /** Where a step runs: an agent of `platform`, the controller's by default, in the dev shell `shell`. */
@@ -58,6 +63,13 @@ export interface AppOptions extends Host {
    * The same for every step of the app, since each of them evaluates the app config.
    */
   readonly env?: { readonly [name: string]: string };
+  /**
+   * The app's directory has a lockfile of its own, apart from the repository root's workspace, as
+   * `Pnpm.install({ dir })` installs it, so the store builds, which install themselves, install there.
+   * By default they install at the root, whose workspace an app in `dir` shares. Other steps install
+   * through their `setup`.
+   */
+  readonly ownLockfile?: boolean;
 }
 
 export interface InstalledOptions extends AppOptions {
@@ -123,12 +135,26 @@ version=$(runtime "$2")
 echo "$2 runtime version $version"
 node -e 'console.log(JSON.stringify(process.argv[1]))' "$version" >"$value"`;
 
+const installed = {
+  platform: true,
+  shell: true,
+  dir: true,
+  name: true,
+  after: true,
+  env: true,
+  ownLockfile: true,
+  setup: true,
+} as const;
+
+const checkRuntime = strict<InstalledOptions>("Expo.runtimeVersion", installed);
+
 /**
  * The app's runtime version on `platform`, named `runtime-<platform>`: Expo's fingerprint of the native
  * code. Its value changes only when the native app does, so steps that interpolate it, such as the
  * store builds, are reused until then.
  */
 export const runtimeVersion = (platform: "ios" | "android", options: InstalledOptions) => {
+  checkRuntime(options, options.name);
   const dir = options.dir ?? ".";
 
   return Task.make(options.name ?? `runtime-${platform}`, {
@@ -156,6 +182,8 @@ rm -rf "$2"
 expo export --platform ios --platform android --output-dir "$2" --dump-assetmap --source-maps
 find "$2" -name '*.map' -delete`;
 
+const checkExport = strict<InstalledOptions>("Expo.exportUpdate", installed);
+
 /**
  * This commit's JavaScript and assets for both platforms, as `eas update` would export them, named
  * `ota-export`. Its output `update` goes to the Nix store, where `publishUpdate` takes it from. The
@@ -164,6 +192,7 @@ find "$2" -name '*.map' -delete`;
  * a tree it exported before, such as after a revert.
  */
 export const exportUpdate = (options: InstalledOptions) => {
+  checkExport(options, options.name);
   const dir = options.dir ?? ".";
 
   return Task.make(options.name ?? "ota-export", {
@@ -199,6 +228,14 @@ export interface PublishOptions extends InstalledOptions {
   /** The runtime versions the store builds were keyed by. The step fails when eas would publish to others. */
   readonly runtimes: { readonly ios: Runtime; readonly android: Runtime };
 }
+
+const checkPublish = strict<PublishOptions>("Expo.publishUpdate", {
+  ...installed,
+  update: true,
+  channel: true,
+  token: true,
+  runtimes: true,
+});
 
 const updatesFile = ".calder-expo-updates.json";
 
@@ -256,7 +293,7 @@ mv "$published" "$value"`;
 
 /**
  * Publishes an exported update to the EAS Update channel `channel`, named `ota-<channel>`, for the
- * installed builds whose runtime version matches. It holds the lease `<project>#ota`, and runs every time its
+ * installed builds whose runtime version matches. It holds the lease named after it, and runs every time its
  * rule does, since a revert has to ship too, although an update with its files went out before, except in
  * a rerun of a run where it published with the same key and secrets and no newer run published since
  * (`calder rerun --force` publishes). It
@@ -264,13 +301,15 @@ mv "$published" "$value"`;
  * of each platform.
  */
 export const publishUpdate = (options: PublishOptions) => {
+  checkPublish(options, options.name);
   const dir = options.dir ?? ".";
+  const name = options.name ?? `ota-${options.channel}`;
 
-  return Task.make(options.name ?? `ota-${options.channel}`, {
+  return Task.make(name, {
     ...hostOf(options),
     setup: options.setup,
     after: options.after ?? [],
-    lease: "ota",
+    lease: name,
     reuse: "never",
     // eas wants --environment only for the variables it bundles with, and the export is bundled already.
     env: { EAS_UPDATE_SKIP_ENVIRONMENT_CHECK: "1", ...options.env },
@@ -288,12 +327,6 @@ export interface StoreBuildOptions extends AppOptions {
    * None by default, so the build runs again only when the runtime version or the command changes.
    */
   readonly inputs?: Files.Files;
-  /**
-   * The app's directory has a lockfile of its own, apart from the repository root's workspace, as
-   * `Pnpm.install({ dir })` installs it, so the build installs there. By default it installs at the
-   * root, whose workspace an app in `dir` shares.
-   */
-  readonly ownLockfile?: boolean;
 }
 
 /**
@@ -307,11 +340,13 @@ const installLine = (options: StoreBuildOptions) =>
 
 /**
  * A store build's toolchain and key: it installs itself, so that a lockfile change alone doesn't build
- * again. Each store build also holds a lease of its own, so that uploads happen in the order of their runs.
+ * again. Each store build also holds a lease named after it, so that uploads happen in the order of their runs.
  */
 const storeBuild = (options: StoreBuildOptions) => ({
   ...hostOf(options),
   after: options.after ?? [],
+  // A newer run of the same key takes the result instead of uploading the same build again.
+  reuse: "key" as const,
   inputs: options.inputs ?? Files.of(),
 });
 
@@ -332,11 +367,26 @@ export interface TestflightOptions extends Omit<StoreBuildOptions, "platform"> {
   readonly appStoreConnect: AppStoreConnectKey;
 }
 
+// A platform from options the app's steps share stays unused: TestFlight builds run on a Mac.
+const checkTestflight = strict<TestflightOptions & Pick<Host, "platform">>("Expo.testflight", {
+  platform: true,
+  shell: true,
+  dir: true,
+  name: true,
+  after: true,
+  env: true,
+  inputs: true,
+  ownLockfile: true,
+  runtime: true,
+  appId: true,
+  appStoreConnect: true,
+});
+
 /**
  * How many compile jobs a store build runs at once: m1, which builds both, has 8 cores, and its
  * builder admits two heavy jobs. At the host's full width two builds beside simulators drove its load
- * into the hundreds (10 Dec). The Android Gradle plugin starts each native library's ninja itself and
- * passes no width, so ninja still compiles at the host's.
+ * into the hundreds (10 Dec). The Play build passes it to Gradle and to CMake's ninja. Prebuild sets
+ * `org.gradle.parallel`, so up to `width` native libraries compile at once, each at `width`.
  */
 const width = 4;
 
@@ -431,11 +481,14 @@ asc builds wait --app "$app" --version "$version" --build-number "$IOS_BUILD_NUM
  * there already holds the builder's admission for the job. Only this step receives the App Store
  * Connect key, as `ASC_PRIVATE_KEY_PATH` with `ASC_KEY_ID` and `ASC_ISSUER_ID`, which `asc` reads too.
  */
-export const testflight = (options: TestflightOptions) =>
-  Task.make(options.name ?? "testflight", {
+export const testflight = (options: TestflightOptions) => {
+  checkTestflight(options, options.name);
+  const name = options.name ?? "testflight";
+
+  return Task.make(name, {
     ...storeBuild(options),
     platform: "aarch64-darwin",
-    lease: "testflight",
+    lease: name,
     pointOfNoReturn: true,
     env: {
       // CocoaPods fails without a UTF-8 locale, and launchd starts agents without one.
@@ -448,6 +501,7 @@ export const testflight = (options: TestflightOptions) =>
     secrets: { ASC_PRIVATE_KEY_PATH: Secret.file(options.appStoreConnect.key) },
     run: cmd`bash -c ${testflightScript(installLine(options))} calder-expo ${options.dir ?? "."} ${options.runtime} ${options.appId}`,
   });
+};
 
 export interface PlayOptions extends StoreBuildOptions {
   /** The Android runtime version: `runtimeVersion("android", ...)`. */
@@ -465,6 +519,12 @@ export interface PlayOptions extends StoreBuildOptions {
    * the commit, since a release held back from review may never show on the track that `--wait` polls.
    */
   readonly changesNotSentForReview?: boolean;
+  /**
+   * A superseded run's build uploads instead of stopping before its upload, and the newest run that
+   * waits for the lease builds next. For a build that takes longer than the branch stays still, which
+   * would otherwise upload only once pushes stop.
+   */
+  readonly finishesWhenSuperseded?: boolean;
 }
 
 /**
@@ -485,9 +545,13 @@ const sdkInit = `allprojects {
  * `$1` is the app's directory and `$2` the runtime version CI computed. The package comes from the
  * Expo config's `android.package`. Gradle takes the upload key from `android.injected.signing.*`
  * properties, which go into the generated gradle.properties rather than onto a command line. The
- * script is the step's cache key, so its text without the review flag stays what it was.
+ * script is the step's cache key, so its text without either option stays what it was.
  */
-const playScript = (install: string, changesNotSentForReview: boolean) => `set -euo pipefail
+const playScript = (
+  install: string,
+  changesNotSentForReview: boolean,
+  asks: boolean,
+) => `set -euo pipefail
 expected=$2
 ${install}
 ${enter}
@@ -519,6 +583,20 @@ cat >"$key/sdk.gradle" <<'GRADLE'
 ${sdkInit}
 GRADLE
 
+# The Android Gradle plugin runs each native library's ninja without a width, which then compiles at the
+# host's: 24 wide on dev-hauke, 11.8 GiB and load 47 (12 Dec). It runs the ninja beside the CMake that
+# local.properties' cmake.dir names, so that CMake gets one that passes the width.
+cmakes=("$ANDROID_HOME"/cmake/*/bin)
+if [ "\${#cmakes[@]}" != 1 ] || [ ! -x "\${cmakes[0]}/cmake" ]; then
+  echo "expected one CMake in $ANDROID_HOME/cmake, found \${cmakes[*]}" >&2
+  exit 1
+fi
+mkdir -p "$key/cmake/bin"
+ln -s "\${cmakes[0]}/cmake" "$key/cmake/bin/cmake"
+printf '#!/bin/sh\\nexec "%s" -j${width} "$@"\\n' "\${cmakes[0]}/ninja" >"$key/cmake/bin/ninja"
+chmod 700 "$key/cmake/bin/ninja"
+echo "cmake.dir=$key/cmake" >>android/local.properties
+
 # --no-daemon: builders are shared, so no Gradle daemon should linger for hours. Metro bundles in a Gradle
 # run of its own: beside the compile's JVMs under a builder's job memory it thrashed for half an hour.
 gradle() { (cd android && ./gradlew --no-daemon --max-workers=${width} --console=plain --quiet --init-script "$key/sdk.gradle" "$@"); }
@@ -530,31 +608,152 @@ aab=android/app/build/outputs/bundle/release/app-release.aab
 # Updates for this commit go to the runtime version CI computed, so the build must report the same one.
 embedded=$(unzip -p "$aab" base/assets/fingerprint)
 same_runtime "the build" "$embedded" "$expected"
-calder-pass
-gplay release --package "$package" --track internal --bundle "$aab" ${changesNotSentForReview ? "--changes-not-sent-for-review" : "--wait"}`;
+${asks ? "calder-pass\n" : ""}gplay release --package "$package" --track internal --bundle "$aab" ${changesNotSentForReview ? "--changes-not-sent-for-review" : "--wait"}`;
+
+const checkPlay = strict<PlayOptions>("Expo.playInternal", {
+  platform: true,
+  shell: true,
+  dir: true,
+  name: true,
+  after: true,
+  env: true,
+  inputs: true,
+  ownLockfile: true,
+  runtime: true,
+  keystore: true,
+  password: true,
+  serviceAccount: true,
+  changesNotSentForReview: true,
+  finishesWhenSuperseded: true,
+});
 
 /**
  * Builds a release bundle with a fresh versionCode, signed with the Play upload key, and releases it to
  * Google Play's internal testing track once Play processed it. Named `play`. The host provides the
- * Android SDK and a JDK (`ANDROID_HOME`, `JAVA_HOME`), `unzip` and `gplay`; the step brings the upload
+ * Android SDK with one CMake and a JDK (`ANDROID_HOME`, `JAVA_HOME`), `unzip` and `gplay`, so it runs on
+ * an agent whose host has them, never on the controller's (`offload: "always"`); the step brings the upload
  * key and the service account, as `UPLOAD_KEYSTORE`, `UPLOAD_KEYSTORE_PASSWORD` and
  * `GPLAY_SERVICE_ACCOUNT_JSON`. When Play refuses the commit because `changesNotSentForReview` doesn't
  * fit the app's state in the Console, the step fails saying so, and Calder doesn't retry it.
  */
-export const playInternal = (options: PlayOptions) =>
-  Task.make(options.name ?? "play", {
+export const playInternal = (options: PlayOptions) => {
+  checkPlay(options, options.name);
+  const name = options.name ?? "play";
+
+  return Task.make(name, {
     platform: "x86_64-linux",
     ...storeBuild(options),
-    lease: "play",
-    pointOfNoReturn: true,
+    lease: name,
+    offload: "always",
+    pointOfNoReturn: options.finishesWhenSuperseded !== true,
     env: { LANG: "en_US.UTF-8", ...options.env },
     secrets: {
       UPLOAD_KEYSTORE: Secret.file(options.keystore),
       UPLOAD_KEYSTORE_PASSWORD: Secret.file(options.password),
       GPLAY_SERVICE_ACCOUNT_JSON: Secret.file(options.serviceAccount),
     },
-    run: cmd`bash -c ${playScript(installLine(options), options.changesNotSentForReview === true)} calder-expo ${options.dir ?? "."} ${options.runtime}`,
+    run: cmd`bash -c ${playScript(installLine(options), options.changesNotSentForReview === true, options.finishesWhenSuperseded !== true)} calder-expo ${options.dir ?? "."} ${options.runtime}`,
     // infra's gplay exits with 6 when Play refuses the commit for the app's review state in the Console:
     // a rejected change without `changesNotSentForReview`, or the flag with none. A person decides.
     noRetryCode: 6,
   });
+};
+
+export interface PlayPromoteOptions {
+  /** The agent's platform, x86_64 Linux by default, whose host provides `gplay`. */
+  readonly platform?: Step.Platform;
+  /** The step's name, and its lease's: `play-<track>` by default. */
+  readonly name?: string;
+  readonly after?: ReadonlyArray<Step.Any>;
+  /** The app's package, its Expo config's `android.package`. */
+  readonly package: string;
+  /**
+   * The build that goes out, by its versionCode: a number, or a step whose value is one, such as an
+   * action that reads it from the run's inputs. Play must have the bundle already, from an upload to
+   * any track, such as `playInternal`'s.
+   */
+  readonly versionCode: number | Step.Step<string | number, any, any, any, any>;
+  /** The track it goes to, such as `production`. */
+  readonly track: string;
+  /** The share of users who get it, above 0 and at most 1. Below 1 it is a staged rollout. 1 by default. */
+  readonly rollout?: number;
+  /** The project's secret with the JSON key of a Play Console service account that may release. */
+  readonly serviceAccount: string;
+  /** As `playInternal`'s: commits without sending the app's queued changes to Google's review. */
+  readonly changesNotSentForReview?: boolean;
+}
+
+const checkPromote = strict<PlayPromoteOptions>("Expo.playPromote", {
+  platform: true,
+  name: true,
+  after: true,
+  package: true,
+  versionCode: true,
+  track: true,
+  rollout: true,
+  serviceAccount: true,
+  changesNotSentForReview: true,
+});
+
+/**
+ * `$1` is the package, `$2` the track, `$3` the versionCode and `$4` the release's other fields as
+ * JSON. Each attempt's edit holds nothing but the track, and goes if the attempt fails. Committing
+ * another edit of the app, such as a store build's upload, replaces an open one, so an attempt that
+ * failed for another reason than the Console's review state (gplay's 6) tries once more.
+ */
+const promoteScript = (changesNotSentForReview: boolean) => `set -euo pipefail
+package=$1 track=$2 code=$3 release=$4
+case $code in
+  "" | *[!0-9]*) echo "the versionCode to promote is \\"$code\\", not a number" >&2; exit 1 ;;
+esac
+drop() { gplay edits delete --package "$package" --edit "$edit" --confirm >/dev/null 2>&1 || true; }
+attempt() {
+  edit=$(gplay edits create --package "$package" --output json | sed -n 's/.*"id": *"\\([^"]*\\)".*/\\1/p') || return
+  if [ -z "$edit" ]; then
+    echo "gplay created no edit" >&2
+    return 1
+  fi
+  gplay tracks update --package "$package" --edit "$edit" --track "$track" --releases "[{\\"versionCodes\\":[\\"$code\\"],$release}]" &&
+    gplay edits commit --package "$package" --edit "$edit"${changesNotSentForReview ? " --changes-not-sent-for-review" : ""} || { status=$?; drop; return "$status"; }
+}
+echo "releasing versionCode $code of $package to $track"
+attempt && exit
+status=$?
+if [ "$status" = 6 ]; then exit 6; fi
+echo "trying once more, since another edit of $package may have replaced this one" >&2
+attempt`;
+
+/**
+ * Releases the build `versionCode` to the Play track `track`, to all users or to the share `rollout`,
+ * and replaces what the track held. Unlike `gplay promote`, which copies whatever another track holds
+ * at the time, it names the build, so a newer upload in between never goes out in its place. It holds
+ * the lease named after it and runs every time its rule does, since Play's track may have changed
+ * since. The host provides `gplay`; the step brings the service account as
+ * `GPLAY_SERVICE_ACCOUNT_JSON`. Steps of the app's other channels hold other leases, so a store
+ * build's upload may commit an edit of the same app meanwhile, which replaces this one's; any other
+ * failure gets one more attempt. When Play refuses the commit for the app's review state in the
+ * Console, it fails as `playInternal` does, and Calder doesn't retry it.
+ */
+export const playPromote = (options: PlayPromoteOptions) => {
+  checkPromote(options, options.name);
+  const name = options.name ?? `play-${options.track}`;
+  const rollout = options.rollout ?? 1;
+
+  if (!(rollout > 0 && rollout <= 1))
+    throw new Error(`${name}: rollout ${rollout} is not above 0 and at most 1`);
+
+  const release =
+    rollout === 1 ? `"status":"completed"` : `"status":"inProgress","userFraction":${rollout}`;
+
+  return Task.make(name, {
+    platform: options.platform ?? "x86_64-linux",
+    after: options.after ?? [],
+    inputs: Files.of(),
+    lease: name,
+    reuse: "never",
+    offload: "always",
+    secrets: { GPLAY_SERVICE_ACCOUNT_JSON: Secret.file(options.serviceAccount) },
+    run: cmd`bash -c ${promoteScript(options.changesNotSentForReview === true)} calder-expo ${options.package} ${options.track} ${options.versionCode} ${release}`,
+    noRetryCode: 6,
+  });
+};

@@ -9,6 +9,7 @@
   gnutar,
   bash,
   coreutils,
+  flock,
   strace,
 }:
 let
@@ -73,6 +74,8 @@ stdenvNoCC.mkDerivation (finalAttrs: {
             gnutar
             bash
             coreutils
+            # The worker's locks (worker/Resolve.ts `lock`).
+            flock
           ]
           # Plans record what Nix read of a flake through it (worker/Footprint.ts).
           ++ lib.optional stdenvNoCC.hostPlatform.isLinux strace

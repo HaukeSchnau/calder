@@ -6,6 +6,7 @@ import type { TaskFailed } from "./Calder.ts";
 import type { ReportSpec } from "./Report.ts";
 import type { SecretRef } from "./Secret.ts";
 import type { Setup } from "./Setup.ts";
+import { strict } from "./Options.ts";
 import { make as makeStep, type Platform, type Shard, type Step } from "./Step.ts";
 
 export interface Options<R, O extends { readonly [name: string]: string }, A = void> {
@@ -59,15 +60,22 @@ export interface Options<R, O extends { readonly [name: string]: string }, A = v
    * `"never"`: the task runs every time, also where its rule reuses results, such as a task that checks
    * the machine rather than the code. The rule's `reuse` still applies to its other steps. A rerun
    * (`calder rerun`) takes its result from the run it repeats where it passed there with the same key and
-   * secrets, unless `--force`.
+   * secrets, unless `--force`. `"key"`: the task takes an earlier result with its key also when it runs
+   * after an action, which otherwise rules that out: `after` only orders it, and its key covers what it
+   * reads, such as a store build that waits for a deploy so its upload never meets an older server.
+   * Steps after it still count the action. A task with a `lease` takes only its step's latest result.
    */
-  readonly reuse?: "never";
+  readonly reuse?: "never" | "key";
   /**
    * `false`: the task runs on the controller's host, never on an agent that only takes load off it,
    * such as a task that writes to a directory only that host has. Tasks of another `platform` still
-   * run on their platform's agents.
+   * run on their platform's agents. `"always"`: it runs on an agent only, never on the controller's
+   * host, and waits for one however long, such as a task that needs a toolchain only the agents' hosts
+   * provide. As with any task of another `platform`, one whose platform has no agent that takes the run's
+   * pool dies; so does a preview rule's task (not one split by `each`), whose secrets stay on the
+   * controller's host.
    */
-  readonly offload?: false;
+  readonly offload?: false | "always";
   /**
    * Store paths the task deploys, by the environment variable that gets each path, such as
    * `{ CALDER_BUNDLE: bundle }`. The task waits for those steps; holding the lease, it publishes each path
@@ -106,8 +114,10 @@ export interface Options<R, O extends { readonly [name: string]: string }, A = v
   /**
    * For a deploy, such as a task with a `lease`: its command runs `calder-pass` just before stopping it
    * stops being harmless, such as before an upload. A superseded run's started deploy finishes, but one
-   * with this stops like any other task until `calder-pass` asks to go on. From then on it finishes;
-   * `calder-pass` fails once the run was superseded, and the command must then not go on.
+   * with this stops until `calder-pass` asks to go on, once an active run builds its step with another
+   * key and none may take its result.
+   * From then on it finishes; `calder-pass` fails once the deploy stopped, and the command must then
+   * not go on.
    */
   readonly pointOfNoReturn?: boolean;
 }
@@ -126,6 +136,37 @@ const dependencyFiles = Files.optional(
   ),
 );
 
+const check = strict<Options<any, any, any>>("Task.make", {
+  shell: true,
+  setup: true,
+  run: true,
+  inputs: true,
+  each: true,
+  after: true,
+  afterEnded: true,
+  gate: true,
+  report: true,
+  shards: true,
+  outputs: true,
+  value: true,
+  secrets: true,
+  env: true,
+  platform: true,
+  reuse: true,
+  offload: true,
+  artifacts: true,
+  lease: true,
+  reach: true,
+  skipCode: true,
+  noRetryCode: true,
+  pointOfNoReturn: true,
+});
+
+const checkShards = strict<NonNullable<Options<any, any, any>["shards"]>>("Task.make shards", {
+  count: true,
+  split: true,
+});
+
 /**
  * A command in a pinned toolchain, run in a persistent workspace of the repository. It is keyed by the
  * git tree ids of its inputs, its setup's key, the toolchain, the command and the values it interpolates.
@@ -133,8 +174,12 @@ const dependencyFiles = Files.optional(
 export const make = <R = never, const O extends { readonly [name: string]: string } = {}, A = void>(
   name: string,
   options: Options<R, O, A>,
-): Step<A, TaskFailed, R, O> =>
-  makeStep("task", name, {
+): Step<A, TaskFailed, R, O> => {
+  check(options, name);
+
+  if (options.shards !== undefined) checkShards(options.shards, name);
+
+  return makeStep("task", name, {
     _tag: "Task",
     shell: options.shell,
     setup: options.setup,
@@ -164,3 +209,4 @@ export const make = <R = never, const O extends { readonly [name: string]: strin
     noRetryCode: options.noRetryCode,
     pointOfNoReturn: options.pointOfNoReturn === true,
   }) as Step<A, TaskFailed, R, O>;
+};

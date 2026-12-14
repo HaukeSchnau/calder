@@ -89,7 +89,6 @@ let
       promotion.tokenFile = "${credentials}/promotion-token";
       placementKeyFile = if cfg.placementKeyFile == null then null else "${credentials}/placement-key";
       agents = {
-        tokenFile = if cfg.agentTokenFile == null then null else "${credentials}/agent-token";
         keyFile = if cfg.agentKeyFile == null then null else "${credentials}/agent-key";
         wake = cfg.agentWake;
         deploys = cfg.agentDeploys;
@@ -168,7 +167,7 @@ let
     // lib.optionalAttrs (sandboxed pool) { CALDER_EGRESS = "${runtimeDir}/egress.sock"; };
     serviceConfig =
       import ./worker-sandbox.nix {
-        inherit pool;
+        inherit pkgs pool;
         limits = !uncapped;
         slice = "${jobsSlice}.slice";
         writable = [
@@ -353,12 +352,6 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = "File with the key each agent's token derives from: the hex HMAC-SHA256 of the agent's name (`--name`) under it. The controller accepts an agent's name only with its token.";
-    };
-
-    agentTokenFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
-      default = null;
-      description = "File with the token every agent authenticated with before each had its own (`agentKeyFile`). The controller accepts it from any agent, under any name, until this is null.";
     };
 
     secretFiles = lib.mkOption {
@@ -612,6 +605,10 @@ in
         wantedBy = [ "multi-user.target" ];
         after = [ "network-online.target" ];
         wants = [ "network-online.target" ];
+        # A switch restarts it after activation instead of stopping it before: on srv-2 the switch ran on for
+        # 8 to 60 s between the stop and the start, while no agent could reach a controller. Its start, which
+        # writes agents.json and loads its secrets, still comes after activation.
+        stopIfChanged = false;
         path = tools;
         environment = {
           HOME = stateDir;
@@ -641,7 +638,6 @@ in
             "promotion-token:${cfg.promotionTokenFile}"
             "oauth-client-secret:${cfg.web.oauthClientSecretFile}"
           ]
-          ++ lib.optionals (cfg.agentTokenFile != null) [ "agent-token:${cfg.agentTokenFile}" ]
           ++ lib.optionals (cfg.agentKeyFile != null) [ "agent-key:${cfg.agentKeyFile}" ]
           ++ lib.optionals (cfg.placementKeyFile != null) [
             "placement-key:${cfg.placementKeyFile}"

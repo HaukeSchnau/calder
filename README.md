@@ -24,7 +24,10 @@ const qa = Task.make("qa", { shell, setup: install, run: cmd`just qa` }).pipe(
 export default Project.standard({ flake, checks: [qa] });
 ```
 
-Calder reads only the default export and finds the steps by following the rules, so steps need no `export`.
+Calder reads only the default export and finds the steps by following the rules, so steps need no `export`. A
+step or rule given an option this Calder doesn't know fails the plan with the option's name and the
+Calder build that planned, since the controller may run an older Calder than the one a `ci.ts` was written
+for and would otherwise run the step without it.
 
 Every flake check is a step, plus `checks`. Pull requests run them and build `packages.projectRelease`;
 the default branch reuses identical results (also from same-repo pull requests) and promotes the release
@@ -121,7 +124,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   the flake. Before each task the workspace is checked out and cleaned with `git clean -ffdx`, except what its
   setup keeps, after removing the git lock files a git killed in an earlier job left (the job's unit ended its
   processes), and a fetch that fails removes those it left before it tries again. Its slot's directory gets the time as its modification time, by which the host's
-  retention removes slots unused for a week on the controller and for three days on an agent. A task is reused
+  retention removes slots unused for a week on the controller and for three days on an agent. An agent's hourly
+  retention also keeps only each project's first sixteen slots per pool, which the controller hands out first,
+  and drops the git objects of revisions earlier jobs checked out once a slot's git passes 512 MiB. A task is reused
   when its key matches: git tree ids of its inputs (`inputs: Files.workspace(...)`, the whole
   repository by default), its setup's key, the dev shell, the command and the values it interpolates.
   A task with a setup needn't list manifests or lockfiles, since the setup's key covers them. A path
@@ -148,7 +153,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   the store, so it may hold secrets the schema leaves out. A task with another `platform`
   than the controller's runs on an agent of that platform (`calder agent`, trusted runs only). An agent of
   the controller's platform with a free slot also takes trusted tasks off the controller, unless the
-  task says `offload: false` because it needs the controller's host. A task that may run on other systems
+  task says `offload: false` because it needs the controller's host. One that says `offload: "always"`, such as
+  `Expo.playInternal`, whose Android SDK only an agent's host has, runs on such an agent only and waits for one
+  however long. A task that may run on other systems
   (`systems`) gets no controller slot while an agent of them on another host offers slots and holds its
   expected peak: it waits for that agent, so the controller's slots stay for what only the controller
   runs. It takes one once no such agent is left or after 20 minutes. Critical work, such as a step a
@@ -252,7 +259,10 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   The controller hands the step only to that agent (`calder agent --deploys <host> --switch <command>`;
   an agent of another name that says it deploys the host gets nothing), in no slot of the agent's, and
   while the agent is away the step waits without waking its host, so a laptop or a sleeping desktop
-  deploys once it is up. A deploy outlasts 30 minutes of its agent's absence, a switch that cuts the host
+  deploys once it is up. Such a run holds nothing else: a newer push supersedes it, schedules run beside
+  it, merge trains don't wait for it, and the host's deploy lease is taken only once the deploy starts.
+  While such deploys, and the steps after them, are all it waits for, `calder runs`, `calder status` and
+  the UI say so: `running: waits for mbp (offline since 21:30); nothing else failed`. A deploy outlasts 30 minutes of its agent's absence, a switch that cuts the host
   off for a while among them; other jobs count as lost after 5.
   The agent's worker runs as the agent's user, runs no `.calder/` code and gets everything with its job.
   It takes the host's deploy lease, `host:<host>`, which every project's deploys of the host share, so one
@@ -275,6 +285,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   system, which `/run/current-system` and the system profile both name, only runs the probes; one whose
   profile names another system switches again, since a reboot would undo the deploy, and a switch counts
   only once both name the system. Pull-request rules refuse deploys.
+  Each time the agent that deploys a host connects, it reports the systems those two paths name, and the
+  controller keeps the latest report per host, which `calder hosts` and the UI's Hosts section show. An
+  agent of another name that says it deploys the host changes nothing there.
 
   ```ts
   const tower = Nix.build(Flake.attr("checks.x86_64-linux.tower"), { name: "tower" });
@@ -320,24 +333,28 @@ dependencies, an agent or the deploy lease.
 A newer revision supersedes the runs of older ones. A pull request's new revision supersedes the pull
 request's older runs. A push supersedes the older pushes and scheduled runs of its branch, and a check the
 older checks. Manual runs are never superseded. A superseded run's waiting steps never start, and its
-running jobs stop at once, plans, evaluations, tasks and setups alike, so their slots go to the runs that
-go on, and their logs say `stopped: superseded by #<n>`. infra-891's builds, superseded, once held both of
-the Macs' build slots for 25 minutes while the rerun of another pull request waited. Deploys finish, as
-actions do: a task with a lease or a preview's task, such as infra's host deploys, would otherwise stop
-mid-switch. A deploy whose task sets `pointOfNoReturn` stops like any task until its command runs
-`calder-pass`, which asks the controller whether it may go on. Its worker says so as the task starts, and
-a supersede that comes first waits for that, holding the job's slot meanwhile. The answer is yes, and from
-then on the deploy finishes, or no once a supersede withdrew the job: `calder-pass` then fails, and the
-command must stop on that, as Expo's scripts do under `set -e`. A worker that is away waits at
-`calder-pass` as long as its calls wait for the controller, 15 minutes, and then gets no. Expo's store
-builds ask just before they upload, so a superseded run's build that hasn't asked yet gives its lease to
-the newer run's at once; one that asked finishes its upload first. A deploy whose worker never said it
-asks, such as an older worker or one adopted after a restart, finishes. A running build stops once no run
+running jobs stop at once, plans, evaluations, tasks and setups alike, so their slots go to the runs that go
+on, and their logs say `stopped: superseded by #<n>`. infra-891's builds, superseded, once held both of the
+Macs' build slots for 25 minutes while the rerun of another pull request waited. Deploys finish, as actions
+do: a task with a lease or a preview's task, such as infra's host deploys, would otherwise stop mid-switch.
+A deploy whose task sets `pointOfNoReturn` stops like any task until its command runs `calder-pass`, which
+asks the controller whether it may go on. Its worker says so as the task starts, and a supersede that comes
+first waits for that, holding the job's slot meanwhile. The answer is yes, and from then on the deploy
+finishes, or no once a supersede withdrew the job: `calder-pass` then fails, and the command must stop on
+that, as Expo's scripts do under `set -e`. A worker that is away waits at `calder-pass` as long as its calls
+wait for the controller, 15 minutes, and then gets no. Expo's store builds ask just before they upload. Such
+a deploy stops only once an active run of the project builds its step with another key, and none that may
+take an earlier result has a step with its key, which it asks every 30 s. A store build whose app a newer
+push didn't change thus finishes, and the newer run takes its result; one with a different key gives its
+lease to the newer run's as soon as that run knows its key. A newer run that fails before then stops
+nothing. One that asked finishes its upload first. A deploy takes an earlier result only when it is its
+step's latest and no build of another key runs, so a revert builds again. A deploy whose worker never said
+it asks, such as an older worker or one adopted after a restart, finishes. A running build stops once no run
 that goes on builds its derivation and either another step waits for its slots or no run of the project
 still plans or has builds left to evaluate, which it asks every 30 s. A run that replaces it supersedes it
-before planning, so while nobody waits for the slot, the build runs on until that run knows what it
-builds. A build of a derivation another run's build has started on waits for it without a slot and takes
-its output, or builds itself if that one stopped or failed.
+before planning, so while nobody waits for the slot, the build runs on until that run knows what it builds.
+A build of a derivation another run's build has started on waits for it without a slot and takes its output,
+or builds itself if that one stopped or failed.
 
 A plan evaluates the flake once per revision. A commit with the same root tree as one planned before,
 such as a reworded commit or the merge of a pull request that was up to date, reuses that plan's derivations
@@ -484,8 +501,11 @@ when its trigger fires: pushes to a branch (`{ push: "main" }`) or `calder trigg
 matching inputs (`{ manual: { release: Schema.Literal("prod") } }`). Its deploy (`deploy-<stage>`,
 `Alchemy.deploy`) holds the lease, waits for what `after` names and hands the stack the `artifacts`, each
 store path in its environment variable; with `readiness`, a URL from the stack's outputs, `ready-<stage>`
-then waits until that URL's JSON `revision` reports the run's commit. `then` adds steps after it, such
-as an OTA update. Pull requests run the `checks` and build the artifacts; with `previews`, a same-repo
+then waits until that URL's JSON `revision` reports the run's commit. An environment's own `artifacts`
+go to its deploy alone, beside the project's, such as over-the-air updates signed for it: pull requests,
+other stages and its `plan-<stage>` neither build nor get them, so they may need secrets only its
+trigger's runs have. `then` adds steps after it, such
+as an OTA update. Pull requests run the `checks` and build the project's artifacts; with `previews`, a same-repo
 pull request deploys stage `pr-<n>` as soon as its artifacts are built (not after the checks, unless
 `previews.after` gates it on some, which then take the latency lane with it), links it in Calder's comment once it's ready, and closing it destroys the stage.
 
@@ -504,7 +524,12 @@ export default Environments.project({
   readiness: (outputs) => outputs.readiness,
   previews: { url: (_pr, outputs) => outputs.url, then: (deployed) => [e2eWeb(deployed)] },
   environments: {
-    beta: { on: { push: "main" }, after: checks, then: (deployed) => [ota("beta", deployed)] },
+    beta: {
+      on: { push: "main" },
+      after: checks,
+      artifacts: { CALDER_UPDATES: signUpdates.outputs.updates },
+      then: (deployed) => [ota("beta", deployed)],
+    },
     prod: { on: { manual: { release: Schema.Literal("prod") } } },
   },
   nightly: "0 3 * * *",
@@ -576,10 +601,15 @@ Mac, where React Native's Hermes compiler runs, and `Expo.publishUpdate` publish
 channel with the app's own `eas` (eas-cli in its devDependencies, so the lockfile pins it) on every run, after
 checking that its host resolves the runtime versions CI did. Only eas gets the Expo token. The publish warns
 when a reverted native change sends the update to an older runtime version, which builds of the newer one never
-load. Its value is each platform's update.
+load. Its value is each platform's update. `Expo.playPromote` releases one build, named by its versionCode (a
+number, or a step whose value is one), to a Play track, to everyone or to a `rollout` share; unlike `gplay
+promote`, which copies whatever another track holds at the time, a newer upload in between never goes out in
+its place. Another channel's upload can replace its open edit, so it tries once more after any failure but
+the Console's review-state refusal.
 
-The publish and the store builds hold deploy leases of their own, `<project>#ota`, `#testflight` and `#play`:
-each runs one at a time, a newer run's replaces an older one's that still waits, and a run whose branch moved on
+The publish, the store builds and the promotion each hold a deploy lease named after the step,
+`<project>#<name>`, such as `#ota-production`, `#testflight` and `#play`, so a second channel's steps, which take
+other names (`name: "testflight-prod"`), never wait for the first's: each runs one at a time, a newer run's replaces an older one's that still waits, and a run whose branch moved on
 skips it, so an older commit never ships last. None of them waits for the project's environment deploys or holds
 them up. Give every step of an app the same `env`, such as `EXPO_PUBLIC_API_URL`:
 the runtime versions, the export, the publish and the store builds all evaluate the app config, and a variable
@@ -721,9 +751,13 @@ calder plan [dir] --event push:main    # what push[:branch], pr[:n], check[:ref]
 calder check [dir]                     # runs the working copy (jj or git) like a pull request, before pushing
 calder trigger <project> [--branch b]  # runs a branch head on the controller, follows it, and exits 1 unless
   [--inputs '{"release":"ios"}']     # it passes; with --inputs a manual run of the On.manual rules they match
-calder runs [project] [--limit n]      # recent runs with their status (and failed steps), event, commit and age
+calder runs [project] [--limit n]      # recent runs with their status (and failed steps, also of running runs,
+                                     # and the away hosts a run only waits for), event, commit and age
 calder projects                        # the projects, the latest run of each default branch, and how far a
                                      # deploying one's deploy is behind it
+calder hosts                           # the hosts agents deploy, whether each one's agent is connected, and
+                                     # the system it runs and boots as that agent last reported, "unknown"
+                                     # from an agent too old to say, or "never reported"
 calder status <run>                    # a run's steps, how long each waited for a slot and ran, what waiting
                                      # ones wait for, why failed ones failed, and links to outputs
 calder logs <run> [step] [-f] [--all]  # a step's output, or every step's with its name in front; of a failed
@@ -740,7 +774,10 @@ calder rerun <run> [--force]           # runs the run's failed steps again in th
                                      # starts a new run that isn't a rerun, so deploys run again, while other
                                      # steps are reused by their key as in any new run of its event
 calder merge <project> <pr>            # merges the pull request once its run on its head passes and the head
-                                     # contains its base, and says where it waits and behind what
+                                     # contains its base, and says where it waits and behind what, or that
+                                     # it was dropped because main conflicts with it, in which files; one it
+                                     # queues again it had refused or set aside says why it had; it ends
+                                     # by saying to watch the pull request, which hears the rest
 calder merge <project>                 # lists the merge queue: each base, what holds it, its requests in order
 calder cancel <run>                    # run ids look like studienbuch-12
 calder audit <project>                 # checks the footprint records the default branch head's plan would take
@@ -802,6 +839,18 @@ misses the build, which runs under nix-daemon), or else `jobs.memory` over the t
 after a restart reserves the same again. An idle live agent takes its first job whatever its size, and its
 room otherwise is what its host's memory has free beside all its work reserved. An agent's `--headroom` is bytes above 0 and needs `--reach` or `--memory`, and `--reach` needs
 `--headroom`.
+
+An agent with `--admission <cmd>` takes each job, deploys aside, only once `<cmd> lease` prints `ready`,
+and holds that admission until it closes the command's stdin, as a Mac's `builder-control` admits its
+heavy jobs. Every 30 seconds it also runs `<cmd> status`, which prints JSON whose `blocked_reasons` say
+why the host admits no new job, such as m1 below builder-control's disk floor or on battery. While there
+are any, the agent offers no slots and the controller gives it nothing but its deploys: its jobs go to
+another agent, an evaluation to another agent that evaluates or to the controller, and what waits for
+its platform says why, such as `an agent of aarch64-darwin that builds to take it; m1's host admits no
+jobs: 12.0 GiB free, below the 30 GiB floor`. A status that fails or prints something else admits. On
+28 Nov m1 sat below its disk floor for hours while its agent took jobs that waited in `lease` without a
+line, and two merge trains with them. A Mac that stands in for another (builder-standby) takes over once
+the other offers no slots.
 
 An agent with `--evaluation-store <store>` takes the controller's build evaluations too, the job the first
 build a plan left unevaluated starts, and an evaluator agent (`--evaluator <store>`) only those: no task or
@@ -980,13 +1029,35 @@ as a new run instead, and `--force` always starts a new run that isn't a rerun: 
 steps are reused by their key as in any new run of its event.
 
 `calder merge <project> <pr>` queues a pull request. Calder merges it once the newest run of its head passed
-and its head contains its base; a pull request behind its base gets the base merged in first. A run that
-fails keeps the request: Calder says so once on the pull request and merges it once a rerun of that run
-passes, or the run of a new push does. Meanwhile the request doesn't hold its base, so other requests merge.
-A conflict or a merge Gitea refuses ends the request with a comment. While a train's run or an update's run
+and its head contains its base; a pull request behind its base gets the base merged in first, a merge Calder
+makes in its mirror and pushes to the branch only onto the head whose run passed. A run that fails keeps the
+request: Calder says so once on the pull request and merges it once a rerun of that run passes, or the run of
+a new push does. Meanwhile the request doesn't hold its base, so other requests merge. A head the base
+conflicts with is dropped: `calder merge` lists it as `dropped`, with the files, and one comment on the pull
+request says so. A push to it queues it again. Asked to merge it again at the same head, Calder checks the
+conflict anew and keeps it dropped while the base still conflicts in one of those files. A merge Gitea refuses
+ends the request with a comment. `calder merge` on a pull request Calder dropped, set aside or refused queues
+it again and first says what Calder said then; asked again for one that waits, it keeps its place and what
+Calder said of it. A pull request from a fork is refused at once. How a request ends reaches its pull request:
+Calder comments when it drops, sets aside or refuses it, or when an error ends it, and the pull request reads
+merged once it lands. Calder also comments when it holds one, such as for a failed run or a train that left
+it out. So whoever asked watches the pull request rather than asking again. While a train's run or an update's run
 is pending, it holds its base, and the base's other requests wait for it. `calder merge` says what holds each
 base, as the queue's last tick found it, with the first step of that run that waits and what for, and each
 request's newest run.
+
+Green pull requests behind their base merge together in a train: the base with each head merged in, in the
+order they were requested, which gets one run. A head that doesn't merge into the heads merged before it stays
+out of that train, and its request says so, naming the files, as does one comment on its pull request; one
+that conflicts with the base itself is dropped. A train
+whose run failed for its hosts rather than its checks, because it couldn't be planned or only steps that died
+failed it, such as an evaluation killed or an agent gone, runs again as it is, up to three tries. A train whose
+checks failed never runs again as it was. Each merge of a train is the train of its members up to there, so
+Calder halves it without merging anything again: the train of the first half of its members runs, and lands
+if it passes; either way the half that holds what breaks it is halved next. Once one member is left, it is
+the pull request that breaks the train on top of those that landed. Calder sets it aside, with one comment
+naming the train runs it failed and the pull requests that landed without it, and trains the others without
+it. A push to it, or `calder merge` again, puts it back in the queue.
 
 A repository that commits files it generates, such as a model's JSON, names in
 `Calder.project({ generated, rules })` the flake outputs that hold them at their paths in the repository
@@ -1004,6 +1075,14 @@ neither do merges into a branch none of whose runs a Calder with this has planne
 still checks its head as pushed, so a pull request that didn't regenerate its own change fails before it
 merges.
 
+Files that only a command can regenerate, such as the hash of a lock file's dependencies, which takes a fetch,
+are `regenerated: [{ files, run }]` in `Calder.project`. A merge whose conflicts are all in such files,
+in their content, runs the command of each entry whose files conflict, in a pull-request worker, at the root
+of an export of the merged tree, conflict markers and all, and takes the files it names from what it leaves;
+then the merge's `generated` outputs build. A merge with no conflict in them runs nothing, and a conflict in
+any other file still drops the pull request. The command has to exit 0 and leave each file a regular file
+without conflict markers, or the merge isn't made and the request ends with why.
+
 A project whose pushes deploy converges on its default branch's head. Its deployed revision is that of the newest
 passed push, or of a passed schedule or manual run that deploys (a nightly that only checks doesn't count).
 `calder projects`, the overview and the project's page say how many first-parent commits and how long the head is
@@ -1017,16 +1096,16 @@ only a person changes, starts no rerun either; a rerun that another failed step 
 
 ## Layout
 
-| Path              | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `packages/core`   | `@calder-ci/core`: the API and the plan engine (`Calder.plan` is pure and testable)                                                                                                                                                                                                                                                                                                                                                                                    |
-| `packages/std`    | `@calder-ci/std`: `Environments.project`, `Project.standard`, `Project.alchemy` and `Alchemy`, `Npm.publish`, `Expo` (runtime versions, EAS updates, TestFlight, Play internal), `Release.promote` (deploy lease, a release per host system, preflight, head check, fencing token, readiness; fails when a host can't be reached, none runs the app or a host's system has no release), `Pnpm.install`, `Bun.install`, `Vitest.files`, `Vp` (`vp check` and `vp test`) |
-| `packages/api`    | Schemas and the RPC group the UI speaks                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `packages/calder` | The CLI: controller (Gitea webhooks, runs driven from a SQLite journal, statuses, leases, agents, egress proxy), worker and agent                                                                                                                                                                                                                                                                                                                                      |
-| `packages/ui`     | The web UI (React, Vite), served by the controller                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `sdk`             | What `.calder/node_modules` links to, so ci.ts and the worker share one copy of Effect, and the tsconfig `.calder/tsconfig.json` extends                                                                                                                                                                                                                                                                                                                               |
-| `site`            | The website, plain HTML, CSS and JavaScript that the flake packages as `packages.site` and the proxy serves at `/` of https://calder.schnau.dev                                                                                                                                                                                                                                                                                                                        |
-| `nix`             | The flake's packages, and the NixOS and darwin modules that run the controller, agents and deploys on a host (`nix/modules/README.md`)                                                                                                                                                                                                                                                                                                                                 |
+| Path              | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/core`   | `@calder-ci/core`: the API and the plan engine (`Calder.plan` is pure and testable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `packages/std`    | `@calder-ci/std`: `Environments.project`, `Project.standard`, `Project.alchemy` and `Alchemy`, `Npm.publish`, `Expo` (runtime versions, EAS updates, TestFlight, Play internal, Play promotion by versionCode), `Release.promote` (deploy lease, a release per host system, preflight, head check, fencing token, every host at once, then each host's status until the revision is active or waits for a pre-deploy task such as `wait-for-idle`, readiness once every host activated; fails when a host can't be reached, none runs the app, a host's system has no release, or a host's update exits non-zero or doesn't settle within 10 minutes plus the release's pre-deploy and health startup timeouts), `Pnpm.install`, `Bun.install`, `Vitest.files`, `Vp` (`vp check` and `vp test`) |
+| `packages/api`    | Schemas and the RPC group the UI speaks                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `packages/calder` | The CLI: controller (Gitea webhooks, runs driven from a SQLite journal, statuses, leases, agents, egress proxy), worker and agent                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `packages/ui`     | The web UI (React, Vite), served by the controller                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `sdk`             | What `.calder/node_modules` links to, so ci.ts and the worker share one copy of Effect, and the tsconfig `.calder/tsconfig.json` extends                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `site`            | The website, plain HTML, CSS and JavaScript that the flake packages as `packages.site` and the proxy serves at `/` of https://calder.schnau.dev                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `nix`             | The flake's packages, and the NixOS and darwin modules that run the controller, agents and deploys on a host (`nix/modules/README.md`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 ```
 pnpm install

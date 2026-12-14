@@ -9,8 +9,10 @@ import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   writeFileSync,
 } from "node:fs";
@@ -160,6 +162,26 @@ describe("a slot between jobs", { timeout: 30_000 }, () => {
 
       expect(next.result._tag).toBe("Passed");
       expect(next.logs.find((line) => line.startsWith("removed"))).toContain("shallow.lock");
+    }),
+  );
+
+  it.live("cleans no repository a link the job left as its checkout points at", () =>
+    Effect.gen(function* () {
+      const repo = repository();
+      const slot = join(mkdtempSync(join(tmpdir(), "calder-tidy-slot-")), "slot-0");
+      // Another repository with what `git clean` would remove, such as another slot's outputs.
+      const outside = mkdtempSync(join(tmpdir(), "calder-tidy-outside-"));
+      execFileSync("git", ["init", "-q", outside]);
+      writeFileSync(join(outside, "precious"), "");
+
+      const left = yield* job(repo, slot, `cd .. && rm -rf src && ln -s ${outside} src`);
+      expect(left.result._tag).toBe("Passed");
+      expect(existsSync(join(outside, "precious"))).toBe(true);
+
+      // The next job on the slot checks out into a directory of its own.
+      expect((yield* job(repo, slot, "test -f deps/installed")).result._tag).toBe("Passed");
+      expect(lstatSync(join(slot, "src")).isDirectory()).toBe(true);
+      expect(readdirSync(outside).toSorted()).toEqual([".git", "precious"]);
     }),
   );
 

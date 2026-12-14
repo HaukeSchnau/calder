@@ -10,6 +10,7 @@ import { Config } from "./Config.ts";
 import { Delivery } from "./Delivery.ts";
 import * as Fleet from "./Fleet.ts";
 import { Gitea } from "./Gitea.ts";
+import * as Hosts from "./Hosts.ts";
 import { type ActiveJob, Jobs, unitOf } from "./Jobs.ts";
 import { Leases } from "./Leases.ts";
 import { combine, Live } from "./Live.ts";
@@ -85,6 +86,9 @@ export const handlers = UiRpcs.toLayer(
 
     const db = <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
       effect.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
+
+    const listed = (rows: ReadonlyArray<Rows.RunRow>) =>
+      db(Rows.runsWithAway(rows, agents.awaySince));
 
     const statusCache = new Map<string, { at: number; value: Fleet.Status | null }>();
 
@@ -241,7 +245,7 @@ export const handlers = UiRpcs.toLayer(
 
         if (row === undefined) return yield* unknownRun(id);
         const seq = live.seq();
-        const [run] = yield* db(Rows.runsWithCounts([row]));
+        const [run] = yield* listed([row]);
         const expected = yield* estimates.steps(row.project);
 
         const workers = workersOf(
@@ -350,10 +354,7 @@ export const handlers = UiRpcs.toLayer(
                   yield* db(sql<Rows.RunRow>`select * from runs where project = ${name} and branch = ${project.defaultBranch}
               and pr is null order by created_at desc limit 20`);
 
-                const main =
-                  history[0] === undefined
-                    ? null
-                    : (yield* db(Rows.runsWithCounts([history[0]])))[0]!;
+                const main = history[0] === undefined ? null : (yield* listed([history[0]]))[0]!;
 
                 return {
                   name,
@@ -404,23 +405,26 @@ export const handlers = UiRpcs.toLayer(
           );
 
           const running = jobs.active();
+          const usage = agents.usage();
 
           return {
             seq,
             host: config.host,
             projects,
-            active: yield* db(Rows.runsWithCounts(active)),
-            recent: yield* db(Rows.runsWithCounts(recent)),
+            active: yield* listed(active),
+            recent: yield* listed(recent),
             slots: {
               tasks: running.filter(
                 (j) => !j.remote && j.spec._tag === "Step" && j.spec.workspace !== null,
               ).length,
               tasksMax: config.jobs.slots.tasks,
-              builds: running.filter((j) => j.spec._tag === "Step" && j.spec.workspace === null)
-                .length,
+              builds: running.filter(
+                (j) => !j.remote && j.spec._tag === "Step" && j.spec.workspace === null,
+              ).length,
               buildsMax: config.jobs.slots.builds,
             },
-            agents: agents.usage(),
+            agents: usage,
+            hosts: Hosts.view(config.agents?.deploys ?? {}, yield* db(Hosts.list), usage),
           } satisfies Domain.Overview;
         }),
       changes: () => live.changes,
@@ -432,7 +436,7 @@ export const handlers = UiRpcs.toLayer(
           ${before === undefined ? sql`` : sql`and created_at < ${before}`}
           order by created_at desc limit ${Math.min(limit ?? 50, 200)}`);
 
-          return { seq: live.seq(), runs: yield* db(Rows.runsWithCounts(rows)) };
+          return { seq: live.seq(), runs: yield* listed(rows) };
         }),
       run: ({ id }) => detail(id),
       logs: ({ runId, step, follow, limit, before }) =>

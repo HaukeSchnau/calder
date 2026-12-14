@@ -25,6 +25,14 @@ export const Status = Schema.Struct({
   pending: Schema.NullOr(Schema.String),
   since: Schema.NullOr(Schema.Number),
   healthy: Schema.NullOr(Schema.Boolean),
+  // The task's output can name the user's work, so only its name is read. Older hosts lack the fields below.
+  deferred: Schema.NullOr(Schema.Struct({ task: Schema.String })).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(null)),
+  ),
+  updating: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
+  lastFailure: Schema.NullOr(
+    Schema.Struct({ revision: Schema.String, exitCode: Schema.Number }),
+  ).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
 });
 
 export type Status = typeof Status.Type;

@@ -104,6 +104,8 @@ export const PlannedStep = Schema.Struct({
       platform: Schema.NullOr(Schema.String),
       /** False when the task must run on the controller's host; plans from before it was added lack it. */
       offload: Schema.optional(Schema.Boolean),
+      /** True when the task runs on agents only (Task `offload: "always"`). Older plans lack it. */
+      agentsOnly: Schema.optional(Schema.Boolean),
       /**
        * Other systems whose agents may run the task when it offloads: the Linux systems whose dev shells of
        * the task and its setup evaluated. Its result counts under its key, as if it ran on the run's system.
@@ -197,6 +199,14 @@ const NixSettings = Schema.Struct({
   features: Schema.optional(Schema.String),
 });
 
+/** A pipeline's `regenerated` entry (core `Calder.Regenerated`). */
+export const Regenerated = Schema.Struct({
+  files: Schema.Array(Schema.String),
+  run: Schema.String,
+});
+
+export type Regenerated = typeof Regenerated.Type;
+
 export const PlanSpec = Schema.Struct({
   version: Schema.Literal(1),
   /** The app the release deploys as (`lib.project.project`), when the flake declares one. */
@@ -211,6 +221,8 @@ export const PlanSpec = Schema.Struct({
    * builds for each merge it makes. Older plans lack it.
    */
   generated: Schema.optional(Schema.Array(Schema.String)),
+  /** The pipeline's `regenerated` files and their commands, which the merge queue runs on a conflict in them. Older plans lack it. */
+  regenerated: Schema.optional(Schema.Array(Regenerated)),
   steps: Schema.Array(PlannedStep),
   /**
    * What the plan evaluated, by attribute: the builds' and dev shells' derivations, which a later plan
@@ -371,7 +383,17 @@ export const StepJob = Schema.TaggedStruct("Step", {
  */
 export const GenerateJob = Schema.TaggedStruct("Generate", { run: RunInfo, attr: Schema.String });
 
-export const Job = Schema.Union([PlanJob, StepJob, GenerateJob]);
+/**
+ * Runs a pipeline's `regenerated` command on a merge the merge queue made, in an export of its tree, and
+ * reports the files it names. The command and the tree are the pull request's code, so it runs in the
+ * pull-request sandbox.
+ */
+export const RegenerateJob = Schema.TaggedStruct("Regenerate", {
+  run: RunInfo,
+  regenerated: Regenerated,
+});
+
+export const Job = Schema.Union([PlanJob, StepJob, GenerateJob, RegenerateJob]);
 
 export type Job = typeof Job.Type;
 
@@ -456,6 +478,13 @@ export const JobResult = Schema.Union([
   }),
   /** A generate job's output. */
   Schema.TaggedStruct("Generated", { output: Schema.String }),
+  /** A regenerate job's files, by path, base64-encoded, and whether each is executable. */
+  Schema.TaggedStruct("Regenerated", {
+    files: Schema.Record(
+      Schema.String,
+      Schema.Struct({ content: Schema.String, executable: Schema.Boolean }),
+    ),
+  }),
   Schema.TaggedStruct("Died", {
     message: Schema.String,
     /** The worker exited without a result rather than report why it died (Jobs), so it may run again. */
@@ -490,6 +519,16 @@ export class FleetRejected extends Schema.TaggedError<FleetRejected>("calder/Fle
 ) {}
 
 const auth = { job: Schema.String, token: Schema.String };
+
+/** A host's status of a project, as core's `HostStatus` has it. */
+const HostStatus = Schema.Struct({
+  revision: Schema.NullOr(Schema.String),
+  pending: Schema.NullOr(Schema.String),
+  deferred: Schema.NullOr(Schema.Struct({ task: Schema.String })),
+  healthy: Schema.NullOr(Schema.Boolean),
+  updating: Schema.Boolean,
+  lastFailure: Schema.NullOr(Schema.Struct({ revision: Schema.String, exitCode: Schema.Number })),
+});
 
 export class WorkerRpcs extends RpcGroup.make(
   Rpc.make("job", { payload: auth, success: Job, error: Unauthorized }),
@@ -576,6 +615,12 @@ export class WorkerRpcs extends RpcGroup.make(
     payload: { ...auth, target: Schema.String, revision: Schema.String, storePath: Schema.String },
     error: Schema.Union([Unauthorized, FleetBusy, FleetRejected]),
   }),
+  /** Null when the host doesn't answer. */
+  Rpc.make("fleetStatus", {
+    payload: { ...auth, target: Schema.String },
+    success: Schema.NullOr(HostStatus),
+    error: Schema.Union([Unauthorized, FleetRejected]),
+  }),
 ) {}
 
 /**
@@ -586,7 +631,7 @@ export class WorkerRpcs extends RpcGroup.make(
  * controller computes every key. Changes an older worker only fails on, such as a ci.ts that needs a
  * newer SDK, need no bump: failed steps are not reused.
  */
-export const compatibility = 9;
+export const compatibility = 10;
 
 /**
  * Who a job runs as. Forks' pull requests get a pool of their own, so nothing a fork's job leaves in its
@@ -653,6 +698,19 @@ const room = Schema.NullOr(Schema.Struct({ free: Schema.Number, pressure: Schema
   Schema.withDecodingDefaultKey(Effect.succeed(null)),
 );
 
+/**
+ * Why the agent's host admits no job now (`calder agent --admission`), or null; older agents send none. It
+ * then offers no slots, and the controller gives it only its deploys.
+ */
+const refusing = Schema.NullOr(Schema.String).pipe(
+  Schema.withDecodingDefaultKey(Effect.succeed<string | null>(null)),
+);
+
+/** What a host runs (`running`) and boots (`profile`), as store paths. */
+export const HostSystem = Schema.Struct({ running: Schema.String, profile: Schema.String });
+
+export type HostSystem = typeof HostSystem.Type;
+
 /** A size in bytes an older agent doesn't send. */
 const newer = Schema.NullOr(Schema.Number).pipe(
   Schema.withDecodingDefaultKey(Effect.succeed<number | null>(null)),
@@ -681,8 +739,8 @@ export class AgentRpcs extends RpcGroup.make(
        */
       evaluates: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
       /**
-       * Takes only tasks of other systems that may run on its own (`calder agent --portable-only`), none
-       * of its platform's own jobs. Older agents send none.
+       * Takes only tasks of other systems that may run on its own (`calder agent --portable-only`), and
+       * of its platform's own jobs only those too large for its other agents. Older agents send none.
        */
       portableOnly: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
       /**
@@ -703,6 +761,14 @@ export class AgentRpcs extends RpcGroup.make(
        */
       deploys: Schema.NullOr(Schema.String).pipe(
         Schema.withDecodingDefaultKey(Effect.succeed<string | null>(null)),
+      ),
+      /**
+       * With `deploys`, the system its host runs and the one it boots: the store paths `/run/current-system`
+       * and `/nix/var/nix/profiles/system` resolve to as it connects. Null while it can't read them; older
+       * agents send none.
+       */
+      system: Schema.NullOr(HostSystem).pipe(
+        Schema.withDecodingDefaultKey(Effect.succeed<HostSystem | null>(null)),
       ),
       /**
        * Bytes its jobs may hold together (`calder agent --memory`): it takes a job only while the job's
@@ -741,6 +807,7 @@ export class AgentRpcs extends RpcGroup.make(
        * binary cache. Older agents send none and build nothing.
        */
       builds: Schema.Int.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
+      refusing,
     },
     success: AgentOrder,
     error: Unauthorized,
@@ -751,11 +818,11 @@ export class AgentRpcs extends RpcGroup.make(
     error: Unauthorized,
   }),
   /**
-   * How many jobs the agent takes from now on, and its host's memory now; workers already running go on.
-   * An older controller ignores `room`.
+   * How many jobs the agent takes from now on, its host's memory now, and why its host admits none, if it
+   * doesn't; workers already running go on. An older controller ignores `room` and `refusing`.
    */
   Rpc.make("offer", {
-    payload: { ...agentAuth, slots: Schema.Number, room },
+    payload: { ...agentAuth, slots: Schema.Number, room, refusing },
     error: Unauthorized,
   }),
 ) {}

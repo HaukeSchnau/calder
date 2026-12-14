@@ -9,6 +9,7 @@ import * as Rows from "#/controller/Rows.ts";
 import type { Cache } from "#/controller/Cache.ts";
 import type { Gate } from "#/controller/Gate.ts";
 import { RunsCore } from "#/controller/Runs.ts";
+import { taskKey } from "#/Keys.ts";
 import type { PlannedStep } from "#/Protocol.ts";
 import { drive, step } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";
@@ -36,6 +37,7 @@ const insert = (
     readonly event?: Domain.Event;
     readonly sha?: string;
     readonly at?: number;
+    readonly reuse?: "all" | "none";
     readonly builds?: ReadonlyArray<readonly [PlannedStep, Domain.StepStatus?]>;
   },
 ) =>
@@ -56,9 +58,9 @@ const insert = (
     };
 
     yield* sql`insert into runs (id, project, number, event, sha, branch, commit_title, author, commit_time, trust, status, created_at,
-        trace_id, span_id)
+        trace_id, span_id, reuse)
       values (${id}, ${project}, ${number}, ${JSON.stringify(event)}, ${options.sha ?? id}, 'main', 'title', 'hauke', 1, 'trusted',
-        ${options.status}, ${options.at ?? number}, 't', 's')`;
+        ${options.status}, ${options.at ?? number}, 't', 's', ${options.reuse ?? "all"})`;
 
     if (options.status !== "queued" && options.status !== "planning")
       yield* sql`insert into run_plans (run_id, plan) values (${id}, ${JSON.stringify(plan)})`;
@@ -127,6 +129,55 @@ describe("a superseded run's running build", () => {
         yield* insert("other-4", { status: "planning" });
         yield* insert("other-5", { status: "running", builds: [[build(null, "host")]] });
         expect(yield* live).toEqual({ unknown: false, drvs: [next, old] });
+      }).pipe(Effect.provide(sqlite)),
+  );
+});
+
+describe("a superseded run's deploy", () => {
+  it.live(
+    "stops only once a run that goes on builds another key, and none may take its result",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const store = (name: string): PlannedStep => ({ ...task(name), neverReuse: false });
+        yield* insert("app-2", { status: "running", builds: [[store("testflight"), "running"]] });
+        const app2 = (yield* Rows.loadRun("app-2"))!;
+        const stops = Rows.builtInstead(app2, "testflight", "k1");
+
+        const key = (run: string, k: string | null) =>
+          sql`update steps set key = ${k} where run_id = ${run}`.pipe(Effect.orDie);
+
+        // Runs that plan, have no such step, or don't know its key yet replace nothing.
+        yield* insert("other-3", { status: "running", builds: [[store("testflight")]] });
+        yield* key("other-3", "k2");
+        yield* insert("app-3", { status: "planning" });
+        yield* insert("app-4", { status: "running", builds: [[store("lint")]] });
+        yield* insert("app-5", { status: "running", builds: [[store("testflight")]] });
+        // Nor does a pull request's run, which never replaces a push's.
+        yield* insert("app-8", { status: "running", builds: [[store("testflight")]] });
+        yield* sql`update runs set branch = 'feature', pr = 8 where id = 'app-8'`;
+        yield* key("app-8", "k2");
+        expect(yield* stops).toBe(false);
+
+        // One with another key does, while its step goes on.
+        yield* key("app-5", "k2");
+        expect(yield* stops).toBe(true);
+        yield* sql`update steps set status = 'cancelled' where run_id = 'app-5'`;
+        expect(yield* stops).toBe(false);
+        yield* sql`update steps set status = 'pending' where run_id = 'app-5'`;
+
+        // Unless a run that may take its result has its key, also in a step of another name.
+        yield* key("app-4", "k1");
+        expect(yield* stops).toBe(false);
+        yield* insert("app-6", {
+          status: "running",
+          reuse: "none",
+          builds: [[store("testflight")]],
+        });
+        yield* insert("app-7", { status: "running", builds: [[task("testflight")]] });
+        yield* sql`update steps set key = 'k1' where run_id in ('app-6', 'app-7')`;
+        yield* key("app-4", null);
+        expect(yield* stops).toBe(true);
       }).pipe(Effect.provide(sqlite)),
   );
 });
@@ -406,6 +457,7 @@ describe("a superseded run's running job", () => {
   /** A store build, which may stop until it starts its upload. */
   const storeBuild: PlannedStep = {
     ...task("testflight"),
+    neverReuse: false,
     task: { ...task("testflight").task!, lease: "testflight" },
   };
 
@@ -413,6 +465,7 @@ describe("a superseded run's running job", () => {
     Effect.gen(function* () {
       const { steps, stoppedAfter, gate } = yield* superseded(storeBuild, {
         worker: (gate) => gate.stoppable(),
+        before: newer("passed", "another"),
       });
 
       expect(steps.get("testflight")?.status).toBe("cancelled");
@@ -422,12 +475,137 @@ describe("a superseded run's running job", () => {
     }),
   );
 
+  /**
+   * Run 3, which replaced run 2, with its store build of `keyBase`, or of run 2's key, started beside the
+   * run. Returns once that build knows its key, and what checks that it ends `ends`.
+   */
+  const newer = (ends: Domain.StepStatus, keyBase = "testflight") =>
+    Effect.gen(function* () {
+      yield* insert("app-3", {
+        status: "running",
+        sha: "newer",
+        at: 3,
+        builds: [[{ ...storeBuild, task: { ...storeBuild.task!, keyBase } }]],
+      });
+      yield* (yield* RunsCore).step("app-3", "testflight").pipe(Effect.forkChild);
+      yield* until(
+        Effect.map(Rows.loadStep("app-3", "testflight"), (row) => row?.key ?? null),
+        (key) => key !== null,
+      );
+
+      return Effect.gen(function* () {
+        yield* later("app-3", "testflight");
+        expect(yield* statusOf("app-3", "testflight")).toBe(ends);
+      });
+    });
+
+  it.live(
+    "stops a deploy before its point of no return once the newer run builds another key, which then takes its lease",
+    () =>
+      Effect.gen(function* () {
+        const { steps, stoppedAfter, jobs } = yield* superseded(storeBuild, {
+          worker: (gate) => gate.stoppable(),
+          before: newer("passed", "another"),
+        });
+
+        expect(steps.get("testflight")?.status).toBe("cancelled");
+        expect(stoppedAfter).toBeLessThan(1000);
+        expect(jobs).toEqual(["testflight", "testflight"]);
+      }),
+  );
+
+  it.live(
+    "lets a deploy finish while the newer run builds the same key, which takes its result",
+    () =>
+      Effect.gen(function* () {
+        const { steps, jobs } = yield* superseded(storeBuild, {
+          worker: (gate) => gate.stoppable(),
+          before: newer("reused"),
+        });
+
+        expect(steps.get("testflight")?.status).toBe("passed");
+        expect(jobs).toEqual(["testflight"]);
+      }),
+  );
+
+  it.live(
+    "takes only the latest result of its step, so a revert to an app built before uploads it again",
+    () =>
+      Effect.gen(function* () {
+        for (const reverted of [false, true]) {
+          const { steps, jobs } = yield* drive({
+            steps: [storeBuild],
+            // app-1 built this key; with `reverted`, a build of another key passed after it.
+            passed: ["testflight"],
+            seed: reverted
+              ? Effect.gen(function* () {
+                  const sql = yield* SqlClient.SqlClient;
+                  yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status, provenance)
+                  values ('another', 'app-1', 'testflight', 'trusted', 'null', '{}', 2, 'passed', 'default-branch')`.pipe(
+                    Effect.orDie,
+                  );
+                })
+              : Effect.void,
+          });
+
+          expect(steps.get("testflight")?.status).toBe(reverted ? "passed" : "reused");
+          expect(jobs).toEqual(reverted ? ["testflight"] : []);
+        }
+      }),
+  );
+
+  it.live("lets a deploy finish while the newer run plans, or ends before it knows its key", () =>
+    Effect.gen(function* () {
+      for (const before of [
+        insert("app-3", { status: "planning", sha: "newer", at: 3 }),
+        // Such as a push of the same app whose checks failed, so it never reaches the store build.
+        insert("app-3", {
+          status: "failed",
+          sha: "newer",
+          at: 3,
+          builds: [[storeBuild, "skipped"]],
+        }),
+      ]) {
+        const { steps } = yield* superseded(storeBuild, {
+          worker: (gate) => gate.stoppable(),
+          before,
+        });
+
+        expect(steps.get("testflight")?.status).toBe("passed");
+      }
+    }),
+  );
+
+  it.live(
+    "doesn't take an earlier result while a build of another key runs, which it replaces",
+    () =>
+      Effect.gen(function* () {
+        // The store has A (app-1's result), app-2 builds B, and app-3 reverts to A.
+        const b = { ...storeBuild, task: { ...storeBuild.task!, keyBase: "B" } };
+
+        const { steps } = yield* superseded(b, {
+          worker: (gate) => gate.stoppable(),
+          before: Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status, provenance)
+            values (${taskKey("testflight", {}, null)}, 'app-1', 'testflight', 'trusted', 'null', '{}', 1, 'passed',
+              'default-branch')`.pipe(Effect.orDie);
+
+            return yield* newer("passed");
+          }),
+        });
+
+        expect(steps.get("testflight")?.status).toBe("cancelled");
+      }),
+  );
+
   it.live("stops a deploy whose worker says it may stop only after the supersede", () =>
     Effect.gen(function* () {
       let gate: Gate | undefined;
 
       const { steps } = yield* superseded(storeBuild, {
-        worker: (started) => void (gate = started),
+        worker: (started) => void (gate ??= started),
+        before: newer("passed", "another"),
         after: Effect.sync(() => gate!.stoppable()),
       });
 

@@ -1,4 +1,5 @@
 import { cmd, Files, type Flake, Setup } from "@calder-ci/core";
+import { strict } from "@calder-ci/core/Options";
 
 export interface InstallOptions {
   /** The step's name, `install` by default. Name a second install that needs another shell or `keep`. */
@@ -16,12 +17,21 @@ export interface InstallOptions {
   readonly keep?: ReadonlyArray<string>;
 }
 
+const check = strict<InstallOptions>("Bun.install", {
+  name: true,
+  shell: true,
+  dir: true,
+  args: true,
+  keep: true,
+});
+
 /**
  * `bun install` of the committed lockfile as a setup: current as long as manifests, the lockfile,
  * Bun's configuration and the patches it applies are. `node_modules` and TypeScript build info stay
  * across tasks, and `node_modules/.bin` is on PATH.
  */
 export const install = (options: InstallOptions = {}) => {
+  check(options, options.name);
   const dir = options.dir ?? ".";
   const inDir = (path: string) => (dir === "." ? path : `${dir}/${path}`);
   const args = [...(options.args ?? [])];

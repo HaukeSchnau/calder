@@ -102,6 +102,34 @@ export const span = (ms: number) => {
 
 export const ago = (ms: number) => `${span(ms)} ago`;
 
+/** A time of day for people, in the local zone, with its date unless it is today: `21:30`, `11 Dec 21:30`. */
+export const clock = (at: number, now: number) => {
+  const date = new Date(at);
+  const time = date.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+
+  return date.toDateString() === new Date(now).toDateString()
+    ? time
+    : `${date.toLocaleDateString("en-GB", { day: "numeric", month: "short" })} ${time}`;
+};
+
+/**
+ * A run's status for people, with the steps that failed (`failedSteps`), and for a run that only waits for
+ * deploys of hosts whose agents are away, which hosts since when, and whether anything else failed:
+ * `running: waits for mbp (offline since 21:30); nothing else failed`. Steps after those deploys wait too.
+ */
+export const runStatus = (run: Domain.Run, failed: ReadonlyArray<string>, now: number) => {
+  const away = run.away ?? [];
+
+  if (away.length === 0)
+    return failed.length > 0 ? `${run.status}: ${failed.join(", ")}` : run.status;
+
+  const hosts = [...new Map(away.map((a) => [a.host, a])).values()]
+    .map((a) => `${a.host} (offline since ${a.left ? "" : "at least "}${clock(a.since, now)})`)
+    .join(", ");
+
+  return `${run.status}: waits for ${hosts}; ${failed.length === 0 ? "nothing else failed" : `${failed.join(", ")} failed`}`;
+};
+
 /** Where a project's deploys stand, for people: `deployed`, or how far behind and when Calder retries. */
 export const delivery = (d: Domain.Delivery | null | undefined, now: number) => {
   if (d === null || d === undefined) return "";
@@ -122,6 +150,25 @@ export const delivery = (d: Domain.Delivery | null | undefined, now: number) => 
     ? `${behind}, stalled`
     : `${behind}, retry ${d.retry.attempt} in ${span(d.retry.at - now)}`;
 };
+
+/**
+ * A host's row for people: its agent's connection, what it runs and boots, and when its agent said so.
+ * `unknown` when its agent sent no system, as one from before agents reported it.
+ */
+export const hostRow = (h: Domain.HostState, now: number) => [
+  h.host,
+  h.agent,
+  h.connected ? "connected" : h.leftAt === null ? "away" : `away ${span(now - h.leftAt)}`,
+  ...(h.reportedAt === null
+    ? ["never reported", "", ""]
+    : h.running === null
+      ? ["unknown", "", `reported ${ago(now - h.reportedAt)}`]
+      : [
+          h.running,
+          h.profile === h.running ? "boots it" : `boots ${h.profile}`,
+          `reported ${ago(now - h.reportedAt)}`,
+        ]),
+];
 
 /** A duration for people: `12 s`, `1m 52s`. */
 export const took = (ms: number) => {
@@ -379,7 +426,10 @@ export const mergeQueue = (queue: Domain.MergeQueue) =>
             `  ${i + 1}`,
             `#${r.pr}`,
             r.status,
-            [r.run === null ? "no run yet" : queueRun(r.run), r.message]
+            [
+              r.status === "dropped" ? null : r.run === null ? "no run yet" : queueRun(r.run),
+              r.message,
+            ]
               .filter((part) => part !== null)
               .join("; "),
           ]),
@@ -389,7 +439,7 @@ export const mergeQueue = (queue: Domain.MergeQueue) =>
 /**
  * Where one pull request stands in the merge queue, such as `#198 waiting, 2 of 3 for main, behind #200
  * (updating: run studienbuch-2028 running, check waits for a task slot); its run studienbuch-2020 passed`.
- * Null when it doesn't wait.
+ * A dropped one says why: `#198 dropped: merging main conflicts in a.ts; …`. Null when it doesn't wait.
  */
 export const position = (queue: Domain.MergeQueue, pr: number) => {
   const base = queue.find((b) => b.requests.some((r) => r.pr === pr));
@@ -397,6 +447,10 @@ export const position = (queue: Domain.MergeQueue, pr: number) => {
   if (base === undefined) return null;
   const at = base.requests.findIndex((r) => r.pr === pr);
   const request = base.requests[at]!;
+
+  if (request.status === "dropped") return `#${pr} dropped: ${request.message}`;
+  // Dropped requests wait for nothing, so they take no place in line.
+  const line = base.requests.filter((r) => r.status !== "dropped");
   const h = base.hold;
   const holds = h?._tag === "Update" && h.pr === pr;
   // A holder's own run is its update's, which the newest run of the pull request only becomes once it starts.
@@ -412,10 +466,30 @@ export const position = (queue: Domain.MergeQueue, pr: number) => {
           : `behind ${hold(h)}`;
 
   return [
-    `#${pr} ${request.status}, ${at + 1} of ${base.requests.length} for ${base.base}${where === null ? "" : `, ${where}`}`,
+    `#${pr} ${request.status}, ${line.indexOf(request) + 1} of ${line.length} for ${base.base}${where === null ? "" : `, ${where}`}`,
     run === null ? "no run yet" : `its ${queueRun(run)}`,
     request.message,
   ]
     .filter((part) => part !== null)
     .join("; ");
 };
+
+/**
+ * What `calder merge <project> <pr>` says: why a dropped request stays out, or where it waits (`position`,
+ * undefined when the controller couldn't say), after what Calder last refused when asking again queued it, and
+ * how its caller hears what happens next.
+ */
+export const requested = (
+  project: string,
+  request: Domain.MergeRequested,
+  position: string | null | undefined,
+) =>
+  request.status === "dropped"
+    ? [`${project} #${request.pr} dropped: ${request.message}`]
+    : [
+        ...(request.refused === undefined
+          ? []
+          : [`${project} #${request.pr} was out of the queue: ${request.refused}`]),
+        `${project} ${position ?? `#${request.pr} ${request.status}`}; Calder merges it once it is green and up to date${position === undefined ? " (the controller didn't say where it waits)" : ""}`,
+        `Calder comments on #${request.pr} whenever it holds, drops or refuses it, and #${request.pr} reads merged once it lands: watch the pull request instead of running calder merge again`,
+      ];

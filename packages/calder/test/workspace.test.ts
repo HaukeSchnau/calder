@@ -1,7 +1,18 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import { existsSync, mkdirSync, mkdtempSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Workspace from "#/worker/Workspace.ts";
@@ -42,5 +53,29 @@ describe("Workspace", () => {
       yield* open(root, "a");
       expect(Date.now() - statSync(root).mtimeMs).toBeLessThan(60_000);
     }),
+  );
+  it.effect(
+    "replaces a link a job left as the slot, its checkout or its cache, and leaves what it points at alone",
+    () =>
+      Effect.gen(function* () {
+        const dir = mkdtempSync(join(tmpdir(), "calder-slot-"));
+        const outside = join(dir, "outside");
+        mkdirSync(outside);
+        writeFileSync(join(outside, "keep"), "");
+        const root = join(dir, "slot-0");
+        mkdirSync(root);
+        symlinkSync(outside, join(root, "src"));
+        symlinkSync(outside, join(root, "cache"));
+
+        const slot = yield* open(root, "a");
+        expect(lstatSync(slot.src).isDirectory()).toBe(true);
+        expect(lstatSync(slot.cache).isDirectory()).toBe(true);
+
+        rmSync(root, { recursive: true });
+        symlinkSync(outside, root);
+        yield* open(root, "a");
+        expect(lstatSync(root).isDirectory()).toBe(true);
+        expect(readdirSync(outside)).toEqual(["keep"]);
+      }),
   );
 });

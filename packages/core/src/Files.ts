@@ -1,3 +1,5 @@
+import { strict } from "./Options.ts";
+
 /**
  * What a task reads. Keys are made of git tree ids of these paths at the revision, so a task is
  * reused only when its inputs are byte-identical. Every path and pattern must match a file at the
@@ -43,6 +45,13 @@ export const workspace = (...dirs: ReadonlyArray<string>): Files => ({
  */
 export const glob = (...patterns: ReadonlyArray<string>): Files => ({ _tag: "Glob", patterns });
 
+export interface ImportsOptions {
+  readonly aliases?: { readonly [prefix: string]: string };
+  readonly types?: boolean;
+}
+
+const checkImports = strict<ImportsOptions>("Files.imports", { aliases: true, types: true });
+
 /**
  * Files matching the globs and every repository file they import, transitively: relative paths,
  * workspace packages through their `exports`, and `aliases` (an import prefix and the path it stands
@@ -55,16 +64,17 @@ export const glob = (...patterns: ReadonlyArray<string>): Files => ({ _tag: "Glo
  */
 export const imports = (
   patterns: string | ReadonlyArray<string>,
-  options: {
-    readonly aliases?: { readonly [prefix: string]: string };
-    readonly types?: boolean;
-  } = {},
-): Files => ({
-  _tag: "Imports",
-  patterns: typeof patterns === "string" ? [patterns] : patterns,
-  aliases: options.aliases ?? {},
-  types: options.types ?? false,
-});
+  options: ImportsOptions = {},
+): Files => {
+  checkImports(options);
+
+  return {
+    _tag: "Imports",
+    patterns: typeof patterns === "string" ? [patterns] : patterns,
+    aliases: options.aliases ?? {},
+    types: options.types ?? false,
+  };
+};
 
 export const union = (...members: ReadonlyArray<Files>): Files => ({ _tag: "Union", members });
 

@@ -5,6 +5,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { Calder } from "@calder-ci/core";
 import { appAttr, type PlannedStep, type PlanSpec, type Pool, type Records } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
+import type { Away } from "./Agents.ts";
 import * as Trust from "./Trust.ts";
 
 /**
@@ -723,6 +724,31 @@ export const liveBuilds = (project: string) =>
   }).pipe(Effect.orDie);
 
 /**
+ * Whether a superseded run's deploy of step `name` with `key` should stop: another active run of its
+ * branch or pull request builds that step with another key, and no active run of the project has a step
+ * that hasn't ended, may take an earlier result (`reusable`) and has this key. A newer run that fails before it knows its key, or still plans,
+ * stops nothing.
+ */
+export const builtInstead = (run: RunRow, name: string, key: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    const rows = yield* sql<{ readonly other: number; readonly same: number }>`
+      select
+        exists (select 1 from runs r join steps s on s.run_id = r.id
+          where r.project = ${run.project} and r.id != ${run.id} and r.status in ('queued', 'planning', 'running')
+            and r.branch is ${run.branch} and r.pr is ${run.pr} and s.name = ${name} and s.status in ('pending', 'queued', 'running') and s.key != ${key}) as other,
+        exists (select 1 from runs r join steps s on s.run_id = r.id
+          where r.project = ${run.project} and r.id != ${run.id} and r.status in ('queued', 'planning', 'running')
+            and s.key = ${key} and s.status in ('pending', 'queued', 'running')
+            and json_extract(s.spec, '$.neverReuse') = 0
+            and (r.reuse = 'all'
+              or (r.reuse = 'builds' and json_array_length(s.spec, '$.task.outputs') > 0))) as same`;
+
+    return rows[0]?.other === 1 && rows[0]?.same === 0;
+  }).pipe(Effect.orDie);
+
+/**
  * The active runs a new run of `sha` replaces, since a newer revision makes them pointless: runs of older
  * revisions of the same pull request, or of the same branch for a push or a check. A push also replaces
  * scheduled runs of older revisions of its branch. Their deploys would skip anyway once the branch moved on,
@@ -782,6 +808,49 @@ export const counts = (runIds: ReadonlyArray<string>) =>
 
 export const runsWithCounts = (rows: ReadonlyArray<RunRow>) =>
   Effect.map(counts(rows.map((r) => r.id)), (c) => rows.map((r) => run(r, c.get(r.id) ?? {})));
+
+/**
+ * The deploys `run` waits for when they are all it waits for and their hosts' agents are away, such as a
+ * deploy of a laptop that sleeps for days, or null: it runs, and each of its queued and running steps is a
+ * deploy of such a host. Its pending steps wait for those, or as setups for the tasks that would ask for
+ * them. One whose upstream just ended is queued within a few statements.
+ */
+export const awayOnly = (
+  run: { readonly id: string; readonly status: string },
+  awaySince: (host: string) => Effect.Effect<Away | null>,
+) =>
+  Effect.gen(function* () {
+    if (run.status !== "running") return null;
+    const sql = yield* SqlClient.SqlClient;
+
+    const steps = yield* sql<{
+      name: string;
+      host: string | null;
+    }>`select name, json_extract(spec, '$.deploy.host') as host
+      from steps where run_id = ${run.id} and status in ('queued', 'running') order by position`;
+
+    const away: Array<Domain.AwayDeploy> = [];
+
+    for (const { name, host } of steps) {
+      const since = host === null ? null : yield* awaySince(host);
+
+      if (host === null || since === null) return null;
+      away.push({ step: name, host, ...since });
+    }
+
+    return away.length === 0 ? null : away;
+  }).pipe(Effect.orDie);
+
+/** `runsWithCounts`, each running run with the deploys it only waits for while their hosts are away (`awayOnly`). */
+export const runsWithAway = (
+  rows: ReadonlyArray<RunRow>,
+  awaySince: (host: string) => Effect.Effect<Away | null>,
+) =>
+  Effect.flatMap(runsWithCounts(rows), (runs) =>
+    Effect.forEach(runs, (run) =>
+      Effect.map(awayOnly(run, awaySince), (away) => (away === null ? run : { ...run, away })),
+    ),
+  );
 
 export interface TestRow {
   readonly run_id: string;

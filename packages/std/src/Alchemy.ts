@@ -10,6 +10,7 @@ import {
   type Step,
   Task,
 } from "@calder-ci/core";
+import { strict } from "@calder-ci/core/Options";
 import type * as Schema from "effect/Schema";
 import * as Release from "./Release.ts";
 
@@ -50,6 +51,17 @@ export interface Stack<A = void> {
    */
   readonly outputs?: { readonly name: string; readonly schema: Schema.Decoder<A> };
 }
+
+const checkStack = strict<Stack<unknown>>("Alchemy stack", {
+  shell: true,
+  setup: true,
+  runner: true,
+  env: true,
+  dir: true,
+  config: true,
+  secrets: true,
+  outputs: true,
+});
 
 /**
  * Store paths a deploy hands the stack, by the environment variable that gets each path, such as
@@ -180,6 +192,21 @@ const run = <A>(stack: Stack<A>, verb: "deploy" | "destroy" | "plan", stage: Rea
 const valueOf = <A>(stack: Stack<A>) =>
   stack.outputs === undefined ? {} : { value: { path: outputsFile, schema: stack.outputs.schema } };
 
+export interface DeployOptions {
+  readonly stage: string;
+  /** The step's name, `deploy-<stage>` by default. */
+  readonly name?: string;
+  readonly after?: ReadonlyArray<Step.Any>;
+  readonly artifacts?: Artifacts;
+}
+
+const checkDeploy = strict<DeployOptions>("Alchemy.deploy", {
+  stage: true,
+  name: true,
+  after: true,
+  artifacts: true,
+});
+
 /**
  * `alchemy deploy --stage <stage>`, holding the project's deploy lease: one deploy at a time, and a
  * run that a newer one replaced doesn't deploy. On a push, it doesn't deploy once the branch moved
@@ -188,17 +215,12 @@ const valueOf = <A>(stack: Stack<A>) =>
  * state, except in a rerun of a run where it passed with the same key and secrets and no newer run
  * deployed since (`calder rerun --force` runs it). Its value is the stack's `outputs`.
  */
-export const deploy = <A = void>(
-  stack: Stack<A>,
-  options: {
-    readonly stage: string;
-    /** The step's name, `deploy-<stage>` by default. */
-    readonly name?: string;
-    readonly after?: ReadonlyArray<Step.Any>;
-    readonly artifacts?: Artifacts;
-  },
-) =>
-  Task.make(options.name ?? `deploy-${options.stage}`, {
+export const deploy = <A = void>(stack: Stack<A>, options: DeployOptions) => {
+  const name = options.name ?? `deploy-${options.stage}`;
+  checkStack(stack, name);
+  checkDeploy(options, name);
+
+  return Task.make(name, {
     ...shellOf(stack),
     setup: stack.setup,
     after: options.after ?? [],
@@ -208,6 +230,15 @@ export const deploy = <A = void>(
     ...(options.artifacts === undefined ? {} : { artifacts: options.artifacts }),
     ...valueOf(stack),
   });
+};
+
+export interface PlanOptions {
+  readonly stage: string;
+  readonly name?: string;
+  readonly artifacts?: Artifacts;
+}
+
+const checkPlan = strict<PlanOptions>("Alchemy.plan", { stage: true, name: true, artifacts: true });
 
 /**
  * `alchemy plan --stage <stage>`: what a deploy of the revision would change, without changing anything,
@@ -215,51 +246,71 @@ export const deploy = <A = void>(
  * evaluate or whose provider or state store refuses it. It takes no lease and runs every time. A stack that
  * reads the deploy's `artifacts` while it plans gets them too.
  */
-export const plan = <A>(
-  stack: Stack<A>,
-  options: { readonly stage: string; readonly name?: string; readonly artifacts?: Artifacts },
-) =>
-  Task.make(options.name ?? `plan-${options.stage}`, {
+export const plan = <A>(stack: Stack<A>, options: PlanOptions) => {
+  const name = options.name ?? `plan-${options.stage}`;
+  checkStack(stack, name);
+  checkPlan(options, name);
+
+  return Task.make(name, {
     ...shellOf(stack),
     setup: stack.setup,
     reuse: "never",
     run: run(stack, "plan", [{ text: stageName(options.stage) }]),
     ...(options.artifacts === undefined ? {} : { artifacts: options.artifacts }),
   });
+};
+
+export interface ReadyOptions<A> {
+  readonly name: string;
+  readonly readiness: (outputs: A) => string;
+}
+
+const checkReady = strict<ReadyOptions<any>>("Alchemy.ready", { name: true, readiness: true });
 
 /**
  * Waits until the URL `readiness` reads from the deploy's outputs reports the run's revision as its
  * JSON `revision`. Its value is the deploy's outputs, so steps after it can read them.
  */
-export const ready = <A>(
-  deployed: Step.Step<A, any, any, any, any>,
-  options: { readonly name: string; readonly readiness: (outputs: A) => string },
-) =>
-  Action.make(options.name, { needs: { outputs: deployed } }, function* ({ outputs }) {
+export const ready = <A>(deployed: Step.Step<A, any, any, any, any>, options: ReadyOptions<A>) => {
+  checkReady(options, options.name);
+
+  return Action.make(options.name, { needs: { outputs: deployed } }, function* ({ outputs }) {
     const current = yield* CurrentRun;
     yield* Release.awaitReadiness(options.readiness(outputs), current.revision);
 
     return outputs;
   });
+};
+
+export interface PreviewOptions<A> {
+  readonly url: (pr: number, outputs: A) => string;
+  readonly after?: ReadonlyArray<Step.Any>;
+  /** Steps the deploy waits for on its critical path, such as a smoke test of what it deploys (`Task.make`'s `gate`). */
+  readonly gate?: ReadonlyArray<Step.Any>;
+  readonly artifacts?: Artifacts;
+  readonly readiness?: (outputs: A) => string;
+  /** `Task`'s `skipCode`: the stack exits with it when it deploys no preview this time. */
+  readonly skipCode?: number;
+}
+
+const checkPreview = strict<PreviewOptions<any>>("Alchemy.preview", {
+  url: true,
+  after: true,
+  gate: true,
+  artifacts: true,
+  readiness: true,
+  skipCode: true,
+});
 
 /**
  * A pull request's own stage, `pr-<number>`, for `On.preview`: deployed on every update, holding the
  * pull request's lease so its deploys take turns, then linked from Calder's comment on the pull request. `url` gets the stack's `outputs` too, such as a preview's
  * URL. With `readiness`, the link waits until the preview reports the pull request's revision.
  */
-export const preview = <A = void>(
-  stack: Stack<A>,
-  options: {
-    readonly url: (pr: number, outputs: A) => string;
-    readonly after?: ReadonlyArray<Step.Any>;
-    /** Steps the deploy waits for on its critical path, such as a smoke test of what it deploys (`Task.make`'s `gate`). */
-    readonly gate?: ReadonlyArray<Step.Any>;
-    readonly artifacts?: Artifacts;
-    readonly readiness?: (outputs: A) => string;
-    /** `Task`'s `skipCode`: the stack exits with it when it deploys no preview this time. */
-    readonly skipCode?: number;
-  },
-) => {
+export const preview = <A = void>(stack: Stack<A>, options: PreviewOptions<A>) => {
+  checkStack(stack, "preview");
+  checkPreview(options, "preview");
+
   const upload = Task.make("preview", {
     ...shellOf(stack),
     setup: stack.setup,
@@ -288,11 +339,14 @@ export const preview = <A = void>(
 };
 
 /** Removes a closed pull request's stage, for `On.pullRequestClosed`, holding the pull request's lease like its previews. */
-export const destroy = <A>(stack: Stack<A>) =>
-  Task.make("destroy-preview", {
+export const destroy = <A>(stack: Stack<A>) => {
+  checkStack(stack, "destroy-preview");
+
+  return Task.make("destroy-preview", {
     ...shellOf(stack),
     setup: stack.setup,
     lease: true,
     reuse: "never",
     run: run(stack, "destroy", [{ text: "pr-" }, Cmd.pullRequest]),
   });
+};

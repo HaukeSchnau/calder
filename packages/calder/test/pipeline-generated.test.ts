@@ -8,7 +8,10 @@ import { drive } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
-/** Plans a run of `event` that names `generated` and runs nothing, and says what main's merges then build. */
+/**
+ * Plans a run of `event` that names `generated` and `regenerated` and runs nothing, and says what main's
+ * merges then build and regenerate.
+ */
 const kept = (event: Domain.Event) =>
   Effect.gen(function* () {
     let generated: unknown = "unread";
@@ -16,7 +19,10 @@ const kept = (event: Domain.Event) =>
     yield* drive({
       steps: [],
       event,
-      plan: { generated: ["packages.aarch64-linux.generated"] },
+      plan: {
+        generated: ["packages.aarch64-linux.generated"],
+        regenerated: [{ files: ["nix/pnpm-deps.json"], run: "nix/update-pnpm-hash.sh" }],
+      },
       unplanned: true,
       meanwhile: Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
@@ -32,9 +38,13 @@ const kept = (event: Domain.Event) =>
 
         const rows = yield* sql<{
           generated: string;
-        }>`select generated from pipeline_generated where project = 'app' and branch = 'main'`;
+          regenerated: string;
+        }>`select generated, regenerated from pipeline_generated where project = 'app' and branch = 'main'`;
 
-        generated = rows[0] === undefined ? null : JSON.parse(rows[0].generated);
+        generated =
+          rows[0] === undefined
+            ? null
+            : [...JSON.parse(rows[0].generated), ...JSON.parse(rows[0].regenerated)];
       }).pipe(Effect.orDie),
     });
 
@@ -46,6 +56,7 @@ describe("the generated outputs a merge into a branch builds", () => {
     Effect.gen(function* () {
       expect(yield* kept({ _tag: "Push", branch: "main" })).toEqual([
         "packages.aarch64-linux.generated",
+        { files: ["nix/pnpm-deps.json"], run: "nix/update-pnpm-hash.sh" },
       ]);
     }),
   );

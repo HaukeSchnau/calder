@@ -1,6 +1,7 @@
 import * as Duration from "effect/Duration";
 import * as Schema from "effect/Schema";
 import { Failure, Result } from "./Calder.ts";
+import { strict } from "./Options.ts";
 import { make as makeStep, type Step } from "./Step.ts";
 
 /** What a host deploy did: the system the host ran before and the one it runs now, which its probes passed on. */
@@ -59,6 +60,21 @@ export interface Options {
   readonly name?: string;
 }
 
+const check = strict<Options>("Deploy.host", {
+  host: true,
+  system: true,
+  probes: true,
+  after: true,
+  afterEnded: true,
+  name: true,
+});
+
+const checkProbes = strict<NonNullable<Options["probes"]>>("Deploy.host probes", {
+  units: true,
+  urls: true,
+  within: true,
+});
+
 /**
  * Deploys a host from the default branch: the controller hands the step to the agent that deploys `host`,
  * and waits while that agent is away, such as on a host that sleeps, without waking it. The agent takes
@@ -67,8 +83,13 @@ export interface Options {
  * switches through the host's switch command, runs the probes, and goes back to the system it ran when the
  * switch or a probe fails. A host that already runs the system only runs the probes. Trusted runs only.
  */
-export const host = (options: Options): Step<Deployed, DeployFailed> =>
-  makeStep("deploy", options.name ?? `deploy-${options.host}`, {
+export const host = (options: Options): Step<Deployed, DeployFailed> => {
+  const name = options.name ?? `deploy-${options.host}`;
+  check(options, name);
+
+  if (options.probes !== undefined) checkProbes(options.probes, name);
+
+  return makeStep("deploy", name, {
     _tag: "Deploy",
     host: options.host,
     system: options.system,
@@ -80,3 +101,4 @@ export const host = (options: Options): Step<Deployed, DeployFailed> =>
     after: options.after ?? [],
     afterEnded: options.afterEnded ?? [],
   }) as Step<Deployed, DeployFailed>;
+};

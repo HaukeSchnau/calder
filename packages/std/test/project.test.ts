@@ -146,6 +146,14 @@ describe("Project.standard", () => {
           preflight: () => Effect.void,
           deploy: (r: { readonly storePath: string }) =>
             Effect.sync(() => deployed.push(`${host} ${r.storePath}`)),
+          status: Effect.sync(() => ({
+            revision,
+            pending: null,
+            deferred: null,
+            healthy: true,
+            updating: false,
+            lastFailure: null,
+          })),
         });
 
         const revision = Sha.make("4b825dc642cb6eb9a060e54bf8d69288fbee4904");

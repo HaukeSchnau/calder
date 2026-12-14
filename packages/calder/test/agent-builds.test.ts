@@ -53,6 +53,8 @@ const builder = (
   live: false,
   first: false,
   stale: false,
+  refusing: null,
+  leftAt: null,
 });
 
 /**

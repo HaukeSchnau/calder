@@ -1,6 +1,8 @@
 import * as Effect from "effect/Effect";
+import { randomBytes } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -8,6 +10,7 @@ import {
   rmSync,
   statfsSync,
   statSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -52,6 +55,19 @@ const remove = (path: string) =>
 const snapshotDir = (root: string) => join(dirname(root), ".deps");
 
 /**
+ * Removes what a job left at `path` in place of a directory, such as a link, which the checkout and the
+ * cleanup would otherwise follow out of the slot, and says whether it did. Unlinking never follows a link.
+ */
+const unlinkOther = (path: string) => {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+
+  if (stat === undefined || stat.isDirectory()) return false;
+  unlinkSync(path);
+
+  return true;
+};
+
+/**
  * Marks a slot or a snapshot as just used, by its modification time: the host's retention removes
  * slots unused for some days (retention.nix, agent-retention.py), and the cleanup here keeps the most
  * recently used snapshots. A snapshot or a slot cloned from one starts with the modification time it
@@ -75,6 +91,7 @@ export const open = (root: string, deps: string | null) =>
     const snapshots = deps !== null && isBtrfs(dirname(root));
     const snapshot = deps === null ? null : join(snapshotDir(root), deps);
     let restored = false;
+    unlinkOther(root);
 
     if (snapshots && snapshot !== null && read(marker) !== deps && existsSync(snapshot)) {
       if (existsSync(root)) yield* remove(root);
@@ -88,6 +105,9 @@ export const open = (root: string, deps: string | null) =>
 
     const src = join(root, "src");
     const cache = join(root, "cache");
+
+    // What the setup installed went with them.
+    if ([src, cache].map(unlinkOther).includes(true)) rmSync(marker, { force: true });
     mkdirSync(src, { recursive: true });
     mkdirSync(cache, { recursive: true });
     const fresh = deps !== null && read(marker) !== deps;
@@ -112,7 +132,8 @@ export const remember = (slot: Slot, deps: string, keep = 3) =>
     // Slots set up for the same key at once race for the snapshot: each takes its own, and only the
     // first rename wins.
     if (!existsSync(target)) {
-      const own = `${target}.${process.pid}`;
+      // Not the process id, which jobs in other units share.
+      const own = `${target}.${randomBytes(8).toString("hex")}`;
       yield* btrfs(["subvolume", "snapshot", slot.root, own]);
 
       const won = yield* Effect.sync(() => {

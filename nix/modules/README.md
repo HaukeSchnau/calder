@@ -81,11 +81,12 @@ that an older Calder starts. The controller's `headroom` does the same for its o
 which the host's Nix daemon builds outside the jobs' slice, and `publish`, the host's command that puts
 paths into the binary cache, publishes their outputs; it runs as the agent's user.
 
-Its retention (`retention`, on by default) runs daily for each pool as the pool's user, at an instant
+Its retention (`retention`, on by default) runs hourly for each pool as the pool's user, at an instant
 no job of the pool runs: each job holds a shared lock on its pool's workspaces
 (`flock --shared /var/lib/calder-jobs/workspaces/<pool>`) and retention takes it alone, so a job that
 starts meanwhile waits for it, and it skips while a process of the pool runs without the lock. It
-removes the slots no job opened for `retention.days` (3), the pipelines extracted (`.revs`) longer
+removes the slots no job opened for `retention.days` (3), each project's slots past `retention.keep`
+(the agent's `slots`, which the controller numbers each agent's jobs within), the pipelines extracted (`.revs`) longer
 ago, the projects left without a slot, the shell roots of jobs that died, then the pnpm store's
 files no slot links any more, and every `retention.homeDays` (7) empties the pool's home, which
 holds only caches. Slots are most of the space, through the store their `node_modules` link
@@ -101,5 +102,5 @@ job. On a Mac the agent's plist names a fixed start script, so a switch leaves i
 
 `checks.<system>.calder-agent-retention`, `calder-agent-slots`, `calder-linux-vm` and `calder-workspace-retention` run the
 helpers' unit tests. `checks.x86_64-linux.calder-switch` boots a VM whose agent user switches through
-`calder-switch` and back, and `calder-job-tokens` one whose job reads its own token and no other job's
-of its pool; both need KVM.
+`calder-switch` and back, and `calder-job-sandbox` one whose job reads its own token and no other job's
+of its pool, and whose pull request's job has a link up beside loopback but no route out; both need KVM.

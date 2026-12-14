@@ -9,6 +9,7 @@ describe("an agent's units", () => {
   it("forward a worker's routes to the controller and nothing else", () => {
     for (const route of [
       "/worker",
+      "/health",
       "/store",
       "/outputs",
       "/git/app.git/info/refs",

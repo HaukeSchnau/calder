@@ -5,6 +5,7 @@ import {
   Event,
   Fleet,
   Git,
+  type HostStatus,
   type Lease,
   Rejected,
   Sha,
@@ -20,11 +21,24 @@ import * as Release from "#/Release.ts";
 const revision = Sha.make("4b825dc642cb6eb9a060e54bf8d69288fbee4904");
 const release = StorePath.make("/nix/store/0000000000000000000000000000000a-release");
 
+/** The status of a host whose active revision is `active`, without an update in flight. */
+const idle = (active: string | null): HostStatus => ({
+  revision: active,
+  pending: null,
+  deferred: null,
+  healthy: true,
+  updating: false,
+  lastFailure: null,
+});
+
+const activated = Effect.succeed(idle(revision));
+
 const promoting = (
   lease: Lease,
   head: () => Sha = () => revision,
   releases: StorePath | Release.Releases = release,
   published: Array<string> = [],
+  descriptor: unknown = {},
 ) =>
   Effect.provide(Release.promote(releases), [
     Layer.succeed(CurrentRun, {
@@ -35,7 +49,7 @@ const promoting = (
       trust: "trusted",
       event: Event.push("main"),
       system: "x86_64-linux",
-      descriptor: Effect.succeed({}),
+      descriptor: Effect.succeed(descriptor),
     }),
     Layer.succeed(Fleet, { deploying: () => Effect.succeed(lease) }),
     Layer.succeed(Git, { head: () => Effect.sync(head) }),
@@ -69,6 +83,7 @@ describe("Release.promote", () => {
         system: "x86_64-linux",
         preflight: () => Effect.sync(() => touched.push("preflight")),
         deploy: () => Effect.sync(() => touched.push("deploy")),
+        status: activated,
       };
 
       const error = yield* Effect.flip(
@@ -97,6 +112,7 @@ describe("Release.promote", () => {
         return touched.length <= refusals ? Effect.fail(refused) : Effect.void;
       }),
     deploy: () => Effect.sync(() => touched.push("deploy")),
+    status: activated,
   });
 
   it.effect("waits for the switch that gives a host the release's topology, then deploys", () =>
@@ -168,6 +184,7 @@ describe("Release.promote", () => {
     preflight: () => Effect.void,
     deploy: (r: { readonly storePath: StorePath }) =>
       Effect.sync(() => deployed.push(`${host} ${r.storePath}`)),
+    status: activated,
   });
 
   it.effect("gives each host the release of its system and publishes each one a host needs", () =>
@@ -222,5 +239,144 @@ describe("Release.promote", () => {
       );
       expect([...deployed, ...published]).toEqual([]);
     }),
+  );
+
+  const previous = "0000000000000000000000000000000000000002";
+
+  /** A host that accepts the release and then answers `statuses` in turn, the last one from then on. */
+  const answering = (
+    host: string,
+    statuses: ReadonlyArray<HostStatus | null>,
+    asked: Array<string>,
+  ) => ({
+    host,
+    system: "x86_64-linux",
+    preflight: () => Effect.void,
+    deploy: () => Effect.void,
+    status: Effect.sync(() => {
+      asked.push(host);
+
+      return statuses[Math.min(asked.filter((h) => h === host).length, statuses.length) - 1]!;
+    }),
+  });
+
+  const held = (...targets: ReadonlyArray<ReturnType<typeof answering>>): Lease => ({
+    _tag: "Held",
+    fence: 1,
+    targets,
+    unreachable: [],
+  });
+
+  it.effect(
+    "waits while a host updates, past the old request's two minutes, until it activates",
+    () =>
+      Effect.gen(function* () {
+        const asked: Array<string> = [];
+        const updating = { ...idle(previous), pending: revision, updating: true };
+        const statuses = [...Array.from({ length: 36 }, () => updating), idle(revision)];
+
+        const promotion = yield* Effect.forkChild(
+          promoting(held(answering("dev", statuses, asked))),
+        );
+
+        yield* TestClock.adjust("2 minutes");
+        expect(promotion.pollUnsafe()).toBeUndefined();
+        yield* TestClock.adjust("1 minute");
+        expect(yield* Fiber.join(promotion)).toEqual(
+          Release.Live.make({ revision, hosts: ["dev"] }),
+        );
+        expect(asked).toHaveLength(37);
+      }),
+  );
+
+  it.effect("counts a host that waits for idle as delivered", () =>
+    Effect.gen(function* () {
+      const asked: Array<string> = [];
+
+      const deferred = {
+        ...idle(previous),
+        pending: revision,
+        deferred: { task: "wait-for-idle" },
+      };
+
+      const result = yield* promoting(
+        held(answering("dev", [deferred], asked), answering("srv-1", [idle(revision)], asked)),
+      );
+
+      expect(result).toEqual(Release.Live.make({ revision, hosts: ["dev", "srv-1"] }));
+    }),
+  );
+
+  it.effect(
+    "fails naming the host and exit code when the host's update for the revision failed",
+    () =>
+      Effect.gen(function* () {
+        const asked: Array<string> = [];
+
+        const failed = {
+          ...idle(previous),
+          healthy: false,
+          lastFailure: { revision, exitCode: 3 },
+        };
+
+        const error = yield* Effect.flip(promoting(held(answering("dev", [failed], asked))));
+
+        expect(error).toEqual(
+          Release.UpdateFailed.make({ host: "dev", revision, exitCode: 3, incompatible: true }),
+        );
+        expect(error.message).toBe(
+          "dev rejected the release: its update to 4b825dc642cb exited with 3: the release is incompatible with the host",
+        );
+      }),
+  );
+
+  it.effect(
+    "settles an older host, which answered the deploy only after its update, at the first read",
+    () =>
+      Effect.gen(function* () {
+        const asked: Array<string> = [];
+        const result = yield* promoting(held(answering("dev", [idle(revision)], asked)));
+
+        expect(result).toEqual(Release.Live.make({ revision, hosts: ["dev"] }));
+        expect(asked).toEqual(["dev"]);
+      }),
+  );
+
+  it.effect(
+    "gives a host 10 minutes plus its pre-deploy and health startup timeouts, then names what it last showed",
+    () =>
+      Effect.gen(function* () {
+        const asked: Array<string> = [];
+
+        const descriptor = {
+          release: {
+            preDeployTasks: { "wait-for-idle": { timeoutSec: 900 } },
+            health: { startupTimeoutSec: 1800 },
+          },
+        };
+
+        const promotion = yield* Effect.forkChild(
+          promoting(
+            held(answering("dev", [idle(previous)], asked)),
+            undefined,
+            release,
+            [],
+            descriptor,
+          ),
+        );
+
+        yield* TestClock.adjust("54 minutes");
+        expect(promotion.pollUnsafe()).toBeUndefined();
+        yield* TestClock.adjust("1 minute");
+        const error = yield* Effect.flip(Fiber.join(promotion));
+
+        expect(error).toEqual(
+          Release.Unsettled.make({
+            host: "dev",
+            revision,
+            seen: "active 000000000000, pending none",
+          }),
+        );
+      }),
   );
 });

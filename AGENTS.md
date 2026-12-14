@@ -16,7 +16,8 @@ The README explains how Calder works. These are the traps agents walked into any
 2. **Taking a green run or a typecheck as proof of a controller or `std` change.** The deployed controller plans
    and drives Calder's run of your pull request, so the run proves the tests and flake checks, not the new
    behavior. A `ci.ts` that typechecks against your workspace's `std` still runs under the deployed one until the
-   controller restarts, and the old `std` drops an option it doesn't know without an error. After the restart,
+   controller restarts. A `std` older than Calder #228 drops an option it doesn't know without an error;
+   since then the plan fails, naming the option and the Calder build that planned. After the restart,
    read the step's command in `calder logs <run> <step>`.
 3. **Designing for hardware Hauke doesn't have.** He isn't getting another box, so Calder has to get faster on the
    machines the fleet has. srv-2 deploys through Calder like every other host, and he refused keeping it manual as

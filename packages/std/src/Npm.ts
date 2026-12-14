@@ -1,4 +1,5 @@
 import { cmd, type Flake, Secret, type Setup, type Step, Task } from "@calder-ci/core";
+import { strict } from "@calder-ci/core/Options";
 import * as Schema from "effect/Schema";
 
 export interface PublishOptions {
@@ -19,6 +20,17 @@ export interface PublishOptions {
   /** Steps that must pass first, such as the checks. */
   readonly after?: ReadonlyArray<Step.Any>;
 }
+
+const check = strict<PublishOptions>("Npm.publish", {
+  shell: true,
+  setup: true,
+  token: true,
+  dir: true,
+  registry: true,
+  access: true,
+  name: true,
+  after: true,
+});
 
 /** A publish step's value: where the package's version stands on the registry. */
 export const Release = Schema.Struct({
@@ -88,8 +100,10 @@ release staged "$(json "$stage")" true`;
  * versions, and a prerelease (`1.2.0-beta.1`) is tagged `next`, every other version `latest`. The
  * step holds the project's deploy lease, and its value says where the version stands.
  */
-export const publish = (options: PublishOptions) =>
-  Task.make(options.name ?? "publish", {
+export const publish = (options: PublishOptions) => {
+  check(options, options.name);
+
+  return Task.make(options.name ?? "publish", {
     ...(options.shell === undefined ? {} : { shell: options.shell }),
     setup: options.setup,
     after: options.after ?? [],
@@ -100,3 +114,4 @@ export const publish = (options: PublishOptions) =>
     } ${options.access ?? "public"}`,
     value: { path: valueFile, schema: Release },
   });
+};

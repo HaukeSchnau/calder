@@ -334,6 +334,8 @@ export const m1: AgentUsage = {
   live: false,
   first: false,
   stale: false,
+  refusing: null,
+  leftAt: null,
 };
 
 const terminalRun = new Set(["passed", "failed", "cancelled", "errored"]);
@@ -1209,6 +1211,7 @@ export const simulate = (scenario: Scenario) =>
           byUrl: () => ({}),
           train: unused,
           merge: unused,
+          conflicts: unused,
           trainOf: unused,
           push: unused,
         }),
@@ -1250,7 +1253,6 @@ export const simulate = (scenario: Scenario) =>
           fullName: unused,
           pull: unused,
           mergedPull: unused,
-          updatePull: unused,
           mergePull: unused,
           openPulls: unused,
           closedPulls: unused,

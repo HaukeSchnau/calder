@@ -69,6 +69,8 @@ const agent = (
   room: null,
   first: false,
   stale: false,
+  refusing: null,
+  leftAt: null,
   live: false,
   host: null,
 });
@@ -111,6 +113,36 @@ describe("a task that may run on another Linux system", () => {
         systems: ["aarch64-linux"],
       });
       expect(placements.get("lint")).toEqual({ remote: false, offload: false, systems: [] });
+    }),
+  );
+
+  it.live("leaves an agent's slot to the agent that takes it, and takes this host's here", () =>
+    Effect.gen(function* () {
+      const { status, workspaces } = yield* drive({
+        steps: [task("test", ["aarch64-linux"]), task("lint")],
+        agents: () => [agent("m1-linux", "aarch64-linux", 2)],
+      });
+
+      expect(status).toBe("passed");
+      expect(workspaces.get("test")).toEqual({ workspace: null, workspaces: "default-branch/app" });
+      expect(workspaces.get("lint")).toEqual({
+        workspace: "/nonexistent/state/workspaces/default-branch/app/slot-0",
+        workspaces: undefined,
+      });
+    }),
+  );
+
+  it.live("that runs on agents only waits for one while this host has a free slot", () =>
+    Effect.gen(function* () {
+      // Task `offload: "always"`, as Expo.playInternal's, whose Android SDK only an agent's host has.
+      const play = task("play");
+
+      const { status, placements } = yield* drive({
+        steps: [{ ...play, task: { ...play.task!, agentsOnly: true } }],
+      });
+
+      expect(status).toBe("passed");
+      expect(placements.get("play")).toEqual({ remote: true, offload: false, systems: [] });
     }),
   );
 
@@ -416,28 +448,6 @@ describe("a pull request's task", () => {
 
       expect(status).toBe("passed");
       expect(steps.get("android")).toMatchObject({ status: "passed" });
-    }),
-  );
-
-  it.live("doesn't wake an agent's host that said it runs no pull requests' jobs", () =>
-    Effect.gen(function* () {
-      const ran = new Set<string>();
-
-      const { status, roused } = yield* drive({
-        steps: [task("a", ["aarch64-linux"]), task("b", ["aarch64-linux"])],
-        // Away, as a sleeping host's agent is: it has no free slot, but the controller saw what it runs.
-        agents: () => [{ ...agent("m1-linux", "aarch64-linux", 1), connected: false, free: 0 }],
-        event: pullRequest,
-        work: (name) =>
-          Effect.gen(function* () {
-            ran.add(name);
-
-            if (ran.size === 1) yield* Effect.sleep("100 millis");
-          }),
-      });
-
-      expect(status).toBe("passed");
-      expect(roused).not.toContain("aarch64-linux");
     }),
   );
 
