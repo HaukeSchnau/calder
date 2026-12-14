@@ -200,4 +200,45 @@ describe("a trial in a run", () => {
       });
     }),
   );
+
+  it.live("comes only from a run Calder trusts, though its event names the default branch", () =>
+    Effect.gen(function* () {
+      // As a fork's rerun or a push to a branch `untrustedBranches` lists is: a push, run as a fork's.
+      for (const step of [drill, deploy]) {
+        const { jobs, steps } = yield* drive({
+          steps: [build, step],
+          value: (name) => (name === "tower" ? system : null),
+          deploys,
+          untrusted: true,
+          cache: { has: () => Effect.succeed(true), publish: unused },
+          trials: unused,
+        });
+
+        expect(jobs).not.toContain(step.name);
+        expect(steps.get(step.name)).toMatchObject({
+          status: "failed",
+          error: {
+            tag: "DeployRefused",
+            message: "a run Calder doesn't trust deploys no host, tower included",
+          },
+        });
+      }
+    }),
+  );
+
+  it.live("refuses a system that is no store path before anything publishes it", () =>
+    Effect.gen(function* () {
+      const { steps } = yield* drive({
+        steps: [build, drill],
+        value: (name) => (name === "tower" ? "/etc/shadow" : null),
+        deploys,
+        trials: unused,
+      });
+
+      expect(steps.get("drill-tower")).toMatchObject({
+        status: "failed",
+        error: { tag: "DeployRefused", message: "tower has no store path for tower" },
+      });
+    }),
+  );
 });

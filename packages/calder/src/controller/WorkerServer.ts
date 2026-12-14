@@ -12,10 +12,11 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { chmodSync, chownSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
-import { FleetRejected, type RunInfo, Unauthorized, WorkerRpcs } from "#/Protocol.ts";
+import { FleetRejected, type Pool, type RunInfo, Unauthorized, WorkerRpcs } from "#/Protocol.ts";
 import * as Cache from "./Cache.ts";
 import { Comments } from "./Comments.ts";
 import { Config } from "./Config.ts";
+import { Estimates } from "./Estimates.ts";
 import * as Fleet from "./Fleet.ts";
 import { Gitea } from "./Gitea.ts";
 import { Hosts } from "./Hosts.ts";
@@ -71,23 +72,25 @@ export const hostLeaseOf = (
 });
 
 /**
- * Why a run may not deploy `host`, or undefined when it may: only the projects the controller's config
- * lists for the host (`agents.deploys`) may, and only from their default branch, the runs that get its
- * secrets. A host deploy runs the system it names as root, so another branch's pipeline must not name one.
+ * Why a run may not deploy `host` or try a system on it, or undefined when it may: only the projects the
+ * controller's config lists for the host (`agents.deploys`) may, and only from their default branch in a run
+ * Calder trusts, the default branch's pool (Rows `provenanceOf`), whose runs get its secrets. A host deploy
+ * runs the system it names as root, so no other pipeline may name one.
  */
 export const deployRefusal = (
   deploys: Readonly<Record<string, { readonly projects: ReadonlyArray<string> }>>,
-  run: { readonly project: string; readonly event: Domain.Event },
+  run: { readonly project: string; readonly provenance: Pool },
   host: string,
-  defaultBranch: string | undefined,
 ) =>
   deploys[host] === undefined
     ? `the controller's config lists no agent that deploys ${host}`
     : !deploys[host].projects.includes(run.project)
       ? `${run.project} may not deploy ${host} (agents.deploys in the controller's config)`
-      : !Rows.ofDefaultBranch(run.event, defaultBranch)
+      : run.provenance === "trusted"
         ? `only ${run.project}'s default branch deploys ${host}`
-        : undefined;
+        : run.provenance !== "default-branch"
+          ? `a run Calder doesn't trust deploys no host, ${host} included`
+          : undefined;
 
 /** Why a preview of `revision` no longer deploys: its pull request closed, or moved on to another head. */
 export const pullRequestStale = (
@@ -124,6 +127,7 @@ export const handlers = WorkerRpcs.toLayer(
     const hosts = yield* Hosts;
     const fleet = yield* Fleet.Fleet;
     const live = yield* Live;
+    const estimates = yield* Estimates;
     const gitea = yield* Gitea;
     const sql = yield* SqlClient.SqlClient;
     const projects = yield* Projects;
@@ -199,7 +203,7 @@ export const handlers = WorkerRpcs.toLayer(
             // An apply keeps it past the next restart, which then knows its switch never ran (Hosts.ts).
             if (active.spec._tag === "Apply")
               yield* db(
-                sql`update jobs set result = ${JSON.stringify(notStarted)} where id = ${job}`,
+                sql`update jobs set result = ${JSON.stringify(notStarted)} where id = ${job} and result is null`,
               );
             yield* Deferred.succeed(active.result, notStarted);
 
@@ -431,15 +435,21 @@ export const handlers = WorkerRpcs.toLayer(
           const task =
             host !== null || Rows.leased(row === undefined ? undefined : Rows.spec(row).task);
 
+          const stored = host === null ? undefined : yield* db(Rows.loadRun(run.id));
+
           const refused =
             host === null
               ? undefined
-              : deployRefusal(
-                  config.agents?.deploys ?? {},
-                  run,
-                  host.host,
-                  projects.get(project)?.defaultBranch,
-                );
+              : stored === undefined
+                ? `${run.id} is gone`
+                : deployRefusal(
+                    config.agents?.deploys ?? {},
+                    {
+                      project,
+                      provenance: Rows.provenanceOf(stored, projects.get(project)?.defaultBranch),
+                    },
+                    host.host,
+                  );
 
           if (refused !== undefined) return yield* refuse(refused);
 
@@ -478,8 +488,20 @@ export const handlers = WorkerRpcs.toLayer(
               ? null
               : `the deploy lease, which #${holder.run} ${holder.step} holds`;
 
+          // Said to the run's viewers too, as Runs' own waits are.
           const waits = (text: string | null) =>
-            db(sql`update steps set waiting = ${text} where run_id = ${run.id} and name = ${step}`);
+            Effect.gen(function* () {
+              const [changed] = yield* db(sql<Rows.StepRow>`update steps set waiting = ${text}
+                where run_id = ${run.id} and name = ${step} returning *`);
+
+              if (changed === undefined) return;
+              const expected = (yield* estimates.steps(run.project)).get(step) ?? null;
+              yield* live.publish({
+                _tag: "StepChanged",
+                step: Rows.step(changed, expected),
+                failingTests: [],
+              });
+            });
 
           if (reason !== null) yield* waits(reason);
 

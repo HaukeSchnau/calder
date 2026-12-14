@@ -43,7 +43,7 @@ import {
 } from "#/Protocol.ts";
 import { reconnecting } from "#/worker/Client.ts";
 import { config } from "./config.ts";
-import { noTrials, step } from "./drive.ts";
+import { noEstimates, noTrials, step } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -220,7 +220,7 @@ const controllers = (
                 Layer.succeed(Fleet.Fleet)({
                   deployTargets: unused,
                 } as unknown as Fleet.Fleet["Service"]),
-                Layer.succeed(Live)({} as unknown as Live["Service"]),
+                Layer.succeed(Live)({ publish: () => Effect.void } as unknown as Live["Service"]),
                 Layer.succeed(Gitea)({
                   head: () => Effect.succeed("rev-10"),
                 } as unknown as Gitea["Service"]),
@@ -230,6 +230,7 @@ const controllers = (
                 Layer.succeed(Cache)(cache as unknown as Cache["Service"]),
                 Layer.succeed(Comments)({} as unknown as Comments["Service"]),
                 noTrials(),
+                noEstimates,
               ),
             ),
           ),

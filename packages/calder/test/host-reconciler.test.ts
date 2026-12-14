@@ -106,10 +106,10 @@ const trace = (seed: number, steps: number) =>
     // The steps that asked for trials: what each got, and how each is cancelled.
     const asked: Array<string> = [];
     const outcomes = new Map<string, JobResult | null>();
-    const retries = new Map<string, number>();
     // How often each trial's job was placed, and how often when its step was last retried.
     const placements = new Map<string, number>();
     const retriedAt = new Map<string, number>();
+    const startedAt = new Map<string, number>();
     // Trials cancelled before any agent took them.
     const cancelledFirst = new Set<string>();
     const cancels = new Map<string, Deferred.Deferred<void>>();
@@ -282,6 +282,8 @@ const trace = (seed: number, steps: number) =>
     });
 
     let now = yield* incarnate;
+    // Whichever controller runs when the trace ends, also on a violation, stops before the database closes.
+    yield* Effect.addFinalizer(() => Effect.suspend(() => Scope.close(now.scope, Exit.void)));
 
     const settle = Effect.gen(function* () {
       for (let i = 0; i < 40; i++) yield* Effect.yieldNow;
@@ -436,8 +438,8 @@ const trace = (seed: number, steps: number) =>
             );
             outcomes.delete(key);
             ended.delete(key);
-            retries.set(key, (retries.get(key) ?? 0) + 1);
             retriedAt.set(key, placements.get(key) ?? 0);
+            startedAt.set(key, starts.get(key) ?? 0);
             cancelledFirst.delete(key);
             cancels.set(key, Deferred.makeUnsafe<void>());
 
@@ -465,9 +467,12 @@ const trace = (seed: number, steps: number) =>
         if (fence > drawn)
           found.push(`a trial ran under fence ${fence}, which no deploy drew (${drawn})`);
 
+      // At most once per attempt of its step: since its last retry, or ever.
       for (const [key, count] of starts)
-        if (count > 1 + (retries.get(key) ?? 0))
-          found.push(`${key}'s trial started ${count} times`);
+        if (count - (startedAt.get(key) ?? 0) > 1)
+          found.push(
+            `${key}'s trial started ${count - (startedAt.get(key) ?? 0)} times in one attempt`,
+          );
 
       for (const [key, outcome] of outcomes) {
         const how = ended.get(key);
@@ -730,6 +735,64 @@ describe("the host reconciler", () => {
         yield* Deferred.succeed(publishing, "the binary cache doesn't answer");
         expect(yield* Fiber.join(fourth)).toBeNull();
         expect(asked).toHaveLength(1);
+      }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+  it.live(
+    "ends a trial whose job couldn't be written, as on a full disk, instead of leaving its step waiting",
+    () =>
+      Effect.gen(function* () {
+        const db = new DatabaseSync(":memory:");
+        yield* Effect.addFinalizer(() => Effect.sync(() => db.close()));
+        const sql = yield* clientOf(db);
+        yield* Migrator.make({})({
+          loader: Migrator.fromRecord(migrations),
+          table: "calder_migrations",
+        }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
+
+        const full = new Error("ENOSPC: no space left on device, open '/run/calder/jobs/x.token'");
+
+        const apply: ApplyJob = {
+          _tag: "Apply",
+          host: "tower",
+          fence: 0,
+          system: `/nix/store/${"b".repeat(32)}-nixos-system-tower-broken`,
+          probes: { units: [], urls: [], withinMs: 1000 },
+          trial: { run: "fleet-2", step: "drill-tower" },
+        };
+
+        // Jobs fails writing a new job, and following one a restart left.
+        const hosts = yield* Hosts.make({
+          run: () => Effect.die(full),
+          adopted: () => [{ id: "job-adopted", spec: apply }],
+          reattach: () => Effect.die(full),
+          forget: () => Effect.void,
+          leased: () => false,
+          unleased: () => Effect.void,
+        }).pipe(
+          Effect.provideService(Scope.Scope, yield* Scope.Scope),
+          Effect.provideService(SqlClient.SqlClient, sql),
+        );
+
+        const died = {
+          _tag: "Died",
+          message: expect.stringContaining("ENOSPC: no space left on device"),
+        };
+
+        const trial = yield* hosts.trial({
+          host: "tower",
+          system: apply.system,
+          probes: apply.probes,
+          run: "fleet-1",
+          step: "drill-tower",
+          publish: Effect.undefined,
+          onEvent: () => Effect.void,
+          onStart: Effect.void,
+          onWaiting: () => Effect.void,
+          stop: Effect.never,
+        });
+
+        expect(trial).toEqual(died);
+        expect(yield* hosts.settled("fleet-2", "drill-tower")).toEqual(died);
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 });

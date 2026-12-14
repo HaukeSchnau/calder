@@ -4114,13 +4114,12 @@ export const layerCore = Layer.effect(RunsCore)(
           const path = system?._tag === "Passed" ? system.value : null;
 
           const refused =
-            typeof path !== "string"
+            typeof path !== "string" || hashOf(path) === undefined
               ? `${deploy.system} has no store path for ${deploy.host}`
               : deployRefusal(
                   config.agents?.deploys ?? {},
-                  { project: run.project, event: JSON.parse(run.event) as Domain.Event },
+                  { project: run.project, provenance: poolOf(run) },
                   deploy.host,
-                  projects.get(run.project)?.defaultBranch,
                 );
 
           // A refusal needs the pipeline or the controller's config changed, so no rerun retries it (Delivery).
@@ -5054,8 +5053,7 @@ export const layerCore = Layer.effect(RunsCore)(
      */
     const publishSystem = (run: Rows.RunRow, host: string, path: string) =>
       Effect.gen(function* () {
-        if (host === config.host || (!existsSync(path) && (yield* cache.has(path))))
-          return undefined;
+        if (host === config.host || (yield* cache.has(path))) return undefined;
 
         if (!existsSync(path))
           yield* Outputs.realiseBuilt(config.stateDir, run.id, path).pipe(

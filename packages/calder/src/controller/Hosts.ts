@@ -1,4 +1,5 @@
 import type { Domain } from "@calder-ci/api";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -273,15 +274,18 @@ export const make = (world: World) =>
       readonly listener: ReturnType<typeof listener>;
       /** Its agent took it, so it finishes whoever waits. */
       placed: boolean;
+      /** Its job, once its agent took it: the job of its `host_applies` row. */
+      job: string | undefined;
       /** The step that waits: told once the agent took it. */
       started: Effect.Effect<void>;
     }
 
-    const attempt = (placed: boolean, started: Effect.Effect<void>): Attempt => ({
+    const attempt = (job: string | undefined, started: Effect.Effect<void>): Attempt => ({
       outcome: Deferred.makeUnsafe(),
       withdraw: Deferred.makeUnsafe(),
       listener: listener(),
-      placed,
+      placed: job !== undefined,
+      job,
       started,
     });
 
@@ -294,6 +298,30 @@ export const make = (world: World) =>
       Effect.sync(() => {
         if (key !== undefined && attempts.get(key) === attempt) attempts.delete(key);
       });
+
+    /**
+     * The outcome of an attempt whose own work failed, as when the jobs journal can't be written on a full
+     * disk: died, so its step ends rather than waits, and so does its row where it can still be written. A
+     * stopping controller's interruption stays one.
+     */
+    const broke =
+      (failed: Attempt) =>
+      (cause: Cause.Cause<never>): Effect.Effect<JobResult | null> => {
+        if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause);
+        const reason = `the host's reconciler failed: ${Cause.pretty(cause).split("\n")[0]}`;
+        const outcome: JobResult = { _tag: "Died", message: reason };
+
+        return Effect.gen(function* () {
+          if (failed.job === undefined) return outcome;
+          const now = yield* Clock.currentTimeMillis;
+          yield* sql`update host_applies set status = 'died', reason = ${reason}, result = ${JSON.stringify(outcome)},
+            ended_at = ${now} where job = ${failed.job} and status = 'applying'`.pipe(
+            Effect.ignoreCause,
+          );
+
+          return outcome;
+        });
+      };
 
     /** Gone from `attempts` before its step hears of it, so a step that asks again starts afresh. */
     const decided = (key: string | undefined, attempt: Attempt, outcome: JobResult | null) =>
@@ -375,7 +403,7 @@ export const make = (world: World) =>
 
       for (const { id, spec } of adopted.filter((a) => a.spec.host === host)) {
         yield* opened(spec, id);
-        const followed = attempt(true, Effect.void);
+        const followed = attempt(id, Effect.void);
         const key = spec.trial === null ? undefined : keyOf(spec.trial.run, spec.trial.step);
 
         if (key !== undefined) attempts.set(key, followed);
@@ -391,6 +419,7 @@ export const make = (world: World) =>
                   )
                 : closed(spec, id, result),
             ),
+            Effect.catchCause(broke(followed)),
             Effect.flatMap((outcome) => decided(key, followed, outcome)),
             Effect.ensuring(drop(key, followed)),
           ),
@@ -405,7 +434,7 @@ export const make = (world: World) =>
 
     const start = (trial: Trial, key: string) =>
       Effect.gen(function* () {
-        const started = attempt(false, trial.onStart);
+        const started = attempt(undefined, trial.onStart);
         const withdrawn = Deferred.await(started.withdraw);
         const one = lock(trial.host);
         let held = false;
@@ -456,7 +485,12 @@ export const make = (world: World) =>
               Deferred.isDoneUnsafe(started.withdraw)
                 ? Effect.die(new Error("the trial was withdrawn"))
                 : opened(spec, job).pipe(
-                    Effect.andThen(Effect.sync(() => (started.placed = true))),
+                    Effect.andThen(
+                      Effect.sync(() => {
+                        started.placed = true;
+                        started.job = job;
+                      }),
+                    ),
                     Effect.andThen(Effect.suspend(() => started.started)),
                   ),
             onWaiting: trial.onWaiting,
@@ -467,6 +501,7 @@ export const make = (world: World) =>
 
           return yield* closed(spec, id, result);
         }).pipe(
+          Effect.catchCause(broke(started)),
           Effect.flatMap((outcome) => decided(key, started, outcome)),
           Effect.ensuring(
             Effect.suspend(() => (held ? one.release(1) : Effect.void)).pipe(
