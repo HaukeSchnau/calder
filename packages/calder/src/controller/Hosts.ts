@@ -354,30 +354,32 @@ export const make = (world: World) =>
       yield* db(sql`update host_applies set status = 'died', ended_at = ${now},
         reason = 'the controller restarted, and no agent runs its worker any more' where job = ${job}`);
 
-    // One permit per host, however many of its workers ran on, so the restart never waits on itself.
+    // One permit per host, however many of its workers ran on, so the restart never waits on itself. Each is
+    // known before the layer is up, so a step that asks finds its trial.
     for (const host of new Set(adopted.map((a) => a.spec.host))) {
       yield* lock(host).take(1);
+      const follows: Array<Effect.Effect<void>> = [];
 
-      const follow = ({ id, spec }: (typeof adopted)[number]) =>
-        Effect.gen(function* () {
-          yield* opened(spec, id);
-          const followed = attempt(true, Effect.void);
-          const key = spec.trial === null ? undefined : keyOf(spec.trial.run, spec.trial.step);
+      for (const { id, spec } of adopted.filter((a) => a.spec.host === host)) {
+        yield* opened(spec, id);
+        const followed = attempt(true, Effect.void);
+        const key = spec.trial === null ? undefined : keyOf(spec.trial.run, spec.trial.step);
 
-          if (key !== undefined) attempts.set(key, followed);
+        if (key !== undefined) attempts.set(key, followed);
 
-          yield* world.reattach(id, followed.listener.emit).pipe(
+        follows.push(
+          world.reattach(id, followed.listener.emit).pipe(
             Effect.flatMap((result) => closed(spec, id, result)),
             Effect.flatMap((outcome) => Deferred.succeed(followed.outcome, outcome)),
             Effect.ensuring(Effect.sync(() => key !== undefined && attempts.delete(key))),
-          );
-        });
+          ),
+        );
+      }
 
-      yield* Effect.forEach(
-        adopted.filter((a) => a.spec.host === host),
-        follow,
-        { concurrency: "unbounded", discard: true },
-      ).pipe(Effect.ensuring(lock(host).release(1)), Effect.forkIn(scope));
+      yield* Effect.all(follows, { concurrency: "unbounded", discard: true }).pipe(
+        Effect.ensuring(lock(host).release(1)),
+        Effect.forkIn(scope),
+      );
     }
 
     const start = (trial: Trial, key: string) =>
@@ -392,8 +394,10 @@ export const make = (world: World) =>
           Effect.raceFirst(Effect.as(wait, true), Effect.as(withdrawn, false));
 
         const body = Effect.gen(function* () {
-          // `Deploy.host` switches under the host's lease until it promotes instead: the two take turns. The
-          // permit is taken only where nothing can interrupt in between, so a withdrawn trial never keeps it.
+          // `Deploy.host` switches under the host's lease until it promotes instead: the two take turns. Each
+          // holds its own first and then looks at the other's: the lease, then the reconciler's permit
+          // (`idle`), against the permit, then the lease. The permit is taken only where nothing interrupts,
+          // so a withdrawn trial never keeps it.
           while (!held) {
             if (world.leased(trial.host))
               yield* trial.onWaiting(`${trial.host}'s deploy lease, which a deploy holds`);
@@ -402,7 +406,12 @@ export const make = (world: World) =>
             yield* trial.onWaiting(null);
 
             if (!(yield* unless(one.withPermits(1)(Effect.void)))) return null;
-            held = !world.leased(trial.host) && (yield* one.takeIfAvailable(1));
+            held = yield* one.takeIfAvailable(1);
+
+            if (held && world.leased(trial.host)) {
+              yield* one.release(1);
+              held = false;
+            }
           }
 
           if (Deferred.isDoneUnsafe(started.withdraw)) return null;
@@ -421,11 +430,14 @@ export const make = (world: World) =>
 
           const { result, id } = yield* world.run(spec, {
             onEvent: started.listener.emit,
+            // An agent that takes it once it was withdrawn never hears of it (Agents `run`'s `placing`).
             onPlacing: (job) =>
-              opened(spec, job).pipe(
-                Effect.andThen(Effect.sync(() => (started.placed = true))),
-                Effect.andThen(Effect.suspend(() => started.started)),
-              ),
+              Deferred.isDoneUnsafe(started.withdraw)
+                ? Effect.die(new Error("the trial was withdrawn"))
+                : opened(spec, job).pipe(
+                    Effect.andThen(Effect.sync(() => (started.placed = true))),
+                    Effect.andThen(Effect.suspend(() => started.started)),
+                  ),
             onWaiting: trial.onWaiting,
             withdraw: withdrawn,
           });

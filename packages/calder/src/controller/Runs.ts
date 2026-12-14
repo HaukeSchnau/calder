@@ -5219,6 +5219,23 @@ export const layerCore = Layer.effect(RunsCore)(
      */
     const finishAdopted = (run: Rows.RunRow, name: string): Effect.Effect<void> =>
       Effect.gen(function* () {
+        const trial = yield* db(Rows.loadStep(run.id, name));
+
+        // A trial that started finishes too, which the host's reconciler follows (Hosts `settled`).
+        if (trial !== undefined && Rows.spec(trial).deploy?.trial === true) {
+          if (Rows.terminal(trial.status)) return;
+          const result = yield* hosts.settled(run.id, name);
+
+          if (result !== undefined)
+            yield* settle(
+              run,
+              trial,
+              fromResult(result, { cpuSeconds: null, memoryPeakBytes: null }, { attempts: 1 }),
+            );
+
+          return;
+        }
+
         const mine = jobs.adopted().flatMap((a) =>
           a.spec._tag === "Step" && a.spec.run.id === run.id && a.spec.step === name
             ? [
@@ -5335,26 +5352,14 @@ export const layerCore = Layer.effect(RunsCore)(
           { concurrency: "unbounded", discard: true },
         );
 
-        // A trial that started finishes, like an adopted deploy, and its step takes its outcome.
         const trials = (yield* db(Rows.loadSteps(runId))).filter(
           (r) => !Rows.terminal(r.status) && Rows.spec(r).deploy?.trial === true,
         );
 
-        yield* Effect.forEach(
-          trials,
-          (row) =>
-            Effect.gen(function* () {
-              const result = yield* hosts.settled(runId, row.name);
-
-              if (result !== undefined)
-                yield* settle(
-                  run,
-                  row,
-                  fromResult(result, { cpuSeconds: null, memoryPeakBytes: null }, { attempts: 1 }),
-                );
-            }),
-          { concurrency: "unbounded", discard: true },
-        );
+        yield* Effect.forEach(trials, (row) => finishAdopted(run, row.name), {
+          concurrency: "unbounded",
+          discard: true,
+        });
       });
 
     // ----------------------------------------------------------------------------------------- finish

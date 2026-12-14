@@ -7,6 +7,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import * as Scope from "effect/Scope";
 import * as Migrator from "effect/sql/Migrator";
@@ -62,6 +63,7 @@ const events = [
   "restart",
   "lease deploy",
   "retry",
+  "hasty cancel",
 ] as const;
 
 type Event = (typeof events)[number];
@@ -70,7 +72,8 @@ const trace = (seed: number, steps: number) =>
   Effect.gen(function* () {
     const db = new DatabaseSync(":memory:");
     yield* Effect.addFinalizer(() => Effect.sync(() => db.close()));
-    const sql = yield* clientOf(db);
+    // Other fibers run before each statement, as they do while the controller's SQLite thread works.
+    const sql = yield* clientOf(db, { yields: true });
     yield* Migrator.make({})({
       loader: Migrator.fromRecord(migrations),
       table: "calder_migrations",
@@ -106,6 +109,8 @@ const trace = (seed: number, steps: number) =>
     // How often each trial's job was placed, and how often when its step was last retried.
     const placements = new Map<string, number>();
     const retriedAt = new Map<string, number>();
+    // Trials cancelled before any agent took them.
+    const cancelledFirst = new Set<string>();
     const cancels = new Map<string, Deferred.Deferred<void>>();
 
     interface Incarnation {
@@ -161,15 +166,37 @@ const trace = (seed: number, steps: number) =>
     };
 
     /** Agents journals the placement, then tells the reconciler, then the agent: a withdrawal may come between. */
-    const placing = (id: string, onPlacing: (job: string) => Effect.Effect<void>) =>
+    const placing = (
+      now: Incarnation,
+      id: string,
+      onPlacing: (job: string) => Effect.Effect<void>,
+    ) =>
       Effect.gen(function* () {
         const worker = journal.get(id)!;
         worker.placed = true;
-
-        if (worker.spec.trial !== null)
-          placements.set(worker.spec.trial.run, (placements.get(worker.spec.trial.run) ?? 0) + 1);
         yield* Effect.yieldNow;
-        yield* onPlacing(id);
+
+        // One whose placing failed never reaches the agent, and comes back lost.
+        if (Exit.isFailure(yield* Effect.exit(onPlacing(id)))) {
+          journal.delete(id);
+          const follower = now.followers.get(id);
+
+          if (follower !== undefined)
+            yield* Deferred.succeed(follower, {
+              _tag: "Lost",
+              message: "the agent lost the worker",
+            });
+
+          return;
+        }
+
+        if (worker.spec.trial !== null) {
+          const key = worker.spec.trial.run;
+          placements.set(key, (placements.get(key) ?? 0) + 1);
+
+          if (cancelledFirst.has(key)) broken.push(`${key}'s trial started after it was cancelled`);
+        }
+
         begin(id);
       });
 
@@ -177,7 +204,7 @@ const trace = (seed: number, steps: number) =>
       Effect.gen(function* () {
         while (connected && now.waiting.length > 0) {
           const { id, onPlacing } = now.waiting.shift()!;
-          yield* placing(id, onPlacing);
+          yield* placing(now, id, onPlacing);
         }
 
         yield* deliver(now);
@@ -196,6 +223,8 @@ const trace = (seed: number, steps: number) =>
       const world: Hosts.World = {
         run: (spec, options) =>
           Effect.gen(function* () {
+            // Jobs journals the job before an agent may take it.
+            yield* Effect.yieldNow;
             const id = `job-${++jobs}`;
             journal.set(id, { spec, placed: false, result: null, lost: false });
             const done = Deferred.makeUnsafe<JobResult>();
@@ -328,7 +357,15 @@ const trace = (seed: number, steps: number) =>
         yield* deliver(now);
       });
 
-    const act = (event: Event) =>
+    const cancel = (key: string) =>
+      Effect.gen(function* () {
+        // No agent took it yet, so it must never start.
+        if (![...journal.values()].some((w) => w.placed && w.spec.trial?.run === key))
+          cancelledFirst.add(key);
+        yield* Deferred.succeed(cancels.get(key)!, undefined);
+      });
+
+    const act = (event: Event): Effect.Effect<void> =>
       Effect.gen(function* () {
         switch (event) {
           case "trial": {
@@ -343,10 +380,19 @@ const trace = (seed: number, steps: number) =>
           case "cancel": {
             const open = asked.filter((key) => !outcomes.has(key));
 
-            if (open.length > 0)
-              yield* Deferred.succeed(cancels.get(open[random(open.length)]!)!, undefined);
+            if (open.length > 0) yield* cancel(open[random(open.length)]!);
 
             return;
+          }
+
+          case "hasty cancel": {
+            // A run cancelled a few scheduler turns after its trial was asked for, wherever that left it.
+            yield* act("trial");
+            yield* Effect.forEach(Array.from({ length: random(8) }), () => Effect.yieldNow, {
+              discard: true,
+            });
+
+            return yield* cancel(asked.at(-1)!);
           }
 
           case "connect":
@@ -391,6 +437,7 @@ const trace = (seed: number, steps: number) =>
             ended.delete(key);
             retries.set(key, (retries.get(key) ?? 0) + 1);
             retriedAt.set(key, placements.get(key) ?? 0);
+            cancelledFirst.delete(key);
             cancels.set(key, Deferred.makeUnsafe<void>());
 
             return yield* ask(key);
@@ -495,5 +542,91 @@ describe("the host reconciler", () => {
         expect(found).toEqual([]);
       }),
     120_000,
+  );
+
+  it.live(
+    "runs a trial an agent took before its run was cancelled, and no trial an agent takes after",
+    () =>
+      Effect.gen(function* () {
+        const db = new DatabaseSync(":memory:");
+        yield* Effect.addFinalizer(() => Effect.sync(() => db.close()));
+        const sql = yield* clientOf(db);
+        yield* Migrator.make({})({
+          loader: Migrator.fromRecord(migrations),
+          table: "calder_migrations",
+        }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
+
+        // Each Apply job the reconciler starts, as the step's agent is about to take it.
+        const asked: Array<
+          Deferred.Deferred<{
+            readonly options: Parameters<Hosts.World["run"]>[1];
+            readonly done: Deferred.Deferred<JobResult>;
+          }>
+        > = [Deferred.makeUnsafe(), Deferred.makeUnsafe()];
+
+        let n = 0;
+
+        const hosts = yield* Hosts.make({
+          run: (_spec, options) =>
+            Effect.gen(function* () {
+              const done = Deferred.makeUnsafe<JobResult>();
+              const id = `job-${n}`;
+              yield* Deferred.succeed(asked[n++]!, { options, done });
+
+              return { result: yield* Deferred.await(done), id };
+            }),
+          adopted: () => [],
+          reattach: () => Effect.die(new Error("nothing to adopt")),
+          forget: () => Effect.void,
+          leased: () => false,
+          unleased: () => Effect.void,
+        }).pipe(
+          Effect.provideService(Scope.Scope, yield* Scope.Scope),
+          Effect.provideService(SqlClient.SqlClient, sql),
+        );
+
+        const trial = (run: string, stop: Deferred.Deferred<void>) =>
+          hosts
+            .trial({
+              host: "tower",
+              system: `/nix/store/${"b".repeat(32)}-nixos-system-tower-broken`,
+              probes: { units: [], urls: [], withinMs: 1000 },
+              run,
+              step: "drill-tower",
+              publish: Effect.undefined,
+              onEvent: () => Effect.void,
+              onStart: Effect.void,
+              onWaiting: () => Effect.void,
+              stop: Deferred.await(stop),
+            })
+            .pipe(Effect.forkChild);
+
+        // Taken before the cancel: it runs, and the step gets its outcome.
+        const first = Deferred.makeUnsafe<void>();
+        const ran = yield* trial("fleet-1", first);
+        const taken = yield* Deferred.await(asked[0]!);
+        yield* taken.options.onPlacing("job-0");
+        yield* Deferred.succeed(first, undefined);
+        yield* taken.options.withdraw;
+        yield* Deferred.succeed(taken.done, passed);
+        expect(yield* Fiber.join(ran)).toEqual(passed);
+
+        // Cancelled before an agent took it: the agent never hears of it, and the step gets none.
+        const second = Deferred.makeUnsafe<void>();
+        const withdrawn = yield* trial("fleet-2", second);
+        const late = yield* Deferred.await(asked[1]!);
+        yield* Deferred.succeed(second, undefined);
+        yield* late.options.withdraw;
+        expect(Exit.isFailure(yield* Effect.exit(late.options.onPlacing("job-1")))).toBe(true);
+        yield* Deferred.succeed(late.done, { _tag: "Lost", message: "the agent lost the worker" });
+        expect(yield* Fiber.join(withdrawn)).toBeNull();
+
+        const rows = yield* sql<{
+          job: string;
+          status: string;
+        }>`select job, status from host_applies`;
+
+        expect(rows).toEqual([{ job: "job-0", status: "applied" }]);
+      }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 });
