@@ -165,12 +165,10 @@ export const ConfigSchema = Schema.Struct({
   ),
   /**
    * Agents on other hosts authenticate with their own token, which the controller derives from the key in
-   * `keyFile` (Keys `agentToken`), or with the one in `tokenFile`, which every agent shared before and any
-   * of them may present under any name. Without either none may connect.
+   * `keyFile` (Keys `agentToken`). Without it none may connect.
    */
   agents: Schema.NullOr(
     Schema.Struct({
-      tokenFile: Schema.optional(Schema.NullOr(Schema.String)),
       keyFile: Schema.optional(Schema.NullOr(Schema.String)),
       /**
        * Agents whose hosts sleep while idle. While a job waits for `platform` and no connected agent of it
