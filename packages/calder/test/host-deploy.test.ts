@@ -31,7 +31,6 @@ const tower = (options: {
   readonly codes?: Record<string, number>;
   readonly active?: ReadonlyArray<string>;
   readonly answering?: (calls: ReadonlyArray<string>) => ReadonlyArray<string>;
-  /** The newest fence the host deployed with, which its state keeps. */
   readonly fence?: number;
   readonly runs?: string;
   readonly realise?: Effect.Effect<void, string>;
@@ -129,7 +128,6 @@ exit "$code"
       ),
     );
 
-  /** An apply of `next` as generation `generation`, as the host's reconciler starts one. */
   const deploy = (
     probes: { units?: ReadonlyArray<string>; urls?: ReadonlyArray<string> } = {},
     generation = 9,
@@ -339,7 +337,6 @@ describe("a host deploy on the host's agent", () => {
     "never writes its fence for a trial, so the host refuses none of its later generations",
     () =>
       Effect.gen(function* () {
-        // Under a fence newer than the host's record, as a trial's is once a promotion the host hasn't applied drew one.
         const t = tower({ fence: 10 });
 
         expect((yield* t.trial(12))._tag).toBe("Passed");

@@ -1,3 +1,4 @@
+import { Deploy } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -22,6 +23,7 @@ import { DatabaseSync } from "node:sqlite";
 import { vi } from "vite-plus/test";
 import * as Agent from "#/Agent.ts";
 import * as Cli from "#/Cli.ts";
+import * as Values from "#/Values.ts";
 import * as Agents from "#/controller/Agents.ts";
 import { migrations } from "#/controller/Db.ts";
 import * as Hosts from "#/controller/Hosts.ts";
@@ -257,7 +259,6 @@ const failed: JobResult = {
   outputs: {},
 };
 
-/** An Apply job the host's agent was asked for: the test places it, ends it, or sees it withdrawn. */
 interface Asked {
   readonly spec: ApplyJob;
   readonly place: Effect.Effect<void>;
@@ -265,10 +266,6 @@ interface Asked {
   readonly withdrawn: Deferred.Deferred<void>;
 }
 
-/**
- * The real reconcilers on a fresh database, over an agent the test drives: each Apply job waits in `asked`
- * until the test places it, as an agent that is away leaves it, and ends as the test says.
- */
 const reconcilers = (wait: (died: number) => number = Hosts.backoff) =>
   Effect.gen(function* () {
     const db = new DatabaseSync(":memory:");
@@ -350,7 +347,6 @@ const reconcilers = (wait: (died: number) => number = Hosts.backoff) =>
           : Effect.die(new Error(`fleet-${run} wasn't promoted: ${promoted._tag}`)),
       );
 
-    /** A `Deploy.host` step's wait for `generation`, which `stop` ends as its run's cancel would. */
     const waitFor = (generation: number, stop: Effect.Effect<void> = Effect.never) =>
       hosts
         .applied({
@@ -369,8 +365,6 @@ describe("host promotions", () => {
   it.live("draw each generation above every fence the host's leases drew", () =>
     Effect.gen(function* () {
       const { sql, generation } = yield* reconcilers();
-      // A fence ahead of the clock, as many draws within a millisecond or a clock that ran ahead leave it:
-      // the host's fence file holds it, and refuses anything older.
       const fence = Date.now() + 86_400_000;
       yield* sql`insert into counters (name, value) values ('fence:host:tower', ${fence})`;
 
@@ -392,13 +386,11 @@ describe("host promotions", () => {
 
         const newer = yield* generation(5);
         expect(yield* promote(4, { pin })).toEqual({ _tag: "Replaced", by: 5 });
-        // After a restart the step asks again: the same generation, without pinning again.
         expect(yield* promote(5, { pin })).toEqual({
           _tag: "Promoted",
           generation: newer,
           fresh: false,
         });
-        // Another step of an older run, such as another project's, is no rival.
         expect((yield* promote(3, { step: "deploy-tower-2", pin }))._tag).toBe("Promoted");
         expect(pins).toBe(1);
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
@@ -461,7 +453,6 @@ describe("host promotions", () => {
       Effect.gen(function* () {
         const { asked, generation, waitFor } = yield* reconcilers();
 
-        // tower's agent is away: the first generation's apply waits for it.
         const first = yield* generation(1);
         const older = yield* waitFor(first);
         const away = yield* Queue.take(asked);
@@ -471,12 +462,10 @@ describe("host promotions", () => {
           _tag: "Skipped",
           reason: "#2 promoted a newer generation of tower",
         });
-        // The apply nobody took gave way: the host switches once, to the newest.
         yield* Deferred.await(away.withdrawn);
         const newest = yield* Queue.take(asked);
         expect(newest.spec.fence).toBe(second);
 
-        // One whose switch started is waited for, whatever comes after.
         const running = yield* waitFor(second);
         yield* newest.place;
         yield* generation(3);
@@ -605,7 +594,20 @@ describe("a host's drift", () => {
     result:
       current === null
         ? null
-        : ({ _tag: "Passed", value: { value: { current } }, outputs: {}, key: null } as const),
+        : ({
+            _tag: "Passed",
+            value: Values.encode(
+              Deploy.Deployed.make({
+                host: "tower",
+                previous: "",
+                current,
+                healthy: true,
+                failedUnits: [],
+              }),
+            ),
+            outputs: {},
+            key: null,
+          } as const),
     startedAt: endedAt - 100,
     endedAt,
   });

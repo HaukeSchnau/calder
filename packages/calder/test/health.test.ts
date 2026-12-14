@@ -1,3 +1,4 @@
+import { Deploy } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -11,6 +12,7 @@ import {
   type Streak,
   streaks,
 } from "#/controller/Health.ts";
+import * as Values from "#/Values.ts";
 import { insertRun, insertStep, layer } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -349,7 +351,15 @@ describe("hostGauges", () => {
     step: "deploy",
     result: {
       _tag: "Passed" as const,
-      value: { value: { current: sys(current) } },
+      value: Values.encode(
+        Deploy.Deployed.make({
+          host: "tower",
+          previous: "",
+          current: sys(current),
+          healthy: true,
+          failedUnits: [],
+        }),
+      ),
       outputs: {},
       key: null,
     },
@@ -366,7 +376,6 @@ describe("hostGauges", () => {
           ["srv-1", [ended(2, "applied", 2)]],
           ["tower", [ended(3, "failed", 1)]],
         ]),
-        // srv-1's agent reported only on connecting, before the apply.
         [
           {
             host: "srv-1",

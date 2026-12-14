@@ -187,7 +187,6 @@ describe("migrations", () => {
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* migrate("0042_host_applies");
-      // As srv-2 had them on 14 Dec: host leases' steps named by project, and a task's lease.
       yield* sql`insert into lease_steps (project, step, run) values
         ('host:tower', 'fleet/deploy-tower', 2666), ('host:tower', 'infra/drill-tower', 2751),
         ('studienbuch#testflight', 'testflight', 40)`;

@@ -1,8 +1,7 @@
 // Random traces against the host reconciler (Hosts.ts), the real service on a real database, in a world that
 // outlives the controller: a host with its fence file and at most one switch, its agent that comes and goes,
-// and the jobs journal. Runs promote generations, some steps wait for theirs (`Deploy.host`), and drills ask
-// for trials. A restart drops everything the controller held in memory and starts a new one over the same
-// database. Ported from the P3 prototype's check.mjs (bookmark prototype/p3-host-reconciler).
+// and the jobs journal. A restart drops everything the controller held in memory and starts a new one over
+// the same database. Ported from the P3 prototype's check.mjs (bookmark prototype/p3-host-reconciler).
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -37,7 +36,6 @@ interface Worker {
 interface Switch {
   readonly job: string;
   readonly system: string;
-  /** The trial it runs, or null for a generation's apply. */
   readonly trial: string | null;
   readonly generation: number;
 }
@@ -55,7 +53,6 @@ const failed: JobResult = {
 
 const probes = { units: [], urls: [], withinMs: 1000 };
 
-/** A World's members a test of one case doesn't use. */
 const quiet = { deploying: () => [], log: () => () => Effect.void } satisfies Partial<Hosts.World>;
 
 const events = [
@@ -88,7 +85,6 @@ const trace = (seed: number, steps: number) =>
 
     let state = seed;
 
-    // The generator's high bits: its low ones repeat within a few draws, which kept restarts from ever landing mid-switch.
     const random = (n: number) => {
       state = (state * 1103515245 + 12345) & 0x7fffffff;
 
@@ -106,11 +102,8 @@ const trace = (seed: number, steps: number) =>
     let jobs = 0;
     let promotions = 0;
 
-    /** Each generation promoted, by number: its system, and how each of its switches ended. */
     const generations = new Map<number, { readonly system: string; readonly ends: Array<How> }>();
-    /** The generations of the applies that started, in order. */
     const applied: Array<number> = [];
-    /** Steps that wait for their generation (`Deploy.host`): the generation, and what they got. */
     const waits = new Map<string, { readonly generation: number; outcome?: JobResult | null }>();
 
     // The steps that asked for trials: what each got, and how each is cancelled.
@@ -136,7 +129,6 @@ const trace = (seed: number, steps: number) =>
 
     const newest = () => Math.max(0, ...generations.keys());
 
-    /** The generations promotions wrote, also those whose step a restart cut off before it heard. */
     const synced = Effect.gen(function* () {
       const rows = yield* sql<{
         generation: number;
@@ -302,7 +294,6 @@ const trace = (seed: number, steps: number) =>
         forget: (id) => Effect.sync(() => void journal.delete(id)),
       };
 
-      // A died apply runs again at once: the trace's clock doesn't move.
       now.hosts = yield* Hosts.make(world, () => 0).pipe(
         Effect.provideService(Scope.Scope, scope),
         Effect.provideService(SqlClient.SqlClient, sql),
@@ -339,7 +330,6 @@ const trace = (seed: number, steps: number) =>
           Effect.forkIn(now.scope),
         );
 
-    /** A run's step promotes its system, again after a restart, and waits for its apply if it `waiting`. */
     const promote = (key: string, number: number, waiting: boolean) =>
       Effect.gen(function* () {
         const promoted = yield* now.hosts!.promote({
@@ -463,7 +453,6 @@ const trace = (seed: number, steps: number) =>
 
             for (const key of asked.filter((k) => !outcomes.has(k))) yield* ask(key);
 
-            // Steps that wait resume, and find the generation they promoted.
             for (const [key, wait] of waits)
               if (wait.outcome === undefined) yield* promote(key, Number(key.slice(6)), true);
 
@@ -504,12 +493,10 @@ const trace = (seed: number, steps: number) =>
         if (fence > newest())
           found.push(`a trial ran under fence ${fence}, which no promotion drew (${newest()})`);
 
-      // The reconciler starts what the host should run, never an older generation after a newer one.
       for (let i = 1; i < applied.length; i++)
         if (applied[i]! < applied[i - 1]!)
           found.push(`generation ${applied[i]} started after ${applied[i - 1]}`);
 
-      // A generation whose switch failed never switches again: only a newer promotion goes on.
       for (const [generation, { ends }] of generations) {
         const fail = ends.indexOf("fail");
 
@@ -537,7 +524,6 @@ const trace = (seed: number, steps: number) =>
           found.push(`${key}'s retry got an outcome without a new trial`);
       }
 
-      // A step that waits gets its generation's own outcome, or gives way to a newer one before it switched.
       for (const [key, { generation, outcome }] of waits) {
         const ends = generations.get(generation)?.ends ?? [];
 
@@ -588,7 +574,6 @@ const trace = (seed: number, steps: number) =>
       yield* settle;
     }
 
-    // Once more, for an apply the last trial's end started.
     for (let i = 0; i < 4; i++) {
       yield* settle;
       yield* endSwitch("ok");
@@ -605,7 +590,6 @@ const trace = (seed: number, steps: number) =>
     if (waiting.length > 0)
       found.push(`${waiting.join(", ")} still wait after ${history.join(" > ")}`);
 
-    // The host converges on its newest generation, unless that generation failed there.
     const want = generations.get(newest());
 
     if (want !== undefined && !want.ends.includes("fail") && host.running !== want.system)

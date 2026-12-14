@@ -47,7 +47,6 @@ const deploys = { tower: { agent: "tower", projects: ["app"] } };
 
 const passed: JobResult = { _tag: "Passed", value: null, outputs: {}, key: null };
 
-/** The generations `app-2` promoted, oldest first. */
 const generations = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
@@ -90,7 +89,6 @@ describe("a host deploy in a run", () => {
         });
 
         expect(status).toBe("passed");
-        // The run starts no job of its own for the deploy: the host's reconciler does.
         expect(jobs).toEqual(["tower", "apply tower"]);
         const [promoted] = read as ReadonlyArray<{ readonly generation: number }>;
 
@@ -128,7 +126,6 @@ describe("a host deploy in a run", () => {
         steps: [build, promote],
         value: (name) => (name === "tower" ? system : null),
         deploys,
-        // The host's switch outlasts the run.
         applies: () => Effect.never,
         read: generations,
       });
@@ -327,7 +324,6 @@ describe("a host deploy in a run", () => {
         }),
       });
 
-      // The host's reconciler applies the newer run's generation, and only that.
       expect(applied.every((a) => a.system === "/nix/store/newer")).toBe(true);
       expect(steps.get("deploy-tower")).toMatchObject({
         status: "skipped",
@@ -344,7 +340,6 @@ describe("a host deploy in a run", () => {
         steps: [build, deploy],
         value: (name) => (name === "tower" ? system : null),
         deploys,
-        // The earlier controller pinned and promoted; a pin now could only replace a newer run's.
         cache: { has: () => Effect.succeed(true), publish: unused, pin: unused },
         seed: Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;

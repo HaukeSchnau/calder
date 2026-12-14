@@ -1375,8 +1375,7 @@ export const layerCore = Layer.effect(RunsCore)(
     /**
      * A deploy that didn't deploy keeps the builds it reads for a later run (Outputs `holdDeploy`), and one that deployed
      * drops what its step kept from this run or older ones. Once the same step of a newer run held the lease, nothing
-     * deploys this run's builds. Pull requests' previews and their removal keep nothing, and neither does a host deploy:
-     * the binary cache keeps its system as the host's pin.
+     * deploys this run's builds. Pull requests' previews and their removal keep nothing.
      */
     const keepForDeploy = (run: Rows.RunRow, row: Rows.StepRow, status: Domain.StepStatus) =>
       Effect.gen(function* () {
@@ -1386,7 +1385,9 @@ export const layerCore = Layer.effect(RunsCore)(
         if (!Rows.deploys(spec) || run.trust !== "trusted" || event._tag === "PullRequestClosed")
           return;
 
-        if (Rows.succeeded(status) || (spec.deploy ?? null) !== null)
+        const pinnedByCache = (spec.deploy ?? null) !== null;
+
+        if (Rows.succeeded(status) || pinnedByCache)
           return yield* Outputs.releaseDeploy(config.stateDir, run.project, row.name, run.number);
 
         const lease = leaseOf(
@@ -3294,8 +3295,7 @@ export const layerCore = Layer.effect(RunsCore)(
         readonly secrets: Record<string, string>;
         /** The step's deploy lease, if it takes one (WorkerServer.ts `leaseOf`). */
         readonly lease: string | undefined;
-        /** The host the step promotes, if it does (Hosts `promote`). */
-        readonly host?: string;
+        readonly promotes?: string;
       },
     ) =>
       Effect.gen(function* () {
@@ -3330,13 +3330,15 @@ export const layerCore = Layer.effect(RunsCore)(
         // A newer run deployed the same step since, so what this one deployed no longer runs there.
         const origin = earlier.reused_from ?? of;
 
-        if (granted.lease !== undefined || granted.host !== undefined) {
+        if (granted.lease !== undefined || granted.promotes !== undefined) {
           const [newest] = yield* db(
-            granted.host === undefined
+            granted.promotes === undefined
               ? sql<{
                   run: number;
                 }>`select run from lease_steps where project = ${granted.lease} and step = ${name}`
-              : sql<{ run: number }>`select run from host_generations where host = ${granted.host}
+              : sql<{
+                  run: number;
+                }>`select run from host_generations where host = ${granted.promotes}
                   and project = ${run.project} and step = ${name} order by generation desc limit 1`,
           );
 
@@ -4150,7 +4152,7 @@ export const layerCore = Layer.effect(RunsCore)(
             run,
             name,
             { inputs },
-            { secrets: {}, lease: undefined, host: deploy.host },
+            { secrets: {}, lease: undefined, promotes: deploy.host },
           );
 
           if (again !== undefined) return yield* settle(run, row, again);
@@ -4179,9 +4181,9 @@ export const layerCore = Layer.effect(RunsCore)(
             if (failed === undefined) return undefined;
             const message = `keeping ${path} in the binary cache as ${pin} failed: ${failed.reason}`;
 
-            // Only a host that can't fetch its system fails: the controller's own host has it in this store,
-            // and a broken publisher there must not keep out the deploy that fixes it.
-            if (!failed.served && deploy.host !== config.host) return message;
+            const inThisStore = deploy.host === config.host;
+
+            if (!failed.served && !inThisStore) return message;
             yield* say(
               `${message}; it deploys anyway, and the cache keeps the system only for its retention`,
             );
@@ -4189,7 +4191,6 @@ export const layerCore = Layer.effect(RunsCore)(
             return undefined;
           });
 
-          // A run of a branch's head deploys only while it is the head. A slow or failing Gitea counts as current.
           const branch = run.branch;
 
           const stale =
@@ -5279,7 +5280,6 @@ export const layerCore = Layer.effect(RunsCore)(
           return;
         }
 
-        // So does the switch of a host deploy's generation, which its host's reconciler runs.
         const promoted =
           step !== undefined && deploy !== null && deploy.promote !== true
             ? yield* db(Hosts.promotionOf(run.id, name))

@@ -83,7 +83,6 @@ export const layer = Layer.effect(Cache)(
       );
     };
 
-    /** Whether the cache serves the path, asked up to three times: undefined when it never said. */
     const lookup = (path: string) => {
       const hash = hashOf(path);
 

@@ -5,6 +5,7 @@
  * for their platform, and those call the same RPCs over a WebSocket.
  */
 import { Domain } from "@calder-ci/api";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Rpc from "effect/rpc/Rpc";
@@ -413,6 +414,9 @@ export const ApplyJob = Schema.TaggedStruct("Apply", {
 });
 
 export type ApplyJob = typeof ApplyJob.Type;
+
+/** How long an Apply job's worker may take to realise its system from the binary cache (worker/Deploy.ts). */
+export const realiseWithin = Duration.hours(1);
 
 export const Job = Schema.Union([PlanJob, StepJob, GenerateJob, RegenerateJob, ApplyJob]);
 

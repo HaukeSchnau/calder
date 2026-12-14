@@ -1,12 +1,13 @@
 import { Deploy } from "@calder-ci/core";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
-import type { ApplyJob, JobResult, Probes } from "#/Protocol.ts";
+import { type ApplyJob, type JobResult, type Probes, realiseWithin } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
 import { Job } from "./Client.ts";
 
@@ -71,8 +72,11 @@ export const thisHost = (env: NodeJS.ProcessEnv = process.env): Host | string =>
       Exec.exec(["nix-store", "--realise", system, "--add-root", root]).pipe(
         Effect.mapError((e) => e.message),
         Effect.timeoutOrElse({
-          duration: "1 hour",
-          orElse: () => Effect.fail("nix-store --realise didn't finish within an hour"),
+          duration: realiseWithin,
+          orElse: () =>
+            Effect.fail(
+              `nix-store --realise didn't finish within ${Duration.format(realiseWithin)}`,
+            ),
         }),
         Effect.flatMap((r) =>
           r.exitCode === 0

@@ -39,7 +39,6 @@ const fake = (
     readonly fails?: boolean;
     readonly slow?: string;
     readonly sleep?: number;
-    /** How many of its first narinfo asks the cache answers with a 502. */
     readonly unanswered?: number;
   } = {},
 ) => {
