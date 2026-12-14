@@ -237,7 +237,10 @@ describe("calder merge", () => {
     ]);
   });
 
-  it("says what Calder last refused before where a request queued again waits", () => {
+  it("says what Calder last refused before where a request queued again waits, and how to hear back", () => {
+    const watch = (pr: number) =>
+      `Calder comments on #${pr} whenever it holds, drops or refuses it, and #${pr} reads merged once it lands: watch the pull request instead of running calder merge again`;
+
     const dropped = queue[0]!.requests[2]!;
 
     expect(Cli.requested("studienbuch", dropped, Cli.position(queue, 394))).toEqual([
@@ -252,9 +255,11 @@ describe("calder merge", () => {
     ).toEqual([
       "studienbuch #198 was out of the queue: Gitea refused the merge: not allowed",
       "studienbuch #198 waiting, 2 of 2 for main, behind #200 (updating: run studienbuch-2028 running, check waits for a task slot); its run studienbuch-2020 passed; Calder merges it once it is green and up to date",
+      watch(198),
     ]);
     expect(Cli.requested("studienbuch", request(7, "waiting", slot), undefined)).toEqual([
       "studienbuch #7 waiting; Calder merges it once it is green and up to date (the controller didn't say where it waits)",
+      watch(7),
     ]);
   });
 });
