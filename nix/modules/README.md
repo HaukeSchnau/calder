@@ -47,10 +47,11 @@ reach on any address over HTTPS, through an agent's proxy only (Task `reach`).
 ```
 
 The module opens no port and serves no website: put a proxy in front of `web.port` at `publicUrl`,
-let agents reach `port`, and serve `agentsDir` (below). A switch restarts the controller, which
-starts its plans and actions over; `idle` exits 0 while a restart would cut nothing off, so a host
-can hold the restart until then. `ids` fixes the users' and groups' ids, so the state keeps its
-owners on a new system.
+let agents reach `port`, and serve `agentsDir` (below). A switch restarts the controller after
+activation. The next controller takes over the plans, actions and agents' jobs that run, and what
+nobody adopts starts over, such as a push's plan that only reads ci.ts. `idle` exits 0 while a
+restart would cut nothing off, so a host can hold the restart until then. `ids` fixes the users' and
+groups' ids, so the state keeps its owners on a new system.
 
 Workers take a shared lease (`flock --shared /run/lock/calder-workspaces.lock`) while retention is
 on. Retention removes generated slots and dependency snapshots unused for seven days, by their
