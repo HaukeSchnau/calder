@@ -27,13 +27,20 @@ import { Comments } from "#/controller/Comments.ts";
 import * as Fleet from "#/controller/Fleet.ts";
 import * as Gate from "#/controller/Gate.ts";
 import { Gitea } from "#/controller/Gitea.ts";
-import { Jobs, layer as jobs } from "#/controller/Jobs.ts";
+import { Jobs, layer as jobs, neverStarted } from "#/controller/Jobs.ts";
 import * as Leases from "#/controller/Leases.ts";
 import { Live } from "#/controller/Live.ts";
 import { Projects } from "#/controller/Projects.ts";
 import { handlers } from "#/controller/WorkerServer.ts";
 import { agentToken } from "#/Keys.ts";
-import { type AgentOrder, compatibility, type Job, type JobEvent, WorkerRpcs } from "#/Protocol.ts";
+import {
+  type AgentOrder,
+  type ApplyJob,
+  compatibility,
+  type Job,
+  type JobEvent,
+  WorkerRpcs,
+} from "#/Protocol.ts";
 import { reconnecting } from "#/worker/Client.ts";
 import { config } from "./config.ts";
 import { noTrials, step } from "./drive.ts";
@@ -741,6 +748,58 @@ describe("a controller restart under an agent's worker", () => {
           _tag: "Lost",
           message: "the controller restarted before the worker fetched its job",
         });
+      }).pipe(Effect.provide(sqlite), Effect.scoped),
+  );
+
+  it.effect(
+    "keeps it in the journal that an apply's worker asked only after the restart, for the controller after that",
+    () =>
+      Effect.gen(function* () {
+        const { start, client } = yield* controllers("process", () => makeAgents("key"));
+        const before = yield* start;
+        const mac = yield* m1(before.agents, []);
+
+        const apply: ApplyJob = {
+          _tag: "Apply",
+          host: "m1",
+          fence: 0,
+          system: `/nix/store/${"b".repeat(32)}-darwin-system-m1`,
+          probes: { units: [], urls: [], withinMs: 1000 },
+          trial: { run: "fleet-1", step: "drill-m1" },
+        };
+
+        yield* before.jobs
+          .run(apply, {
+            pool: "trusted",
+            platform: "aarch64-darwin",
+            adoptable: true,
+            keepsResult: true,
+            onEvent: () => Effect.void,
+          })
+          .pipe(Effect.forkIn(before.scope));
+        yield* Effect.yieldNow.pipe(Effect.repeat({ times: 20 }));
+        const [started] = mac.orders as Array<Extract<AgentOrder, { _tag: "Start" }>>;
+        const auth = { job: started!.job, token: started!.token };
+        process.emit("SIGTERM");
+        yield* before.stop;
+        yield* Fiber.interrupt(mac.fiber);
+
+        const after = yield* start;
+
+        const reattached = yield* after.jobs
+          .reattach(auth.job, () => Effect.void)
+          .pipe(Effect.forkChild);
+
+        expect((yield* Effect.exit(client.job(auth)))._tag).toBe("Failure");
+        expect(neverStarted((yield* Fiber.join(reattached)).result)).toBe(true);
+
+        // One that dies before the host's reconciler recorded it leaves the next one that answer.
+        process.emit("SIGTERM");
+        yield* after.stop;
+        const next = yield* start;
+        expect(next.jobs.adopted()).toMatchObject([{ id: auth.job, finished: true }]);
+        const again = yield* next.jobs.reattach(auth.job, () => Effect.void);
+        expect(neverStarted(again.result)).toBe(true);
       }).pipe(Effect.provide(sqlite), Effect.scoped),
   );
 
