@@ -5,7 +5,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import { RunsCore } from "#/controller/Runs.ts";
 import type { PlannedStep } from "#/Protocol.ts";
-import { drive, step } from "./drive.ts";
+import { drive, step, unused } from "./drive.ts";
 import { insertRun } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -178,6 +178,7 @@ describe("builds", () => {
             has: (out) =>
               Effect.succeed(out === "/nix/store/00000000000000000000000000000000-docs"),
             publish: () => Effect.void,
+            pin: unused,
           },
           value: (name) => `/nix/store/00000000000000000000000000000000-${name}`,
           result: (_step, job) => {

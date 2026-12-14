@@ -147,6 +147,7 @@ const publish = (fetch: "substitutes" | "fails" | "stalls") =>
       Layer.succeed(Cache)({
         has: (path) => Effect.succeed(published.includes(path)),
         publish: (path) => Effect.sync(() => void published.push(path)),
+        pin: unused,
       }),
       Layer.succeed(Comments)({} as unknown as Comments["Service"]),
       noTrials(),

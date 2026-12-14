@@ -262,7 +262,7 @@ export interface Drive {
 export const drive = ({
   steps: planned,
   passed = [],
-  cache = { has: () => Effect.succeed(false), publish: unused },
+  cache = { has: () => Effect.succeed(false), publish: unused, pin: () => Effect.succeed(true) },
   trials,
   value = () => null,
   work = () => Effect.void,

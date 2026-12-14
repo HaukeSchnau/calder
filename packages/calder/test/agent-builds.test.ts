@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import { vi } from "vite-plus/test";
 import type { AgentUsage } from "#/controller/Agents.ts";
 import { compatibility, type JobResult, type PlannedStep } from "#/Protocol.ts";
-import { drive, step } from "./drive.ts";
+import { drive, step, unused } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -71,6 +71,7 @@ const cacheOf = (lacks = false) => {
     cache: {
       has: () => Effect.sync(() => built && !lacks),
       publish: (path: string) => Effect.sync(() => void published.push(path)),
+      pin: unused,
     },
   };
 };

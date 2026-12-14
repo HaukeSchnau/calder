@@ -1,7 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import { vi } from "vite-plus/test";
 import type { Trial } from "#/controller/Hosts.ts";
+import { notStarted } from "#/controller/Jobs.ts";
+import { RunsCore } from "#/controller/Runs.ts";
 import type { JobResult, PlannedStep } from "#/Protocol.ts";
 import { drive, step, unused } from "./drive.ts";
 
@@ -38,6 +41,10 @@ const deploy: PlannedStep = {
 };
 
 const deploys = { tower: { agent: "tower", projects: ["app"] } };
+
+const passed: JobResult = { _tag: "Passed", value: null, outputs: {}, key: null };
+
+const lost: JobResult = { _tag: "Lost", message: "the agent lost the worker" };
 
 describe("a host deploy in a run", () => {
   it.live("goes to the host's agent with the store path its build passed with", () =>
@@ -99,6 +106,157 @@ describe("a host deploy in a run", () => {
     }),
   );
 
+  it.live("pins the host's system in the binary cache before the host's agent takes it", () =>
+    Effect.gen(function* () {
+      const order: Array<string> = [];
+
+      const { status } = yield* drive({
+        steps: [build, deploy],
+        value: (name) => (name === "tower" ? system : null),
+        deploys,
+        cache: {
+          has: () => Effect.succeed(true),
+          publish: unused,
+          pin: (name, path) => Effect.sync(() => order.push(`pin ${name} ${path}`) > 0),
+        },
+        work: (name) => Effect.sync(() => void order.push(name)),
+      });
+
+      expect(status).toBe("passed");
+      expect(order).toEqual([`pin host-tower ${system}`, "deploy-tower"]);
+    }),
+  );
+
+  it.live("dies with the reason, and goes to no agent, when the cache can't keep the system", () =>
+    Effect.gen(function* () {
+      const { jobs, steps } = yield* drive({
+        steps: [build, deploy],
+        value: (name) => (name === "tower" ? system : null),
+        deploys,
+        cache: {
+          has: () => Effect.succeed(false),
+          publish: unused,
+          pin: (_, path) =>
+            Effect.fail({
+              reason: `the binary cache doesn't serve ${path}, and this host's store doesn't have it`,
+              served: false,
+            }),
+        },
+      });
+
+      expect(jobs).toEqual(["tower"]);
+      expect(steps.get("deploy-tower")).toMatchObject({
+        status: "died",
+        error: {
+          tag: "Died",
+          message: `keeping ${system} in the binary cache as host-tower failed: the binary cache doesn't serve ${system}, and this host's store doesn't have it`,
+        },
+      });
+    }),
+  );
+
+  it.live(
+    "deploys when only the pin fails for a system the cache serves, which the agent fetches",
+    () =>
+      Effect.gen(function* () {
+        const { status, jobs } = yield* drive({
+          steps: [build, deploy],
+          value: (name) => (name === "tower" ? system : null),
+          deploys,
+          cache: {
+            has: () => Effect.succeed(true),
+            publish: unused,
+            pin: () => Effect.fail({ reason: "nix-cache-publish: ssh refused", served: true }),
+          },
+        });
+
+        expect(status).toBe("passed");
+        expect(jobs).toContain("deploy-tower");
+      }),
+  );
+
+  it.live("deploys the controller's own host whatever its publisher does", () =>
+    Effect.gen(function* () {
+      // Its system is in this store. A fleet change that broke srv-2's publisher must not keep out its fix.
+      const own: PlannedStep = {
+        ...deploy,
+        name: "deploy-test",
+        deploy: { ...deploy.deploy!, host: "test" },
+      };
+
+      const { status, jobs } = yield* drive({
+        steps: [build, own],
+        value: (name) => (name === "tower" ? system : null),
+        deploys: { test: { agent: "test", projects: ["app"] } },
+        cache: {
+          has: () => Effect.succeed(false),
+          publish: unused,
+          pin: () => Effect.fail({ reason: "nix-cache-signing failed", served: false }),
+        },
+      });
+
+      expect(status).toBe("passed");
+      expect(jobs).toContain("deploy-test");
+    }),
+  );
+
+  it.live("stops pinning when its run is cancelled, and goes to no agent", () =>
+    Effect.gen(function* () {
+      const asked = yield* Deferred.make<void>();
+      const interrupted = yield* Deferred.make<void>();
+
+      const { jobs, steps } = yield* drive({
+        steps: [build, deploy],
+        value: (name) => (name === "tower" ? system : null),
+        deploys,
+        // A publish that never ends, as of a closure copy to a stalled cache.
+        cache: {
+          has: () => Effect.succeed(false),
+          publish: unused,
+          pin: () =>
+            Deferred.succeed(asked, undefined).pipe(
+              Effect.andThen(Effect.never),
+              Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined)),
+            ),
+        },
+        meanwhile: Effect.gen(function* () {
+          yield* Deferred.await(asked);
+          yield* (yield* RunsCore).cancel("app-2", "cancelled by hauke");
+        }),
+      });
+
+      expect(jobs).not.toContain("deploy-tower");
+      expect(steps.get("deploy-tower")?.status).toBe("cancelled");
+      expect(Deferred.isDoneUnsafe(interrupted)).toBe(true);
+    }),
+  );
+
+  it.live("takes an adopted deploy's result, and places it again, without pinning again", () =>
+    Effect.gen(function* () {
+      // The earlier controller pinned before it placed the job; a pin now could only replace a newer run's.
+      for (const first of [passed, lost, notStarted]) {
+        let tries = 0;
+
+        const { status, jobs } = yield* drive({
+          steps: [build, deploy],
+          value: (name) => (name === "tower" ? system : null),
+          deploys,
+          // The controller restarted while the agent deployed: srv-2's own switch restarts it.
+          adoptedSteps: [{ step: "deploy-tower", keeps: true }],
+          cache: { has: () => Effect.succeed(true), publish: unused, pin: unused },
+          result: (name) => (name !== "deploy-tower" ? undefined : tries++ === 0 ? first : passed),
+        });
+
+        expect(status).toBe("passed");
+        expect(jobs).toEqual(
+          first === passed
+            ? ["deploy-tower (adopted)"]
+            : ["deploy-tower (adopted)", "deploy-tower"],
+        );
+      }
+    }),
+  );
+
   it.live("comes only from the project's default branch", () =>
     Effect.gen(function* () {
       const { jobs, steps } = yield* drive({
@@ -143,8 +301,8 @@ describe("a trial in a run", () => {
           steps: [build, drill],
           value: (name) => (name === "tower" ? system : null),
           deploys,
-          // In the binary cache already, as an agent's build is.
-          cache: { has: () => Effect.succeed(true), publish: unused },
+          // In the binary cache already, as an agent's build is. A drill's system never becomes the host's pin.
+          cache: { has: () => Effect.succeed(true), publish: unused, pin: unused },
           trials: (trial) =>
             Effect.sync(() => asked.push(trial)).pipe(
               Effect.andThen(trial.onStart),
@@ -176,7 +334,7 @@ describe("a trial in a run", () => {
         steps: [build, drill],
         value: (name) => (name === "tower" ? system : null),
         deploys,
-        cache: { has: () => Effect.succeed(true), publish: unused },
+        cache: { has: () => Effect.succeed(true), publish: unused, pin: unused },
         trials: () => Effect.succeed(null),
       });
 
@@ -210,7 +368,7 @@ describe("a trial in a run", () => {
           value: (name) => (name === "tower" ? system : null),
           deploys,
           untrusted: true,
-          cache: { has: () => Effect.succeed(true), publish: unused },
+          cache: { has: () => Effect.succeed(true), publish: unused, pin: unused },
           trials: unused,
         });
 
