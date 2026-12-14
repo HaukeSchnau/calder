@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Calder P3 plan</title>
+<style>
+:root {
+  --bg: var(--background, #fbfbf9); --fg: var(--foreground, #1b1b1a); --mut: var(--muted-foreground, #6b6b66);
+  --cardc: var(--card, #ffffff); --line: var(--border, #e3e2dc); --acc: var(--primary, #2f6f5e); --accfg: var(--primary-foreground, #fff);
+  --bad: var(--destructive, #b3261e); --ok: var(--success, #2f7d32); --warn: var(--warning, #a15c00); --codec: var(--code-background, #f2f1ec);
+  --r: var(--radius, 8px); --sans: var(--font-sans, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif); --mono: var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace);
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: var(--background, #151515); --fg: var(--foreground, #e9e8e3); --mut: var(--muted-foreground, #9c9b94); --cardc: var(--card, #1d1d1c);
+    --line: var(--border, #31312e); --acc: var(--primary, #6fc2a8); --accfg: var(--primary-foreground, #0d1f1a); --codec: var(--code-background, #232321);
+    --bad: var(--destructive, #ef6b62); --ok: var(--success, #77c47a); --warn: var(--warning, #e0a24a); }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.5 var(--sans); color: var(--fg); background: var(--bg); }
+main { max-width: 1040px; margin: 0 auto; padding: 16px; }
+h1 { font-size: 20px; margin: 4px 0 2px; } h2 { font-size: 16px; margin: 22px 0 8px; } h3 { font-size: 14px; margin: 14px 0 6px; }
+p { margin: 6px 0; } .mut { color: var(--mut); } code, .mono { font-family: var(--mono); font-size: 12.5px; }
+code { background: var(--codec); padding: 1px 4px; border-radius: 4px; }
+.tabs { display: flex; gap: 4px; flex-wrap: wrap; border-bottom: 1px solid var(--line); margin: 14px 0 12px; }
+.tabs button { border: 0; background: none; color: var(--mut); padding: 8px 12px; font: inherit; cursor: pointer; border-bottom: 2px solid transparent; }
+.tabs button[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--acc); font-weight: 600; }
+.card { background: var(--cardc); border: 1px solid var(--line); border-radius: var(--r); padding: 14px 16px; }
+.grid { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+@media (max-width: 760px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+.kv { display: grid; grid-template-columns: 7.5em minmax(0, 1fr); gap: 3px 10px; word-break: break-word; }
+.kv div:nth-child(odd) { color: var(--mut); }
+.changed { background: color-mix(in srgb, var(--acc) 20%, transparent); border-radius: 4px; }
+.btns { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+button.b { font: inherit; border: 1px solid var(--line); background: var(--cardc); color: var(--fg); border-radius: 6px; padding: 5px 10px; cursor: pointer; }
+button.b:hover { border-color: var(--acc); } button.b.primary { background: var(--acc); color: var(--accfg); border-color: var(--acc); }
+button.b:disabled { opacity: .45; cursor: default; }
+.log { font-family: var(--mono); font-size: 12px; max-height: 260px; overflow: auto; white-space: pre-wrap; background: var(--codec); border-radius: 6px; padding: 8px 10px; }
+.log div.new { color: var(--acc); }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--mut); font-weight: 600; }
+.tag { display: inline-block; padding: 0 6px; border-radius: 10px; font-size: 12px; border: 1px solid var(--line); }
+.tag.ok { color: var(--ok); border-color: currentColor; } .tag.bad { color: var(--bad); border-color: currentColor; } .tag.warn { color: var(--warn); border-color: currentColor; }
+.scenarios { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+.scroll { overflow-x: auto; }
+svg text { font-family: var(--sans); font-size: 12px; fill: var(--fg); }
+.lead { font-size: 15px; }
+</style>
+</head>
+<body>
+<main>
+<h1>Calder P3: hosts pull their deploys</h1>
+<p class="lead">A promotion writes each host's desired generation and pins it in the cache. One reconciler per host, in the controller, starts the switch on the host's own agent whenever the agent is connected and the host doesn't run that generation. No run step waits on a host.</p>
+<p class="mut">Plan, evidence and a throwaway model, 14 Dec 2026. The model is a prototype on bookmark <code>prototype/p3-host-reconciler</code>, not production code.</p>
+
+<div class="tabs" role="tablist">
+  <button role="tab" aria-selected="true" data-tab="model">Model</button>
+  <button role="tab" aria-selected="false" data-tab="evidence">Evidence</button>
+  <button role="tab" aria-selected="false" data-tab="plan">Plan</button>
+</div>
+
+<section id="tab-model">
+  <p><b>Question:</b> with the decisions in the controller and the switches on the host, does a host always end on its newest generation, with one switch at a time, through laptops that sleep, a controller that restarts during srv-2's own switch, newer pushes during a switch, failed generations and drills? The same module runs as <code>node check.mjs</code>, which drove 20,000 random traces of 40 events with 0 broken rules.</p>
+  <div class="scenarios" id="scenarios"></div>
+  <p id="scenario-text" class="mut">Pick a walkthrough, or press the free-play buttons in any order.</p>
+  <div class="btns" id="scenario-steps"></div>
+  <div class="grid">
+    <div class="card">
+      <h3 style="margin-top:0">Controller (rows survive a restart)</h3>
+      <div class="kv" id="ctl"></div>
+      <h3>Host <span id="hostname"></span></h3>
+      <div class="kv" id="host"></div>
+    </div>
+    <div class="card">
+      <h3 style="margin-top:0">Free play</h3>
+      <div class="btns" id="free"></div>
+      <h3>What happened</h3>
+      <div class="log" id="log"></div>
+    </div>
+  </div>
+  <h3>Applies</h3>
+  <div class="scroll"><table id="applies"><thead><tr><th>#</th><th>kind</th><th>generation</th><th>system</th><th>outcome</th></tr></thead><tbody></tbody></table></div>
+  <h3>Push or poll</h3>
+  <p>The reconciler pushes: it starts the apply the moment a promotion lands or the agent's connection arrives, as a <code>Start</code> order on the agent's existing <code>work</code> stream, the path deploys take today. An agent that polled every <i>P</i> seconds would start on average <i>P</i>/2 later, and would need its own loop, its own record of what failed and its own copy of the retry rules. The MacBook connects only in short wakes (fleet's notes say 2 to 3 minutes every 15 to 20; not measured here), so a 60 s poll gives away a third of a window. The one thing a poll buys, applying while the controller is down, has no use: desired generations only change through the controller, and every apply's probes need the controller to answer.</p>
+</section>
+
+<section id="tab-evidence" hidden>
+  <p>Measured on 14 Dec 2026 from srv-2's <code>calder.db</code> (read-only), VictoriaMetrics and the binary cache on srv-1. Times in Europe/Berlin.</p>
+  <div class="scroll"><table>
+    <thead><tr><th>What</th><th>Number</th><th>What it means for P3</th></tr></thead>
+    <tbody>
+      <tr><td>fleet push runs, 9 to 14 Dec</td><td>5 passed, 49 cancelled, 8 failed. In 38 of the 49 cancelled runs every step had ended except <code>deploy-mbp</code>, which waited for mbp's agent. The last passed push run is fleet-1998, 10 Dec 09:07.</td><td>The offline laptop already blocks something: no fleet push has gone green for 4 days. P3 fixes this.</td></tr>
+      <tr><td>Always-on hosts' deploy steps (passed, fleet pushes since 9 Dec)</td><td>Wait for agent or lease: p50 0 s, p90 0 s. Push to deploy ready: p50 4 to 5 min, p90 18 to 31 min. Deploy itself: p50 19 to 65 s, p90 3 to 4 min.</td><td>Today's deploy steps don't make servers wait. The tail behind main comes before the deploy, in build and check queues. P3 alone can't bring servers within 15 minutes of main.</td></tr>
+      <tr><td>The 3.2 h episode, 10 Dec</td><td>fleet-2011's host builds were queued at 09:47:53 and never started before the run was superseded at 11:33.</td><td>Build queueing (P2), not deploys.</td></tr>
+      <tr><td>mbp deploys that died, since 30 Nov</td><td>10, and 9 of them because the system "couldn't be realised from the binary cache".</td><td>A pin per host removes that cause.</td></tr>
+      <tr><td>Binary cache on srv-1</td><td>Store 104 GiB against a 25 GiB budget, so the GC keeps 1 day of publishes, 10 days in a row. mbp's 10 Dec system answers 404. Pins from 12 Dec answer 200 with their whole closure.</td><td>Pins outlive the 1-day retention. A per-host pin needs only a pin-only mode for paths the cache already serves.</td></tr>
+      <tr><td>The six host systems' closures</td><td>83 GiB together (dev-hauke 32, tower 30, m1 20, mbp 17, srv-1 15, srv-2 15; overlap counted once).</td><td>What pinning every host keeps alive on a quiet day. The cache's disk has 88 GB free.</td></tr>
+      <tr><td>HostBehindMain</td><td>Fired 13 Dec 11:00 to 14 Dec 10:00 on dev-hauke, m1, srv-1 and srv-2 while nobody pushed. Their last deploys had passed 12 Dec 22:41.</td><td>It measures step age, not drift, so it fires on every quiet day. A drift alert compares desired with running.</td></tr>
+      <tr><td>The model</td><td>20,000 random traces of 40 events: 0 broken rules. Three injected bugs caught: no adoption after a restart (two switches at once), drills drawing a new fence (the host never converges again), retrying a failed generation.</td><td>Drills run under the desired generation's fence, and the agent reports its running workers so a restarted controller adopts them.</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section id="tab-plan" hidden>
+  <p>Nine PRs, four in fleet (F) and five in Calder (C). A Calder PR goes live only when a fleet PR bumps its lock and the controller on srv-2 runs the new build. Arrows point at what a PR waits for.</p>
+  <div class="scroll"><svg id="graph" viewBox="0 0 960 260" width="960" height="260" role="img" aria-label="PR dependency graph"></svg></div>
+  <div class="scroll"><table>
+    <thead><tr><th>PR</th><th>One change</th><th>Waits for</th><th>Live proof</th></tr></thead>
+    <tbody id="prs"></tbody>
+  </table></div>
+</section>
+</main>
+
+<script type="module">
+/*MODULE*/
+
+const $ = (id) => document.getElementById(id);
+let s = initial();
+let prevSnap = null;
+
+const snapshot = (s) => ({
+  desired: s.desired ? `generation ${s.desired.gen}: ${s.desired.system}` : "none",
+  agent: s.connected ? "connected" : "away",
+  watching: s.watching ? `apply #${s.watching}` : "nothing",
+  drift: s.desired === null ? "nothing desired yet" : drift(s) ? "drifting" : "converged",
+  running: s.host_.running,
+  profile: s.host_.profile,
+  fence: String(s.host_.fence),
+  switching: s.host_.switching ? `#${s.host_.switching.id} to ${s.host_.switching.system}` : "nothing",
+});
+
+function render() {
+  const now = snapshot(s);
+  const row = (k, label) => `<div>${label}</div><div class="${prevSnap && prevSnap[k] !== now[k] ? "changed" : ""}">${now[k]}</div>`;
+  $("ctl").innerHTML = row("desired", "desired") + row("drift", "state") + row("agent", "agent") + row("watching", "follows");
+  $("host").innerHTML = row("running", "runs") + row("profile", "boots") + row("switching", "switching") + row("fence", "fence file");
+  $("hostname").textContent = s.host;
+  const firstNew = prevSnap ? prevSnap.logLen : 0;
+  $("log").innerHTML = s.log.map((l, i) => `<div class="${i >= firstNew ? "new" : ""}">${l.replace(/</g, "&lt;")}</div>`).join("") || `<div class="mut">nothing yet</div>`;
+  $("log").scrollTop = 1e9;
+  const tag = (st) => `<span class="tag ${st === "applied" ? "ok" : st === "applying" ? "warn" : "bad"}">${st}</span>`;
+  $("applies").querySelector("tbody").innerHTML = s.applies.length === 0
+    ? `<tr><td colspan="5" class="mut">none yet</td></tr>`
+    : s.applies.map((a) => `<tr><td>${a.id}</td><td>${a.kind}</td><td>${a.gen ?? "desired's fence"}</td><td class="mono">${a.system}</td><td>${tag(a.status)} ${a.reason ? `<span class="mut">${a.reason}</span>` : ""}</td></tr>`).join("");
+  prevSnap = { ...now, logLen: s.log.length };
+}
+
+let sys = 0;
+const act = {
+  "Promote a new system": () => (s = actions.promote(s, `sys-${++sys}`)),
+  "Drill (trial)": () => (s = actions.trial(s, "drill-system")),
+  "Agent connects": () => (s = actions.connect(s)),
+  "Agent goes away": () => (s = actions.disconnect(s)),
+  "Switch passes": () => (s = actions.switchEnds(s, "ok")),
+  "Probe fails, host goes back": () => (s = actions.switchEnds(s, "fail")),
+  "Worker lost": () => (s = actions.switchEnds(s, "lost")),
+  "Retry backoff passes": () => (s = actions.backoff(s)),
+  "Controller restarts": () => (s = actions.restart(s)),
+};
+$("free").innerHTML = Object.keys(act).map((k) => `<button class="b" data-a="${k}">${k}</button>`).join("");
+$("free").addEventListener("click", (e) => { const k = e.target.dataset?.a; if (k) { act[k](); render(); } });
+
+const scenarios = [
+  ["Laptop asleep through three pushes", "mbp", "Three fleet pushes promote while the MacBook sleeps. Each run's step passes at once. When the laptop connects it switches once, to the newest generation, never to the two in between.",
+    ["Promote a new system", "Promote a new system", "Promote a new system", "Agent connects", "Switch passes"]],
+  ["srv-2 switches itself", "srv-2", "srv-2's switch restarts the controller under its own apply. The worker on srv-2's agent carries on, the agent reconnects listing its running workers, and the new controller adopts the apply instead of starting a second one.",
+    ["Agent connects", "Promote a new system", "Controller restarts", "Agent connects", "Switch passes"]],
+  ["Newer push mid-switch", "srv-1", "A newer promotion lands while generation 1 switches. The switch is never interrupted. Generation 2 starts the moment generation 1 ends.",
+    ["Agent connects", "Promote a new system", "Promote a new system", "Switch passes", "Switch passes"]],
+  ["Bad generation", "tower", "A probe fails, the host goes back, and the generation counts as failed. Nothing switches it again: the host stays on its old system, Calder alerts, and the next promotion (the fix) applies.",
+    ["Agent connects", "Promote a new system", "Probe fails, host goes back", "Agent goes away", "Agent connects", "Promote a new system", "Switch passes"]],
+  ["Drill on a promoted host", "tower", "The rollback drill applies a system that must fail. It runs under the desired generation's fence, so the host still accepts later generations. A drill that drew a new fence would lock the host out of every later promotion: the checker caught that.",
+    ["Agent connects", "Promote a new system", "Switch passes", "Drill (trial)", "Probe fails, host goes back", "Promote a new system", "Switch passes"]],
+  ["Worker lost in a restart", "dev-hauke", "The controller restarts and the worker dies too. The agent's report settles the open apply as died, since the host still runs the old system. After the backoff it tries again.",
+    ["Agent connects", "Promote a new system", "Controller restarts", "Worker lost", "Agent connects", "Retry backoff passes", "Switch passes"]],
+];
+$("scenarios").innerHTML = scenarios.map(([t], i) => `<button class="b" data-s="${i}">${t}</button>`).join("");
+$("scenarios").addEventListener("click", (e) => {
+  const i = e.target.dataset?.s; if (i === undefined) return;
+  const [, host, text, steps] = scenarios[i];
+  s = initial(host); sys = 0; prevSnap = null;
+  $("scenario-text").textContent = text;
+  let n = 0;
+  const draw = () => {
+    $("scenario-steps").innerHTML = steps.map((st, j) => `<button class="b ${j === n ? "primary" : ""}" ${j === n ? "" : "disabled"} data-st="${j}">${j + 1}. ${st}</button>`).join("");
+  };
+  draw(); render();
+  $("scenario-steps").onclick = (ev) => { const j = Number(ev.target.dataset?.st); if (j !== n) return; act[steps[n]](); n++; draw(); render(); };
+});
+render();
+
+const prs = [
+  ["F0", "fleet", "nix-cache-publish pins a path the cache already serves, without signing or copying it (--pin-only)", [], "pin-only of mbp's newest system leaves gcroots/pinned/host-mbp on srv-1 and copies nothing"],
+  ["C1", "calder", "Deploying agents report the system their host runs; the controller keeps host rows and shows them (calder hosts, UI)", [], "calder hosts lists the 5 connected hosts with what readlink /run/current-system says on each"],
+  ["C2", "calder", "A host deploy pins its system as host-<host> when its gates pass, before it waits for the agent", ["F0"], "host-mbp names the newest mbp build, and its narinfo still answers after the cache's day rolled over"],
+  ["C3", "calder", "One reconciler per host runs every switch as an Apply job on the host's agent; Deploy.trial runs a drill through it", ["C1"], "the tower drill fails as designed through the reconciler, tower goes back, its fence is unchanged"],
+  ["F1", "fleet", "The rollback drill uses Deploy.trial", ["C3"], "calder trigger fleet with drill=tower ends as C3 says"],
+  ["C4", "calder", "Deploy.host promotes a generation and waits for its apply; Deploy.promote promotes without waiting; host leases go", ["C2", "C3", "F1"], "the next fleet push applies every connected host through its reconciler, srv-2's apply adopted across its own restart, no host lease rows left"],
+  ["F2", "fleet", "tower and mbp use Deploy.promote; HostDrifted and HostApplyFailed alert on Calder's host metrics", ["C4"], "a push while tower sleeps goes green; tower applies when it wakes; mbp drifts with no run waiting"],
+  ["F3", "fleet", "Every host uses Deploy.promote; HostBehindMain goes", ["F2"], "push runs go green when their promotions pass; drift alerts fire only on real drift"],
+  ["C5", "calder", "Deploy.host's wait mode, its docs and the leftovers go", ["F3"], "fleet's ci.ts plans with only Deploy.promote and Deploy.trial; no host lease code is left"],
+];
+$("prs").innerHTML = prs.map(([id, repo, what, deps, live]) => `<tr><td><b>${id}</b> <span class="mut">${repo}</span></td><td>${what}</td><td>${deps.join(", ") || "trunk"}</td><td>${live}</td></tr>`).join("");
+const pos = { F0: [10, 30], C1: [10, 180], C2: [190, 30], C3: [190, 180], F1: [370, 180], C4: [500, 105], F2: [660, 105], F3: [820, 40], C5: [820, 180] };
+const W = 125, H = 40;
+let g = `<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>`;
+for (const [id, , , deps] of prs) for (const d of deps) {
+  const [x1, y1] = pos[d], [x2, y2] = pos[id];
+  g += `<line x1="${x2}" y1="${y2 + H / 2}" x2="${x1 + W}" y2="${y1 + H / 2}" stroke="currentColor" style="color:var(--mut)" stroke-width="1.2" marker-end="url(#ar)"/>`;
+}
+const label = { F0: "cache pin-only", C1: "hosts report", C2: "pin per host", C3: "reconciler + trial", F1: "drill as trial", C4: "promotions", F2: "tower, mbp", F3: "all hosts", C5: "delete leftovers" };
+for (const [id, repo] of prs) {
+  const [x, y] = pos[id];
+  g += `<rect x="${x}" y="${y}" width="${W}" height="${H}" rx="7" style="fill:var(--cardc);stroke:${repo === "fleet" ? "var(--warn)" : "var(--acc)"}" stroke-width="1.5"/>`;
+  g += `<text x="${x + 10}" y="${y + 17}" font-weight="600">${id} ${repo}</text><text x="${x + 10}" y="${y + 32}" style="fill:var(--mut);font-size:11px">${label[id]}</text>`;
+}
+$("graph").innerHTML = g;
+
+document.querySelectorAll(".tabs button").forEach((b) => b.addEventListener("click", () => {
+  document.querySelectorAll(".tabs button").forEach((x) => x.setAttribute("aria-selected", String(x === b)));
+  for (const t of ["model", "evidence", "plan"]) $("tab-" + t).hidden = t !== b.dataset.tab;
+}));
+</script>
+</body>
+</html>
