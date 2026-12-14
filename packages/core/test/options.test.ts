@@ -18,6 +18,11 @@ describe("an option inside an option", () => {
     ).toThrow(`Deploy.trial probes("trial-tower"): this Calder doesn't know the option "unit"`);
 
     expect(() =>
+      // @ts-expect-error: `within` belongs in `probes`
+      Deploy.promote({ host: "tower", system, within: "1 minute" }),
+    ).toThrow(`Deploy.promote("deploy-tower"): this Calder doesn't know the option "within"`);
+
+    expect(() =>
       // @ts-expect-error: `splits` is a misspelling of `split`
       Task.make("test", { run: cmd`true`, shards: { count: 2, splits: Files.all() } }),
     ).toThrow(`Task.make shards("test"): this Calder doesn't know the option "splits"`);
