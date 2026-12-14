@@ -458,6 +458,13 @@ export const migrations = {
     // The base branch's pipeline's `regenerated` (Merges `generationOf`), beside its `generated`.
     yield* sql`alter table pipeline_generated add column regenerated text not null default '[]'`;
   }),
+  "0041_host_states": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // What each host runs and boots, as its deploying agent last reported on connecting (Hosts.ts). Both
+    // are null when that agent sent none, as one from before this did.
+    yield* sql`create table host_states (host text primary key, running text, profile text,
+      agent text not null, reported_at integer not null)`;
+  }),
 };
 
 /**
