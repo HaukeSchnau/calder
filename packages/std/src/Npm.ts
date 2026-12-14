@@ -55,12 +55,21 @@ const valueFile = ".calder-npm-release.json";
  * The token goes into a user config of its own rather than onto a command line, where other users
  * of the host could read it. `$1` is the token's file, `$2` the registry, `$3` the package's
  * directory and `$4` the access. A repository that installs with Bun has its `bun.lock` at the root
- * or in the package's directory.
+ * or in the package's directory. Bun's pack reads only `access`, `registry` and `tag` from
+ * `publishConfig`, where pnpm's also applies fields such as `exports`, so a package that relies on
+ * that fails here rather than shipping a tarball whose entry points don't exist.
  */
 const script = `set -euo pipefail
 value="$PWD/${valueFile}"
 if [ -f bun.lock ] || [ -f "$3/bun.lock" ]; then packer=(bun pm pack --destination); else packer=(pnpm pack --pack-destination); fi
 cd "$3"
+if [ "\${packer[0]}" = bun ]; then
+  ignored=$(node -p 'Object.keys(require("./package.json").publishConfig ?? {}).filter((key) => !["access", "registry", "tag"].includes(key)).join(", ")')
+  if [ -n "$ignored" ]; then
+    echo "bun pm pack ignores publishConfig's $ignored: set the published values in the package's own fields" >&2
+    exit 1
+  fi
+fi
 name=$(node -p 'require("./package.json").name')
 version=$(node -p 'require("./package.json").version')
 export NPM_CONFIG_USERCONFIG=$(mktemp)

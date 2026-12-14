@@ -31,7 +31,13 @@ interface Registry {
  */
 const run = (
   step: ReturnType<typeof Npm.publish>,
-  options: { version: string; registry?: Registry; dir?: string; bunLock?: "root" | "package" },
+  options: {
+    version: string;
+    registry?: Registry;
+    dir?: string;
+    bunLock?: "root" | "package";
+    publishConfig?: Record<string, unknown>;
+  },
 ) => {
   const repo = mkdtempSync(join(tmpdir(), "npm-publish-"));
   const bin = join(repo, ".bin");
@@ -40,7 +46,11 @@ const run = (
   mkdirSync(pkg, { recursive: true });
   writeFileSync(
     join(pkg, "package.json"),
-    JSON.stringify({ name: "@scope/pkg", version: options.version }),
+    JSON.stringify({
+      name: "@scope/pkg",
+      version: options.version,
+      publishConfig: options.publishConfig,
+    }),
   );
   writeFileSync(join(repo, "token"), "npm_s3cret\n");
 
@@ -195,21 +205,33 @@ describe("Npm.publish", () => {
     expect(result.userconfig).toBe("//npm.example/:_authToken=npm_s3cret");
   });
 
-  it("packs with Bun in a repository that installs with Bun, at its root or in the package", () => {
-    const root = run(step, { version: "1.2.0", bunLock: "root" });
-    expect(root.packed).toBe(`bun ${root.repo}`);
+  const lib = Npm.publish({
+    shell,
+    setup: Bun.install({ shell }),
+    token: "npm",
+    dir: "packages/lib",
+  });
+
+  it("packs with Bun in a repository whose root has a bun.lock", () => {
+    const root = run(lib, { version: "1.2.0", dir: "packages/lib", bunLock: "root" });
+    expect(root.packed).toBe(`bun ${root.repo}/packages/lib`);
     expect(root.calls).toMatch(/ stage publish \/\S+\/scope-pkg\.tgz --tag latest /);
+  });
 
-    const lib = Npm.publish({
-      shell,
-      setup: Bun.install({ shell }),
-      token: "npm",
-      dir: "packages/lib",
-    });
-
+  it("packs with Bun in a package with a bun.lock of its own", () => {
     const own = run(lib, { version: "1.2.0", dir: "packages/lib", bunLock: "package" });
     expect(own.packed).toBe(`bun ${own.repo}/packages/lib`);
     expect(own.value.staged).toBe(true);
+  });
+
+  it("refuses a publishConfig override that Bun's pack would drop", () => {
+    expect(() =>
+      run(step, {
+        version: "1.2.0",
+        bunLock: "root",
+        publishConfig: { access: "public", exports: { ".": "./dist/index.js" } },
+      }),
+    ).toThrow(/ignores publishConfig's exports/);
   });
 
   it("holds the deploy lease and runs on every push", () => {

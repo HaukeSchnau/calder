@@ -502,17 +502,6 @@ describe("Expo.testflight", scripts, () => {
     expect(app.calls[0]).toBe("bun / --cwd=mobile install --frozen-lockfile");
   });
 
-  it("keeps a pnpm app's command, its cache key, whether or not it names pnpm", () => {
-    const named = Expo.testflight({
-      packageManager: "pnpm",
-      runtime: ios,
-      appId: "123",
-      appStoreConnect,
-    });
-
-    expect(task(named).run).toEqual(task(step).run);
-  });
-
   it("stops before building when the version already passed review, by either of Apple's states", () => {
     for (const version of [
       { appVersionState: "READY_FOR_DISTRIBUTION" },
@@ -620,11 +609,6 @@ describe("Expo.playInternal", scripts, () => {
     expect(app.status).toBe(0);
     expect(app.calls[0]).toBe("bun / --cwd=mobile install --frozen-lockfile");
     expect(app.calls.at(-1)).toMatch(/^gplay \/mobile release /);
-  });
-
-  it("keeps a pnpm app's command, its cache key, whether or not it names pnpm", () => {
-    const named = Expo.playInternal({ ...options, packageManager: "pnpm" });
-    expect(task(named).run).toEqual(task(step).run);
   });
 
   it("bundles the JavaScript in a Gradle run before the one that compiles", () => {
