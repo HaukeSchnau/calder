@@ -842,6 +842,7 @@ export const run = (options: Options) =>
           pools,
           deploys: options.deploys?.host ?? null,
           system: options.deploys === null ? null : hostSystem(),
+          systemAt: Date.now(),
           memory: options.memory,
           each: options.each,
           host: hostname(),

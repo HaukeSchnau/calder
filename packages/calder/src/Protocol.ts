@@ -795,6 +795,8 @@ export class AgentRpcs extends RpcGroup.make(
       system: Schema.NullOr(HostSystem).pipe(
         Schema.withDecodingDefaultKey(Effect.succeed<HostSystem | null>(null)),
       ),
+      /** When it read `system`, by its clock (as `system`'s `at`). Older agents send none. */
+      systemAt: newer,
       /**
        * Bytes its jobs may hold together (`calder agent --memory`): it takes a job only while the job's
        * expected peak fits beside what its running jobs reserved. Without it, only `slots` count.

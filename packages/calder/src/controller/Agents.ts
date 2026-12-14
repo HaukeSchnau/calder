@@ -488,6 +488,8 @@ export class Agents extends Context.Service<
         readonly pools?: ReadonlyArray<Pool>;
         readonly deploys?: string | null;
         readonly system?: HostSystem | null;
+        /** When the agent read `system`, by its clock. */
+        readonly systemAt?: number | null;
         readonly memory?: number | null;
         readonly each?: number | null;
         readonly host?: string | null;
@@ -2046,12 +2048,14 @@ export const make = (
               );
 
               // After the finalizer, so an agent that drops while this writes still leaves.
+              const now = yield* Clock.currentTimeMillis;
+
               if (deploys !== null)
                 yield* report({
                   host: deploys,
                   agent: auth.name,
                   system: agent.system ?? null,
-                  reportedAt: yield* Clock.currentTimeMillis,
+                  reportedAt: Math.min(agent.systemAt ?? now, now),
                 });
             }),
           );

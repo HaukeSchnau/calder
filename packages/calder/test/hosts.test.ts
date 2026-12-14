@@ -139,16 +139,20 @@ describe("host states", () => {
         expect((yield* states).map((s) => s.system)).toEqual([system(3)]);
 
         // A reading keeps the time the agent took it, as one taken mid-switch that arrives once the switch
-        // ended does, and never a time ahead of the controller's clock.
-        yield* client.system({ ...as("tower"), system: system(4), at: 1_000 });
+        // ended does, and never a time ahead of the controller's clock. One older than the reading kept, as
+        // one sent before a reconnect that arrives after it, changes nothing.
+        const taken = Date.now();
+        yield* client.system({ ...as("tower"), system: system(4), at: taken });
         yield* Queue.take(written);
         expect(yield* states).toEqual([
-          { host: "tower", agent: "tower", system: system(4), reportedAt: 1_000 },
+          { host: "tower", agent: "tower", system: system(4), reportedAt: taken },
         ]);
-        const sent_ = Date.now();
-        yield* client.system({ ...as("tower"), system: system(5), at: sent_ + 3_600_000 });
+        yield* client.system({ ...as("tower"), system: system(5), at: taken - 10_000 });
         yield* Queue.take(written);
-        expect((yield* states)[0]!.reportedAt).toBeLessThan(sent_ + 60_000);
+        expect((yield* states).map((s) => s.system)).toEqual([system(4)]);
+        yield* client.system({ ...as("tower"), system: system(6), at: taken + 3_600_000 });
+        yield* Queue.take(written);
+        expect((yield* states)[0]!.reportedAt).toBeLessThan(taken + 60_000);
 
         // An agent from before this change sends no system: it still connects, and its host's row says unknown.
         yield* Fiber.interrupt(again);
@@ -940,6 +944,102 @@ describe("host promotions", () => {
       ).toEqual([{ run_id: "fleet-1" }]);
     }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
+
+  it.live("end a wait died, not failed, after three applies that timed out", () =>
+    Effect.gen(function* () {
+      const { asked, generation, waitFor } = yield* reconcilers(() => 0);
+
+      const first = yield* generation(1);
+      const waiting = yield* waitFor(first);
+
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const hung = yield* Queue.take(asked);
+        yield* hung.place;
+        yield* hung.end({
+          _tag: "Failed",
+          error: null,
+          tag: "TimedOut",
+          message: "timed out after 6h 30m",
+          key: null,
+          outputs: {},
+        });
+      }
+
+      expect(yield* Fiber.join(waiting)).toEqual({
+        _tag: "Died",
+        message: "timed out after 6h 30m",
+      });
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live("end a trial that timed out died, as a lost one", () =>
+    Effect.gen(function* () {
+      const { hosts, asked } = yield* reconcilers();
+
+      const drill = yield* hosts
+        .trial({
+          host: "tower",
+          system: sys(9),
+          probes,
+          run: "fleet-1",
+          step: "drill-tower",
+          publish: Effect.undefined,
+          onEvent: () => Effect.void,
+          onStart: Effect.void,
+          onWaiting: () => Effect.void,
+          stop: Effect.never,
+        })
+        .pipe(Effect.forkChild);
+
+      const hung = yield* Queue.take(asked);
+      yield* hung.place;
+      yield* hung.end({
+        _tag: "Failed",
+        error: null,
+        tag: "TimedOut",
+        message: "timed out after 6h 30m",
+        key: null,
+        outputs: {},
+      });
+
+      expect(yield* Fiber.join(drill)).toEqual({ _tag: "Died", message: "timed out after 6h 30m" });
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live("end a wait at its generation's third death, though a fourth attempt started since", () =>
+    Effect.gen(function* () {
+      const { sql, generation, waitFor } = yield* reconcilers(() => 60_000);
+
+      // As a restart finds them: three attempts died, and the reconciler's fourth runs.
+      const first = yield* generation(1);
+      yield* sql`delete from host_applies`;
+
+      for (const [i, status] of ["died", "died", "died", "applying"].entries())
+        yield* sql`insert into host_applies (host, kind, generation, system, job, run_id, step, status, reason,
+          started_at, ended_at) values ('tower', 'apply', ${first}, ${sys(1)}, ${`job-${i}`}, 'fleet-1',
+          'deploy-tower', ${status}, ${`attempt ${i + 1} died`}, ${i}, ${status === "applying" ? null : i})`;
+
+      expect(yield* Fiber.join(yield* waitFor(first))).toEqual({
+        _tag: "Died",
+        message: "attempt 3 died",
+      });
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it("let an apply outlast every bound its worker keeps itself, so the controller stops only a hung one", () => {
+    // Realising the system and the one to go back to (an hour each), the switch and the switch back (the
+    // switch command's own 2-hour deadline each), and the probes after each.
+    const spec = {
+      _tag: "Apply",
+      host: "tower",
+      fence: 1,
+      system: sys(1),
+      probes,
+      trial: null,
+    } as const;
+
+    expect(Hosts.applyTimeout(spec)).toBeGreaterThan(2 * (60 + 120) * 60_000 + 2 * probes.withinMs);
+  });
 
   it.live("give a retried step a new generation", () =>
     Effect.gen(function* () {

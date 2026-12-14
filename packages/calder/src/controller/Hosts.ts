@@ -42,10 +42,12 @@ export const report = (state: Report) =>
     const sql = yield* SqlClient.SqlClient;
     const { host, agent, system, reportedAt } = state;
 
+    // A reading older than the one kept, as one sent before a reconnect that arrives after it, says nothing new.
     yield* sql`insert into host_states (host, running, profile, agent, reported_at)
       values (${host}, ${system?.running ?? null}, ${system?.profile ?? null}, ${agent}, ${reportedAt})
       on conflict (host) do update set running = excluded.running, profile = excluded.profile,
-        agent = excluded.agent, reported_at = excluded.reported_at`;
+        agent = excluded.agent, reported_at = excluded.reported_at
+      where excluded.reported_at >= host_states.reported_at or excluded.agent != host_states.agent`;
   });
 
 /** A host's newest promotion: what it should run. */
@@ -681,8 +683,8 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
             ? said
             : `${said}; ${spec.host} runs ${state.running}`;
 
-        const outcome: JobResult =
-          result._tag === "Lost" ? { _tag: "Died", message: reason } : result;
+        // A died attempt's step gets Died whatever the job ended with, such as a timeout's Failed.
+        const outcome: JobResult = status === "died" ? { _tag: "Died", message: reason } : result;
 
         const now = yield* Clock.currentTimeMillis;
         yield* db(sql`update host_applies set status = ${status}, reason = ${reason}, result = ${JSON.stringify(outcome)},
@@ -1117,13 +1119,18 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
         // The newest generation first: a newer promotion leaves no later apply of this one (`placedUnlessNewer`).
         const want = yield* wantOf(host);
         const mine = yield* db(appliesOf(host, generation));
-        const done = mine.find((s) => s.status === "applied" || s.status === "failed");
+        const died = (s: Switch): JobResult => ({ _tag: "Died", message: s.reason });
+        let deaths = 0;
 
-        if (done !== undefined)
-          return {
-            _tag: "Ended",
-            result: done.result ?? { _tag: "Died", message: done.reason },
-          };
+        // In the order its attempts ran, so a step that waits again after a restart ends as one that waited
+        // throughout: at the first that applied or failed, or at the `diedAttempts`th death.
+        for (const s of mine.toReversed()) {
+          if (s.status === "applied" || s.status === "failed")
+            return { _tag: "Ended", result: s.result ?? died(s) };
+
+          if (s.status === "died" && ++deaths >= diedAttempts)
+            return { _tag: "Ended", result: died(s) };
+        }
 
         if (mine[0]?.status === "applying") return { _tag: "Started" };
 
@@ -1136,15 +1143,7 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
                     _tag: "Skipped",
                     reason: `#${want.number} promoted a newer generation of ${host}`,
                   }
-                : (mine[0].result ?? { _tag: "Died", message: mine[0].reason }),
-          };
-
-        const died = mine.filter((s) => s.status === "died");
-
-        if (died.length >= diedAttempts)
-          return {
-            _tag: "Ended",
-            result: died[0]!.result ?? { _tag: "Died", message: died[0]!.reason },
+                : died(mine[0]),
           };
 
         const h = hostOf(host);
@@ -1361,12 +1360,20 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
     });
   });
 
-/** How long an Apply job's switch may take beside realising its system and its probes. */
-const switchWithin = Duration.minutes(30);
+/**
+ * How long the host's switch command may take, which its own deadline bounds: 2 hours in Calder's
+ * calder-switch on NixOS and on Darwin (nix/modules/switch.nix, darwin-switch.nix), plus a margin.
+ */
+const switchWithin = Duration.minutes(130);
 
-/** How long an Apply job may run, from when its worker started, before the controller stops it. */
-const applyTimeout = (spec: ApplyJob) =>
-  Duration.toMillis(realiseWithin) + Duration.toMillis(switchWithin) + spec.probes.withinMs;
+/**
+ * How long an Apply job may run, from when its worker started, before the controller stops it: longer than
+ * everything its worker bounds itself (realising the system and the one to go back to, the switch and the
+ * switch back, the probes after each), so it stops only a worker that hung past those. One it stopped
+ * earlier could leave an activation running that the next attempt's switch then queued behind.
+ */
+export const applyTimeout = (spec: ApplyJob) =>
+  2 * (Duration.toMillis(realiseWithin) + Duration.toMillis(switchWithin) + spec.probes.withinMs);
 
 /** The reconcilers of the controller's hosts, on Jobs. */
 export const layer = Layer.effect(Hosts)(
