@@ -715,11 +715,7 @@ const merge = Command.make(
         Effect.catchCause(() => Effect.undefined),
       );
 
-      yield* Console.log(
-        request.status === "dropped"
-          ? `${project} #${request.pr} dropped: ${request.message}`
-          : `${project} ${position ?? `#${request.pr} ${request.status}`}; Calder merges it once it is green and up to date${position === undefined ? " (the controller didn't say where it waits)" : ""}`,
-      );
+      for (const line of Cli.requested(project, request, position)) yield* Console.log(line);
     }).pipe(Effect.scoped, Effect.provide(Remote.layer(url))),
 ).pipe(
   Command.withDescription(

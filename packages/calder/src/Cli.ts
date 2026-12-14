@@ -454,3 +454,21 @@ export const position = (queue: Domain.MergeQueue, pr: number) => {
     .filter((part) => part !== null)
     .join("; ");
 };
+
+/**
+ * What `calder merge <project> <pr>` says: why a dropped request stays out, or where it waits (`position`,
+ * undefined when the controller couldn't say), after what Calder last refused when asking again queued it.
+ */
+export const requested = (
+  project: string,
+  request: Domain.MergeRequested,
+  position: string | null | undefined,
+) =>
+  request.status === "dropped"
+    ? [`${project} #${request.pr} dropped: ${request.message}`]
+    : [
+        ...(request.refused === undefined
+          ? []
+          : [`${project} #${request.pr} was out of the queue: ${request.refused}`]),
+        `${project} ${position ?? `#${request.pr} ${request.status}`}; Calder merges it once it is green and up to date${position === undefined ? " (the controller didn't say where it waits)" : ""}`,
+      ];
