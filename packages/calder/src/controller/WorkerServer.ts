@@ -196,6 +196,11 @@ export const handlers = WorkerRpcs.toLayer(
           // A worker fetches its job once, as it starts. The journal keeps no secrets or records, so one that
           // asks only after a restart can't have them: it runs again.
           if (active.adopted === true) {
+            // An apply keeps it past the next restart, which then knows its switch never ran (Hosts.ts).
+            if (active.spec._tag === "Apply")
+              yield* db(
+                sql`update jobs set result = ${JSON.stringify(notStarted)} where id = ${job}`,
+              );
             yield* Deferred.succeed(active.result, notStarted);
 
             return yield* refuse("the controller restarted before this worker fetched its job");

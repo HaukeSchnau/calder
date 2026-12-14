@@ -10,7 +10,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { ApplyJob, HostSystem, JobEvent, JobResult, Probes } from "#/Protocol.ts";
 import * as Counters from "./Counters.ts";
-import { Jobs, notStarted } from "./Jobs.ts";
+import { Jobs, neverStarted } from "./Jobs.ts";
 import { Leases } from "./Leases.ts";
 
 /** What a host's deploying agent last reported: null `system` when it sent none. */
@@ -355,9 +355,7 @@ export const make = (world: World) =>
       );
 
     // Apply jobs whose workers ran on while the controller restarted: followed before anything else may
-    // switch their hosts. A row whose worker none runs any more ended unseen, such as one the controller died
-    // over just after its worker was lost or never started it: retired, so its step runs it again, which an
-    // Apply survives in whatever state it left the host (worker/Deploy.ts `pending`).
+    // switch their hosts. A row whose worker none runs any more ended unseen.
     const adopted = world.adopted();
     const now = yield* Clock.currentTimeMillis;
 
@@ -367,8 +365,7 @@ export const make = (world: World) =>
 
     for (const { job } of open.filter((o) => !adopted.some((a) => a.id === o.job)))
       yield* db(sql`update host_applies set status = 'died', ended_at = ${now},
-        reason = 'the controller restarted, and no agent runs its worker any more', retired = 1
-        where job = ${job}`);
+        reason = 'the controller restarted, and no agent runs its worker any more' where job = ${job}`);
 
     // One permit per host, however many of its workers ran on, so the restart never waits on itself. Each is
     // known before the layer is up, so a step that asks finds its trial.
@@ -580,7 +577,7 @@ export const layer = Layer.effect(Hosts)(
           .flatMap((a) => (a.spec._tag === "Apply" ? [{ id: a.id, spec: a.spec }] : [])),
       reattach: (id, onEvent) =>
         Effect.map(jobs.reattach(id, onEvent), (done) =>
-          done.result === notStarted ? null : done.result,
+          neverStarted(done.result) ? null : done.result,
         ),
       forget: (id) => sql`delete from jobs where id = ${id}`.pipe(Effect.orDie, Effect.asVoid),
       leased,

@@ -632,7 +632,7 @@ describe("the host reconciler", () => {
   );
 
   it.live(
-    "runs a trial again that a restart left without a worker, unless its run stopped meanwhile",
+    "runs a trial again whose worker never started it, unless its run stopped meanwhile",
     () =>
       Effect.gen(function* () {
         const db = new DatabaseSync(":memory:");
@@ -652,7 +652,7 @@ describe("the host reconciler", () => {
           trial: { run, step: "drill-tower" },
         });
 
-        // A row whose job the controller lost track of as it died: its worker's journal row went first.
+        // A row whose job the controller lost track of as it died, such as one whose worker was lost.
         yield* sql`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at)
           values ('tower', 'trial', 0, ${apply("fleet-3").system}, 'job-forgotten', 'fleet-3', 'drill-tower', 'applying', 0)`;
 
@@ -710,11 +710,12 @@ describe("the host reconciler", () => {
         yield* Deferred.succeed(asked[0]!, passed);
         expect(yield* Fiber.join(first)).toEqual(passed);
 
-        // The forgotten one runs again too.
+        // One whose worker may have switched before it was lost doesn't run again.
         const third = yield* trial("fleet-3");
-        expect(yield* Queue.take(started)).toBe("fleet-3");
-        yield* Deferred.succeed(asked[1]!, failed);
-        expect(yield* Fiber.join(third)).toEqual(failed);
+        expect(yield* Fiber.join(third)).toEqual({
+          _tag: "Died",
+          message: "the controller restarted, and no agent runs its worker any more",
+        });
 
         // A run that stops while its system is published gets no trial, though the publish then fails.
         const stop = Deferred.makeUnsafe<void>();
@@ -728,7 +729,7 @@ describe("the host reconciler", () => {
         yield* Deferred.succeed(stop, undefined);
         yield* Deferred.succeed(publishing, "the binary cache doesn't answer");
         expect(yield* Fiber.join(fourth)).toBeNull();
-        expect(asked).toHaveLength(2);
+        expect(asked).toHaveLength(1);
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 });

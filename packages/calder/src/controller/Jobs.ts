@@ -147,6 +147,10 @@ export const notStarted: JobResult = {
   message: "the controller restarted before the worker fetched its job",
 };
 
+/** Whether a result is `notStarted`, also as the journal keeps it for an Apply job (WorkerServer `job`). */
+export const neverStarted = (result: JobResult) =>
+  result._tag === notStarted._tag && result.message === notStarted.message;
+
 /** Why an agent's worker ended without a result, by the code its agent reported (Agents `run`). */
 const lostWith = (code: number, evaluation: boolean): JobResult => ({
   _tag: "Lost",
