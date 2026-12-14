@@ -157,7 +157,7 @@ const shown = (status: HostStatus | null) => {
   ].join(", ");
 };
 
-const PreDeployTasks = Schema.Struct({
+const ReleaseWaits = Schema.Struct({
   release: Schema.optional(
     Schema.NullOr(
       Schema.Struct({
@@ -167,20 +167,29 @@ const PreDeployTasks = Schema.Struct({
             Schema.Struct({ timeoutSec: Schema.optional(Schema.Number) }),
           ),
         ),
+        health: Schema.optional(
+          Schema.NullOr(Schema.Struct({ startupTimeoutSec: Schema.optional(Schema.Number) })),
+        ),
       }),
     ),
   ),
 });
 
-const preDeployTasks = Schema.decodeUnknownOption(PreDeployTasks);
+const releaseWaits = Schema.decodeUnknownOption(ReleaseWaits);
 
-/** 10 minutes, plus the timeouts of the release's pre-deploy tasks, which the host runs before it activates. */
+/**
+ * 10 minutes, plus what the host may wait for before it activates or rolls back: the release's
+ * pre-deploy tasks and its health check's startup.
+ */
 const settleMillis = (descriptor: unknown) => {
-  const tasks = Option.getOrUndefined(preDeployTasks(descriptor))?.release?.preDeployTasks;
+  const release = Option.getOrUndefined(releaseWaits(descriptor))?.release;
 
-  const seconds = Object.values(tasks ?? {}).reduce((sum, t) => sum + (t.timeoutSec ?? 900), 0);
+  const tasks = Object.values(release?.preDeployTasks ?? {}).reduce(
+    (sum, t) => sum + (t.timeoutSec ?? 900),
+    0,
+  );
 
-  return 600_000 + seconds * 1000;
+  return 600_000 + (tasks + (release?.health?.startupTimeoutSec ?? 60)) * 1000;
 };
 
 const Readiness = Schema.Struct({ revision: Schema.optional(Schema.String) });
@@ -220,7 +229,8 @@ export const awaitReadiness = Effect.fn("Release.awaitReadiness")(function* (
  * A host queues the release and updates in the background, so the promotion then reads each host's
  * status every 5 seconds until the revision is active there, or delivered and waiting for a pre-deploy
  * task such as `wait-for-idle`, which counts as promoted. It fails when the host's update exits
- * non-zero, or when the host shows neither within 10 minutes plus the release's pre-deploy timeouts.
+ * non-zero, or when the host shows neither within 10 minutes plus the release's pre-deploy
+ * timeouts and its health check's startup timeout.
  * Older hosts answer only after the update, so their status is settled at the first read. Readiness is
  * checked only when every host activated.
  *

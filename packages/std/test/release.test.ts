@@ -343,13 +343,16 @@ describe("Release.promote", () => {
   );
 
   it.effect(
-    "gives a host 10 minutes plus its pre-deploy timeouts, then names what it last showed",
+    "gives a host 10 minutes plus its pre-deploy and health startup timeouts, then names what it last showed",
     () =>
       Effect.gen(function* () {
         const asked: Array<string> = [];
 
         const descriptor = {
-          release: { preDeployTasks: { "wait-for-idle": { timeoutSec: 900 } } },
+          release: {
+            preDeployTasks: { "wait-for-idle": { timeoutSec: 900 } },
+            health: { startupTimeoutSec: 1800 },
+          },
         };
 
         const promotion = yield* Effect.forkChild(
@@ -362,7 +365,7 @@ describe("Release.promote", () => {
           ),
         );
 
-        yield* TestClock.adjust("24 minutes");
+        yield* TestClock.adjust("54 minutes");
         expect(promotion.pollUnsafe()).toBeUndefined();
         yield* TestClock.adjust("1 minute");
         const error = yield* Effect.flip(Fiber.join(promotion));
