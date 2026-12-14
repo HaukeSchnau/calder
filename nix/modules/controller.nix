@@ -89,7 +89,6 @@ let
       promotion.tokenFile = "${credentials}/promotion-token";
       placementKeyFile = if cfg.placementKeyFile == null then null else "${credentials}/placement-key";
       agents = {
-        tokenFile = if cfg.agentTokenFile == null then null else "${credentials}/agent-token";
         keyFile = if cfg.agentKeyFile == null then null else "${credentials}/agent-key";
         wake = cfg.agentWake;
         deploys = cfg.agentDeploys;
@@ -353,12 +352,6 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = "File with the key each agent's token derives from: the hex HMAC-SHA256 of the agent's name (`--name`) under it. The controller accepts an agent's name only with its token.";
-    };
-
-    agentTokenFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
-      default = null;
-      description = "File with the token every agent authenticated with before each had its own (`agentKeyFile`). The controller accepts it from any agent, under any name, until this is null.";
     };
 
     secretFiles = lib.mkOption {
@@ -645,7 +638,6 @@ in
             "promotion-token:${cfg.promotionTokenFile}"
             "oauth-client-secret:${cfg.web.oauthClientSecretFile}"
           ]
-          ++ lib.optionals (cfg.agentTokenFile != null) [ "agent-token:${cfg.agentTokenFile}" ]
           ++ lib.optionals (cfg.agentKeyFile != null) [ "agent-key:${cfg.agentKeyFile}" ]
           ++ lib.optionals (cfg.placementKeyFile != null) [
             "placement-key:${cfg.placementKeyFile}"

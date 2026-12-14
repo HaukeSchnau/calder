@@ -11,7 +11,7 @@ import * as HostMemory from "#/HostMemory.ts";
 import { agentToken } from "#/Keys.ts";
 import type { AgentOrder, Pool } from "#/Protocol.ts";
 
-const auth = { token: "secret", name: "mac-a" };
+const auth = (name = "mac-a") => ({ token: agentToken("key", name), name });
 
 /** Lets forked fibers and streams catch up. */
 const ticks = Effect.yieldNow.pipe(Effect.repeat({ times: 20 }));
@@ -64,30 +64,27 @@ const connect = (
     const orders: Array<AgentOrder> = [];
 
     const fiber = yield* agents
-      .connect(
-        { ...auth, name },
-        {
-          platform,
-          slots,
-          running,
-          build: "b1",
-          compatibility,
-          evaluator,
-          evaluates,
-          portableOnly,
-          reachesHosts,
-          ...(pools === undefined ? {} : { pools }),
-          deploys,
-          memory,
-          each,
-          ...(host === undefined ? {} : { host }),
-          headroom,
-          reach,
-          room,
-          ...(builds === undefined ? {} : { builds }),
-          refusing,
-        },
-      )
+      .connect(auth(name), {
+        platform,
+        slots,
+        running,
+        build: "b1",
+        compatibility,
+        evaluator,
+        evaluates,
+        portableOnly,
+        reachesHosts,
+        ...(pools === undefined ? {} : { pools }),
+        deploys,
+        memory,
+        each,
+        ...(host === undefined ? {} : { host }),
+        headroom,
+        reach,
+        room,
+        ...(builds === undefined ? {} : { builds }),
+        refusing,
+      })
       .pipe(
         Stream.runForEach((order) => Effect.sync(() => orders.push(order))),
         Effect.forkChild,
@@ -108,7 +105,7 @@ const sleeping = (wake: Effect.Effect<unknown, { readonly message: string }>) =>
     wake: Effect.suspend(() => (woken.count++, wake)),
   };
 
-  return { agents: Agents.make("secret", 1, [tower], null, { tower: "tower" }), woken };
+  return { agents: Agents.make("key", 1, [tower], null, { tower: "tower" }), woken };
 };
 
 /** A job that waits for an x86_64-linux agent, with what it was told it waits for and its log. */
@@ -137,7 +134,7 @@ const later = (duration: Duration.Input) => TestClock.adjust(duration).pipe(Effe
 describe("Agents", () => {
   it.effect("a job waits for an agent of its platform with a free slot", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const first = yield* Effect.forkChild(agents.run({ id: "a", token: "ta" }, "aarch64-darwin"));
 
       const second = yield* Effect.forkChild(
@@ -148,7 +145,7 @@ describe("Agents", () => {
       const mac = yield* connect(agents);
       expect(mac.orders).toEqual([{ _tag: "Start", job: "a", token: "ta", pool: "trusted" }]);
 
-      yield* agents.exited(auth, "a", 0);
+      yield* agents.exited(auth(), "a", 0);
       expect(yield* Fiber.join(first)).toBe(0);
       yield* ticks;
       expect(mac.orders.at(-1)).toEqual({ _tag: "Start", job: "b", token: "tb", pool: "trusted" });
@@ -156,14 +153,14 @@ describe("Agents", () => {
       yield* agents.stop("b");
       yield* ticks;
       expect(mac.orders.at(-1)).toEqual({ _tag: "Stop", job: "b" });
-      yield* agents.exited(auth, "b", 143);
+      yield* agents.exited(auth(), "b", 143);
       expect(yield* Fiber.join(second)).toBe(143);
     }),
   );
 
   it.effect("a reconnect keeps the workers the agent still runs and loses the others", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const before = yield* connect(agents);
       const kept = yield* Effect.forkChild(agents.run({ id: "a", token: "ta" }, "aarch64-darwin"));
       yield* ticks;
@@ -215,7 +212,7 @@ describe("Agents", () => {
     "a job whose agent never comes back is lost five minutes after it left; one that comes back keeps it",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const before = yield* connect(agents);
 
         const kept = yield* Effect.forkChild(
@@ -240,7 +237,7 @@ describe("Agents", () => {
         yield* later("1 minute");
         expect(yield* Fiber.join(lost)).toBe(-1);
 
-        yield* agents.exited(auth, "a", 0);
+        yield* agents.exited(auth(), "a", 0);
         expect(yield* Fiber.join(kept)).toBe(0);
         yield* Fiber.interrupt(back.fiber);
       }),
@@ -248,7 +245,7 @@ describe("Agents", () => {
 
   it.effect("only agents of the controller's compatibility version get jobs", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 2);
+      const agents = Agents.make("key", 2);
       const job = yield* Effect.forkChild(agents.run({ id: "a", token: "ta" }, "aarch64-darwin"));
       const stale = yield* connect(agents, { compatibility: 1 });
       expect(stale.orders).toEqual([]);
@@ -260,7 +257,7 @@ describe("Agents", () => {
 
       const current = yield* connect(agents, { compatibility: 2, name: "m2" });
       expect(current.orders).toEqual([{ _tag: "Start", job: "a", token: "ta", pool: "trusted" }]);
-      yield* agents.exited({ ...auth, name: "m2" }, "a", 0);
+      yield* agents.exited(auth("m2"), "a", 0);
       expect(yield* Fiber.join(job)).toBe(0);
     }),
   );
@@ -269,7 +266,7 @@ describe("Agents", () => {
     "an agent's workers the controller doesn't know, as after a restart, are stopped before it gets new jobs",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
 
         const job = yield* Effect.forkChild(
           agents.run({ id: "new", token: "tn" }, "aarch64-darwin"),
@@ -280,7 +277,7 @@ describe("Agents", () => {
         expect(mac.orders).toEqual([{ _tag: "Stop", job: "old" }]);
         expect(agents.usage()[0]?.running).toBe(1);
 
-        yield* agents.exited(auth, "old", 143);
+        yield* agents.exited(auth(), "old", 143);
         yield* ticks;
         expect(mac.orders.at(-1)).toEqual({
           _tag: "Start",
@@ -288,7 +285,7 @@ describe("Agents", () => {
           token: "tn",
           pool: "trusted",
         });
-        yield* agents.exited(auth, "new", 0);
+        yield* agents.exited(auth(), "new", 0);
         expect(yield* Fiber.join(job)).toBe(0);
       }),
   );
@@ -297,7 +294,7 @@ describe("Agents", () => {
     "a stopped worker keeps new jobs off its agent until it is gone, across a reconnect",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const before = yield* connect(agents, { slots: 2 });
         yield* Effect.forkChild(agents.run({ id: "a", token: "ta" }, "aarch64-darwin"));
         yield* ticks;
@@ -310,7 +307,7 @@ describe("Agents", () => {
 
         const after = yield* connect(agents, { running: ["a"], slots: 2 });
         expect(after.orders).toEqual([{ _tag: "Stop", job: "a" }]);
-        yield* agents.exited(auth, "a", 143);
+        yield* agents.exited(auth(), "a", 143);
         yield* ticks;
         expect(after.orders.at(-1)).toEqual({
           _tag: "Start",
@@ -318,16 +315,16 @@ describe("Agents", () => {
           token: "tb",
           pool: "trusted",
         });
-        yield* agents.exited(auth, "b", 0);
+        yield* agents.exited(auth(), "b", 0);
         expect(yield* Fiber.join(waiting)).toBe(0);
       }),
   );
 
   it.effect("an agent takes jobs as it offers slots", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const mac = yield* connect(agents);
-      yield* agents.offer(auth, 0);
+      yield* agents.offer(auth(), 0);
 
       const offloaded = yield* agents.run({ id: "a", token: "ta" }, "aarch64-darwin", {
         wait: false,
@@ -341,11 +338,11 @@ describe("Agents", () => {
 
       yield* ticks;
       expect(mac.orders).toEqual([]);
-      yield* agents.offer(auth, 2);
+      yield* agents.offer(auth(), 2);
       yield* ticks;
       expect(mac.orders).toEqual([{ _tag: "Start", job: "b", token: "tb", pool: "trusted" }]);
       expect(agents.usage()[0]).toMatchObject({ slots: 2, running: 1 });
-      yield* agents.exited(auth, "b", 0);
+      yield* agents.exited(auth(), "b", 0);
       expect(yield* Fiber.join(waiting)).toBe(0);
     }),
   );
@@ -354,7 +351,7 @@ describe("Agents", () => {
     "a job starts once an agent takes it, and an offloaded job no agent takes never does",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const started: Array<string> = [];
         const onPlaced = (job: string) => () => Effect.sync(() => void started.push(job));
         expect(
@@ -372,7 +369,7 @@ describe("Agents", () => {
         expect(started).toEqual([]);
         yield* connect(agents);
         expect(started).toEqual(["b"]);
-        yield* agents.exited(auth, "b", 0);
+        yield* agents.exited(auth(), "b", 0);
         expect(yield* Fiber.join(waiting)).toBe(0);
       }),
   );
@@ -484,7 +481,7 @@ describe("Agents", () => {
       expect(tower.orders).toEqual([{ _tag: "Start", job: "a", token: "ta", pool: "trusted" }]);
 
       yield* Fiber.interrupt(tower.fiber);
-      yield* agents.exited({ ...auth, name: "tower" }, "a", 0);
+      yield* agents.exited(auth("tower"), "a", 0);
       expect(yield* Fiber.join(a.fiber)).toBe(0);
       // Within two minutes of the last wake the host isn't woken again; the job checks every 15 s.
       yield* waitFor(agents, "b");
@@ -519,7 +516,7 @@ describe("Agents", () => {
     "an evaluator agent takes evaluation jobs of any platform but no pull request's, and no tasks, and other agents no evaluations",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
 
         // dev-hauke's evaluator, x86_64-linux too, offers no slot yet.
         const dev = yield* connect(agents, {
@@ -559,7 +556,7 @@ describe("Agents", () => {
           { _tag: "Start", job: "task", token: "tt", pool: "trusted" },
         ]);
         // The evaluator takes the evaluation once it has a slot, and no task.
-        yield* agents.offer({ ...auth, name: "dev-hauke" }, 2);
+        yield* agents.offer(auth("dev-hauke"), 2);
         yield* ticks;
         expect(dev.orders).toEqual([
           { _tag: "Start", job: "eval", token: "te", pool: "trusted", evaluation: true },
@@ -580,9 +577,9 @@ describe("Agents", () => {
         });
         expect(agents.usage().find((a) => a.name === "dev-hauke")?.evaluator).toBe(true);
 
-        yield* agents.exited({ ...auth, name: "dev-hauke" }, "eval", 0);
-        yield* agents.exited({ ...auth, name: "tower" }, "task", 0);
-        yield* agents.exited({ ...auth, name: "tower" }, "task2", 0);
+        yield* agents.exited(auth("dev-hauke"), "eval", 0);
+        yield* agents.exited(auth("tower"), "task", 0);
+        yield* agents.exited(auth("tower"), "task2", 0);
         expect([
           yield* Fiber.join(task),
           yield* Fiber.join(evaluation),
@@ -595,7 +592,7 @@ describe("Agents", () => {
     "an evaluation waits behind a busy evaluator, and gives up once the evaluators stall or the last one left",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         // With no evaluator connected it doesn't wait at all.
         expect(
           yield* agents.run({ id: "none", token: "t" }, "aarch64-linux", {
@@ -627,13 +624,13 @@ describe("Agents", () => {
         yield* ticks;
         yield* TestClock.adjust("5 minutes");
         expect(waiting.pollUnsafe()).toBeUndefined();
-        yield* agents.exited({ token: "secret", name: "dev-hauke" }, "busy", 0);
+        yield* agents.exited(auth("dev-hauke"), "busy", 0);
         yield* ticks;
         expect(dev.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual([
           "busy",
           "late",
         ]);
-        yield* agents.exited({ token: "secret", name: "dev-hauke" }, "late", 0);
+        yield* agents.exited(auth("dev-hauke"), "late", 0);
         expect(yield* Fiber.join(waiting)).toBe(0);
         yield* Fiber.join(busy);
 
@@ -657,11 +654,11 @@ describe("Agents", () => {
         expect(behind.pollUnsafe()).toBeUndefined();
         yield* TestClock.adjust("3 minutes");
         expect(yield* Fiber.join(behind)).toBe(-2);
-        yield* agents.exited({ token: "secret", name: "dev-hauke" }, "hung", 0);
+        yield* agents.exited(auth("dev-hauke"), "hung", 0);
         yield* Fiber.join(hung);
 
         // An evaluator that offers no slots and runs nothing has stalled: the job gives up after two minutes.
-        yield* agents.offer({ token: "secret", name: "dev-hauke" }, 0);
+        yield* agents.offer(auth("dev-hauke"), 0);
 
         const stalled = yield* Effect.forkChild(
           agents.run({ id: "stalled", token: "ts" }, "aarch64-linux", {
@@ -714,9 +711,9 @@ describe("Agents", () => {
 
         yield* ticks;
         expect(dev2.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual(["flapping"]);
-        yield* agents.exited({ token: "secret", name: "dev-hauke" }, "flapping", 0);
+        yield* agents.exited(auth("dev-hauke"), "flapping", 0);
         expect(yield* Fiber.join(flapping)).toBe(0);
-        yield* agents.offer({ token: "secret", name: "dev-hauke" }, 0);
+        yield* agents.offer(auth("dev-hauke"), 0);
 
         const left = yield* Effect.forkChild(
           agents.run({ id: "left", token: "tx" }, "aarch64-linux", {
@@ -772,7 +769,7 @@ describe("Agents", () => {
     "an evaluation counts only the time an evaluator stayed connected toward its stall, and gives up once none takes evaluations",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
 
         const evaluator = {
           name: "dev-hauke",
@@ -835,7 +832,7 @@ describe("Agents", () => {
     "an evaluation stalls behind an idle evaluator that stays, though another one flaps",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         yield* connect(agents, { name: "steady", evaluator: true, slots: 0 });
         const flapper = { name: "flapper", evaluator: true, slots: 0 };
         let flapping = yield* connect(agents, flapper);
@@ -864,7 +861,7 @@ describe("Agents", () => {
     "after the controller's start, evaluations wait for an evaluator agent as after the last one left",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         yield* agents.started;
         expect(yield* agents.evaluating("trusted")).toBe(true);
 
@@ -886,11 +883,11 @@ describe("Agents", () => {
         });
 
         expect(dev.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual(["early"]);
-        yield* agents.exited({ ...auth, name: "dev-hauke" }, "early", 0);
+        yield* agents.exited(auth("dev-hauke"), "early", 0);
         expect(yield* Fiber.join(early)).toBe(0);
 
         // Where none connects, they give up 10 minutes after the start.
-        const alone = Agents.make("secret", 1);
+        const alone = Agents.make("key", 1);
         yield* alone.started;
 
         const waiting = yield* Effect.forkChild(
@@ -910,7 +907,7 @@ describe("Agents", () => {
     "evaluations go to the evaluator agents while one is connected or left less than 10 minutes ago",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         expect(yield* agents.evaluating("trusted")).toBe(false);
 
         // An agent of an older Calder takes no evaluation.
@@ -937,7 +934,7 @@ describe("Agents", () => {
     "a job that may also run on other platforms goes to an agent of any of them, its own platform's first, and hears which before the agent does",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const tower = yield* connect(agents, { name: "tower", platform: "x86_64-linux" });
         const vm = yield* connect(agents, { name: "m1-linux", platform: "aarch64-linux" });
         const heard: Array<string> = [];
@@ -978,8 +975,8 @@ describe("Agents", () => {
         expect(yield* agents.run({ id: "c", token: "tc" }, "aarch64-linux", { wait: false })).toBe(
           -2,
         );
-        yield* agents.exited({ ...auth, name: "m1-linux" }, "a", 0);
-        yield* agents.exited({ ...auth, name: "tower" }, "b", 0);
+        yield* agents.exited(auth("m1-linux"), "a", 0);
+        yield* agents.exited(auth("tower"), "b", 0);
         expect(yield* Fiber.join(first)).toBe(0);
         expect(yield* Fiber.join(second)).toBe(0);
       }),
@@ -989,7 +986,7 @@ describe("Agents", () => {
     "an agent that takes only other systems' tasks takes none of its own platform's jobs",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
 
         const dev = yield* connect(agents, {
           name: "dev-hauke-tasks",
@@ -1029,8 +1026,8 @@ describe("Agents", () => {
         expect(vm.orders).toEqual([
           { _tag: "Start", job: "aarch64", token: "ta", pool: "trusted" },
         ]);
-        yield* agents.exited({ ...auth, name: "dev-hauke-tasks" }, "portable", 0);
-        yield* agents.exited({ ...auth, name: "m1-linux" }, "aarch64", 0);
+        yield* agents.exited(auth("dev-hauke-tasks"), "portable", 0);
+        yield* agents.exited(auth("m1-linux"), "aarch64", 0);
         expect(yield* Fiber.join(portable)).toBe(0);
         expect(yield* Fiber.join(pinned)).toBe(0);
       }),
@@ -1041,7 +1038,7 @@ describe("Agents", () => {
     () =>
       Effect.gen(function* () {
         const egress = { allow: ["registry.npmjs.org"], allowPrivate: ["git.schnau.dev:443"] };
-        const agents = Agents.make("secret", 1, [], egress);
+        const agents = Agents.make("key", 1, [], egress);
         const plain = yield* connect(agents, { name: "m1-linux", platform: "x86_64-linux" });
         expect(
           yield* agents.run({ id: "pr", token: "tp" }, "x86_64-linux", { wait: false, pool: "pr" }),
@@ -1099,9 +1096,8 @@ describe("Agents", () => {
           { _tag: "Start", job: "push", token: "tpush", pool: "trusted" },
         ]);
 
-        for (const id of ["pr", "fork", "e2e"])
-          yield* agents.exited({ ...auth, name: "tower" }, id, 0);
-        yield* agents.exited({ ...auth, name: "m1-linux" }, "push", 0);
+        for (const id of ["pr", "fork", "e2e"]) yield* agents.exited(auth("tower"), id, 0);
+        yield* agents.exited(auth("m1-linux"), "push", 0);
 
         for (const job of jobs) expect(yield* Fiber.join(job)).toBe(0);
       }),
@@ -1109,7 +1105,7 @@ describe("Agents", () => {
 
   it.effect("a job that reaches hosts goes only to an agent whose egress proxies admit them", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1, [], { allow: [], allowPrivate: [] });
+      const agents = Agents.make("key", 1, [], { allow: [], allowPrivate: [] });
       // An agent from before `reach` would drop it from the job's policy.
       const old = yield* connect(agents, { name: "old", platform: "x86_64-linux", pools: ["pr"] });
 
@@ -1131,18 +1127,21 @@ describe("Agents", () => {
       yield* ticks;
       expect(current.orders.map((o) => o._tag === "Start" && o.job)).toEqual(["e2e"]);
       expect(old.orders).toEqual([]);
-      yield* agents.exited({ ...auth, name: "current" }, "e2e", 0);
+      yield* agents.exited(auth("current"), "e2e", 0);
       expect(yield* Fiber.join(job)).toBe(0);
     }),
   );
 
-  it.effect("agents need the secret", () =>
+  it.effect("without a key no agent may connect", () =>
     Effect.gen(function* () {
-      const refused = yield* Agents.make("secret")
-        .connect(
-          { token: "wrong", name: "mac-a" },
-          { platform: "aarch64-darwin", slots: 1, running: [], build: "b1", compatibility: 1 },
-        )
+      const refused = yield* Agents.make(null)
+        .connect(auth(), {
+          platform: "aarch64-darwin",
+          slots: 1,
+          running: [],
+          build: "b1",
+          compatibility: 1,
+        })
         .pipe(Stream.runDrain, Effect.flip);
 
       expect(refused._tag).toBe("Unauthorized");
@@ -1153,7 +1152,7 @@ describe("Agents", () => {
     "an agent's own token admits its name and no other, so no other agent takes its deploys",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make(null, 1, [], null, { tower: "tower" }, "key");
+        const agents = Agents.make("key", 1, [], null, { tower: "tower" });
 
         const tower = {
           platform: "x86_64-linux",
@@ -1164,7 +1163,7 @@ describe("Agents", () => {
           deploys: "tower",
         };
 
-        for (const token of [agentToken("key", "m1"), "secret"]) {
+        for (const token of [agentToken("key", "m1"), agentToken("other", "tower")]) {
           const refused = yield* agents
             .connect({ token, name: "tower" }, tower)
             .pipe(Stream.runDrain, Effect.flip);
@@ -1186,7 +1185,7 @@ describe("host deploys", () => {
     "go only to the agent that deploys the host, without a slot, and leave its slots to other jobs",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1, [], null, { tower: "tower", dev: "dev" });
+        const agents = Agents.make("key", 1, [], null, { tower: "tower", dev: "dev" });
         const reasons: Array<string> = [];
 
         const deploy = yield* Effect.forkChild(
@@ -1226,10 +1225,10 @@ describe("host deploys", () => {
         });
 
         // Only tower ends it.
-        yield* agents.exited({ ...auth, name: "dev" }, "d", 0);
+        yield* agents.exited(auth("dev"), "d", 0);
         expect(agents.agentOf("d")).toBe("tower");
 
-        yield* agents.exited({ ...auth, name: "tower" }, "d", 0);
+        yield* agents.exited(auth("tower"), "d", 0);
         expect(yield* Fiber.join(deploy)).toBe(0);
       }),
   );
@@ -1252,7 +1251,7 @@ describe("host deploys", () => {
       "go to an agent of their system that builds, in its build slots beside its slots",
       () =>
         Effect.gen(function* () {
-          const agents = Agents.make("secret", 1);
+          const agents = Agents.make("key", 1);
 
           // Takes other systems' tasks only, and no builds: its host's Nix builds nothing for the controller.
           const tasks = yield* connect(agents, {
@@ -1285,17 +1284,17 @@ describe("host deploys", () => {
             free: 0,
           });
 
-          yield* agents.exited({ ...auth, name: "tower" }, "b1", 0);
+          yield* agents.exited(auth("tower"), "b1", 0);
           yield* ticks;
           expect(started(tower.orders)).toEqual(["t", "b1", "b2"]);
-          yield* agents.exited({ ...auth, name: "tower" }, "b2", 0);
+          yield* agents.exited(auth("tower"), "b2", 0);
           expect(yield* Fiber.join(second)).toBe(0);
         }),
     );
 
     it.effect("go only to an agent of their system and pool, and wait for a busy one", () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const reasons: Array<string> = [];
 
         const m1 = yield* connect(agents, {
@@ -1331,7 +1330,7 @@ describe("host deploys", () => {
 
     it.effect("hold none of the agent's memory", () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
 
         const tower = yield* connect(agents, {
           name: "tower",
@@ -1354,7 +1353,7 @@ describe("host deploys", () => {
       "stop waiting once no agent that builds their system is left, and come back at once without one",
       () =>
         Effect.gen(function* () {
-          const agents = Agents.make("secret", 1);
+          const agents = Agents.make("key", 1);
 
           const tower = yield* connect(agents, {
             name: "tower",
@@ -1382,7 +1381,7 @@ describe("host deploys", () => {
 
     it.effect("stop waiting once the last agent that builds them came back without builds", () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
 
         const tower = yield* connect(agents, {
           name: "tower",
@@ -1402,7 +1401,7 @@ describe("host deploys", () => {
 
     it.effect("count as waiting for the agents of their system and pool only", () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         yield* connect(agents, {
           name: "tower",
           platform: "x86_64-linux",
@@ -1421,7 +1420,7 @@ describe("host deploys", () => {
 
     it.effect("offloaded, come back at once when no agent has a free build slot", () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         yield* connect(agents, { name: "tower", platform: "x86_64-linux", builds: 1 });
         yield* build(agents, "b1", 1);
         yield* ticks;
@@ -1438,7 +1437,7 @@ describe("host deploys", () => {
 
   it.effect("a running deploy takes none of the agent's slots", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1, [], null, { tower: "tower" });
+      const agents = Agents.make("key", 1, [], null, { tower: "tower" });
 
       const tower = yield* connect(agents, {
         name: "tower",
@@ -1478,14 +1477,14 @@ describe("host deploys", () => {
         expect(tower.orders).toEqual([
           { _tag: "Start", job: "d", token: "td", pool: "trusted", deploy: true },
         ]);
-        yield* agents.exited({ ...auth, name: "tower" }, "d", 0);
+        yield* agents.exited(auth("tower"), "d", 0);
         expect(yield* Fiber.join(deploy)).toBe(0);
       }),
   );
 
   it.effect("go to the agent the controller's config names, whatever another agent announces", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1, [], null, { tower: "tower" });
+      const agents = Agents.make("key", 1, [], null, { tower: "tower" });
       yield* Effect.forkChild(
         agents.run({ id: "d", token: "td" }, "x86_64-linux", { host: "tower" }),
       );
@@ -1516,7 +1515,7 @@ describe("host deploys", () => {
     "outlast their agent's absence longer than other jobs, since a switch may cut the host off",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1, [], null, { tower: "tower" });
+        const agents = Agents.make("key", 1, [], null, { tower: "tower" });
 
         const deploy = yield* Effect.forkChild(
           agents.run({ id: "d", token: "td" }, "x86_64-linux", { host: "tower" }),
@@ -1545,7 +1544,7 @@ describe("host deploys", () => {
         });
         yield* later("40 minutes");
         expect(deploy.pollUnsafe()).toBeUndefined();
-        yield* agents.exited({ ...auth, name: "tower" }, "d", 0);
+        yield* agents.exited(auth("tower"), "d", 0);
         expect(yield* Fiber.join(deploy)).toBe(0);
       }),
   );
@@ -1556,7 +1555,7 @@ describe("a host's deploys", () => {
     "wait for an away agent once it stayed away past its grace, since it left or the controller's start",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1, [], null, { tower: "tower" });
+        const agents = Agents.make("key", 1, [], null, { tower: "tower" });
         const start = yield* Clock.currentTimeMillis;
         yield* agents.started;
 
@@ -1590,7 +1589,7 @@ describe("an agent whose host admits no jobs", () => {
     "takes only its deploys, its platform's jobs go to another agent or say why they wait, and it takes them again once its host admits",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1, [], null, { m1: "m1" });
+        const agents = Agents.make("key", 1, [], null, { m1: "m1" });
 
         const m1 = yield* connect(agents, {
           name: "m1",
@@ -1629,7 +1628,7 @@ describe("an agent whose host admits no jobs", () => {
 
         // A host that admits jobs again takes the build, and those that wait say so in their logs.
         const next = yield* waitFor(agents, "next", "aarch64-darwin");
-        yield* agents.offer({ ...auth, name: "m1" }, 2, null, null);
+        yield* agents.offer(auth("m1"), 2, null, null);
         yield* ticks;
         expect(m1.orders.slice(1)).toEqual([
           { _tag: "Start", job: "build", token: "tb", pool: "trusted", build: "/nix/store/x.drv" },
@@ -1637,8 +1636,8 @@ describe("an agent whose host admits no jobs", () => {
         ]);
         expect(next.log).toContain("m1's host admits jobs again");
 
-        yield* agents.exited({ ...auth, name: "m1" }, "deploy", 0);
-        yield* agents.exited({ ...auth, name: "m1" }, "build", 0);
+        yield* agents.exited(auth("m1"), "deploy", 0);
+        yield* agents.exited(auth("m1"), "build", 0);
         expect(yield* Fiber.join(deploy)).toBe(0);
         expect(yield* Fiber.join(build)).toBe(0);
       }),
@@ -1646,12 +1645,12 @@ describe("an agent whose host admits no jobs", () => {
 
   it.effect("that turns to refusing tells the jobs that wait for it, and takes none", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const m1 = yield* connect(agents, { name: "m1", slots: 1 });
       const busy = yield* waitFor(agents, "busy", "aarch64-darwin");
       const job = yield* waitFor(agents, "job", "aarch64-darwin");
 
-      yield* agents.offer({ ...auth, name: "m1" }, 0, null, floor);
+      yield* agents.offer(auth("m1"), 0, null, floor);
       yield* ticks;
       expect(job.log).toContain(`m1's host admits no jobs: ${floor}`);
       expect(job.reasons.at(-1)).toBe(
@@ -1659,7 +1658,7 @@ describe("an agent whose host admits no jobs", () => {
       );
 
       // Its slot comes free while it refuses, and the job keeps waiting.
-      yield* agents.exited({ ...auth, name: "m1" }, "busy", 0);
+      yield* agents.exited(auth("m1"), "busy", 0);
       expect(yield* Fiber.join(busy.fiber)).toBe(0);
       yield* ticks;
       expect(m1.orders).toEqual([{ _tag: "Start", job: "busy", token: "tbusy", pool: "trusted" }]);
@@ -1670,7 +1669,7 @@ describe("an agent whose host admits no jobs", () => {
     "evaluates nothing: another agent that evaluates takes the evaluation, or the controller does",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
 
         const m1 = yield* connect(agents, {
           name: "m1",
@@ -1700,7 +1699,7 @@ describe("an agent whose host admits no jobs", () => {
         expect(dev.orders).toEqual([
           { _tag: "Start", job: "eval", token: "te", pool: "trusted", evaluation: true },
         ]);
-        yield* agents.exited({ ...auth, name: "dev-hauke" }, "eval", 0);
+        yield* agents.exited(auth("dev-hauke"), "eval", 0);
         expect(yield* Fiber.join(evaluation)).toBe(0);
       }),
   );
@@ -1711,7 +1710,7 @@ describe("an agent with memory", () => {
 
   it.effect("takes jobs while their expected peaks fit beside the running ones", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const agent = yield* connect(agents, { slots: 4, memory: 10 * GiB, each: 2.5 * GiB });
 
       const big = (id: string) =>
@@ -1736,7 +1735,7 @@ describe("an agent with memory", () => {
       expect(agent.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual(["a", "b"]);
 
       // Once one large job exits, the waiting one takes its room, and the small one the gigabyte left.
-      yield* agents.exited({ ...auth, name: "mac-a" }, "a", 0);
+      yield* agents.exited(auth("mac-a"), "a", 0);
       yield* ticks;
       expect(agent.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual([
         "a",
@@ -1752,14 +1751,14 @@ describe("an agent with memory", () => {
     "reserves `each` for a job of a step without a recorded peak, and at most all of it",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const agent = yield* connect(agents, { slots: 4, memory: 5 * GiB, each: 2.5 * GiB });
         yield* Effect.forkChild(agents.run({ id: "a", token: "a" }, "aarch64-darwin"));
         yield* Effect.forkChild(agents.run({ id: "b", token: "b" }, "aarch64-darwin"));
         yield* ticks;
         expect(agents.usage()[0]).toMatchObject({ room: 0 });
-        yield* agents.exited({ ...auth, name: "mac-a" }, "a", 0);
-        yield* agents.exited({ ...auth, name: "mac-a" }, "b", 0);
+        yield* agents.exited(auth("mac-a"), "a", 0);
+        yield* agents.exited(auth("mac-a"), "b", 0);
         // A job expected to hold more than the agent's memory runs there alone.
         yield* Effect.forkChild(
           agents.run({ id: "c", token: "c" }, "aarch64-darwin", { memory: 6 * GiB }),
@@ -1781,7 +1780,7 @@ describe("an agent with memory", () => {
     "takes waiting jobs as the controller's pools would: a project with fewer jobs running first, then the shortest",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const tasks = yield* connect(agents, { name: "tasks", slots: 2, platform: "x86_64-linux" });
 
         const job = (id: string, project: string, expected: number, run: number) =>
@@ -1804,12 +1803,12 @@ describe("an agent with memory", () => {
         expect(started()).toEqual(["shard-1", "shard-2"]);
 
         // The shards waited longer, but t3code holds both slots while studienbuch holds none.
-        yield* agents.exited({ ...auth, name: "tasks" }, "shard-1", 0);
+        yield* agents.exited(auth("tasks"), "shard-1", 0);
         yield* ticks;
         expect(started()).toEqual(["shard-1", "shard-2", "fmt"]);
 
         // t3code still runs a shard and studienbuch nothing.
-        yield* agents.exited({ ...auth, name: "tasks" }, "fmt", 0);
+        yield* agents.exited(auth("tasks"), "fmt", 0);
         yield* ticks;
         expect(started()).toEqual(["shard-1", "shard-2", "fmt", "test"]);
       }),
@@ -1817,7 +1816,7 @@ describe("an agent with memory", () => {
 
   it.effect("goes to the agent the job prefers first", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const a = yield* connect(agents, { name: "a", slots: 2 });
       const b = yield* connect(agents, { name: "b", slots: 2 });
       yield* Effect.forkChild(
@@ -1833,7 +1832,7 @@ describe("an agent with memory", () => {
     "an agent with room for the whole job goes before a preferred one it would run on alone",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const small = yield* connect(agents, { name: "small", slots: 2, memory: 4 * GiB });
         const large = yield* connect(agents, { name: "large", slots: 2, memory: 10 * GiB });
         yield* Effect.forkChild(
@@ -1852,7 +1851,7 @@ describe("an agent with memory", () => {
     "a job waits for a busy agent that holds it whole instead of running alone on a free smaller one",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const large = yield* connect(agents, { name: "large", slots: 3, memory: 7.5 * GiB });
         yield* Effect.forkChild(
           agents.run({ id: "busy", token: "busy" }, "aarch64-darwin", { memory: 2 * GiB }),
@@ -1882,7 +1881,7 @@ describe("an agent with memory", () => {
         expect(small.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual(["later"]);
         expect(agents.usage().find((a) => a.name === "large")).toMatchObject({ room: 0 });
 
-        yield* agents.exited({ ...auth, name: "large" }, "busy", 0);
+        yield* agents.exited(auth("large"), "busy", 0);
         yield* ticks;
         expect(large.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual([
           "busy",
@@ -1896,7 +1895,7 @@ describe("an agent with memory", () => {
     "a job of its own platform larger than every other agent of it goes to one that takes only other systems' tasks",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
 
         const started = (agent: { readonly orders: ReadonlyArray<AgentOrder> }) =>
           agent.orders.flatMap((o) => (o._tag === "Start" ? [o.job] : []));
@@ -2004,7 +2003,7 @@ describe("an agent with memory", () => {
     "a job keeps waiting for an agent that holds it whole while that one is away briefly, and then runs alone on a smaller one",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const large = yield* connect(agents, { name: "large", slots: 1, memory: 7.5 * GiB });
         yield* Effect.forkChild(
           agents.run({ id: "busy", token: "busy" }, "aarch64-darwin", { memory: 2 * GiB }),
@@ -2030,7 +2029,7 @@ describe("an agent with memory", () => {
 
   it.effect("an agent that offers no slots holds no job back from a smaller one", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       yield* connect(agents, { name: "large", slots: 0, memory: 7.5 * GiB });
       const small = yield* connect(agents, { name: "small", slots: 1, memory: 4.5 * GiB });
 
@@ -2046,7 +2045,7 @@ describe("an agent with memory", () => {
 
   it.effect("a job larger than every agent keeps room on one, and runs there alone", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const only = yield* connect(agents, { name: "only", slots: 3, memory: 5.5 * GiB });
       yield* Effect.forkChild(
         agents.run({ id: "busy", token: "busy" }, "aarch64-darwin", { memory: 2 * GiB }),
@@ -2065,7 +2064,7 @@ describe("an agent with memory", () => {
       const started = () => only.orders.map((o) => (o._tag === "Start" ? o.job : o._tag));
       expect(started()).toEqual(["busy"]);
 
-      yield* agents.exited({ ...auth, name: "only" }, "busy", 0);
+      yield* agents.exited(auth("only"), "busy", 0);
       yield* ticks;
       expect(started()).toEqual(["busy", "big"]);
       yield* Fiber.interrupt(big);
@@ -2076,7 +2075,7 @@ describe("an agent with memory", () => {
     "a job larger than every agent keeps no room where a hold waits for an evaluation (live: %s)",
     (live) =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
 
         const tower = yield* connect(agents, {
           name: "tower",
@@ -2116,10 +2115,10 @@ describe("an agent with memory", () => {
         const started = () => tower.orders.flatMap((o) => (o._tag === "Start" ? [o.job] : []));
 
         // The hold waits for the evaluation, which the drain for `big` would keep off the agent.
-        yield* agents.exited({ ...auth, name: "tower" }, "busy", 0);
+        yield* agents.exited(auth("tower"), "busy", 0);
         yield* ticks;
         expect(started()).toEqual(["busy", "eval"]);
-        yield* agents.exited({ ...auth, name: "tower" }, "eval", 0);
+        yield* agents.exited(auth("tower"), "eval", 0);
         yield* ticks;
         expect(granted).toEqual(["hold"]);
         yield* Deferred.succeed(release, undefined);
@@ -2131,7 +2130,7 @@ describe("an agent with memory", () => {
 
   it.effect("a waiting job keeps room on one agent that holds it, not on every one", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const one = yield* connect(agents, { name: "one", slots: 3, memory: 7.5 * GiB });
       const two = yield* connect(agents, { name: "two", slots: 3, memory: 7.5 * GiB });
 
@@ -2161,7 +2160,7 @@ describe("an agent with memory", () => {
 
   it.effect("a waiting job without a recorded peak keeps the room `each` gives it", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const agent = yield* connect(agents, { slots: 3, memory: 8 * GiB, each: 4 * GiB });
 
       for (const id of ["a", "b"])
@@ -2181,7 +2180,7 @@ describe("an agent with memory", () => {
       yield* ticks;
       expect(agent.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual(["a", "b"]);
 
-      yield* agents.exited(auth, "a", 0);
+      yield* agents.exited(auth(), "a", 0);
       yield* ticks;
       expect(agent.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual([
         "a",
@@ -2194,7 +2193,7 @@ describe("an agent with memory", () => {
 
   it.effect("shares its memory between the slots it offers when it has no `each`", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const agent = yield* connect(agents, { slots: 9, memory: 4 * GiB });
 
       for (const id of Array.from({ length: 9 }, (_, i) => `j${i}`))
@@ -2229,11 +2228,11 @@ describe("an agent that admits by its host's memory", () => {
   });
 
   const offer = (agents: Agents.Agents["Service"], room: HostMemory.Live | null) =>
-    agents.offer({ ...auth, name: "dev-hauke-tasks" }, 4, room);
+    agents.offer(auth("dev-hauke-tasks"), 4, room);
 
   it.effect("always runs one job when nothing runs, however full the host", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       // Interactive agents hold everything and the host stalls: CI still moves.
       const agent = yield* connect(agents, devHauke({ free: -2 * GiB, pressure: 80 }));
       yield* job(agents, "a", 4 * GiB);
@@ -2246,7 +2245,7 @@ describe("an agent that admits by its host's memory", () => {
 
   it.effect("starts no job beside others past the host's free memory", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const agent = yield* connect(agents, devHauke({ free: 20 * GiB, pressure: 0 }));
       yield* job(agents, "a", 3 * GiB);
       yield* ticks;
@@ -2263,7 +2262,7 @@ describe("an agent that admits by its host's memory", () => {
 
   it.effect("counts what its jobs reserved in full, whatever they hold already", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       // Sol's case: 6 GiB available, a running job that reserved 4 GiB and holds it only as page cache,
       // which MemAvailable counts too. A 5 GiB job doesn't fit.
       const agent = yield* connect(agents, devHauke({ free: 6 * GiB, pressure: 0 }));
@@ -2276,7 +2275,7 @@ describe("an agent that admits by its host's memory", () => {
 
   it.effect("starts no job beside others while the host stalls on memory", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const agent = yield* connect(agents, devHauke({ free: 20 * GiB, pressure: 12 }));
       yield* job(agents, "a", 1 * GiB);
       yield* job(agents, "b", 1 * GiB);
@@ -2290,7 +2289,7 @@ describe("an agent that admits by its host's memory", () => {
 
   it.effect("lets the host's memory, not its reach, say how many jobs run", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
 
       // The tower: 3 slots and a reach of 5.6 GiB. Three jobs of `each` reserve 7.5 GiB, which an idle
       // tower has free.
@@ -2315,7 +2314,7 @@ describe("an agent that admits by its host's memory", () => {
 
   it.effect("reserves a job's whole expected peak, whatever its reach", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
 
       // Sol's case: the tower, 8 GiB free beyond its headroom, a 2 GiB job, then an 8 GiB one, which its
       // 5.6 GiB reach once cut down to fit.
@@ -2341,7 +2340,7 @@ describe("an agent that admits by its host's memory", () => {
     "says the room its host's memory has, and apart from it, that it takes its first job",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         // The tower, idle, with 9 GiB free beyond its headroom and a reach of 5.6 GiB.
         yield* connect(agents, {
           name: "tower",
@@ -2363,7 +2362,7 @@ describe("an agent that admits by its host's memory", () => {
 
   it.effect("reserves all of its room for a job it has nothing to size by, which runs alone", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       // Sol's case: no estimate, no `each` and no `memory`, and the host stalls: its room is 0.
       yield* connect(agents, {
         name: "dev-hauke-tasks",
@@ -2383,7 +2382,7 @@ describe("an agent that admits by its host's memory", () => {
 
   it.effect("says when its room is unknown, apart from a sample with no room", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       yield* connect(agents, devHauke(null));
       yield* job(agents, "a", 1 * GiB);
       yield* ticks;
@@ -2393,7 +2392,7 @@ describe("an agent that admits by its host's memory", () => {
 
   it.effect("admits by its host's memory without a memory or reach of its own", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
 
       const agent = yield* connect(agents, {
         name: "dev-hauke-tasks",
@@ -2412,7 +2411,7 @@ describe("an agent that admits by its host's memory", () => {
 
   it.effect("takes only its first job while it can't read its host's memory", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const agent = yield* connect(agents, devHauke(null));
       yield* job(agents, "a", 1 * GiB);
       yield* job(agents, "b", 1 * GiB);
@@ -2426,7 +2425,7 @@ describe("an agent that admits by its host's memory", () => {
 
   it.effect("takes only its first job once what it said of its host's memory is old", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const agent = yield* connect(agents, devHauke({ free: 20 * GiB, pressure: 0 }));
       yield* job(agents, "a", 1 * GiB);
       yield* ticks;
@@ -2443,7 +2442,7 @@ describe("an agent that admits by its host's memory", () => {
 
   it.effect("grants one hold whatever the host holds, and another only beside it with room", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const name = "dev-hauke-tasks";
       // No worker runs; the drill and host-deploys each hold 5.5 GiB of the 8 GiB the host has free.
       const agent = yield* connect(agents, devHauke({ free: 8 * GiB, pressure: 0 }));
@@ -2484,7 +2483,7 @@ describe("an agent that admits by its host's memory", () => {
 
   it.effect("an agent without a headroom goes by its memory alone", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
 
       const agent = yield* connect(agents, {
         name: "tower",
@@ -2546,7 +2545,7 @@ describe("a hold on an agent's memory", () => {
     "waits for room beside the agent's jobs, and no job takes that room while it waits",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const agent = yield* connect(agents, { name: "tasks", slots: 3, memory: 7.5 * GiB });
 
         const job = (id: string, memory: number) =>
@@ -2571,7 +2570,7 @@ describe("a hold on an agent's memory", () => {
         expect(started(agent.orders)).toEqual(["a"]);
 
         // Once a exits, the drill holds its memory and b takes what it leaves.
-        yield* agents.exited({ ...auth, name: "tasks" }, "a", 0);
+        yield* agents.exited(auth("tasks"), "a", 0);
         yield* ticks;
         expect(drill.granted.value).toBe(true);
         expect(started(agent.orders)).toEqual(["a", "b"]);
@@ -2584,7 +2583,7 @@ describe("a hold on an agent's memory", () => {
 
   it.effect("two that don't fit together take turns, and a later one doesn't overtake", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       yield* connect(agents, { name: "tasks", slots: 3, memory: 7.5 * GiB });
       const first = yield* holding(agents, "tasks", 5.5 * GiB, { label: "fleet-1 rebuild-drill" });
       const second = yield* holding(agents, "tasks", 5.5 * GiB, { label: "fleet-2 rebuild-drill" });
@@ -2608,7 +2607,7 @@ describe("a hold on an agent's memory", () => {
 
   it.effect("for work that already runs, takes its memory at once, fitting or not", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const agent = yield* connect(agents, { name: "tasks", slots: 3, memory: 7.5 * GiB });
       yield* Effect.forkChild(
         agents.run({ id: "a", token: "a" }, "aarch64-darwin", { memory: 4 * GiB }),
@@ -2631,7 +2630,7 @@ describe("a hold on an agent's memory", () => {
     "waits for an agent the controller hasn't seen, and one without memory grants it at once",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const hold = yield* holding(agents, "tasks", 5.5 * GiB);
         expect(hold.granted.value).toBe(false);
         expect(hold.reasons).toEqual(["tasks to connect"]);
@@ -2646,7 +2645,7 @@ describe("a hold on an agent's memory", () => {
 
   it.effect("waits for an agent that is away, whose lost workers may still hold its memory", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const before = yield* connect(agents, { name: "tasks", slots: 3, memory: 8 * GiB });
       yield* Effect.forkChild(
         agents.run({ id: "a", token: "a" }, "aarch64-darwin", { memory: 4 * GiB }),
@@ -2668,13 +2667,13 @@ describe("a hold on an agent's memory", () => {
 
   it.effect("waits while the agent runs a worker the controller doesn't know", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       yield* connect(agents, { name: "tasks", slots: 3, memory: 7.5 * GiB, running: ["old"] });
       const hold = yield* holding(agents, "tasks", 5.5 * GiB);
       expect(hold.granted.value).toBe(false);
       expect(hold.reasons).toEqual(["tasks to stop a worker"]);
 
-      yield* agents.exited({ ...auth, name: "tasks" }, "old", 0);
+      yield* agents.exited(auth("tasks"), "old", 0);
       yield* ticks;
       expect(hold.granted.value).toBe(true);
     }),
@@ -2724,7 +2723,7 @@ describe("a hold on an agent's memory", () => {
     "waits for the evaluation on its agent's host to end, and that host's evaluator starts none until it is released",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const { tasks, evaluator } = yield* devHauke(agents, 2);
         const first = yield* evaluating(agents, "eval-1");
         expect(started(evaluator.orders)).toEqual(["eval-1"]);
@@ -2746,7 +2745,7 @@ describe("a hold on an agent's memory", () => {
 
         expect(second.reasons).toEqual([why]);
 
-        yield* agents.exited({ ...auth, name: "dev-hauke" }, "eval-1", 0);
+        yield* agents.exited(auth("dev-hauke"), "eval-1", 0);
         yield* ticks;
         expect(yield* Fiber.join(first.fiber)).toBe(0);
         expect(drill.granted.value).toBe(true);
@@ -2773,7 +2772,7 @@ describe("a hold on an agent's memory", () => {
     "an evaluator on another host, or one that doesn't say its host, evaluates beside it",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
 
         yield* connect(agents, {
           name: "dev-hauke-tasks",
@@ -2806,7 +2805,7 @@ describe("a hold on an agent's memory", () => {
 
   it.effect("keeps the evaluations waiting for 15 minutes from when it was granted", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       yield* devHauke(agents);
       yield* holding(agents, "dev-hauke-tasks", 5.5 * GiB);
       const waiting = yield* evaluating(agents, "late", "2 minutes");
@@ -2821,7 +2820,7 @@ describe("a hold on an agent's memory", () => {
     "takes turns with the evaluations by when they asked, so back-to-back holds don't starve them",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const { evaluator } = yield* devHauke(agents);
         const first = yield* holding(agents, "dev-hauke-tasks", 1 * GiB, { label: "first" });
         const late = yield* evaluating(agents, "late");
@@ -2835,7 +2834,7 @@ describe("a hold on an agent's memory", () => {
         yield* first.release;
         expect(started(evaluator.orders)).toEqual(["late"]);
         expect(second.granted.value).toBe(false);
-        yield* agents.exited({ ...auth, name: "dev-hauke" }, "late", 0);
+        yield* agents.exited(auth("dev-hauke"), "late", 0);
         yield* ticks;
         expect(yield* Fiber.join(late.fiber)).toBe(0);
         expect(second.granted.value).toBe(true);
@@ -2846,7 +2845,7 @@ describe("a hold on an agent's memory", () => {
     "waits for an evaluation for 45 minutes from its start, after which it counts as hung",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         yield* devHauke(agents);
         yield* evaluating(agents, "hung");
         const drill = yield* holding(agents, "dev-hauke-tasks", 5.5 * GiB);
@@ -2859,7 +2858,7 @@ describe("a hold on an agent's memory", () => {
 
   it.effect("doesn't wait for one that asked first and stopped waiting", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       yield* devHauke(agents);
       yield* holding(agents, "dev-hauke-tasks", 1 * GiB);
       const late = yield* evaluating(agents, "late");
@@ -2875,7 +2874,7 @@ describe("a hold on an agent's memory", () => {
     "doesn't wait for those that asked first while no evaluator on its host takes jobs",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         yield* devHauke(agents, 0);
         yield* evaluating(agents, "early");
         const drill = yield* holding(agents, "dev-hauke-tasks", 5.5 * GiB);
@@ -2887,7 +2886,7 @@ describe("a hold on an agent's memory", () => {
     "adopted at the start, holds back every evaluator until its agent says which host it is on",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         yield* holding(agents, "dev-hauke-tasks", 5.5 * GiB, { running: true });
 
         const elsewhere = yield* connect(agents, {
@@ -2914,7 +2913,7 @@ describe("a hold on an agent's memory", () => {
 
   it.effect("is granted whatever another hold's waiting reason does", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       yield* devHauke(agents);
       yield* evaluating(agents, "hung");
       const drill = yield* holding(agents, "dev-hauke-tasks", 5.5 * GiB);
@@ -2945,14 +2944,14 @@ describe("a hold on an agent's memory", () => {
     ).pipe(Effect.tap(() => ticks));
 
   const exited = (agents: Agents.Agents["Service"], job: string, code: number) =>
-    agents.exited({ ...auth, name: "dev-hauke" }, job, code).pipe(Effect.andThen(ticks));
+    agents.exited(auth("dev-hauke"), job, code).pipe(Effect.andThen(ticks));
 
   describe("in the background", () => {
     it.effect(
       "runs while nothing else waits, and stops for the first evaluation that would wait for it",
       () =>
         Effect.gen(function* () {
-          const agents = Agents.make("secret", 1);
+          const agents = Agents.make("key", 1);
           const { evaluator } = yield* devHauke(agents);
           const audit = yield* auditing(agents);
           expect(started(evaluator.orders)).toEqual(["audit"]);
@@ -2973,7 +2972,7 @@ describe("a hold on an agent's memory", () => {
       "stops for a task that waits for its agent, and only where the task would run without it",
       () =>
         Effect.gen(function* () {
-          const agents = Agents.make("secret", 1);
+          const agents = Agents.make("key", 1);
 
           // Since 6 Dec every agent with room evaluates, and the audit takes tower's only slot.
           const tower = yield* connect(agents, {
@@ -2998,19 +2997,17 @@ describe("a hold on an agent's memory", () => {
           yield* ticks;
           expect(tower.orders.at(-1)).toEqual({ _tag: "Stop", job: "audit" });
 
-          yield* agents
-            .exited({ ...auth, name: "tower" }, "audit", 143)
-            .pipe(Effect.andThen(ticks));
+          yield* agents.exited(auth("tower"), "audit", 143).pipe(Effect.andThen(ticks));
           expect(yield* Fiber.join(audit)).toBe(143);
           expect(started(tower.orders)).toEqual(["audit", "test"]);
-          yield* agents.exited({ ...auth, name: "tower" }, "test", 0).pipe(Effect.andThen(ticks));
+          yield* agents.exited(auth("tower"), "test", 0).pipe(Effect.andThen(ticks));
           expect(yield* Fiber.join(task)).toBe(0);
         }),
     );
 
     it.effect("waits behind every other evaluation, also those that asked after it", () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const { evaluator } = yield* devHauke(agents);
         yield* evaluating(agents, "a");
         const audit = yield* auditing(agents);
@@ -3026,7 +3023,7 @@ describe("a hold on an agent's memory", () => {
 
     it.effect("stops for a hold on its host, and starts none while a hold holds", () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const { evaluator } = yield* devHauke(agents);
         yield* auditing(agents);
         const drill = yield* holding(agents, "dev-hauke-tasks", 5.5 * GiB);
@@ -3046,7 +3043,7 @@ describe("a hold on an agent's memory", () => {
 
     it.effect("is no evaluation that asked first to a hold", () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const { evaluator } = yield* devHauke(agents);
         yield* evaluating(agents, "a");
         yield* auditing(agents);
@@ -3123,7 +3120,7 @@ describe("agents that evaluate beside their jobs", () => {
     "takes a pull request's evaluation into its sandboxed unit, holding its expected memory, and tasks fit beside it",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const agent = yield* tasks(agents);
         const pr = yield* evaluation(agents, "eval-1");
 
@@ -3149,7 +3146,7 @@ describe("agents that evaluate beside their jobs", () => {
         yield* ticks;
         expect(started(agent.orders)).toEqual(["eval-1", "small"]);
 
-        yield* agents.exited({ ...auth, name: "dev-hauke-tasks" }, "eval-1", 0);
+        yield* agents.exited(auth("dev-hauke-tasks"), "eval-1", 0);
         yield* ticks;
         expect(yield* Fiber.join(pr.fiber)).toBe(0);
         expect(started(agent.orders)).toEqual(["eval-1", "small", "large"]);
@@ -3160,7 +3157,7 @@ describe("agents that evaluate beside their jobs", () => {
     "the oldest evaluation no agent has room for keeps it on the roomiest one it fits whole, and runs on a smaller one too",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const agent = yield* tasks(agents);
 
         const tower = yield* connect(agents, {
@@ -3193,13 +3190,13 @@ describe("agents that evaluate beside their jobs", () => {
         yield* ticks;
         expect([started(agent.orders), started(tower.orders)]).toEqual([["t1"], ["t2", "t3"]]);
 
-        yield* agents.exited({ ...auth, name: "dev-hauke-tasks" }, "t1", 0);
+        yield* agents.exited(auth("dev-hauke-tasks"), "t1", 0);
         yield* ticks;
         expect(started(agent.orders)).toEqual(["t1", "eval-1"]);
 
         // The second runs on the tower once it's free, holding all of its memory, the most it may there.
-        yield* agents.exited({ ...auth, name: "tower" }, "t2", 0);
-        yield* agents.exited({ ...auth, name: "tower" }, "t3", 0);
+        yield* agents.exited(auth("tower"), "t2", 0);
+        yield* agents.exited(auth("tower"), "t3", 0);
         yield* ticks;
         expect(started(tower.orders)).toEqual(["t2", "t3", "eval-2"]);
         const room = (name: string) => agents.usage().find((a) => a.name === name)?.room;
@@ -3210,7 +3207,7 @@ describe("agents that evaluate beside their jobs", () => {
 
   it.effect("takes evaluations of the pools it runs only, and goes to a Linux agent first", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
 
       // m1 runs pull requests' jobs and the default branch's, not other branches' trusted ones.
       const mac = yield* connect(agents, {
@@ -3236,7 +3233,7 @@ describe("agents that evaluate beside their jobs", () => {
       // With room on both, the Linux agent, which records what the evaluation read, goes first.
       yield* evaluation(agents, "pr", { pool: "pr", memory: 1 * GiB });
       expect(started(agent.orders)).toEqual(["trusted", "pr"]);
-      yield* agents.exited({ ...auth, name: "m1" }, "main", 0);
+      yield* agents.exited(auth("m1"), "main", 0);
       expect(yield* Fiber.join(main.fiber)).toBe(0);
     }),
   );
@@ -3245,14 +3242,14 @@ describe("agents that evaluate beside their jobs", () => {
     "an evaluation waits behind the agent's tasks instead of giving up, since their end leaves it room",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const agent = yield* tasks(agents);
         yield* task(agents, "long", 4 * GiB);
         yield* ticks;
         const waiting = yield* evaluation(agents, "eval", { within: "2 minutes" });
         yield* later("10 minutes");
         expect(waiting.fiber.pollUnsafe()).toBeUndefined();
-        yield* agents.exited({ ...auth, name: "dev-hauke-tasks" }, "long", 0);
+        yield* agents.exited(auth("dev-hauke-tasks"), "long", 0);
         yield* ticks;
         expect(started(agent.orders)).toEqual(["long", "eval"]);
       }),
@@ -3262,11 +3259,11 @@ describe("agents that evaluate beside their jobs", () => {
     "an evaluation waits through a short absence only of agents that take its pool's evaluations",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         // dev-hauke's dedicated evaluator, which takes no pull request's, stays.
         yield* connect(agents, { name: "dev-hauke", platform: "x86_64-linux", evaluator: true });
         const agent = yield* tasks(agents);
-        yield* agents.exited({ ...auth, name: "dev-hauke-tasks" }, "none", 0);
+        yield* agents.exited(auth("dev-hauke-tasks"), "none", 0);
         yield* Fiber.interrupt(agent.fiber);
         yield* ticks;
 
@@ -3277,7 +3274,7 @@ describe("agents that evaluate beside their jobs", () => {
         expect(started(back.orders)).toEqual(["pr"]);
 
         // A fork's never waits for an agent that runs no fork's job.
-        const alone = Agents.make("secret", 1);
+        const alone = Agents.make("key", 1);
 
         const prOnly = yield* connect(alone, {
           name: "pr-only",
@@ -3323,7 +3320,7 @@ describe("agents that evaluate beside their jobs", () => {
     "an evaluation that asked before a hold isn't kept from the room the hold waits for",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const agent = yield* tasks(agents);
         yield* task(agents, "t", 2 * GiB);
         yield* ticks;
@@ -3331,12 +3328,12 @@ describe("agents that evaluate beside their jobs", () => {
         const { hold } = yield* holding(agents, 4 * GiB);
         expect(hold.granted).toBe(false);
 
-        yield* agents.exited({ ...auth, name: "dev-hauke-tasks" }, "t", 0);
+        yield* agents.exited(auth("dev-hauke-tasks"), "t", 0);
         yield* ticks;
         expect(started(agent.orders)).toEqual(["t", "eval"]);
         expect(hold.granted).toBe(false);
 
-        yield* agents.exited({ ...auth, name: "dev-hauke-tasks" }, "eval", 0);
+        yield* agents.exited(auth("dev-hauke-tasks"), "eval", 0);
         yield* ticks;
         expect(yield* Fiber.join(whole.fiber)).toBe(0);
         expect(hold.granted).toBe(true);
@@ -3345,7 +3342,7 @@ describe("agents that evaluate beside their jobs", () => {
 
   it.effect("no background evaluation starts on a host whose hold waits for room", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const agent = yield* tasks(agents);
       yield* task(agents, "t", 4 * GiB);
       yield* ticks;
@@ -3370,7 +3367,7 @@ describe("agents that evaluate beside their jobs", () => {
     "a hold that waits for an agent never seen keeps no background evaluation elsewhere",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const agent = yield* tasks(agents);
 
         yield* Effect.forkChild(
@@ -3395,7 +3392,7 @@ describe("agents that evaluate beside their jobs", () => {
 
   it.effect("a hold stops a background evaluation that holds the room it waits for", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const agent = yield* tasks(agents);
 
       const audit = yield* Effect.forkChild(
@@ -3413,7 +3410,7 @@ describe("agents that evaluate beside their jobs", () => {
       expect(agent.orders.at(-1)).toEqual({ _tag: "Stop", job: "audit" });
       expect(hold.reasons).toEqual(["dev-hauke-tasks to stop a worker"]);
 
-      yield* agents.exited({ ...auth, name: "dev-hauke-tasks" }, "audit", -1);
+      yield* agents.exited(auth("dev-hauke-tasks"), "audit", -1);
       yield* ticks;
       expect(yield* Fiber.join(audit)).toBe(-1);
       expect(hold.granted).toBe(true);
@@ -3424,7 +3421,7 @@ describe("agents that evaluate beside their jobs", () => {
     "a drill's hold on the agent waits for its running evaluation and those that asked first, and later ones wait for the drill",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const agent = yield* tasks(agents);
         const first = yield* evaluation(agents, "eval-1", { memory: 1 * GiB });
         const second = yield* evaluation(agents, "eval-2", { memory: 1 * GiB, pool: "trusted" });
@@ -3458,8 +3455,8 @@ describe("agents that evaluate beside their jobs", () => {
           "an agent with room to evaluate it; dev-hauke-tasks waits for fleet-1 rebuild-drill on its host",
         ]);
 
-        yield* agents.exited({ ...auth, name: "dev-hauke-tasks" }, "eval-1", 0);
-        yield* agents.exited({ ...auth, name: "dev-hauke-tasks" }, "eval-2", 0);
+        yield* agents.exited(auth("dev-hauke-tasks"), "eval-1", 0);
+        yield* agents.exited(auth("dev-hauke-tasks"), "eval-2", 0);
         yield* ticks;
         expect(drill.granted).toBe(true);
         expect(started(agent.orders)).toEqual(["eval-1", "eval-2"]);
@@ -3485,7 +3482,7 @@ describe("a job's placement, which the journal keeps for the next controller", (
 
   it.effect("is journaled before its agent hears of the job", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const mac = yield* connect(agents);
       const journaled = yield* Deferred.make<void>();
       const placements: Array<Agents.Placement> = [];
@@ -3510,7 +3507,7 @@ describe("a job's placement, which the journal keeps for the next controller", (
 
   it.effect("never starts a job the journal didn't take, which gives its slot to the next", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const mac = yield* connect(agents);
 
       const code = yield* agents.run({ id: "a", token: "ta" }, "aarch64-darwin", {
@@ -3526,7 +3523,7 @@ describe("a job's placement, which the journal keeps for the next controller", (
 
   it.effect("never starts a job stopped while it was journaled, whose agent says it ran none", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const mac = yield* connect(agents);
       const journaled = yield* Deferred.make<void>();
 
@@ -3543,7 +3540,7 @@ describe("a job's placement, which the journal keeps for the next controller", (
       expect(mac.orders).toEqual([{ _tag: "Stop", job: "a" }]);
 
       // The agent answers a stop of a worker it doesn't run (Agent.ts `obey`).
-      yield* agents.exited(auth, "a", -1);
+      yield* agents.exited(auth(), "a", -1);
       expect(yield* Fiber.join(job)).toBe(-1);
     }),
   );
@@ -3552,7 +3549,7 @@ describe("a job's placement, which the journal keeps for the next controller", (
     "lets the next controller take over the worker, which its agent reports and isn't stopped",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const exited = yield* Effect.forkChild(yield* agents.adopt("a", placement));
 
         // Its slot is taken: another job waits.
@@ -3561,7 +3558,7 @@ describe("a job's placement, which the journal keeps for the next controller", (
         expect(mac.orders).toEqual([]);
         expect(agents.agentOf("a")).toBe("mac-a");
 
-        yield* agents.exited(auth, "a", 0);
+        yield* agents.exited(auth(), "a", 0);
         expect(yield* Fiber.join(exited)).toBe(0);
         yield* ticks;
         expect(mac.orders.map((o) => o._tag)).toEqual(["Start"]);
@@ -3571,7 +3568,7 @@ describe("a job's placement, which the journal keeps for the next controller", (
 
   it.effect("counts a worker lost whose agent comes back without it", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       const exited = yield* Effect.forkChild(yield* agents.adopt("a", placement));
       yield* connect(agents, { running: [] });
       expect(yield* Fiber.join(exited)).toBe(-1);
@@ -3582,7 +3579,7 @@ describe("a job's placement, which the journal keeps for the next controller", (
     "counts a worker lost whose agent stays away as long as a connected one may, a deploy's for longer",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const task = yield* Effect.forkChild(yield* agents.adopt("a", placement));
 
         const deploy = yield* Effect.forkChild(
@@ -3633,7 +3630,7 @@ describe("an agent's slots", () => {
     "are numbered by each agent from its lowest free one, so none passes the agent's own slots",
     () =>
       Effect.gen(function* () {
-        const agents = Agents.make("secret", 1);
+        const agents = Agents.make("key", 1);
         const pr = ["pr"] as const;
         yield* connect(agents, {
           name: "dev-hauke",
@@ -3656,7 +3653,7 @@ describe("an agent's slots", () => {
           ([, g]) => g.agent === "tower" && g.workspace === "pr/t3code/slot-1",
         )!;
 
-        yield* agents.exited({ token: "secret", name: "tower" }, done, 0);
+        yield* agents.exited(auth("tower"), done, 0);
         yield* ticks;
         expect(got.get("h")).toEqual({ agent: "tower", workspace });
       }),
@@ -3664,7 +3661,7 @@ describe("an agent's slots", () => {
 
   it.effect("are numbered per pool and project", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       yield* connect(agents, { name: "tower", platform: "x86_64-linux", slots: 3, pools: ["pr"] });
 
       const t3code = yield* slotted(agents, "pr/t3code", ["a"]);
@@ -3677,7 +3674,7 @@ describe("an agent's slots", () => {
 
   it.effect("stay held by a worker a restarted controller took over", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
 
       yield* agents
         .adopt("earlier", {
@@ -3708,7 +3705,7 @@ describe("an agent's slots", () => {
 
   it.effect("go to no job without a workspace, such as a build", () =>
     Effect.gen(function* () {
-      const agents = Agents.make("secret", 1);
+      const agents = Agents.make("key", 1);
       yield* connect(agents, { name: "tower", platform: "x86_64-linux", slots: 3, pools: ["pr"] });
       let workspace: string | null | undefined;
 

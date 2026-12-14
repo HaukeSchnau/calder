@@ -530,20 +530,19 @@ export class Agents extends Context.Service<
 >()("calder/controller/Agents") {}
 
 /**
- * Agents authenticate with their own token, `agentToken` of their name under `key`, or under any name
- * with `secret`, the token all of them shared before; with neither, no agent may connect. `version` is
- * the controller's compatibility, and `sleepers` are the agents whose hosts it wakes for waiting jobs.
+ * Agents authenticate with their own token, `agentToken` of their name under `key`; without a key, no
+ * agent may connect. `version` is the controller's compatibility, and `sleepers` are the agents whose
+ * hosts it wakes for waiting jobs.
  * Sandboxed pools' jobs carry `egress`, the allowlist their agent's egress proxy enforces; without one
  * it lets nothing out.
  */
 export const make = (
-  secret: string | null,
+  key: string | null,
   version: number = compatibility,
   sleepers: ReadonlyArray<Sleeper> = [],
   egress: EgressPolicy | null = null,
   /** The agent that deploys each host (Config `agents.deploys`): only it gets the host's deploys. */
   deployers: Readonly<Record<string, string>> = {},
-  key: string | null = null,
 ): Agents["Service"] & {
   /**
    * The controller started: evaluations wait for agents that evaluate for `evaluatorAbsence`, as after the
@@ -595,8 +594,7 @@ export const make = (
 
   // Compared by their hashes, so how long it takes tells nothing of the token.
   const check = (auth: { readonly token: string; readonly name: string }) =>
-    (key !== null && sha256(auth.token) === sha256(agentToken(key, auth.name))) ||
-    (secret !== null && sha256(auth.token) === sha256(secret))
+    key !== null && sha256(auth.token) === sha256(agentToken(key, auth.name))
       ? Effect.void
       : Effect.fail(Unauthorized.make({ reason: "wrong agent token" }));
 
@@ -2153,17 +2151,18 @@ export const layer = Layer.effect(Agents)(
       wake: Exec.run(command).pipe(Effect.provideService(Exec.SpawnerTag, spawner)),
     }));
 
-    // An empty file would be a key anyone has, or a token anyone sends.
-    const secret = (file: string | null | undefined) =>
-      file === null || file === undefined ? null : readFileSync(file, "utf8").trim() || null;
+    // An empty file would be a key anyone has.
+    const key =
+      config.agents.keyFile === null || config.agents.keyFile === undefined
+        ? null
+        : readFileSync(config.agents.keyFile, "utf8").trim() || null;
 
     const agents = make(
-      secret(config.agents.tokenFile),
+      key,
       compatibility,
       sleepers,
       config.egress,
       Object.fromEntries(Object.entries(config.agents.deploys).map(([host, d]) => [host, d.agent])),
-      secret(config.agents.keyFile),
     );
 
     yield* agents.started;

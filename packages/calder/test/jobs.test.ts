@@ -20,6 +20,7 @@ import { vi } from "vite-plus/test";
 import * as Agents from "#/controller/Agents.ts";
 import * as Jobs from "#/controller/Jobs.ts";
 import { startUnit } from "#/controller/Jobs.ts";
+import { agentToken } from "#/Keys.ts";
 import type { AgentOrder, Job, JobEvent } from "#/Protocol.ts";
 import { config } from "./config.ts";
 import { layer as sqlite } from "./sqlite.ts";
@@ -220,7 +221,7 @@ const controller = (
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => rmSync(runtimeDir, { recursive: true, force: true })),
     );
-    const agents = Agents.make("secret", 1);
+    const agents = Agents.make("key", 1);
 
     const sql = yield* Layer.build(sqlite).pipe(
       Effect.map((context) => Context.get(context, SqlClient.SqlClient)),
@@ -251,7 +252,7 @@ const controller = (
 
         const fiber = yield* agents
           .connect(
-            { token: "secret", name: "tower" },
+            { token: agentToken("key", "tower"), name: "tower" },
             { platform: "x86_64-linux", slots, running, build: "b1", compatibility: 1 },
           )
           .pipe(
@@ -362,7 +363,11 @@ describe("a job on an agent", () => {
       yield* later("40 minutes");
       const [start] = tower.orders;
       // A worker that exits without a result: Jobs reports it lost, a second after.
-      yield* agents.exited({ token: "secret", name: "tower" }, (start as { job: string }).job, 1);
+      yield* agents.exited(
+        { token: agentToken("key", "tower"), name: "tower" },
+        (start as { job: string }).job,
+        1,
+      );
       yield* later("1 second");
 
       expect((yield* Fiber.join(job)).result).toEqual({
@@ -585,7 +590,7 @@ describe("a job that waits for an agent that holds it whole", () => {
 
             yield* agents
               .connect(
-                { token: "secret", name },
+                { token: agentToken("key", name), name },
                 {
                   platform: "x86_64-linux",
                   slots: 1,
@@ -626,7 +631,11 @@ describe("a job that waits for an agent that holds it whole", () => {
         expect(tower).toEqual([]);
 
         // The worker it ran before the controller knew it ends, and the job takes its room.
-        yield* agents.exited({ token: "secret", name: "dev-hauke-tasks" }, "old", 0);
+        yield* agents.exited(
+          { token: agentToken("key", "dev-hauke-tasks"), name: "dev-hauke-tasks" },
+          "old",
+          0,
+        );
         yield* ticks;
         expect(tasks.map((o) => o._tag)).toEqual(["Stop", "Start"]);
         expect(tower).toEqual([]);
@@ -644,7 +653,7 @@ describe("a build evaluation on an evaluator agent of another platform", () => {
 
         yield* agents
           .connect(
-            { token: "secret", name: "dev-hauke" },
+            { token: agentToken("key", "dev-hauke"), name: "dev-hauke" },
             {
               platform: "x86_64-linux",
               slots: 1,
