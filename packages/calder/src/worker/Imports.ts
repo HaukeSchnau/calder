@@ -35,9 +35,11 @@ export type Follow = Pick<Imports, "aliases" | "types">;
 
 interface Package {
   readonly dir: string;
-  readonly name: string;
+  /** Absent for a manifest without one: it isn't a package, but `#` imports still resolve through it. */
+  readonly name: string | undefined;
   readonly exports: unknown;
   readonly main: string | undefined;
+  readonly imports: unknown;
 }
 
 /** Every path an `exports` value can point at, whatever the conditions. */
@@ -50,6 +52,27 @@ const targets = (value: unknown): ReadonlyArray<string> =>
         ? Object.values(value).flatMap(targets)
         : [];
 
+/** Where a key of an `exports` or `imports` map points: its own entry, or else every `*` pattern it matches. */
+const mapped = (map: Record<string, unknown>, key: string): ReadonlyArray<string> =>
+  Object.hasOwn(map, key)
+    ? targets(map[key])
+    : Object.entries(map).flatMap(([k, v]) => {
+        const star = k.indexOf("*");
+
+        if (star < 0) return [];
+        const [prefix, suffix] = [k.slice(0, star), k.slice(star + 1)];
+
+        if (
+          !key.startsWith(prefix) ||
+          !key.endsWith(suffix) ||
+          key.length < prefix.length + suffix.length
+        )
+          return [];
+        const match = key.slice(prefix.length, key.length - suffix.length);
+
+        return targets(v).map((t) => t.replaceAll("*", match));
+      });
+
 const exported = (pkg: Package, subpath: string): ReadonlyArray<string> => {
   const { exports } = pkg;
 
@@ -59,29 +82,12 @@ const exported = (pkg: Package, subpath: string): ReadonlyArray<string> => {
 
   if (typeof exports === "string" || Array.isArray(exports))
     return subpath === "." ? targets(exports) : [];
-  const entries = Object.entries(exports as Record<string, unknown>);
+  const map = exports as Record<string, unknown>;
 
-  if (!entries.some(([k]) => k.startsWith("."))) return subpath === "." ? targets(exports) : [];
-  const exact = entries.find(([k]) => k === subpath);
+  if (!Object.keys(map).some((k) => k.startsWith(".")))
+    return subpath === "." ? targets(exports) : [];
 
-  if (exact !== undefined) return targets(exact[1]);
-
-  return entries.flatMap(([k, v]) => {
-    const star = k.indexOf("*");
-
-    if (star < 0) return [];
-    const [prefix, suffix] = [k.slice(0, star), k.slice(star + 1)];
-
-    if (
-      !subpath.startsWith(prefix) ||
-      !subpath.endsWith(suffix) ||
-      subpath.length < prefix.length + suffix.length
-    )
-      return [];
-    const match = subpath.slice(prefix.length, subpath.length - suffix.length);
-
-    return targets(v).map((t) => t.replaceAll("*", match));
-  });
+  return mapped(map, subpath);
 };
 
 /**
@@ -116,10 +122,10 @@ export const make = (repo: Repo, workspace: ReadonlyArray<string>) =>
         }
       })();
 
-      if (json === undefined || typeof json.name !== "string") continue;
+      if (json === undefined) continue;
       packages.push({
         dir: posix.dirname(path),
-        name: json.name,
+        name: typeof json.name === "string" ? json.name : undefined,
         exports: json.exports,
         main:
           typeof json.module === "string"
@@ -127,25 +133,29 @@ export const make = (repo: Repo, workspace: ReadonlyArray<string>) =>
             : typeof json.main === "string"
               ? json.main
               : undefined,
+        imports: json.imports,
       });
     }
 
-    const byName = new Map(packages.map((p) => [p.name, p]));
+    const byName = new Map(
+      packages.flatMap((p) => (p.name === undefined ? [] : [[p.name, p] as const])),
+    );
 
-    /** The package a file belongs to: the deepest directory with a manifest, or the root. */
-    const packageOf = (path: string) => {
-      let best: Package | undefined;
+    const byDir = new Map(packages.map((p) => [p.dir, p]));
 
-      for (const pkg of packages) {
-        if (
-          (pkg.dir === "." || path.startsWith(`${pkg.dir}/`)) &&
-          (best === undefined || pkg.dir.length > best.dir.length)
-        )
-          best = pkg;
+    /** The manifest of the nearest directory above a file that has one `that` accepts. */
+    const nearest = (path: string, that: (pkg: Package) => boolean) => {
+      for (let dir = posix.dirname(path); ; dir = posix.dirname(dir)) {
+        const pkg = byDir.get(dir);
+
+        if (pkg !== undefined && that(pkg)) return pkg;
+
+        if (dir === ".") return undefined;
       }
-
-      return best?.dir ?? ".";
     };
+
+    /** The package a file belongs to: the deepest directory with a named manifest, or the root. */
+    const packageOf = (path: string) => nearest(path, (p) => p.name !== undefined)?.dir ?? ".";
 
     const file = (base: string): string | undefined => {
       const path = posix.normalize(base);
@@ -178,7 +188,34 @@ export const make = (repo: Repo, workspace: ReadonlyArray<string>) =>
       return { name, subpath: spec === name ? "." : `./${spec.slice(name.length + 1)}` };
     };
 
+    /**
+     * A subpath import such as `#/worker/Steps.ts`, through the `imports` of the importing file's nearest
+     * manifest. One that map doesn't explain counts the manifest's whole directory, as a subpath a
+     * dependency's exports don't explain counts the whole dependency.
+     */
+    const subpathImport = (from: string, spec: string, aliases: Aliases): ReadonlyArray<string> => {
+      const pkg = nearest(from, () => true);
+
+      if (pkg === undefined) return ["."];
+      const { dir, imports } = pkg;
+
+      const hits =
+        imports !== null && typeof imports === "object" && !Array.isArray(imports)
+          ? mapped(imports as Record<string, unknown>, spec).flatMap((t) =>
+              t.startsWith(".")
+                ? (file(posix.join(dir, t)) ?? [])
+                : t.startsWith("#")
+                  ? []
+                  : resolve(from, t, aliases),
+            )
+          : [];
+
+      return hits.length > 0 ? hits : [dir];
+    };
+
     const resolve = (from: string, spec: string, aliases: Aliases): ReadonlyArray<string> => {
+      // A subpath import starts with `#`, the character that starts a URL's fragment everywhere else.
+      if (spec.startsWith("#")) return subpathImport(from, spec.split("?")[0]!, aliases);
       const clean = spec.split(/[?#]/)[0]!;
 
       if (clean === "") return [];

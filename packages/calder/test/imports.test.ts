@@ -125,4 +125,39 @@ describe("Imports", () => {
       ]);
     }),
   );
+
+  it.effect("follows subpath imports through the nearest manifest's imports", () =>
+    Effect.gen(function* () {
+      const graph = yield* graphOf(
+        memoryRepo({
+          "package.json": JSON.stringify({ name: "root" }),
+          "packages/calder/package.json": JSON.stringify({
+            name: "calder",
+            imports: { "#/*": "./src/*", "#config": { node: "./config.ts" } },
+          }),
+          "packages/calder/config.ts": "export {}",
+          "packages/calder/src/Exec.ts": "export const run = 1",
+          "packages/calder/src/worker/Steps.ts": `import { run } from "#/Exec.ts"`,
+          "packages/calder/test/steps.test.ts": `import { run } from "#/worker/Steps.ts"\nimport "#config"`,
+          "packages/calder/test/unmapped.test.ts": `import "#nowhere"`,
+        }),
+        ["packages/calder"],
+      );
+
+      const follow = { aliases: {}, types: false };
+
+      expect(
+        [...(yield* graph.closure(["packages/calder/test/steps.test.ts"], follow))].toSorted(),
+      ).toEqual([
+        "packages/calder/config.ts",
+        "packages/calder/src/Exec.ts",
+        "packages/calder/src/worker/Steps.ts",
+        "packages/calder/test/steps.test.ts",
+      ]);
+      // A specifier the map doesn't explain counts the whole package rather than nothing.
+      expect(yield* graph.closure(["packages/calder/test/unmapped.test.ts"], follow)).toContain(
+        "packages/calder",
+      );
+    }),
+  );
 });
