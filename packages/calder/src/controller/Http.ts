@@ -1,8 +1,10 @@
 import { BunHttpServer } from "@effect/platform-bun";
 import { UiRpcs } from "@calder-ci/api";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpStaticServer from "effect/http/HttpStaticServer";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
@@ -56,18 +58,54 @@ export const layer = Layer.unwrap(
       config.ui === null ? Layer.empty : HttpStaticServer.layer({ root: config.ui, spa: true }),
     );
 
-    return HttpRouter.serve(routes, { disableLogger: true }).pipe(
+    return serve(
+      routes,
       // Agents upload task outputs such as packaged desktop apps, far past Bun's 128 MiB default. Bun also
       // closes a response that stalls for 10 s, which cut git fetches and downloads to agents on slow links
       // and quiet log follows; the proxy in front keeps its own timeouts.
-      Layer.provide(
-        BunHttpServer.layer({
-          port: config.listen.port,
-          hostname: config.listen.host,
-          maxRequestBodySize: 8 * 1024 ** 3,
-          idleTimeout: 0,
-        }),
-      ),
+      BunHttpServer.layer({
+        port: config.listen.port,
+        hostname: config.listen.host,
+        maxRequestBodySize: 8 * 1024 ** 3,
+        idleTimeout: 0,
+      }),
     );
   }),
 );
+
+/**
+ * Serves `routes` on `server`. A stop closes the WebSockets first, which never end on their own and held
+ * each stop for the server's 20 s grace: agents, workers and the UI reconnect, to the next controller once
+ * it listens. Requests in flight, such as downloads and uploads, still get the grace to finish.
+ */
+export const serve = <E, R, A, E2, R2>(
+  routes: Layer.Layer<never, E, R>,
+  server: Layer.Layer<A, E2, R2>,
+) => {
+  // The fibers that serve the WebSockets open now.
+  const sockets = new Set<Fiber.Fiber<unknown, unknown>>();
+
+  // Built after the server, so its finalizer runs before the server's stop.
+  const closeSockets = Layer.effectDiscard(
+    Effect.addFinalizer(() => Fiber.interruptAll([...sockets])),
+  );
+
+  const served = HttpRouter.serve(routes, {
+    disableLogger: true,
+    middleware: (app) =>
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+
+        if (request.headers["upgrade"]?.toLowerCase() !== "websocket") return yield* app;
+        const fiber = yield* Effect.fiber;
+        sockets.add(fiber);
+
+        return yield* Effect.ensuring(
+          app,
+          Effect.sync(() => sockets.delete(fiber)),
+        );
+      }),
+  });
+
+  return closeSockets.pipe(Layer.provide(served), Layer.provide(server));
+};
