@@ -1,5 +1,4 @@
 import type { Domain } from "@calder-ci/api";
-import { Deploy } from "@calder-ci/core";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -8,6 +7,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -19,7 +19,6 @@ import {
   type Probes,
   realiseWithin,
 } from "#/Protocol.ts";
-import * as Values from "#/Values.ts";
 import * as Counters from "./Counters.ts";
 import { Jobs, neverStarted } from "./Jobs.ts";
 import { staleAfter } from "./Leases.ts";
@@ -163,17 +162,14 @@ export const switches = (host: string) =>
     return rows.map(switchOf);
   });
 
-const leftOn = (result: JobResult | null) => {
-  const value =
-    result?._tag === "Passed"
-      ? Values.decode(result.value)
-      : result?._tag === "Failed"
-        ? Values.decode(result.error)
-        : null;
+/** What a switch's `Deployed` or `DeployFailed` says the host runs once it ended, as Values encodes it. */
+const isLeft = Schema.is(Schema.Struct({ value: Schema.Struct({ current: Schema.String }) }));
 
-  return value instanceof Deploy.Deployed || value instanceof Deploy.DeployFailed
-    ? value.current
-    : null;
+const leftOn = (result: JobResult | null) => {
+  const encoded =
+    result?._tag === "Passed" ? result.value : result?._tag === "Failed" ? result.error : null;
+
+  return isLeft(encoded) ? encoded.value.current : null;
 };
 
 /**
