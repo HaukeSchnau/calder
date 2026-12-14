@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
@@ -88,9 +89,49 @@ export const reconnecting = <A, E, R>(call: Effect.Effect<A, E, R>): Effect.Effe
     );
   });
 
-/** Retries a fetch from the controller, which crosses the internet for agents, where streams sometimes reset. */
-export const fetching = <A, E, R>(fetch: Effect.Effect<A, E, R>) =>
-  fetch.pipe(Effect.retry({ times: 3, schedule: Schedule.exponential("2 seconds") }));
+/** Whether the controller at `url` answers now. */
+const answers = (url: string) =>
+  Effect.promise(async () => {
+    try {
+      const response = await fetch(`${url}/health`, { signal: AbortSignal.timeout(5_000) });
+      await response.arrayBuffer();
+
+      return response.ok;
+    } catch {
+      return false;
+    }
+  });
+
+/**
+ * Retries a transfer from or to the controller: a git fetch, an input's download or an output's upload.
+ * While an agent's worker can't reach the controller, for as long as `patience`: every srv-2 switch restarts
+ * it, and it then answered nothing for up to 86 s from 9 to 13 Dec. While it answers, a transfer that failed
+ * tries 3 more times, since streams across the internet sometimes reset; one that died, such as on the
+ * controller's own refusal of an upload of gigabytes, doesn't.
+ */
+export const fetching = <A, E, R>(remote: Remote | null, transfer: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    let resets = 0;
+
+    while (true) {
+      const exit = yield* Effect.exit(transfer);
+
+      if (Exit.isSuccess(exit) || Cause.hasInterruptsOnly(exit.cause)) return yield* exit;
+
+      if (remote !== null && !(yield* answers(remote.url))) {
+        const back = yield* answers(remote.url).pipe(
+          Effect.repeat({ until: (up) => up, schedule: Schedule.spaced("2 seconds") }),
+          Effect.timeoutOption(patience),
+        );
+
+        if (Option.isNone(back)) return yield* exit;
+      } else if (resets < 3 && Cause.hasFails(exit.cause)) {
+        yield* Effect.sleep(Duration.seconds(2 * 2 ** resets++));
+      } else {
+        return yield* exit;
+      }
+    }
+  });
 
 /** For workers an agent started on another host: the controller's URL and the agent's workspace directory. */
 export interface Remote {
