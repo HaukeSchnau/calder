@@ -3,6 +3,7 @@ import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Config } from "./Config.ts";
+import * as Hosts from "./Hosts.ts";
 import { Projects } from "./Projects.ts";
 import { Telemetry } from "./Telemetry.ts";
 
@@ -364,6 +365,39 @@ export const failing = (project: string, branch: string, from: number, now: numb
     ];
   });
 
+/**
+ * Each host's gauges, by host: its newest generation (0 before any promotion), whether that generation's apply
+ * failed (1) and only a newer promotion goes on, and how many seconds it hasn't run it (Hosts `driftSince`).
+ */
+export const hostGauges = (
+  hosts: ReadonlyArray<string>,
+  wants: ReadonlyArray<Hosts.Desired>,
+  newest: ReadonlyMap<string, ReadonlyArray<Hosts.Switch>>,
+  reports: ReadonlyArray<Hosts.Report>,
+  now: number,
+) =>
+  hosts.map((host) => {
+    const want = wants.find((d) => d.host === host);
+    const recent = newest.get(host) ?? [];
+
+    const since = Hosts.driftSince(
+      want,
+      recent,
+      reports.find((r) => r.host === host),
+    );
+
+    return {
+      host,
+      generation: want?.generation ?? 0,
+      failed: recent.some(
+        (s) => s.kind === "apply" && s.generation === want?.generation && s.status === "failed",
+      )
+        ? 1
+        : 0,
+      drift: since === null ? 0 : Math.max(0, Math.floor((now - since) / 1000)),
+    };
+  });
+
 const when = new Intl.DateTimeFormat("en-GB", {
   weekday: "short",
   day: "numeric",
@@ -375,7 +409,9 @@ const when = new Intl.DateTimeFormat("en-GB", {
 /**
  * Exports `calder_failing_runs` per step of each default branch: how many of its trusted runs in a row the
  * step failed in, 0 once it passed again. Infra's alert on it messages Hauke once per streak and once more
- * when it ends. Its labels name when and where the streak started, so they hold still while it lasts.
+ * when it ends. Its labels name when and where the streak started, so they hold still while it lasts. Each
+ * host agents deploy gets `calder.host.generation`, `calder.host.apply_failed` and `calder.host.drift_seconds`
+ * (`hostGauges`).
  */
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -432,6 +468,39 @@ export const layer = Layer.effectDiscard(
         "calder.step.last_passed",
         "Unix seconds when the step last passed in a trusted run of the default branch; the retention window's start if it didn't",
         passes,
+      );
+
+      const deploys = Object.keys(config.agents?.deploys ?? {});
+
+      const read = <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
+        Effect.provideService(effect, SqlClient.SqlClient, sql);
+
+      const hosts = hostGauges(
+        deploys,
+        yield* read(Hosts.desired),
+        new Map(
+          yield* Effect.forEach(deploys, (host) =>
+            Effect.map(read(Hosts.switches(host)), (recent) => [host, recent] as const),
+          ),
+        ),
+        yield* read(Hosts.list),
+        now,
+      );
+
+      yield* telemetry.gauge(
+        "calder.host.generation",
+        "The host's newest promoted generation, which its reconciler applies; 0 before any",
+        hosts.map((h) => ({ attributes: { host: h.host }, value: h.generation })),
+      );
+      yield* telemetry.gauge(
+        "calder.host.apply_failed",
+        "1 while the host's newest generation failed to apply there and only a newer promotion goes on, else 0",
+        hosts.map((h) => ({ attributes: { host: h.host }, value: h.failed })),
+      );
+      yield* telemetry.gauge(
+        "calder.host.drift_seconds",
+        "Seconds since the host last ran its newest generation or since it was promoted, by its last switch or a newer report; 0 while it runs it",
+        hosts.map((h) => ({ attributes: { host: h.host }, value: h.drift })),
       );
     }).pipe(
       Effect.catchCause((cause) => Effect.logWarning("exporting failing steps failed", cause)),

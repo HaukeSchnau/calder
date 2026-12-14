@@ -2,7 +2,15 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
-import { anchored, failing, lastPassed, load, type Streak, streaks } from "#/controller/Health.ts";
+import {
+  anchored,
+  failing,
+  hostGauges,
+  lastPassed,
+  load,
+  type Streak,
+  streaks,
+} from "#/controller/Health.ts";
 import { insertRun, insertStep, layer } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -314,4 +322,65 @@ describe("lastPassed", () => {
         ]);
       }).pipe(Effect.provide(layer)),
   );
+});
+
+describe("hostGauges", () => {
+  const sys = (n: number) => `/nix/store/${String(n).repeat(32)}-nixos-system`;
+
+  const want = (host: string, generation: number) => ({
+    host,
+    generation,
+    system: sys(generation),
+    probes: { units: [], urls: [], withinMs: 0 },
+    run: "fleet-1",
+    number: 1,
+    step: `deploy-${host}`,
+    at: 60_000,
+  });
+
+  const ended = (generation: number, status: "applied" | "failed", current: number) => ({
+    id: generation,
+    kind: "apply" as const,
+    generation,
+    system: sys(generation),
+    status,
+    reason: "",
+    run: "fleet-1",
+    step: "deploy",
+    result: {
+      _tag: "Passed" as const,
+      value: { value: { current: sys(current) } },
+      outputs: {},
+      key: null,
+    },
+    startedAt: 100_000,
+    endedAt: 120_000,
+  });
+
+  it("say what each host should run, whether that failed there, and how long it hasn't run it", () => {
+    expect(
+      hostGauges(
+        ["m1", "srv-1", "tower"],
+        [want("srv-1", 2), want("tower", 3)],
+        new Map([
+          ["srv-1", [ended(2, "applied", 2)]],
+          ["tower", [ended(3, "failed", 1)]],
+        ]),
+        // srv-1's agent reported only on connecting, before the apply.
+        [
+          {
+            host: "srv-1",
+            agent: "srv-1",
+            system: { running: sys(1), profile: sys(1) },
+            reportedAt: 0,
+          },
+        ],
+        600_000,
+      ),
+    ).toEqual([
+      { host: "m1", generation: 0, failed: 0, drift: 0 },
+      { host: "srv-1", generation: 2, failed: 0, drift: 0 },
+      { host: "tower", generation: 3, failed: 1, drift: 540 },
+    ]);
+  });
 });
