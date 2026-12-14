@@ -88,10 +88,11 @@ const trace = (seed: number, steps: number) =>
 
     let state = seed;
 
+    // The generator's high bits: its low ones repeat within a few draws, which kept restarts from ever landing mid-switch.
     const random = (n: number) => {
       state = (state * 1103515245 + 12345) & 0x7fffffff;
 
-      return state % n;
+      return Math.floor((state / 0x80000000) * n);
     };
 
     // ------------------------------------------------------------------------ the world

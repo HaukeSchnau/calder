@@ -369,13 +369,15 @@ describe("host promotions", () => {
   it.live("draw each generation above every fence the host's leases drew", () =>
     Effect.gen(function* () {
       const { sql, generation } = yield* reconcilers();
-      // tower's newest lease fence on srv-2 on 14 Dec, whose fence file holds it.
-      yield* sql`insert into counters (name, value) values ('fence:host:tower', 1797277877986)`;
+      // A fence ahead of the clock, as many draws within a millisecond or a clock that ran ahead leave it:
+      // the host's fence file holds it, and refuses anything older.
+      const fence = Date.now() + 86_400_000;
+      yield* sql`insert into counters (name, value) values ('fence:host:tower', ${fence})`;
 
       const first = yield* generation(1);
       const second = yield* generation(2);
 
-      expect(first).toBeGreaterThan(1797277877986);
+      expect(first).toBeGreaterThan(fence);
       expect(second).toBeGreaterThan(first);
     }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
