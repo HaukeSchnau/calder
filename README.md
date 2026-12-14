@@ -285,6 +285,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   system, which `/run/current-system` and the system profile both name, only runs the probes; one whose
   profile names another system switches again, since a reboot would undo the deploy, and a switch counts
   only once both name the system. Pull-request rules refuse deploys.
+  Each time the agent that deploys a host connects, it reports the systems those two paths name, and the
+  controller keeps the latest report per host, which `calder hosts` and the UI's Hosts section show. An
+  agent of another name that says it deploys the host changes nothing there.
 
   ```ts
   const tower = Nix.build(Flake.attr("checks.x86_64-linux.tower"), { name: "tower" });
@@ -752,6 +755,9 @@ calder runs [project] [--limit n]      # recent runs with their status (and fail
                                      # and the away hosts a run only waits for), event, commit and age
 calder projects                        # the projects, the latest run of each default branch, and how far a
                                      # deploying one's deploy is behind it
+calder hosts                           # the hosts agents deploy, whether each one's agent is connected, and
+                                     # the system it runs and boots as that agent last reported, "unknown"
+                                     # from an agent too old to say, or "never reported"
 calder status <run>                    # a run's steps, how long each waited for a slot and ran, what waiting
                                      # ones wait for, why failed ones failed, and links to outputs
 calder logs <run> [step] [-f] [--all]  # a step's output, or every step's with its name in front; of a failed
@@ -769,7 +775,9 @@ calder rerun <run> [--force]           # runs the run's failed steps again in th
                                      # steps are reused by their key as in any new run of its event
 calder merge <project> <pr>            # merges the pull request once its run on its head passes and the head
                                      # contains its base, and says where it waits and behind what, or that
-                                     # it was dropped because main conflicts with it, in which files
+                                     # it was dropped because main conflicts with it, in which files; one it
+                                     # queues again it had refused or set aside says why it had; it ends
+                                     # by saying to watch the pull request, which hears the rest
 calder merge <project>                 # lists the merge queue: each base, what holds it, its requests in order
 calder cancel <run>                    # run ids look like studienbuch-12
 calder audit <project>                 # checks the footprint records the default branch head's plan would take
@@ -1028,7 +1036,12 @@ a new push does. Meanwhile the request doesn't hold its base, so other requests 
 conflicts with is dropped: `calder merge` lists it as `dropped`, with the files, and one comment on the pull
 request says so. A push to it queues it again. Asked to merge it again at the same head, Calder checks the
 conflict anew and keeps it dropped while the base still conflicts in one of those files. A merge Gitea refuses
-ends the request with a comment. While a train's run or an update's run
+ends the request with a comment. `calder merge` on a pull request Calder dropped, set aside or refused queues
+it again and first says what Calder said then; asked again for one that waits, it keeps its place and what
+Calder said of it. A pull request from a fork is refused at once. How a request ends reaches its pull request:
+Calder comments when it drops, sets aside or refuses it, or when an error ends it, and the pull request reads
+merged once it lands. Calder also comments when it holds one, such as for a failed run or a train that left
+it out. So whoever asked watches the pull request rather than asking again. While a train's run or an update's run
 is pending, it holds its base, and the base's other requests wait for it. `calder merge` says what holds each
 base, as the queue's last tick found it, with the first step of that run that waits and what for, and each
 request's newest run.

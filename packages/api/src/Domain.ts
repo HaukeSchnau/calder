@@ -99,6 +99,17 @@ export const MergeRequest = Schema.Struct({
 
 export type MergeRequest = typeof MergeRequest.Type;
 
+/**
+ * A request as asking for it left it, with what Calder said when it last dropped, set aside or refused the
+ * pull request, which asking again cleared.
+ */
+export const MergeRequested = Schema.Struct({
+  ...MergeRequest.fields,
+  refused: Schema.optional(Schema.String),
+});
+
+export type MergeRequested = typeof MergeRequested.Type;
+
 /** A run as the merge queue names it, with its first step that waits and what for, while it is pending. */
 export const QueueRun = Schema.Struct({
   id: Schema.String,
@@ -459,6 +470,24 @@ export const Project = Schema.Struct({
 
 export type Project = typeof Project.Type;
 
+/** A host agents deploy (`agents.deploys`), and what its deploying agent last reported it runs. */
+export const HostState = Schema.Struct({
+  host: Schema.String,
+  /** The agent that deploys it. */
+  agent: Schema.String,
+  connected: Schema.Boolean,
+  /** When its agent disconnected, while it is away and the controller saw it leave. */
+  leftAt: Schema.NullOr(Schema.Number),
+  /** The system it runs, or null: never reported, or its agent sent none (older agents). */
+  running: Schema.NullOr(Schema.String),
+  /** The system it boots, null as `running` is. */
+  profile: Schema.NullOr(Schema.String),
+  /** When its agent last reported, or null if it never did. */
+  reportedAt: Schema.NullOr(Schema.Number),
+});
+
+export type HostState = typeof HostState.Type;
+
 export const Overview = Schema.Struct({
   /** The last change included; apply only changes with a higher seq. */
   seq: Schema.Number,
@@ -504,6 +533,8 @@ export const Overview = Schema.Struct({
       ),
     }),
   ),
+  /** The hosts agents deploy, by name. Older controllers send none. */
+  hosts: Schema.optional(Schema.Array(HostState)),
 });
 
 export type Overview = typeof Overview.Type;

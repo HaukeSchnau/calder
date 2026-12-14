@@ -272,6 +272,7 @@ export const pipelineDir = (spec: Extract<JobSpec, { readonly _tag: "Step" }>, s
 
     yield* git(["init", "-q", "--bare"]);
     yield* Client.fetching(
+      job.remote,
       git(["fetch", "-q", "--no-tags", "--depth=1", spec.run.mirror, spec.run.revision]),
     );
     yield* git([
@@ -331,6 +332,7 @@ export const evaluatedRun = (spec: Extract<JobSpec, { readonly _tag: "Step" }>) 
     // evaluates a commit by its id, and the mirror never collects garbage.
     if (!has)
       yield* Client.fetching(
+        job.remote,
         git([
           "fetch",
           "-q",

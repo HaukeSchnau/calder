@@ -702,6 +702,7 @@ const checkout = (job: StepJob, src: string, keep: Exit.Exit<ReadonlyArray<strin
       if (!has)
         // A fetch that was killed left its locks, which the next attempt would fail on.
         yield* fetching(
+          self.remote,
           git(["fetch", "-q", "--no-tags", "--depth=1", "origin", job.run.revision]).pipe(
             Effect.tapError(() => unlock),
           ),
@@ -1442,16 +1443,7 @@ const fetchInputs = (self: Job["Service"], values: Record<string, unknown>) =>
 
         if ((yield* Exec.exec(["nix-store", "--realise", ...only([path])])).exitCode === 0) return;
         const dir = mkdtempSync(join(tmpdir(), "calder-input-"));
-
-        const response = yield* Effect.tryPromise(() =>
-          fetch(`${self.remote!.url}/store?path=${encodeURIComponent(path)}`, {
-            headers: { Authorization: `Bearer ${self.id}:${self.token}` },
-          }),
-        );
-
-        if (!response.ok)
-          return yield* Effect.die(new Error(`fetching ${path} failed: ${response.status}`));
-        yield* Effect.tryPromise(() => Bun.write(join(dir, "input.tar"), response));
+        yield* download(self, path, join(dir, "input.tar"));
         yield* Exec.run(["tar", "-x", "-C", dir, "-f", join(dir, "input.tar")]);
 
         const added = (yield* Exec.run([
@@ -1469,6 +1461,27 @@ const fetchInputs = (self: Job["Service"], values: Record<string, unknown>) =>
       }),
     { discard: true },
   );
+
+/** Writes `path` from the controller's store to `file`, as a tar of one entry. */
+export const download = (self: Job["Service"], path: string, file: string) =>
+  fetching(
+    self.remote,
+    Effect.gen(function* () {
+      const response = yield* Effect.tryPromise(() =>
+        fetch(`${self.remote!.url}/store?path=${encodeURIComponent(path)}`, {
+          headers: { Authorization: `Bearer ${self.id}:${self.token}` },
+        }),
+      );
+
+      // Its agent's proxy couldn't reach the controller (ControllerProxy `serve`), as a broken connection.
+      if (response.status === 502) return yield* new Cause.UnknownError(502);
+
+      if (!response.ok)
+        return yield* Effect.die(new Error(`fetching ${path} failed: ${response.status}`));
+      // A body the controller broke off fails the write.
+      yield* Effect.tryPromise(() => Bun.write(file, response));
+    }).pipe(Effect.mapError((e) => new Error(`fetching ${path} failed: ${e.cause}`))),
+  ).pipe(Effect.orDie);
 
 /**
  * Makes a task's artifacts valid on the controller's host before its command reads them: a build reused from
@@ -1499,30 +1512,44 @@ export const fetchArtifacts = (self: Job["Service"], paths: ReadonlyArray<string
   );
 
 /** Sends an output to the controller, which adds it to its store under the same content-addressed path. */
-const upload = (self: Job["Service"], name: string, path: string) =>
+export const upload = (self: Job["Service"], name: string, path: string) =>
   Effect.gen(function* () {
     const archive = join(mkdtempSync(join(tmpdir(), "calder-output-")), "output.tar");
     yield* Exec.run(["tar", "-c", "-f", archive, "-C", dirname(path), basename(path)]);
 
-    const response = yield* Effect.tryPromise(() =>
-      fetch(`${self.remote!.url}/outputs?name=${encodeURIComponent(name)}`, {
-        method: "PUT",
-        // A stream, not the file itself: Bun sends a file body to an http:// URL with sendfile(2), and on
-        // macOS it fails the request with EAGAIN when sendfile reports EAGAIN after queueing every byte
-        // (oven-sh/bun#45929), which broke m1's desktop-package publishes. Pass the file again once
-        // fleet's Bun has that fix.
-        body: Bun.file(archive).stream(),
-        headers: { Authorization: `Bearer ${self.id}:${self.token}` },
-      }),
+    return yield* fetching(
+      self.remote,
+      Effect.gen(function* () {
+        const response = yield* Effect.tryPromise(() =>
+          fetch(`${self.remote!.url}/outputs?name=${encodeURIComponent(name)}`, {
+            method: "PUT",
+            // A stream, not the file itself: Bun sends a file body to an http:// URL with sendfile(2), and on
+            // macOS it fails the request with EAGAIN when sendfile reports EAGAIN after queueing every byte
+            // (oven-sh/bun#45929), which broke m1's desktop-package publishes. Pass the file again once
+            // fleet's Bun has that fix.
+            body: Bun.file(archive).stream(),
+            headers: { Authorization: `Bearer ${self.id}:${self.token}` },
+          }),
+        );
+
+        const text = yield* Effect.tryPromise(() => response.text());
+
+        // Its agent's proxy couldn't reach the controller (ControllerProxy `serve`), as a broken connection.
+        if (response.status === 502) return yield* new Cause.UnknownError(`502 ${text.trim()}`);
+
+        if (!response.ok)
+          return yield* Effect.die(
+            new Error(`uploading ${name} failed: ${response.status} ${text}`),
+          );
+
+        return text.trim();
+      }).pipe(Effect.mapError((e) => new Error(`uploading ${name} failed: ${e.cause}`))),
+    ).pipe(
+      Effect.orDie,
+      Effect.ensuring(
+        Effect.sync(() => rmSync(dirname(archive), { recursive: true, force: true })),
+      ),
     );
-
-    const text = yield* Effect.tryPromise(() => response.text());
-    rmSync(dirname(archive), { recursive: true, force: true });
-
-    if (!response.ok)
-      return yield* Effect.die(new Error(`uploading ${name} failed: ${response.status} ${text}`));
-
-    return text.trim();
   });
 
 // --------------------------------------------------------------------------------------------- action

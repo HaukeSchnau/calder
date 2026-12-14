@@ -8,6 +8,7 @@ import {
   LogEntry,
   MergeQueue,
   MergeRequest,
+  MergeRequested,
   Metrics,
   Overview,
   Run,
@@ -147,7 +148,7 @@ export class UiRpcs extends RpcGroup.make(
   /** Merges a pull request once it is green, bringing it up to date with its base first when it falls behind. */
   Rpc.make("merge", {
     payload: { project: Schema.String, pr: Schema.Number },
-    success: MergeRequest,
+    success: MergeRequested,
     error: Refused,
   }),
   Rpc.make("merges", { payload: { project: Schema.String }, success: Schema.Array(MergeRequest) }),

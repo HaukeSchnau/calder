@@ -706,6 +706,11 @@ const refusing = Schema.NullOr(Schema.String).pipe(
   Schema.withDecodingDefaultKey(Effect.succeed<string | null>(null)),
 );
 
+/** What a host runs (`running`) and boots (`profile`), as store paths. */
+export const HostSystem = Schema.Struct({ running: Schema.String, profile: Schema.String });
+
+export type HostSystem = typeof HostSystem.Type;
+
 /** A size in bytes an older agent doesn't send. */
 const newer = Schema.NullOr(Schema.Number).pipe(
   Schema.withDecodingDefaultKey(Effect.succeed<number | null>(null)),
@@ -756,6 +761,14 @@ export class AgentRpcs extends RpcGroup.make(
        */
       deploys: Schema.NullOr(Schema.String).pipe(
         Schema.withDecodingDefaultKey(Effect.succeed<string | null>(null)),
+      ),
+      /**
+       * With `deploys`, the system its host runs and the one it boots: the store paths `/run/current-system`
+       * and `/nix/var/nix/profiles/system` resolve to as it connects. Null while it can't read them; older
+       * agents send none.
+       */
+      system: Schema.NullOr(HostSystem).pipe(
+        Schema.withDecodingDefaultKey(Effect.succeed<HostSystem | null>(null)),
       ),
       /**
        * Bytes its jobs may hold together (`calder agent --memory`): it takes a job only while the job's

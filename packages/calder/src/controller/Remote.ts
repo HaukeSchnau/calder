@@ -1,4 +1,5 @@
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Pull from "effect/Pull";
 import * as Stream from "effect/Stream";
 import type * as HttpServerRequest from "effect/http/HttpServerRequest";
@@ -213,5 +214,21 @@ export const store = (request: HttpServerRequest.HttpServerRequest) =>
       ),
     );
 
-    return HttpServerResponse.stream(tar.stdout, { contentType: "application/x-tar" });
+    const stderr = yield* Effect.forkScoped(Stream.mkString(Stream.decodeText(tar.stderr)));
+
+    // A tar that failed, such as for a path this store no longer has, breaks the download off, which the
+    // worker reports, rather than ending it as an archive that unpacks to less.
+    const exited = Effect.gen(function* () {
+      const code = yield* tar.exitCode;
+
+      if (code === 0) return;
+      const message = `tar of ${path} for job ${active.id} exited ${code}: ${(yield* Fiber.join(stderr)).trim()}`;
+      yield* Effect.logWarning(message);
+
+      return yield* Effect.fail(new Error(message));
+    });
+
+    return HttpServerResponse.stream(Stream.concat(tar.stdout, Stream.fromEffectDrain(exited)), {
+      contentType: "application/x-tar",
+    });
   }).pipe(Effect.orDie);

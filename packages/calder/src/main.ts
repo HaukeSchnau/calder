@@ -652,6 +652,25 @@ const projects = Command.make("projects", { url }, ({ url }) =>
   ),
 );
 
+/** `calder hosts`: the hosts agents deploy and what each runs. */
+const hosts = Command.make("hosts", { url }, ({ url }) =>
+  Effect.gen(function* () {
+    const client = yield* Remote.client;
+    const overview = yield* client.overview();
+    const now = Date.now();
+
+    if (overview.hosts === undefined)
+      return yield* Effect.fail(new Error("the controller is too old to list hosts"));
+
+    for (const line of Cli.table(overview.hosts.map((h) => Cli.hostRow(h, now))))
+      yield* Console.log(line);
+  }).pipe(Effect.scoped, Effect.provide(Remote.layer(url))),
+).pipe(
+  Command.withDescription(
+    "List the hosts agents deploy with their agent, the system each runs and boots, and when its agent reported it",
+  ),
+);
+
 const rerun = Command.make(
   "rerun",
   {
@@ -715,11 +734,7 @@ const merge = Command.make(
         Effect.catchCause(() => Effect.undefined),
       );
 
-      yield* Console.log(
-        request.status === "dropped"
-          ? `${project} #${request.pr} dropped: ${request.message}`
-          : `${project} ${position ?? `#${request.pr} ${request.status}`}; Calder merges it once it is green and up to date${position === undefined ? " (the controller didn't say where it waits)" : ""}`,
-      );
+      for (const line of Cli.requested(project, request, position)) yield* Console.log(line);
     }).pipe(Effect.scoped, Effect.provide(Remote.layer(url))),
 ).pipe(
   Command.withDescription(
@@ -874,6 +889,7 @@ const subcommands = [
   audit,
   runs,
   projects,
+  hosts,
   status,
   logs,
   rerun,

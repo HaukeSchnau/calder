@@ -458,6 +458,13 @@ export const migrations = {
     // The base branch's pipeline's `regenerated` (Merges `generationOf`), beside its `generated`.
     yield* sql`alter table pipeline_generated add column regenerated text not null default '[]'`;
   }),
+  "0041_host_states": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // What each host runs and boots, as its deploying agent last reported on connecting (Hosts.ts). Both
+    // are null when that agent sent none, as one from before this did.
+    yield* sql`create table host_states (host text primary key, running text, profile text,
+      agent text not null, reported_at integer not null)`;
+  }),
 };
 
 /**
@@ -609,11 +616,15 @@ export const layer = Layer.unwrap(
     // The client runs in WAL mode, where a power loss can drop the last commits but never corrupts the
     // database. The default (full) syncs every commit, and every statement waits for each sync. So would
     // they for the checkpoints a commit runs, which Checkpoints.ts runs on its own connection instead.
+    // SQLite keeps the WAL file at the largest size it ever reached, 1.35 GB on srv-2 after one large
+    // transaction, unless the commit that restarts it after a checkpoint truncates it to a limit. A minute
+    // of srv-2's commits writes a few MB, so 64 MiB truncates only after transactions far larger than that.
     const synchronous = Layer.effectDiscard(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         yield* sql`pragma synchronous = normal`;
         yield* sql`pragma wal_autocheckpoint = 0`;
+        yield* sql`pragma journal_size_limit = 67108864`;
 
         const worker = yield* Effect.acquireRelease(
           Effect.sync(() => new Worker(new URL("./Checkpoints.ts", import.meta.url).href)),

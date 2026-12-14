@@ -151,6 +151,25 @@ export const delivery = (d: Domain.Delivery | null | undefined, now: number) => 
     : `${behind}, retry ${d.retry.attempt} in ${span(d.retry.at - now)}`;
 };
 
+/**
+ * A host's row for people: its agent's connection, what it runs and boots, and when its agent said so.
+ * `unknown` when its agent sent no system, as one from before agents reported it.
+ */
+export const hostRow = (h: Domain.HostState, now: number) => [
+  h.host,
+  h.agent,
+  h.connected ? "connected" : h.leftAt === null ? "away" : `away ${span(now - h.leftAt)}`,
+  ...(h.reportedAt === null
+    ? ["never reported", "", ""]
+    : h.running === null
+      ? ["unknown", "", `reported ${ago(now - h.reportedAt)}`]
+      : [
+          h.running,
+          h.profile === h.running ? "boots it" : `boots ${h.profile}`,
+          `reported ${ago(now - h.reportedAt)}`,
+        ]),
+];
+
 /** A duration for people: `12 s`, `1m 52s`. */
 export const took = (ms: number) => {
   const s = Math.max(0, Math.round(ms / 1000));
@@ -454,3 +473,23 @@ export const position = (queue: Domain.MergeQueue, pr: number) => {
     .filter((part) => part !== null)
     .join("; ");
 };
+
+/**
+ * What `calder merge <project> <pr>` says: why a dropped request stays out, or where it waits (`position`,
+ * undefined when the controller couldn't say), after what Calder last refused when asking again queued it, and
+ * how its caller hears what happens next.
+ */
+export const requested = (
+  project: string,
+  request: Domain.MergeRequested,
+  position: string | null | undefined,
+) =>
+  request.status === "dropped"
+    ? [`${project} #${request.pr} dropped: ${request.message}`]
+    : [
+        ...(request.refused === undefined
+          ? []
+          : [`${project} #${request.pr} was out of the queue: ${request.refused}`]),
+        `${project} ${position ?? `#${request.pr} ${request.status}`}; Calder merges it once it is green and up to date${position === undefined ? " (the controller didn't say where it waits)" : ""}`,
+        `Calder comments on #${request.pr} whenever it holds, drops or refuses it, and #${request.pr} reads merged once it lands: watch the pull request instead of running calder merge again`,
+      ];
