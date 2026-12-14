@@ -6,7 +6,7 @@ export interface FilesOptions {
   readonly name?: string;
   /** The dev shell with node. */
   readonly shell?: Flake.FlakeRef<"devShells">;
-  /** The setup that installs the package's vitest, such as `Pnpm.install`. */
+  /** The setup that installs the package's vitest, such as `Pnpm.install` or `Bun.install`. */
   readonly setup?: Setup.Setup;
   /** The package vitest runs in, relative to the repository root. The root by default. */
   readonly dir?: string;

@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as Bun from "#/Bun.ts";
 import * as Npm from "#/Npm.ts";
 import * as Pnpm from "#/Pnpm.ts";
 
@@ -22,13 +23,15 @@ interface Registry {
 }
 
 /**
- * Runs a publish step in a scratch repository against stand-ins for npm and pnpm. `npm view` and
- * `npm stage list` answer from `registry`, `npm stage publish` records its arguments and the user
- * config it was given and stages the version as `stg-42`, and `pnpm pack` writes a tarball.
+ * Runs a publish step in a scratch repository against stand-ins for npm, pnpm and bun. `npm view`
+ * and `npm stage list` answer from `registry`, `npm stage publish` records its arguments and the user
+ * config it was given and stages the version as `stg-42`, and `pnpm pack` and `bun pm pack` write a
+ * tarball and record which of them packed where. `bunLock` puts a `bun.lock` at the repository root
+ * or in the package's directory.
  */
 const run = (
   step: ReturnType<typeof Npm.publish>,
-  options: { version: string; registry?: Registry; dir?: string },
+  options: { version: string; registry?: Registry; dir?: string; bunLock?: "root" | "package" },
 ) => {
   const repo = mkdtempSync(join(tmpdir(), "npm-publish-"));
   const bin = join(repo, ".bin");
@@ -40,6 +43,11 @@ const run = (
     JSON.stringify({ name: "@scope/pkg", version: options.version }),
   );
   writeFileSync(join(repo, "token"), "npm_s3cret\n");
+
+  if (options.bunLock !== undefined) {
+    writeFileSync(join(options.bunLock === "root" ? repo : pkg, "bun.lock"), "{}\n");
+  }
+
   writeFileSync(join(repo, "published"), (options.registry?.published ?? []).join("\n"));
   writeFileSync(
     join(repo, "staged.json"),
@@ -65,10 +73,13 @@ esac
   );
   writeFileSync(
     join(bin, "pnpm"),
-    `#!/usr/bin/env bash\n[ "$1 $2" = "pack --pack-destination" ] || exit 2\ntouch "$3/scope-pkg.tgz"\n`,
-    {
-      mode: 0o755,
-    },
+    `#!/usr/bin/env bash\n[ "$1 $2" = "pack --pack-destination" ] || exit 2\necho "pnpm $PWD" >> ${join(repo, "packed")}\ntouch "$3/scope-pkg.tgz"\n`,
+    { mode: 0o755 },
+  );
+  writeFileSync(
+    join(bin, "bun"),
+    `#!/usr/bin/env bash\n[ "$1 $2 $3" = "pm pack --destination" ] || exit 2\necho "bun $PWD" >> ${join(repo, "packed")}\ntouch "$4/scope-pkg.tgz"\n`,
+    { mode: 0o755 },
   );
 
   if (
@@ -98,6 +109,7 @@ esac
   return {
     repo,
     calls: read("calls"),
+    packed: read("packed"),
     userconfig: read("userconfig"),
     value: decodeRelease(JSON.parse(read(step.def.value.path)!)),
   };
@@ -115,6 +127,7 @@ describe("Npm.publish", () => {
       ),
     );
     expect(result.userconfig).toBe("//registry.npmjs.org/:_authToken=npm_s3cret");
+    expect(result.packed).toBe(`pnpm ${result.repo}`);
     expect(result.value).toEqual({
       name: "@scope/pkg",
       version: "1.2.0",
@@ -180,6 +193,23 @@ describe("Npm.publish", () => {
       ),
     );
     expect(result.userconfig).toBe("//npm.example/:_authToken=npm_s3cret");
+  });
+
+  it("packs with Bun in a repository that installs with Bun, at its root or in the package", () => {
+    const root = run(step, { version: "1.2.0", bunLock: "root" });
+    expect(root.packed).toBe(`bun ${root.repo}`);
+    expect(root.calls).toMatch(/ stage publish \/\S+\/scope-pkg\.tgz --tag latest /);
+
+    const lib = Npm.publish({
+      shell,
+      setup: Bun.install({ shell }),
+      token: "npm",
+      dir: "packages/lib",
+    });
+
+    const own = run(lib, { version: "1.2.0", dir: "packages/lib", bunLock: "package" });
+    expect(own.packed).toBe(`bun ${own.repo}/packages/lib`);
+    expect(own.value.staged).toBe(true);
   });
 
   it("holds the deploy lease and runs on every push", () => {

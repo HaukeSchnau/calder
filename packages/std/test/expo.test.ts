@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as Bun from "#/Bun.ts";
 import * as Expo from "#/Expo.ts";
 import * as Pnpm from "#/Pnpm.ts";
 
@@ -93,6 +94,7 @@ exit "$(cat "$FAKE/gplay-exit")"`,
   git: `echo "feat: a change"`,
   "calder-pass": `exit "$(cat "$FAKE/pass-exit")"`,
   pnpm: "true",
+  bun: "true",
   eas: `echo "$EXPO_TOKEN" > "$FAKE/expo-token"
 case "$1" in
   update:list) cat "$FAKE/published-$(echo "$@" | sed 's/.*--platform \\([a-z]*\\).*/\\1/').json" ;;
@@ -303,6 +305,21 @@ describe("Expo.exportUpdate", scripts, () => {
 
     expect(task(mac).platform).toBe("aarch64-darwin");
   });
+
+  it.effect("exports on the agent it names from a Bun install of that platform", () =>
+    Effect.gen(function* () {
+      const bunTower = Bun.install({ ...tower, name: "install-tower" });
+      const step = Expo.exportUpdate({ ...tower, setup: bunTower });
+
+      const plan = yield* Calder.plan(
+        Calder.project({ rules: [On.push("main", [step])] }),
+        Event.push("main"),
+      );
+
+      expect(plan.get("ota-export")?.needs).toEqual(["install-tower"]);
+      expect(bunTower.def).toMatchObject({ platform: "x86_64-linux" });
+    }),
+  );
 });
 
 describe("Expo.publishUpdate", scripts, () => {
@@ -459,6 +476,43 @@ describe("Expo.testflight", scripts, () => {
     );
   });
 
+  it("installs with Bun for an app that installs with Bun, at the root or in its own directory", () => {
+    const bun = Expo.testflight({
+      packageManager: "bun",
+      runtime: ios,
+      appId: "123",
+      appStoreConnect,
+    });
+
+    const root = run(bun, { values });
+    expect(root.status).toBe(0);
+    expect(root.calls[0]).toBe("bun / install --frozen-lockfile");
+
+    const own = Expo.testflight({
+      dir: "mobile",
+      ownLockfile: true,
+      packageManager: "bun",
+      runtime: ios,
+      appId: "123",
+      appStoreConnect,
+    });
+
+    const app = run(own, { dir: "mobile", values });
+    expect(app.status).toBe(0);
+    expect(app.calls[0]).toBe("bun / --cwd=mobile install --frozen-lockfile");
+  });
+
+  it("keeps a pnpm app's command, its cache key, whether or not it names pnpm", () => {
+    const named = Expo.testflight({
+      packageManager: "pnpm",
+      runtime: ios,
+      appId: "123",
+      appStoreConnect,
+    });
+
+    expect(task(named).run).toEqual(task(step).run);
+  });
+
   it("stops before building when the version already passed review, by either of Apple's states", () => {
     for (const version of [
       { appVersionState: "READY_FOR_DISTRIBUTION" },
@@ -551,6 +605,26 @@ describe("Expo.playInternal", scripts, () => {
     expect(ran.status).toBe(0);
     expect(ran.calls[0]).toBe("pnpm / --dir mobile install --frozen-lockfile");
     expect(ran.calls.at(-1)).toMatch(/^gplay \/mobile release /);
+  });
+
+  it("installs with Bun for an app that installs with Bun, at the root or in its own directory", () => {
+    const root = run(Expo.playInternal({ ...options, packageManager: "bun" }), { values });
+    expect(root.status).toBe(0);
+    expect(root.calls[0]).toBe("bun / install --frozen-lockfile");
+
+    const app = run(
+      Expo.playInternal({ ...options, dir: "mobile", ownLockfile: true, packageManager: "bun" }),
+      { dir: "mobile", values },
+    );
+
+    expect(app.status).toBe(0);
+    expect(app.calls[0]).toBe("bun / --cwd=mobile install --frozen-lockfile");
+    expect(app.calls.at(-1)).toMatch(/^gplay \/mobile release /);
+  });
+
+  it("keeps a pnpm app's command, its cache key, whether or not it names pnpm", () => {
+    const named = Expo.playInternal({ ...options, packageManager: "pnpm" });
+    expect(task(named).run).toEqual(task(step).run);
   });
 
   it("bundles the JavaScript in a Gradle run before the one that compiles", () => {

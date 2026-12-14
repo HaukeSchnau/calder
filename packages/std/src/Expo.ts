@@ -29,7 +29,8 @@ import * as Schema from "effect/Schema";
  * ```
  *
  * Updates export on x86_64 Linux by default, where React Native's hermesc runs, or on a Mac. The
- * steps install with pnpm, and eas-cli comes from the app's devDependencies, so its lockfile pins it.
+ * steps install with the app's package manager, pnpm or Bun, and eas-cli comes from the app's
+ * devDependencies, so its lockfile pins it. Either way node runs the Expo tools.
  * Give every step of an app the same `env`: the runtime versions, the export, the publish and the
  * store builds evaluate the app config, and a variable one of them lacks can change what it computes.
  *
@@ -47,7 +48,7 @@ import * as Schema from "effect/Schema";
 /** Where a step runs: an agent of `platform`, the controller's by default, in the dev shell `shell`. */
 export interface Host {
   readonly platform?: Step.Platform;
-  /** The dev shell with node and pnpm. Without one the step runs with the host's PATH. */
+  /** The dev shell with node and the app's package manager. Without one the step runs with the host's PATH. */
   readonly shell?: Flake.FlakeRef<"devShells">;
 }
 
@@ -65,15 +66,23 @@ export interface AppOptions extends Host {
   readonly env?: { readonly [name: string]: string };
   /**
    * The app's directory has a lockfile of its own, apart from the repository root's workspace, as
-   * `Pnpm.install({ dir })` installs it, so the store builds, which install themselves, install there.
-   * By default they install at the root, whose workspace an app in `dir` shares. Other steps install
-   * through their `setup`.
+   * `Pnpm.install({ dir })` or `Bun.install({ dir })` installs it, so the store builds, which install
+   * themselves, install there. By default they install at the root, whose workspace an app in `dir`
+   * shares. Other steps install through their `setup`.
    */
   readonly ownLockfile?: boolean;
+  /**
+   * The package manager the app's setup installs with, `pnpm` by default: the store builds, which
+   * install themselves, install with it too.
+   */
+  readonly packageManager?: "pnpm" | "bun";
 }
 
 export interface InstalledOptions extends AppOptions {
-  /** The app's dependencies, installed on the step's platform: `Pnpm.install` with the same `platform`. */
+  /**
+   * The app's dependencies, installed on the step's platform: `Pnpm.install` or `Bun.install` with the
+   * same `platform`.
+   */
   readonly setup: Setup.Setup;
 }
 
@@ -143,6 +152,7 @@ const installed = {
   after: true,
   env: true,
   ownLockfile: true,
+  packageManager: true,
   setup: true,
 } as const;
 
@@ -331,12 +341,18 @@ export interface StoreBuildOptions extends AppOptions {
 
 /**
  * The store build's install, at the repository root or in the app's directory `$1`. The scripts are
- * the steps' cache keys, so the root's install keeps the text it had.
+ * the steps' cache keys, so pnpm's lines keep the text they had.
  */
+const installLines = {
+  pnpm: {
+    root: "pnpm install --frozen-lockfile",
+    app: `pnpm --dir "$1" install --frozen-lockfile`,
+  },
+  bun: { root: "bun install --frozen-lockfile", app: `bun --cwd="$1" install --frozen-lockfile` },
+};
+
 const installLine = (options: StoreBuildOptions) =>
-  options.ownLockfile === true
-    ? `pnpm --dir "$1" install --frozen-lockfile`
-    : "pnpm install --frozen-lockfile";
+  installLines[options.packageManager ?? "pnpm"][options.ownLockfile === true ? "app" : "root"];
 
 /**
  * A store build's toolchain and key: it installs itself, so that a lockfile change alone doesn't build
@@ -377,6 +393,7 @@ const checkTestflight = strict<TestflightOptions & Pick<Host, "platform">>("Expo
   env: true,
   inputs: true,
   ownLockfile: true,
+  packageManager: true,
   runtime: true,
   appId: true,
   appStoreConnect: true,
@@ -619,6 +636,7 @@ const checkPlay = strict<PlayOptions>("Expo.playInternal", {
   env: true,
   inputs: true,
   ownLockfile: true,
+  packageManager: true,
   runtime: true,
   keystore: true,
   password: true,
