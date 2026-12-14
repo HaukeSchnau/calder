@@ -55,6 +55,8 @@ const setup = (
     readonly noPipeline?: ReadonlyArray<number>;
     /** Pull requests from a fork. */
     readonly forks?: ReadonlyArray<number>;
+    /** Reading the base's head dies, as a bug or a long Gitea outage makes it. */
+    readonly baseDies?: boolean;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -290,7 +292,10 @@ const setup = (
                 base: (options.retargeted ?? []).includes(pr) ? "release" : "main",
                 fork: (options.forks ?? []).includes(pr),
               }),
-            head: () => Effect.sync(() => state.base),
+            head: () =>
+              options.baseDies === true
+                ? Effect.die(new Error("reading main failed"))
+                : Effect.sync(() => state.base),
             mergePull: (_repo, pr) => Effect.sync(() => void merged.push(pr)),
             comment: (_repo, pr, body) =>
               Effect.sync(() => comments.push(`#${pr}: ${body}`)).pipe(Effect.as(1)),
@@ -427,6 +432,25 @@ describe("the merge queue", () => {
       }).pipe(Effect.provide(layer));
 
       expect(refused.reason).toBe("Calder merges pull requests from this repository only");
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("ends a request that fails unexpectedly with a comment that says why", () =>
+    Effect.gen(function* () {
+      const { sql, comments, layer } = yield* setup({ baseDies: true });
+      yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+      yield* sql`update runs set pr = 1`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at) values ('app', 1, 'main', 'waiting', null, 1)`;
+
+      const request = yield* Effect.gen(function* () {
+        const queue = yield* Merges;
+        yield* TestClock.adjust("1 second");
+
+        return (yield* queue.list("app"))[0];
+      }).pipe(Effect.provide(layer));
+
+      expect(request).toMatchObject({ status: "failed", message: "reading main failed" });
+      expect(comments).toEqual(["#1: Calder didn't merge this: reading main failed"]);
     }).pipe(Effect.provide(sqlite)),
   );
 
