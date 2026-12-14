@@ -167,6 +167,8 @@ exit "$code"
     trial,
     calls,
     log,
+    /** The host's state directory, where its record of fences is. */
+    state: dir,
     pendingLeft: () => pendingLeft,
     fence: () => fenceLeft,
   };
@@ -315,6 +317,48 @@ describe("a host deploy on the host's agent", () => {
         expect(value(result)).toMatchObject({ current: next, healthy: true });
         expect(t.calls()).toEqual([next]);
       }),
+  );
+
+  it.live(
+    "doesn't go back over a newer deploy that took the host since, as after it outlived its apply",
+    () =>
+      Effect.gen(function* () {
+        let state = "";
+
+        // The probe after the switch fails, and meanwhile a newer generation's worker recorded its fence.
+        const t = tower({
+          answering: () => {
+            writeFileSync(join(state, "fence"), "12");
+
+            return [];
+          },
+        });
+
+        state = t.state;
+
+        const result = yield* t.deploy({ urls: ["https://ci.test/health"] });
+
+        expect(value(result)).toMatchObject({
+          reason:
+            "https://ci.test/health doesn't answer 2xx; a newer deploy of tower (fence 12) took it since, so it doesn't go back",
+          rolledBack: false,
+        });
+        expect(t.calls()).toEqual([next]);
+      }),
+  );
+
+  it.live("doesn't switch once a newer deploy took the host while it realised the system", () =>
+    Effect.gen(function* () {
+      let state = "";
+      const t = tower({ realise: Effect.sync(() => writeFileSync(join(state, "fence"), "12")) });
+      state = t.state;
+
+      expect(yield* t.deploy()).toEqual({
+        _tag: "Died",
+        message: "a newer deploy of tower (fence 12) took it since, so it doesn't switch",
+      });
+      expect(t.calls()).toEqual([]);
+    }),
   );
 
   it.live("refuses a generation older than the newest the host deployed with", () =>

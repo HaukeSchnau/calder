@@ -47,15 +47,13 @@ export const report = (state: Report) =>
     const { host, agent, system, reportedAt, sampledAt } = state;
 
     // A reading older than the one kept, as one sent before a reconnect that arrives after it, says nothing
-    // new: by the agent's own clock where both readings have it.
+    // new. Not by `sampledAt`: an agent whose clock was ahead and then set back would say nothing new until
+    // its clock caught up, where `reportedAt` never runs ahead of the controller's.
     yield* sql`insert into host_states (host, running, profile, agent, reported_at, sampled_at)
       values (${host}, ${system?.running ?? null}, ${system?.profile ?? null}, ${agent}, ${reportedAt}, ${sampledAt})
       on conflict (host) do update set running = excluded.running, profile = excluded.profile,
         agent = excluded.agent, reported_at = excluded.reported_at, sampled_at = excluded.sampled_at
-      where excluded.agent != host_states.agent or case
-        when excluded.sampled_at is null or host_states.sampled_at is null
-          then excluded.reported_at >= host_states.reported_at
-        else excluded.sampled_at >= host_states.sampled_at end`;
+      where excluded.reported_at >= host_states.reported_at or excluded.agent != host_states.agent`;
   });
 
 /** A host's newest promotion: what it should run. */
@@ -530,7 +528,8 @@ export type Next =
 /**
  * What a host's reconciler does next, from its desired generation and its newest switches, newest first:
  * nothing while the host applied it last, or it failed there (only a newer promotion goes on); apply it
- * again once a died attempt's backoff passed; else apply it, as after a trial or a newer promotion.
+ * again once its died attempts' backoff passed, trials since or not; else apply it, as after a trial or a
+ * newer promotion.
  */
 export const next = (
   want: Desired | undefined,
@@ -545,20 +544,15 @@ export const next = (
   if (mine.some((s) => s.status === "failed")) return { _tag: "Idle" };
   const last = newest[0];
 
-  if (last?.kind === "apply" && last.generation === want.generation) {
-    if (last.status !== "died") return { _tag: "Idle" };
-    let died = 1;
+  if (last?.kind === "apply" && last.generation === want.generation && last.status !== "died")
+    return { _tag: "Idle" };
+  const alive = mine.findIndex((s) => s.status !== "died");
+  const died = alive === -1 ? mine.length : alive;
 
-    while (
-      newest[died]?.kind === "apply" &&
-      newest[died]?.generation === want.generation &&
-      newest[died]?.status === "died"
-    )
-      died++;
+  if (died > 0) {
+    const at = (mine[0]!.endedAt ?? now) + wait(died);
 
-    const at = (last.endedAt ?? now) + wait(died);
-
-    if (now < at) return { _tag: "Later", at, reason: last.reason };
+    if (now < at) return { _tag: "Later", at, reason: mine[0]!.reason };
   }
 
   return { _tag: "Apply", attempt: mine.length + 1 };
@@ -1303,6 +1297,18 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
 
                   return generation;
                 }),
+              ),
+            ).pipe(
+              // One that can't be recorded, as on a full disk, leaves the host's pin on what it should run. A
+              // stopping controller's interruption leaves that to the next start's re-pin.
+              Effect.tapCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                () =>
+                  putBack.pipe(
+                    Effect.catchCause((cause) =>
+                      Effect.logWarning(`putting ${host}'s pin back failed`, cause),
+                    ),
+                  ),
               ),
             );
 

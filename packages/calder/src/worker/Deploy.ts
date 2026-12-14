@@ -181,16 +181,22 @@ export const apply = (spec: ApplyJob, on: Host | string = thisHost()) =>
     mkdirSync(on.state, { recursive: true });
     const fenceFile = join(on.state, "fence");
 
-    const last = (() => {
+    // Read again before each switch: a newer deploy may record its fence while this worker runs on past its
+    // apply's timeout, and the host's switch doesn't check it.
+    const newerFence = () => {
       try {
-        return Number(readFileSync(fenceFile, "utf8"));
-      } catch {
-        return 0;
-      }
-    })();
+        const recorded = Number(readFileSync(fenceFile, "utf8"));
 
-    if (last > spec.fence)
-      return died(`${spec.host} deployed with fence ${last} already, newer than ${spec.fence}`);
+        return recorded > spec.fence ? recorded : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+
+    const already = newerFence();
+
+    if (already !== undefined)
+      return died(`${spec.host} deployed with fence ${already} already, newer than ${spec.fence}`);
 
     // A trial leaves the record alone, so it never refuses what the host should run next.
     if (spec.trial === null) writeFileSync(fenceFile, String(spec.fence));
@@ -316,6 +322,13 @@ export const apply = (spec: ApplyJob, on: Host | string = thisHost()) =>
           return failed(reason, false);
         }
 
+        const newer = newerFence();
+
+        if (newer !== undefined)
+          return failed(
+            `${reason}; a newer deploy of ${spec.host} (fence ${newer}) took it since, so it doesn't go back`,
+            false,
+          );
         yield* log(`${reason}; ${spec.host} goes back to ${previous}`);
         const undone = yield* switchTo(previous);
 
@@ -339,6 +352,12 @@ export const apply = (spec: ApplyJob, on: Host | string = thisHost()) =>
         );
     }
 
+    const newer = newerFence();
+
+    if (newer !== undefined)
+      return died(
+        `a newer deploy of ${spec.host} (fence ${newer}) took it since, so it doesn't switch`,
+      );
     writeFileSync(pendingFile, `${spec.system}\n${previous}`);
     const switched = yield* switchTo(spec.system);
 

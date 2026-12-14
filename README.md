@@ -281,9 +281,10 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   minutes, and the next attempt finds what the host runs; one that failed, because its worker said the
   switch or a probe did, never runs again: only a newer promotion goes on. After a trial the reconciler
   applies the newest generation again, which on a host that went back only runs the probes. An Apply job
-  may run 6 hours 20 minutes plus twice its probes' time before the controller stops it: once to switch and
-  once to go back, each an hour to realise the system, the switch command's own 2-hour deadline plus 10
-  minutes, and the probes. A restarted controller puts each host's pin back on its newest
+  may run 6 hours 20 minutes plus twice its probes' time, and Jobs' 5 minutes' grace, before the controller
+  stops it: once to switch and once to go back, each an hour to realise the system, the switch command's
+  own 2-hour deadline plus 10 minutes, and the probes. A worker that runs on past that refuses to switch,
+  or to go back, once the host's record names a newer generation's fence. A restarted controller puts each host's pin back on its newest
   generation's system, since a promotion it cut off may have pinned another; an agent older than the
   reconcilers (before Calder #250) can't read an Apply job, which then dies and runs again after its backoff
   until the agent follows the controller's build.

@@ -1,7 +1,9 @@
 import { Deploy } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -18,7 +20,7 @@ import type * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
-import { mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -35,7 +37,7 @@ import * as StepLog from "#/controller/StepLog.ts";
 import type { Telemetry } from "#/controller/Telemetry.ts";
 import { agentHandlers } from "#/controller/Remote.ts";
 import { agentToken } from "#/Keys.ts";
-import { AgentRpcs, type ApplyJob, type JobResult } from "#/Protocol.ts";
+import { AgentRpcs, type ApplyJob, type JobResult, realiseWithin } from "#/Protocol.ts";
 import { config } from "./config.ts";
 import { clientOf } from "./sqlite.ts";
 
@@ -167,9 +169,13 @@ describe("host states", () => {
         yield* client.system({ ...as("tower"), system: system(5), at: taken - 10_000 });
         yield* written;
         expect((yield* states).map((s) => s.system)).toEqual([system(4)]);
+        const sending = Date.now();
         yield* client.system({ ...as("tower"), system: system(6), at: taken + 3_600_000 });
         yield* written;
-        expect((yield* states)[0]!.reportedAt).toBeLessThan(taken + 60_000);
+        const ahead = (yield* states)[0]!;
+        expect(ahead.system).toEqual(system(6));
+        expect(ahead.reportedAt).toBeGreaterThanOrEqual(sending);
+        expect(ahead.reportedAt).toBeLessThanOrEqual(Date.now());
 
         // An agent from before this change sends no system: it still connects, and its host's row says unknown.
         yield* Fiber.interrupt(again);
@@ -249,13 +255,9 @@ describe("host states", () => {
           Hosts.driftSince(want("tower"), applied(ended + ahead), yield* stateOf("tower")),
         ).toBeNull();
 
-        // One it began a second after the end says the host runs something else since. The held-up one,
-        // arriving again after it, changes nothing.
+        // One it began a second after the end says the host runs something else since.
         yield* client.system({ ...as("tower"), system: system(3), at: ended + ahead + 1_000 });
         yield* written;
-        yield* client.system({ ...as("tower"), system: system(2), at: ended + ahead - 500 });
-        yield* written;
-        expect((yield* stateOf("tower"))!.system).toEqual(system(3));
         expect(
           Hosts.driftSince(want("tower"), applied(ended + ahead), yield* stateOf("tower")),
         ).toBe(ended);
@@ -276,6 +278,33 @@ describe("host states", () => {
           ended,
         );
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live("take an agent's readings once its clock, an hour ahead, was set back", () =>
+    Effect.gen(function* () {
+      const { client, written, states, connect, as } = yield* agentRoutes;
+
+      // As after a wake with a wrong clock: the agent connects an hour ahead, then again once it was set right.
+      const ahead = yield* connect(
+        sent({
+          name: "tower",
+          deploys: "tower",
+          system: system(1),
+          systemAt: Date.now() + 3_600_000,
+        }),
+      );
+
+      yield* written;
+      yield* Fiber.interrupt(ahead);
+      const set = Date.now();
+      yield* connect(sent({ name: "tower", deploys: "tower", system: system(2), systemAt: set }));
+      yield* written;
+      expect((yield* states)[0]!.system).toEqual(system(2));
+
+      yield* client.system({ ...as("tower"), system: system(3), at: set + 1 });
+      yield* written;
+      expect((yield* states)[0]!.system).toEqual(system(3));
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
   it("show what a host runs and boots, and no report from an agent the config no longer names", () => {
@@ -1040,6 +1069,26 @@ describe("host promotions", () => {
     }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
+  it.live("put the host's pin back when its promotion can't be recorded", () =>
+    Effect.gen(function* () {
+      const { sql, pinned, promote } = yield* reconcilers();
+      const pin = (system: string) => Effect.sync(() => void pinned.push(system));
+      yield* promote(1, { pin });
+
+      yield* sql`create trigger full before insert on host_generations
+        begin select raise(abort, 'database or disk is full'); end`;
+      const refused = yield* Effect.exit(promote(2, { pin }));
+
+      expect(Exit.isFailure(refused) && Cause.pretty(refused.cause)).toContain(
+        "database or disk is full",
+      );
+      expect(pinned).toEqual([sys(1), sys(2), sys(1)]);
+      expect(
+        yield* sql<{ run_id: string }>`select run_id from host_generations order by generation`,
+      ).toEqual([{ run_id: "fleet-1" }]);
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
   it.live("promote nothing for a run whose cancel committed before its promotion would", () =>
     Effect.gen(function* () {
       const { sql, pinned, promote, generation } = yield* reconcilers();
@@ -1142,8 +1191,8 @@ describe("host promotions", () => {
   );
 
   it("let an apply outlast every bound its worker keeps itself, so the controller stops only a hung one", () => {
-    // Realising the system and the one to go back to (an hour each), the switch and the switch back (the
-    // switch command's own 2-hour deadline each), and the probes after each.
+    // Realising the system and the one to go back to, the switch and the switch back, each as long as the
+    // switch command's own deadline in calder-switch on NixOS and on Darwin, and the probes after each.
     const spec = {
       _tag: "Apply",
       host: "tower",
@@ -1153,7 +1202,16 @@ describe("host promotions", () => {
       trial: null,
     } as const;
 
-    expect(Hosts.applyTimeout(spec)).toBeGreaterThan(2 * (60 + 120) * 60_000 + 2 * probes.withinMs);
+    const deadlines = ["switch.nix", "darwin-switch.nix"].map((file) => {
+      const text = readFileSync(new URL(`../../../nix/modules/${file}`, import.meta.url), "utf8");
+
+      return Number(/deadline=\$\(\(SECONDS \+ (\d+)\)\)/.exec(text)![1]) * 1000;
+    });
+
+    expect(deadlines).toEqual([7_200_000, 7_200_000]);
+    expect(Hosts.applyTimeout(spec)).toBeGreaterThan(
+      2 * (Duration.toMillis(realiseWithin) + Math.max(...deadlines) + probes.withinMs),
+    );
   });
 
   it.live(
@@ -1275,6 +1333,65 @@ describe("host promotions", () => {
       expect(yield* generation(1)).toBeGreaterThan(first);
     }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
+});
+
+describe("a host's next switch", () => {
+  const want: Hosts.Desired = {
+    host: "tower",
+    generation: 7,
+    system: sys(1),
+    probes,
+    run: "fleet-1",
+    number: 1,
+    step: "deploy-tower",
+    at: 1_000,
+  };
+
+  const switched = (
+    id: number,
+    kind: Hosts.Switch["kind"],
+    status: Hosts.Switch["status"],
+    endedAt: number,
+  ): Hosts.Switch => ({
+    id,
+    kind,
+    generation: 7,
+    system: kind === "apply" ? sys(1) : sys(9),
+    status,
+    reason: `${kind} ${id} ${status}`,
+    run: "fleet-1",
+    step: "deploy-tower",
+    result: null,
+    startedAt: endedAt - 100,
+    endedAt,
+  });
+
+  it("waits out a died apply's backoff, counted across the trials since", () => {
+    const recent = [
+      switched(3, "trial", "applied", 9_000),
+      switched(2, "apply", "died", 8_000),
+      switched(1, "apply", "died", 5_000),
+    ];
+
+    const wait = (died: number) => died * 10_000;
+
+    expect(Hosts.next(want, recent, 9_000, wait)).toEqual({
+      _tag: "Later",
+      at: 28_000,
+      reason: "apply 2 died",
+    });
+    expect(Hosts.next(want, recent, 28_000, wait)).toEqual({ _tag: "Apply", attempt: 3 });
+  });
+
+  it("applies its generation again after a trial once it applied", () => {
+    expect(
+      Hosts.next(
+        want,
+        [switched(2, "trial", "applied", 9_000), switched(1, "apply", "applied", 5_000)],
+        9_000,
+      ),
+    ).toEqual({ _tag: "Apply", attempt: 2 });
+  });
 });
 
 describe("a host's drift", () => {
