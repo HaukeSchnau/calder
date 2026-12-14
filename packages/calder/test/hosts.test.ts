@@ -588,6 +588,48 @@ describe("host promotions", () => {
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
+  it.live(
+    "promote nothing for a run cancelled while its branch is checked again, and pin the host's newest again",
+    () =>
+      Effect.gen(function* () {
+        const { sql, promote, generation } = yield* reconcilers();
+        yield* generation(1);
+        const pinned: Array<string> = [];
+        const cancelled = Deferred.makeUnsafe<void>();
+        let asked = 0;
+
+        expect(
+          yield* promote(2, {
+            pin: (system) => Effect.sync(() => void pinned.push(system)),
+            // Gitea answers at once before the pin; after it, the run is cancelled while Gitea is slow.
+            stale: Effect.suspend(() =>
+              asked++ === 0
+                ? Effect.undefined
+                : Deferred.succeed(cancelled, undefined).pipe(Effect.andThen(Effect.never)),
+            ),
+            stop: Deferred.await(cancelled),
+          }),
+        ).toEqual({ _tag: "Stopped" });
+        expect(pinned).toEqual([sys(2), sys(1)]);
+        expect(
+          yield* sql<{ run_id: string }>`select run_id from host_generations order by generation`,
+        ).toEqual([{ run_id: "fleet-1" }]);
+      }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live("count a branch check that fails as current, as a lease's", () =>
+    Effect.gen(function* () {
+      const { promote } = yield* reconcilers();
+
+      // Gitea's client fails with a defect on an HTTP error.
+      expect(
+        (yield* promote(1, {
+          stale: Effect.die(new Error("StatusCode: non 2xx status code (502)")),
+        }))._tag,
+      ).toBe("Promoted");
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
   it.live("never start an older generation's apply once a newer one was promoted", () =>
     Effect.gen(function* () {
       const { asked, generation } = yield* reconcilers();

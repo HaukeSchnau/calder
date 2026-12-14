@@ -51,7 +51,6 @@ import * as InFlight from "./InFlight.ts";
 import { Gitea, type StatusState } from "./Gitea.ts";
 import * as Hosts from "./Hosts.ts";
 import { type Pool, Jobs, notStarted, type Usage } from "./Jobs.ts";
-import { staleAfter } from "./Leases.ts";
 import { Live } from "./Live.ts";
 import { Mirror } from "./Mirror.ts";
 import * as Outputs from "./Outputs.ts";
@@ -4197,15 +4196,15 @@ export const layerCore = Layer.effect(RunsCore)(
           const stale =
             branch === null
               ? Effect.undefined
-              : gitea.head(repoOf(run.project), branch).pipe(
-                  Effect.timeout(staleAfter),
-                  Effect.map((head) =>
-                    head === run.sha
-                      ? undefined
-                      : `${branch} moved on to ${head.slice(0, 12)}, so this run doesn't deploy`,
-                  ),
-                  Effect.orElseSucceed(() => undefined),
-                );
+              : gitea
+                  .head(repoOf(run.project), branch)
+                  .pipe(
+                    Effect.map((head) =>
+                      head === run.sha
+                        ? undefined
+                        : `${branch} moved on to ${head.slice(0, 12)}, so this run doesn't deploy`,
+                    ),
+                  );
 
           const promoted = yield* hosts.promote({
             host: deploy.host,

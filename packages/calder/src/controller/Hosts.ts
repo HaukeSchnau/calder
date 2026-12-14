@@ -22,6 +22,7 @@ import {
 import * as Values from "#/Values.ts";
 import * as Counters from "./Counters.ts";
 import { Jobs, neverStarted } from "./Jobs.ts";
+import { staleAfter } from "./Leases.ts";
 import { Live } from "./Live.ts";
 import * as Rows from "./Rows.ts";
 import * as StepLog from "./StepLog.ts";
@@ -298,7 +299,10 @@ export interface Promotion {
   readonly project: string;
   readonly run: { readonly id: string; readonly number: number; readonly revision: string };
   readonly step: string;
-  /** Why the run no longer deploys what it was for, such as its branch having moved on, or undefined. */
+  /**
+   * Why the run no longer deploys what it was for, such as its branch having moved on, or undefined. One
+   * that fails or takes longer than `staleAfter` counts as current, as a lease's does.
+   */
   readonly stale: Effect.Effect<string | undefined>;
   /**
    * Keeps a system in the binary cache as the host's, or says why the host couldn't fetch it, which
@@ -575,9 +579,9 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
       );
 
     const pruned = (host: string) =>
-      db(sql`delete from host_applies where host = ${host} and status != 'applying'
+      sql`delete from host_applies where host = ${host} and status != 'applying'
         and id < (select min(id) from (select id from host_applies where host = ${host}
-          order by id desc limit ${keptSwitches}))`);
+          order by id desc limit ${keptSwitches}))`.pipe(Effect.ignoreCause);
 
     const opened = (spec: ApplyJob, job: string, step: { run: string; step: string } | null) =>
       Effect.gen(function* () {
@@ -1104,7 +1108,13 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
                 _tag: "Skipped",
                 reason: `#${newest.run} promoted ${step} of ${host} since, so this older run doesn't deploy`,
               } as const;
-            const stale = yield* promotion.stale;
+
+            const staleness = promotion.stale.pipe(
+              Effect.timeout(staleAfter),
+              Effect.catchCause(() => Effect.undefined),
+            );
+
+            const stale = yield* staleness;
 
             if (stale !== undefined) return { _tag: "Skipped", reason: stale } as const;
 
@@ -1120,14 +1130,21 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
 
             // The branch may move on while a slow cache pins. Then the host's pin goes back to what the host
             // should run, best effort.
-            const late = yield* promotion.stale;
+            const late = yield* Effect.raceFirst(
+              Effect.map(staleness, (reason) => ({ reason })),
+              Effect.as(promotion.stop, undefined),
+            );
 
-            if (late !== undefined) {
+            const moved = late?.reason;
+
+            if (late === undefined || moved !== undefined) {
               const want = yield* wantOf(host);
 
               if (want !== undefined) yield* promotion.pin(want.system);
 
-              return { _tag: "Skipped", reason: late } as const;
+              return moved === undefined
+                ? ({ _tag: "Stopped" } as const)
+                : ({ _tag: "Skipped", reason: moved } as const);
             }
 
             const now = yield* Clock.currentTimeMillis;
