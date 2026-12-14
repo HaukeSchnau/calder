@@ -28,7 +28,7 @@ import {
   totalSteps,
   when,
 } from "./format.ts";
-import { HostSlots } from "./hosts.tsx";
+import { Hosts, HostSlots } from "./hosts.tsx";
 import { href } from "./route.ts";
 import { Fail, Loaded, Ring, RunGlyph, Swatch, Waiting, hasBits, useNow } from "./ui.tsx";
 
@@ -56,6 +56,7 @@ function Overview({ ov }: { readonly ov: Domain.Overview }) {
     <>
       <Attention ov={ov} />
       <Board ov={ov} />
+      {ov.hosts === undefined || ov.hosts.length === 0 ? null : <Hosts hosts={ov.hosts} />}
       <Recent runs={ov.recent} />
     </>
   );

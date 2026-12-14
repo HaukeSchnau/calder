@@ -1,7 +1,8 @@
 import type { Domain } from "@calder-ci/api";
 import { useAtomValue } from "@effect/atom-react";
 import { agentWaitsAtom } from "./data.ts";
-import { article } from "./format.ts";
+import { ago, article, storeName } from "./format.ts";
+import { useNow } from "./ui.tsx";
 
 const Meter = ({ used, max }: { readonly used: number; readonly max: number }) => (
   <span className="slots" aria-hidden="true">
@@ -109,5 +110,56 @@ export function HostSlots({
         </span>
       ))}
     </span>
+  );
+}
+
+/**
+ * The hosts agents deploy: whether each one's agent is connected, the system it runs, the one it boots
+ * when that differs, and when its agent reported them. Absent from older controllers.
+ */
+export function Hosts({ hosts }: { readonly hosts: ReadonlyArray<Domain.HostState> }) {
+  const now = useNow();
+
+  return (
+    <section className="recent" aria-label="Hosts">
+      <header className="osec-h">
+        <h2>Hosts</h2>
+        <span className="dim">what each host runs, as its agent reported on connecting</span>
+      </header>
+      {hosts.map((h) => (
+        <div key={h.host} className="hrow">
+          <span className="h-host">{h.host}</span>
+          <span className={h.connected ? "h-agent" : "h-agent dim"}>
+            {h.connected
+              ? h.agent
+              : `${h.agent} away${h.leftAt === null ? "" : ` ${ago(h.leftAt, now)}`}`}
+          </span>
+          {h.reportedAt === null ? (
+            <span className="h-sys dim">never reported</span>
+          ) : h.running === null ? (
+            <span
+              className="h-sys dim"
+              data-tip={`${h.agent} sent no system: it is too old, or can't read its host's`}
+            >
+              unknown
+            </span>
+          ) : (
+            <span className="h-sys" data-tip={h.running}>
+              {storeName(h.running)}
+            </span>
+          )}
+          <span className="h-boot">
+            {h.profile !== null && h.profile !== h.running ? (
+              <span className="heat" data-tip={h.profile}>
+                boots {storeName(h.profile)}
+              </span>
+            ) : null}
+          </span>
+          <span className="h-at dim tnum">
+            {h.reportedAt === null ? "" : ago(h.reportedAt, now)}
+          </span>
+        </div>
+      ))}
+    </section>
   );
 }

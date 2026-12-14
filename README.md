@@ -285,6 +285,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   system, which `/run/current-system` and the system profile both name, only runs the probes; one whose
   profile names another system switches again, since a reboot would undo the deploy, and a switch counts
   only once both name the system. Pull-request rules refuse deploys.
+  Each time the agent that deploys a host connects, it reports the systems those two paths name, and the
+  controller keeps the latest report per host, which `calder hosts` and the UI's Hosts section show. An
+  agent of another name that says it deploys the host changes nothing there.
 
   ```ts
   const tower = Nix.build(Flake.attr("checks.x86_64-linux.tower"), { name: "tower" });
@@ -752,6 +755,9 @@ calder runs [project] [--limit n]      # recent runs with their status (and fail
                                      # and the away hosts a run only waits for), event, commit and age
 calder projects                        # the projects, the latest run of each default branch, and how far a
                                      # deploying one's deploy is behind it
+calder hosts                           # the hosts agents deploy, whether each one's agent is connected, and
+                                     # the system it runs and boots as that agent last reported, "unknown"
+                                     # from an agent too old to say, or "never reported"
 calder status <run>                    # a run's steps, how long each waited for a slot and ran, what waiting
                                      # ones wait for, why failed ones failed, and links to outputs
 calder logs <run> [step] [-f] [--all]  # a step's output, or every step's with its name in front; of a failed
