@@ -96,7 +96,7 @@ case "$version" in *-*) tag=next ;; *) tag=latest ;; esac
 "\${packer[@]}" "$pack"
 if [ "\${packer[0]}" = bun ]; then
   dropped=$(tar -xzOf "$pack"/*.tgz package/package.json | node -e '
-    const overrides = ["name", "bin", "main", "exports", "imports", "types", "typings", "module", "browser", "esnext", "es2015", "unpkg", "umd:main", "typesVersions", "type", "engines", "cpu", "os", "libc", "directory"]
+    const overrides = ["name", "bin", "main", "exports", "imports", "types", "typings", "module", "browser", "esnext", "es2015", "unpkg", "umd:main", "typesVersions", "type", "engines", "cpu", "os", "libc", "directory", "executableFiles"]
     const publishConfig = JSON.parse(require("fs").readFileSync(0, "utf8")).publishConfig ?? {}
     process.stdout.write(overrides.filter((field) => field in publishConfig).join(", "))')
   if [ -n "$dropped" ]; then
