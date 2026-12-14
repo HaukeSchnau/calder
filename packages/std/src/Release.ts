@@ -4,11 +4,14 @@ import {
   Fleet,
   Git,
   Calder,
+  type HostStatus,
   type Rejected,
   type StorePath,
   type Target,
 } from "@calder-ci/core";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import type * as Duration from "effect/Duration";
@@ -65,6 +68,32 @@ export class NoRelease extends Calder.Failure<NoRelease>("@calder-ci/std/Release
   }
 }
 
+export class UpdateFailed extends Calder.Failure<UpdateFailed>("@calder-ci/std/Release")(
+  "UpdateFailed",
+  {
+    host: Schema.String,
+    revision: Schema.String,
+    exitCode: Schema.Number,
+    incompatible: Schema.Boolean,
+  },
+) {
+  override get message() {
+    const why = this.incompatible ? ": the release is incompatible with the host" : "";
+
+    return `${this.host} rejected the release: its update to ${this.revision.slice(0, 12)} exited with ${this.exitCode}${why}`;
+  }
+}
+
+export class Unsettled extends Calder.Failure<Unsettled>("@calder-ci/std/Release")("Unsettled", {
+  host: Schema.String,
+  revision: Schema.String,
+  seen: Schema.String,
+}) {
+  override get message() {
+    return `${this.host} neither activated ${this.revision.slice(0, 12)} nor deferred it in time (its status last showed ${this.seen})`;
+  }
+}
+
 /** A project's release per Nix system, such as `{ "x86_64-linux": path, "aarch64-darwin": path }`. */
 export interface Releases {
   readonly [system: string]: StorePath;
@@ -86,6 +115,82 @@ const awaitsSwitch = (e: Rejected) =>
         reason === "Release topology differs from the host-compatible contract" ||
         reason.startsWith("host-managed maintenance job is not declared by the candidate"),
     );
+
+/** What a host's status says about its update to one revision. */
+type Outcome =
+  | { readonly _tag: "Updating" }
+  | { readonly _tag: "Activated" }
+  /** Delivered, and waiting for a pre-deploy task, such as `wait-for-idle`, before it activates. */
+  | { readonly _tag: "Deferred"; readonly task: string }
+  | { readonly _tag: "Failed"; readonly exitCode: number; readonly incompatible: boolean }
+  /** Not queued yet, or a host that didn't answer. */
+  | { readonly _tag: "Undecided" };
+
+const outcome = (status: HostStatus | null, revision: string): Outcome => {
+  if (status === null) return { _tag: "Undecided" };
+
+  if (status.updating) return { _tag: "Updating" };
+
+  if (status.revision === revision) return { _tag: "Activated" };
+
+  if (status.pending === revision && status.deferred !== null)
+    return { _tag: "Deferred", task: status.deferred.task };
+
+  if (status.lastFailure?.revision === revision)
+    return {
+      _tag: "Failed",
+      exitCode: status.lastFailure.exitCode,
+      incompatible: status.healthy === false,
+    };
+
+  return { _tag: "Undecided" };
+};
+
+const shown = (status: HostStatus | null) => {
+  if (status === null) return "no answer";
+  const short = (revision: string | null) => revision?.slice(0, 12) ?? "none";
+
+  return [
+    `active ${short(status.revision)}`,
+    `pending ${short(status.pending)}`,
+    ...(status.updating ? ["updating"] : []),
+  ].join(", ");
+};
+
+const ReleaseWaits = Schema.Struct({
+  release: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        preDeployTasks: Schema.optional(
+          Schema.Record(
+            Schema.String,
+            Schema.Struct({ timeoutSec: Schema.optional(Schema.Number) }),
+          ),
+        ),
+        health: Schema.optional(
+          Schema.NullOr(Schema.Struct({ startupTimeoutSec: Schema.optional(Schema.Number) })),
+        ),
+      }),
+    ),
+  ),
+});
+
+const releaseWaits = Schema.decodeUnknownOption(ReleaseWaits);
+
+/**
+ * 10 minutes, plus what the host may wait for before it activates or rolls back: the release's
+ * pre-deploy tasks and its health check's startup.
+ */
+const settleMillis = (descriptor: unknown) => {
+  const release = Option.getOrUndefined(releaseWaits(descriptor))?.release;
+
+  const tasks = Object.values(release?.preDeployTasks ?? {}).reduce(
+    (sum, t) => sum + (t.timeoutSec ?? 900),
+    0,
+  );
+
+  return 600_000 + (tasks + (release?.health?.startupTimeoutSec ?? 60)) * 1000;
+};
 
 const Readiness = Schema.Struct({ revision: Schema.optional(Schema.String) });
 
@@ -118,8 +223,16 @@ export const awaitReadiness = Effect.fn("Release.awaitReadiness")(function* (
  * older run gives way to a newer one), fails when a host can't be reached, none runs the app or one's
  * system has no release (`releases` per system; a single path is the controller's system's),
  * preflights every host, puts each release a host needs in the binary cache for hosts other than the controller's,
- * checks before each host that the branch still points at this revision, and deploys with the lease's
- * fencing token.
+ * checks once that the branch still points at this revision, and hands every host the release at once
+ * with the lease's fencing token.
+ *
+ * A host queues the release and updates in the background, so the promotion then reads each host's
+ * status every 5 seconds until the revision is active there, or delivered and waiting for a pre-deploy
+ * task such as `wait-for-idle`, which counts as promoted. It fails when the host's update exits
+ * non-zero, or when the host shows neither within 10 minutes plus the release's pre-deploy
+ * timeouts and its health check's startup timeout.
+ * Older hosts answer only after the update, so their status is settled at the first read. Readiness is
+ * checked only when every host activated.
  *
  * A host that refuses the release only for its topology is waiting for infra's lock bump, so the
  * promotion asks again every 30 seconds for an hour, until a newer push supersedes it.
@@ -175,19 +288,61 @@ export const promote = Effect.fn("Release.promote")(function* (
     { discard: true },
   );
 
-  for (const target of lease.targets) {
-    const head = yield* Git.head(branch);
+  if ((yield* Git.head(branch)) !== run.revision) return Skipped.make({ reason: "Superseded" });
 
-    if (head !== run.revision) return Skipped.make({ reason: "Superseded" });
-    yield* target.deploy({ revision: run.revision, storePath: bySystem[target.system]! }).pipe(
-      Effect.retry({
-        while: (e) => e._tag === "Busy",
-        schedule: every("10 seconds", "5 minutes"),
-      }),
-    );
-  }
+  yield* Effect.forEach(
+    lease.targets,
+    (target) =>
+      target.deploy({ revision: run.revision, storePath: bySystem[target.system]! }).pipe(
+        Effect.retry({
+          while: (e) => e._tag === "Busy",
+          schedule: every("10 seconds", "5 minutes"),
+        }),
+      ),
+    { concurrency: "unbounded", discard: true },
+  );
 
-  if (options.readiness !== undefined) yield* awaitReadiness(options.readiness, run.revision);
+  const within = settleMillis(descriptor);
+
+  const settle = (target: Target) =>
+    Effect.gen(function* () {
+      const deadline = (yield* Clock.currentTimeMillis) + within;
+
+      while (true) {
+        const status = yield* target.status;
+        const now = outcome(status, run.revision);
+
+        if (now._tag === "Activated") return now;
+
+        if (now._tag === "Deferred") {
+          yield* Effect.logInfo(`${target.host} waits for ${now.task}`);
+
+          return now;
+        }
+
+        if (now._tag === "Failed") {
+          return yield* UpdateFailed.make({
+            host: target.host,
+            revision: run.revision,
+            exitCode: now.exitCode,
+            incompatible: now.incompatible,
+          });
+        }
+
+        if ((yield* Clock.currentTimeMillis) >= deadline)
+          return yield* Unsettled.make({
+            host: target.host,
+            revision: run.revision,
+            seen: shown(status),
+          });
+        yield* Effect.sleep("5 seconds");
+      }
+    });
+
+  const settled = yield* Effect.forEach(lease.targets, settle, { concurrency: "unbounded" });
+
+  if (options.readiness !== undefined && settled.every((s) => s._tag === "Activated"))
+    yield* awaitReadiness(options.readiness, run.revision);
 
   return Live.make({ revision: run.revision, hosts: lease.targets.map((t) => t.host) });
 }, Effect.scoped);

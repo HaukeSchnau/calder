@@ -20,6 +20,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
@@ -1749,6 +1750,7 @@ const services = (job: StepJob, project: Calder.Project, step: string, grants: S
                                     RpcClientError: (e) => Effect.die(e),
                                   }),
                                 ),
+                              status: rpc(client.fleetStatus({ ...auth, target })),
                             })),
                           },
                     ),
@@ -1785,9 +1787,18 @@ export const action = (job: StepJob, project: Calder.Project, step: Step.Any) =>
     const layer = yield* services(job, project, step.name, def.grants);
     const inputs = inputsOf(def.needs, job);
     const body = Effect.gen(() => def.body(inputs)) as Effect.Effect<unknown, unknown>;
+    const { log } = yield* Job;
+
+    // The worker's stdout reaches only the journal, so an action's logs go to its step's log.
+    const toStepLog = Logger.make(({ message }) => {
+      const parts = Array.isArray(message) ? message : [message];
+      Effect.runFork(log("calder", parts.map(String).join(" ")));
+    });
 
     const exit = yield* Effect.exit(
-      Effect.scoped(Policies.apply(body, step.policies)).pipe(Effect.provide(layer)),
+      Effect.scoped(Policies.apply(body, step.policies)).pipe(
+        Effect.provide([layer, Logger.layer([toStepLog])]),
+      ),
     );
 
     return toResult(exit);

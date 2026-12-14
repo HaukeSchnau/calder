@@ -520,6 +520,16 @@ export class FleetRejected extends Schema.TaggedError<FleetRejected>("calder/Fle
 
 const auth = { job: Schema.String, token: Schema.String };
 
+/** A host's status of a project, as core's `HostStatus` has it. */
+const HostStatus = Schema.Struct({
+  revision: Schema.NullOr(Schema.String),
+  pending: Schema.NullOr(Schema.String),
+  deferred: Schema.NullOr(Schema.Struct({ task: Schema.String })),
+  healthy: Schema.NullOr(Schema.Boolean),
+  updating: Schema.Boolean,
+  lastFailure: Schema.NullOr(Schema.Struct({ revision: Schema.String, exitCode: Schema.Number })),
+});
+
 export class WorkerRpcs extends RpcGroup.make(
   Rpc.make("job", { payload: auth, success: Job, error: Unauthorized }),
   Rpc.make("events", {
@@ -605,6 +615,12 @@ export class WorkerRpcs extends RpcGroup.make(
     payload: { ...auth, target: Schema.String, revision: Schema.String, storePath: Schema.String },
     error: Schema.Union([Unauthorized, FleetBusy, FleetRejected]),
   }),
+  /** Null when the host doesn't answer. */
+  Rpc.make("fleetStatus", {
+    payload: { ...auth, target: Schema.String },
+    success: Schema.NullOr(HostStatus),
+    error: Schema.Union([Unauthorized, FleetRejected]),
+  }),
 ) {}
 
 /**
@@ -615,7 +631,7 @@ export class WorkerRpcs extends RpcGroup.make(
  * controller computes every key. Changes an older worker only fails on, such as a ci.ts that needs a
  * newer SDK, need no bump: failed steps are not reused.
  */
-export const compatibility = 9;
+export const compatibility = 10;
 
 /**
  * Who a job runs as. Forks' pull requests get a pool of their own, so nothing a fork's job leaves in its
