@@ -1473,6 +1473,9 @@ export const download = (self: Job["Service"], path: string, file: string) =>
         }),
       );
 
+      // Its agent's proxy couldn't reach the controller (ControllerProxy `serve`), as a broken connection.
+      if (response.status === 502) return yield* new Cause.UnknownError(502);
+
       if (!response.ok)
         return yield* Effect.die(new Error(`fetching ${path} failed: ${response.status}`));
       // A body the controller broke off fails the write.
@@ -1530,6 +1533,9 @@ export const upload = (self: Job["Service"], name: string, path: string) =>
         );
 
         const text = yield* Effect.tryPromise(() => response.text());
+
+        // Its agent's proxy couldn't reach the controller (ControllerProxy `serve`), as a broken connection.
+        if (response.status === 502) return yield* new Cause.UnknownError(`502 ${text.trim()}`);
 
         if (!response.ok)
           return yield* Effect.die(
