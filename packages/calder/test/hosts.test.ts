@@ -255,9 +255,13 @@ describe("host states", () => {
           Hosts.driftSince(want("tower"), applied(ended + ahead), yield* stateOf("tower")),
         ).toBeNull();
 
-        // One it began a second after the end says the host runs something else since.
+        // One it began a second after the end says the host runs something else since. The held-up one,
+        // arriving again after it on the same connection, changes nothing.
         yield* client.system({ ...as("tower"), system: system(3), at: ended + ahead + 1_000 });
         yield* written;
+        yield* client.system({ ...as("tower"), system: system(2), at: ended + ahead - 500 });
+        yield* written;
+        expect((yield* stateOf("tower"))!.system).toEqual(system(3));
         expect(
           Hosts.driftSince(want("tower"), applied(ended + ahead), yield* stateOf("tower")),
         ).toBe(ended);
@@ -304,6 +308,46 @@ describe("host states", () => {
       yield* client.system({ ...as("tower"), system: system(3), at: set + 1 });
       yield* written;
       expect((yield* states)[0]!.system).toEqual(system(3));
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live("are ordered by the agent's own count on one connection, whatever its clock says", () =>
+    Effect.gen(function* () {
+      const { client, written, states, connect, as } = yield* agentRoutes;
+      const now = Date.now();
+      const kept = Effect.map(states, (all) => all[0]!.system);
+
+      // Its clock is an hour ahead as it connects, and set back while it stays connected.
+      const first = yield* connect(
+        sent({
+          name: "tower",
+          deploys: "tower",
+          system: system(1),
+          systemAt: now + 3_600_000,
+          systemSeq: 1,
+        }),
+      );
+
+      yield* written;
+      yield* client.system({ ...as("tower"), system: system(2), at: now, seq: 2 });
+      yield* written;
+      expect(yield* kept).toEqual(system(2));
+
+      // One it took before, sent again after, changes nothing, whatever its clock said then.
+      yield* client.system({ ...as("tower"), system: system(9), at: now + 7_200_000, seq: 1 });
+      yield* written;
+      expect(yield* kept).toEqual(system(2));
+
+      // Once it restarted, its count starts again, and its new connection goes before what it said before.
+      yield* Fiber.interrupt(first);
+      yield* connect(
+        sent({ name: "tower", deploys: "tower", system: system(4), systemAt: now, systemSeq: 1 }),
+      );
+      yield* written;
+      expect(yield* kept).toEqual(system(4));
+      yield* client.system({ ...as("tower"), system: system(5), at: now - 60_000, seq: 2 });
+      yield* written;
+      expect(yield* kept).toEqual(system(5));
     }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 

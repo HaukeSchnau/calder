@@ -361,6 +361,19 @@ describe("a host deploy on the host's agent", () => {
     }),
   );
 
+  it.live("switches over a record that holds no fence a deploy could have written", () =>
+    Effect.gen(function* () {
+      for (const record of ["Infinity", "not a fence"]) {
+        const t = tower({});
+        writeFileSync(join(t.state, "fence"), record);
+
+        expect((yield* t.deploy())._tag).toBe("Passed");
+        expect(t.calls()).toEqual([next]);
+        expect(t.fence()).toBe("9");
+      }
+    }),
+  );
+
   it.live("refuses a generation older than the newest the host deployed with", () =>
     Effect.gen(function* () {
       const t = tower({ fence: 10 });

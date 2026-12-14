@@ -40,20 +40,36 @@ export interface Report {
   readonly sampledAt: number | null;
 }
 
-/** Records what `agent`, the one that deploys `host`, reported on connecting. */
-export const report = (state: Report) =>
+/** A report as `report` orders it among its agent's others. */
+export interface Reading extends Report {
+  /** Which of the host's agent connections sent it, counting up (Agents `connected`). */
+  readonly connection: number;
+  /** The agent's own count of its readings since it started, or null from an older agent. */
+  readonly seq: number | null;
+}
+
+/**
+ * Records what `agent`, the one that deploys `host`, reported, unless it already said something newer: a
+ * reading from a newer connection, or one it took later on the same connection, by its own count, or by its
+ * clock from an older agent that keeps no count, or as they arrive from one that says neither. No clock
+ * orders connections, so an agent whose clock was set back is heard once it connects again.
+ */
+export const report = (reading: Reading) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const { host, agent, system, reportedAt, sampledAt } = state;
+    const { host, agent, system, reportedAt, sampledAt, connection, seq } = reading;
 
-    // A reading older than the one kept, as one sent before a reconnect that arrives after it, says nothing
-    // new. Not by `sampledAt`: an agent whose clock was ahead and then set back would say nothing new until
-    // its clock caught up, where `reportedAt` never runs ahead of the controller's.
-    yield* sql`insert into host_states (host, running, profile, agent, reported_at, sampled_at)
-      values (${host}, ${system?.running ?? null}, ${system?.profile ?? null}, ${agent}, ${reportedAt}, ${sampledAt})
+    yield* sql`insert into host_states (host, running, profile, agent, reported_at, sampled_at, connection, seq)
+      values (${host}, ${system?.running ?? null}, ${system?.profile ?? null}, ${agent}, ${reportedAt},
+        ${sampledAt}, ${connection}, ${seq})
       on conflict (host) do update set running = excluded.running, profile = excluded.profile,
-        agent = excluded.agent, reported_at = excluded.reported_at, sampled_at = excluded.sampled_at
-      where excluded.reported_at >= host_states.reported_at or excluded.agent != host_states.agent`;
+        agent = excluded.agent, reported_at = excluded.reported_at, sampled_at = excluded.sampled_at,
+        connection = excluded.connection, seq = excluded.seq
+      where excluded.agent != host_states.agent or host_states.connection is null
+        or excluded.connection > host_states.connection
+        or (excluded.connection = host_states.connection and case
+          when excluded.seq is not null and host_states.seq is not null then excluded.seq > host_states.seq
+          else coalesce(excluded.sampled_at >= host_states.sampled_at, 1) end)`;
   });
 
 /** A host's newest promotion: what it should run. */

@@ -781,10 +781,13 @@ export const run = (options: Options) =>
       );
     }
 
+    /** Its readings of the host's system so far, which number them. */
+    let readings = 0;
+
     // An older controller doesn't know the call, and answers with a defect.
     if (options.deploys !== null)
       yield* Effect.suspend(() =>
-        client.system({ ...auth, at: Date.now(), system: hostSystem() }),
+        client.system({ ...auth, at: Date.now(), seq: ++readings, system: hostSystem() }),
       ).pipe(
         Effect.ignoreCause,
         Effect.repeat(Schedule.spaced(systemEvery)),
@@ -842,6 +845,7 @@ export const run = (options: Options) =>
           pools,
           deploys: options.deploys?.host ?? null,
           systemAt: Date.now(),
+          systemSeq: ++readings,
           system: options.deploys === null ? null : hostSystem(),
           memory: options.memory,
           each: options.each,

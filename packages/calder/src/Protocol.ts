@@ -806,6 +806,11 @@ export class AgentRpcs extends RpcGroup.make(
       /** When it began to read `system`, by its clock (as `system`'s `at`). Older agents send none. */
       systemAt: newer,
       /**
+       * Its count of its readings of `system` since it started (as `system`'s `seq`), which orders them where
+       * its clock might not. Older agents send none.
+       */
+      systemSeq: newer,
+      /**
        * Bytes its jobs may hold together (`calder agent --memory`): it takes a job only while the job's
        * expected peak fits beside what its running jobs reserved. Without it, only `slots` count.
        */
@@ -864,6 +869,7 @@ export class AgentRpcs extends RpcGroup.make(
       ...agentAuth,
       system: Schema.NullOr(HostSystem),
       at: Schema.optional(Schema.Number),
+      seq: Schema.optional(Schema.Number),
     },
     error: Unauthorized,
   }),

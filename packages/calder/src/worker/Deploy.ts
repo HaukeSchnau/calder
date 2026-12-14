@@ -187,7 +187,8 @@ export const apply = (spec: ApplyJob, on: Host | string = thisHost()) =>
       try {
         const recorded = Number(readFileSync(fenceFile, "utf8"));
 
-        return recorded > spec.fence ? recorded : undefined;
+        // Only a fence some deploy wrote: a record that holds `Infinity` would refuse every one for good.
+        return Number.isFinite(recorded) && recorded > spec.fence ? recorded : undefined;
       } catch {
         return undefined;
       }
