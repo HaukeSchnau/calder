@@ -837,6 +837,8 @@ export const drive = ({
             adopted: () => [],
             reattach: unused,
             forget: () => Effect.void,
+            abandon: () => Effect.void,
+            pin: () => Effect.void,
             deploying: () =>
               adopted.flatMap((a) =>
                 a.spec._tag === "Step" && a.spec.deploy !== undefined

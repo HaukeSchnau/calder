@@ -503,10 +503,14 @@ export class Agents extends Context.Service<
       job: string,
       code: number,
     ) => Effect.Effect<void, Unauthorized>;
-    /** What the host a connected agent deploys runs and boots now, which `report` records. */
+    /**
+     * What the host a connected agent deploys runs and boots, which `report` records as of when the agent read
+     * it (`at`), never later than now: as of now without it, as from an older agent.
+     */
     readonly system: (
       auth: { readonly token: string; readonly name: string },
       system: HostSystem | null,
+      at?: number,
     ) => Effect.Effect<void, Unauthorized>;
     /** `refusing` says why the agent's host admits no job now; it then takes only deploys. */
     readonly offer: (
@@ -2062,18 +2066,19 @@ export const make = (
           ),
         ),
       ),
-    system: (auth, system) =>
+    system: (auth, system, at) =>
       check(auth).pipe(
         Effect.andThen(
           Effect.gen(function* () {
             const deploys = connections.get(auth.name)?.deploys ?? null;
+            const now = yield* Clock.currentTimeMillis;
 
             if (deploys !== null)
               yield* report({
                 host: deploys,
                 agent: auth.name,
                 system,
-                reportedAt: yield* Clock.currentTimeMillis,
+                reportedAt: Math.min(at ?? now, now),
               });
           }),
         ),

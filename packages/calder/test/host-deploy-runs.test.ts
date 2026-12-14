@@ -355,11 +355,15 @@ describe("a host deploy in a run", () => {
   );
 
   it.live(
-    "takes the result of a deploy a controller from before promotions placed, and promotes only one that never started",
+    "takes the result of a deploy a controller from before promotions placed, and promotes one that never started or was lost",
     () =>
       Effect.gen(function* () {
         // The controller restarted while the agent deployed: srv-2's own switch restarts it.
-        for (const first of [passed, notStarted]) {
+        for (const first of [
+          passed,
+          notStarted,
+          { _tag: "Lost", message: "the agent lost the worker" } as const,
+        ]) {
           const { status, jobs } = yield* drive({
             steps: [build, deploy],
             value: (name) => (name === "tower" ? system : null),
@@ -377,7 +381,8 @@ describe("a host deploy in a run", () => {
           expect(jobs).toEqual(
             first === passed
               ? ["deploy-tower (adopted)"]
-              : ["deploy-tower (adopted)", "apply tower"],
+              : // One that never started or was lost runs again, as a promotion.
+                ["deploy-tower (adopted)", "apply tower"],
           );
         }
       }),

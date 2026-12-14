@@ -53,7 +53,12 @@ const failed: JobResult = {
 
 const probes = { units: [], urls: [], withinMs: 1000 };
 
-const quiet = { deploying: () => [], log: () => () => Effect.void } satisfies Partial<Hosts.World>;
+const quiet = {
+  deploying: () => [],
+  log: () => () => Effect.void,
+  abandon: () => Effect.void,
+  pin: () => Effect.void,
+} satisfies Partial<Hosts.World>;
 
 const events = [
   "trial",
@@ -68,6 +73,8 @@ const events = [
   "deploy",
   "retry",
   "hasty cancel",
+  "promote crash",
+  "placed unheard",
 ] as const;
 
 type Event = (typeof events)[number];
@@ -101,6 +108,8 @@ const trace = (seed: number, steps: number) =>
     const trialFences: Array<number> = [];
     let jobs = 0;
     let promotions = 0;
+    /** The system the binary cache keeps as the host's pin. */
+    let pinned: string | undefined;
 
     const generations = new Map<number, { readonly system: string; readonly ends: Array<How> }>();
     const applied: Array<number> = [];
@@ -245,6 +254,8 @@ const trace = (seed: number, steps: number) =>
 
       const world: Hosts.World = {
         ...quiet,
+        abandon: (id) => Effect.sync(() => void journal.delete(id)),
+        pin: (_host, system) => Effect.sync(() => void (pinned = system)),
         run: (spec, options) =>
           Effect.gen(function* () {
             // Jobs journals the job before an agent may take it.
@@ -330,8 +341,16 @@ const trace = (seed: number, steps: number) =>
           Effect.forkIn(now.scope),
         );
 
-    const promote = (key: string, number: number, waiting: boolean) =>
+    /** With `cut`, the promotion's second branch check, after its pin, completes `cut` and never answers. */
+    const promote = (
+      key: string,
+      number: number,
+      waiting: boolean,
+      cut?: Deferred.Deferred<void>,
+    ) =>
       Effect.gen(function* () {
+        let checks = 0;
+
         const promoted = yield* now.hosts!.promote({
           host: "tower",
           system: `sys-${key}`,
@@ -339,8 +358,12 @@ const trace = (seed: number, steps: number) =>
           project: "fleet",
           run: { id: key, number, revision: "r" },
           step: "deploy-tower",
-          stale: Effect.undefined,
-          pin: () => Effect.undefined,
+          stale: Effect.suspend(() =>
+            cut === undefined || checks++ === 0
+              ? Effect.undefined
+              : Deferred.succeed(cut, undefined).pipe(Effect.andThen(Effect.never)),
+          ),
+          pin: (system) => Effect.sync(() => void (pinned = system)).pipe(Effect.as(undefined)),
           stop: Effect.never,
         });
 
@@ -428,6 +451,26 @@ const trace = (seed: number, steps: number) =>
             yield* promote(`fleet-${promotions}`, promotions, event === "deploy");
 
             return;
+          }
+
+          case "promote crash": {
+            // Its pin lands, and the controller stops before the promotion is recorded.
+            promotions++;
+            const cut = Deferred.makeUnsafe<void>();
+            yield* promote(`fleet-${promotions}`, promotions, false, cut);
+            yield* Deferred.await(cut);
+
+            return yield* act("restart");
+          }
+
+          case "placed unheard": {
+            // Agents journaled the placement, and the controller stopped before its row and its agent heard.
+            const first = now.waiting.shift();
+
+            if (first === undefined) return;
+            journal.get(first.id)!.placed = true;
+
+            return yield* act("restart");
           }
 
           case "connect":
@@ -592,6 +635,11 @@ const trace = (seed: number, steps: number) =>
 
     const want = generations.get(newest());
 
+    if (want !== undefined && pinned !== want.system)
+      found.push(
+        `the host's pin names ${pinned}, not generation ${newest()}'s ${want.system}, after ${history.join(" > ")}`,
+      );
+
     if (want !== undefined && !want.ends.includes("fail") && host.running !== want.system)
       found.push(
         `tower runs ${host.running}, not generation ${newest()}'s ${want.system}, after ${history.join(" > ")}`,
@@ -736,7 +784,15 @@ describe("the host reconciler", () => {
         yield* sql`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at)
           values ('tower', 'trial', 0, ${apply("fleet-3").system}, 'job-forgotten', 'fleet-3', 'drill-tower', 'applying', 0)`;
 
-        // Two workers the last controller placed, which asked for their jobs only after the restart.
+        // Two workers the last controller placed, whose agents heard of them, and which asked for their jobs
+        // only after the restart.
+        for (const [job, run] of [
+          ["job-old", "fleet-1"],
+          ["job-cancelled", "fleet-2"],
+        ])
+          yield* sql`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at)
+            values ('tower', 'trial', 0, ${apply(run!).system}, ${job!}, ${run!}, 'drill-tower', 'applying', 0)`;
+
         const neverStarted = Deferred.makeUnsafe<null>();
         const asked: Array<Deferred.Deferred<JobResult>> = [];
         const started = yield* Queue.unbounded<string>();
@@ -833,6 +889,10 @@ describe("the host reconciler", () => {
           probes: { units: [], urls: [], withinMs: 1000 },
           trial: { run: "fleet-2", step: "drill-tower" },
         };
+
+        // Its agent took the adopted one, whose row the last controller wrote.
+        yield* sql`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at)
+          values ('tower', 'trial', 0, ${apply.system}, 'job-adopted', 'fleet-2', 'drill-tower', 'applying', 0)`;
 
         // Jobs fails writing a new job, and following one a restart left.
         const hosts = yield* Hosts.make({

@@ -189,13 +189,15 @@ describe("migrations", () => {
       yield* migrate("0042_host_applies");
       yield* sql`insert into lease_steps (project, step, run) values
         ('host:tower', 'fleet/deploy-tower', 2666), ('host:tower', 'infra/drill-tower', 2751),
-        ('studienbuch#testflight', 'testflight', 40)`;
+        ('studienbuch#testflight', 'testflight', 40), ('Host:fleet', 'deploy', 7)`;
       yield* sql`insert into lease_holders (project, job, run, step, fence) values
         ('host:mbp', 'job-1', 2618, 'fleet/deploy-mbp', 1797258994300),
         ('studienbuch#testflight', 'job-2', 40, 'testflight', 3)`;
       yield* migrate("0043_host_generations");
 
-      expect(yield* sql`select project, step, run from lease_steps`).toEqual([
+      // A project may be named `Host:fleet`: its lease isn't a host's.
+      expect(yield* sql`select project, step, run from lease_steps order by project`).toEqual([
+        { project: "Host:fleet", step: "deploy", run: 7 },
         { project: "studienbuch#testflight", step: "testflight", run: 40 },
       ]);
       expect(yield* sql`select project, job from lease_holders`).toEqual([

@@ -844,10 +844,16 @@ export class AgentRpcs extends RpcGroup.make(
   }),
   /**
    * What the host an agent deploys runs and boots now, as `work`'s `system` says on connecting, sent every
-   * `systemEvery` (Agent.ts). Older controllers don't know it, and the agent ignores their refusal.
+   * `systemEvery` (Agent.ts). `at` is when the agent read it, by its clock: a reading from during a switch
+   * can arrive after the switch ended, as across srv-2's own restart. Older agents send none. Older
+   * controllers don't know the call, and the agent ignores their refusal.
    */
   Rpc.make("system", {
-    payload: { ...agentAuth, system: Schema.NullOr(HostSystem) },
+    payload: {
+      ...agentAuth,
+      system: Schema.NullOr(HostSystem),
+      at: Schema.optional(Schema.Number),
+    },
     error: Unauthorized,
   }),
   /**

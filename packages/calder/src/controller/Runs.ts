@@ -4132,7 +4132,8 @@ export const layerCore = Layer.effect(RunsCore)(
           }
 
           // The step's job from a controller before promotions, which a restart adopted, such as the deploy
-          // of srv-2 whose switch restarted the controller into this one: its worker's result stands.
+          // of srv-2 whose switch restarted the controller into this one: its worker's result stands, unless
+          // it never started or was lost, as the old path then ran it again.
           const before = jobs
             .adopted()
             .find(
@@ -4143,7 +4144,7 @@ export const layerCore = Layer.effect(RunsCore)(
             yield* markRunning(run, name);
             const done = yield* jobs.reattach(before.id, log, undefined, true);
 
-            if (done.result !== notStarted)
+            if (done.result !== notStarted && done.result._tag !== "Lost")
               return yield* settle(run, row, fromResult(done.result, done.usage, { attempts: 1 }));
           }
 

@@ -135,22 +135,26 @@ export const handlers = WorkerRpcs.toLayer(
         return active;
       });
 
+    /**
+     * A host deploy's worker from before promotions that asks for the host's lease, before it switches
+     * anything, so its job never started: its step promotes instead (Runs' deploy branch). One that held the
+     * lease before the restart goes on (`cachePublish`).
+     */
+    const promotesInstead = (active: StepJob) =>
+      Effect.gen(function* () {
+        yield* Deferred.succeed(active.result, notStarted);
+
+        return yield* refuse(`${active.spec.step} deploys its host through the host's reconciler`);
+      });
+
     /** An action of a trusted run that declared `grants: { deploy: true }`, or a task that holds a lease. */
     const deployer = (job: string, token: string) =>
       Effect.gen(function* () {
         const active = yield* trusted(job, token);
+
+        if (active.spec.deploy !== undefined) return yield* promotesInstead(active);
         const row = yield* db(Rows.loadStep(active.spec.run.id, active.spec.step));
         const spec = row === undefined ? undefined : Rows.spec(row);
-
-        // A host deploy's worker from before promotions asks for the host's lease first, before it switched
-        // anything: its step promotes instead (Runs' deploy branch takes it as never started).
-        if ((spec?.deploy ?? null) !== null) {
-          yield* Deferred.succeed(active.result, notStarted);
-
-          return yield* refuse(
-            `${active.spec.step} deploys its host through the host's reconciler`,
-          );
-        }
 
         if (spec?.action?.deploy !== true && !Rows.leased(spec?.task))
           return yield* refuse(`${active.spec.step} has no deploy grant`);
@@ -289,6 +293,13 @@ export const handlers = WorkerRpcs.toLayer(
       cachePublish: ({ job, token, path, artifact, system }) =>
         Effect.gen(function* () {
           const active = yield* trusted(job, token);
+
+          // Its system is in the cache already, as the controller before promotions answered: it goes on to
+          // the switch it holds the host for (Hosts `deploying`).
+          if (active.spec.deploy !== undefined)
+            return path === active.spec.deploy.system
+              ? undefined
+              : yield* refuse(`a deploy of ${active.spec.deploy.host} publishes only its system`);
 
           if (Cache.hashOf(path) === undefined)
             return yield* Effect.die(new Error(`not a store path: ${path}`));

@@ -277,13 +277,18 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   `host_applies` from the moment the agent took it. While the agent is away the apply waits without waking
   its host, so a laptop or a sleeping desktop applies once it is up; a newer promotion meanwhile replaces
   the apply nobody took, so the host switches once, to the newest. An apply the agent took runs to its
-  end. One that died, as when its worker was lost, runs again after 30 s, doubling up to 30 minutes; one
-  that failed, because the switch or a probe did and the host went back, never runs again: only a newer
-  promotion goes on. After a trial the reconciler applies the newest generation again, which on a host
-  that went back only runs the probes. An Apply job may run 90 minutes beyond its probes' time.
-  `Deploy.host` then waits for its generation's apply and takes its `Deployed` or `DeployFailed`. A newer
-  promotion of the host, by any run, ends the wait as skipped while its generation's switch hasn't
-  started; one that started is waited for. A cancelled run's promotion stays the host's newest until
+  end. One that died, as when its worker was lost or timed out, runs again after 30 s, doubling up to 30
+  minutes, and the next attempt finds what the host runs; one that failed, because its worker said the
+  switch or a probe did, never runs again: only a newer promotion goes on. After a trial the reconciler
+  applies the newest generation again, which on a host that went back only runs the probes. An Apply job
+  may run 90 minutes beyond its probes' time. A restarted controller puts each host's pin back on its newest
+  generation's system, since a promotion it cut off may have pinned another; an agent older than the
+  reconcilers (before Calder #250) can't read an Apply job, which then dies and runs again after its backoff
+  until the agent follows the controller's build.
+  `Deploy.host` then waits for its generation's apply and takes its `Deployed` or `DeployFailed`, or dies
+  after three died applies of it while the reconciler goes on retrying; while the host's agent is away it
+  only waits. A newer promotion of the host, by any run, ends the wait as skipped while its generation's
+  switch hasn't started; one that started is waited for. A cancelled run's promotion stays the host's newest until
   another, and its step stops waiting unless its switch started. `Deploy.promote` passes at once with
   `Promoted { host, generation, system }`, so its run waits for no host; `calder hosts` and the UI's Hosts
   section say whether each host runs its newest generation and since when it hasn't, from its last
@@ -313,7 +318,7 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   the probes; one whose profile names another system switches again, since a reboot would undo the
   deploy, and a switch counts only once both name the system. Pull-request rules refuse deploys.
   The agent that deploys a host reports the systems those two paths name each time it connects and every
-  minute after, and the controller keeps the latest report per host. An agent of another name that says it
+  minute after, with when it read them, and the controller keeps the latest report per host. An agent of another name that says it
   deploys the host changes nothing there.
 
   ```ts

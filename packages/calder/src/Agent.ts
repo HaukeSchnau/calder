@@ -783,7 +783,9 @@ export const run = (options: Options) =>
 
     // An older controller doesn't know the call, and answers with a defect.
     if (options.deploys !== null)
-      yield* Effect.suspend(() => client.system({ ...auth, system: hostSystem() })).pipe(
+      yield* Effect.suspend(() =>
+        client.system({ ...auth, system: hostSystem(), at: Date.now() }),
+      ).pipe(
         Effect.ignoreCause,
         Effect.repeat(Schedule.spaced(systemEvery)),
         Effect.delay(systemEvery),

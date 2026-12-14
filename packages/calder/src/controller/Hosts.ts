@@ -19,6 +19,7 @@ import {
   type Probes,
   realiseWithin,
 } from "#/Protocol.ts";
+import { Cache, pinName } from "./Cache.ts";
 import * as Counters from "./Counters.ts";
 import { Jobs, neverStarted } from "./Jobs.ts";
 import { staleAfter } from "./Leases.ts";
@@ -150,27 +151,58 @@ const switchOf = (row: SwitchRow): Switch => ({
   endedAt: row.ended_at,
 });
 
-/** A host's newest switches, newest first: as many as decide what its reconciler does next. */
+/**
+ * A host's newest switches, newest first, and every apply of its newest generation however many trials came
+ * since: what its reconciler does next, and whether that generation failed, which no newer switch ages out.
+ */
 export const switches = (host: string) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
 
     const rows =
       yield* sql<SwitchRow>`select id, kind, generation, system, status, reason, run_id, step,
-      result, started_at, ended_at from host_applies where host = ${host} order by id desc limit 50`;
+      result, started_at, ended_at from host_applies where host = ${host}
+        and (id >= coalesce((select min(id) from (select id from host_applies where host = ${host}
+            order by id desc limit 50)), 0)
+          or (kind = 'apply' and generation = (select max(generation) from host_generations where host = ${host})))
+      order by id desc`;
 
     return rows.map(switchOf);
   });
 
-/** What a switch's `Deployed` or `DeployFailed` says the host runs once it ended, as Values encodes it. */
-const isLeft = Schema.is(Schema.Struct({ value: Schema.Struct({ current: Schema.String }) }));
+/** Every apply of one generation of a host, newest first. */
+const appliesOf = (host: string, generation: number) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
 
-const leftOn = (result: JobResult | null) => {
-  const encoded =
-    result?._tag === "Passed" ? result.value : result?._tag === "Failed" ? result.error : null;
+    const rows =
+      yield* sql<SwitchRow>`select id, kind, generation, system, status, reason, run_id, step,
+      result, started_at, ended_at from host_applies where host = ${host} and kind = 'apply'
+        and generation = ${generation} order by id desc`;
 
-  return isLeft(encoded) ? encoded.value.current : null;
-};
+    return rows.map(switchOf);
+  });
+
+const isDeployed = Schema.is(Schema.Struct({ value: Schema.Struct({ current: Schema.String }) }));
+
+const isDeployFailed = Schema.is(
+  Schema.Struct({ value: Schema.Struct({ current: Schema.String, rolledBack: Schema.Boolean }) }),
+);
+
+/**
+ * What a switch's outcome says its host runs and boots once it ended, as Values encodes it. A deploy stands
+ * only once both name its system, and going back checks both; a failure that didn't go back leaves the
+ * profile unknown (null).
+ */
+const leftOn = (result: JobResult | null) =>
+  result?._tag === "Passed" && isDeployed(result.value)
+    ? { running: result.value.value.current, profile: result.value.value.current }
+    : result?._tag === "Failed" && isDeployFailed(result.error)
+      ? {
+          running: result.error.value.current,
+          profile: result.error.value.rolledBack ? result.error.value.current : null,
+        }
+      : null;
 
 /**
  * Since when a host hasn't run what it should, or null while it does or should run nothing: since its newest
@@ -190,8 +222,9 @@ export const driftSince = (
 
   const told = reported?.system ?? null;
   const fresh = told !== null && !switching && (reported?.reportedAt ?? 0) > (last?.endedAt ?? 0);
-  const runs = fresh ? told.running : leftOn(last?.result ?? null);
-  const boots = fresh ? told.profile : runs;
+  const left = leftOn(last?.result ?? null);
+  const runs = fresh ? told.running : (left?.running ?? null);
+  const boots = fresh ? told.profile : (left?.profile ?? null);
 
   if (runs === want.system && boots === runs) return null;
 
@@ -420,6 +453,10 @@ export interface World {
   ) => Effect.Effect<JobResult | null>;
   /** Drops an Apply job's result from the journal once its outcome is recorded (Jobs `keepsResult`). */
   readonly forget: (id: string) => Effect.Effect<void>;
+  /** Lets go of an adopted Apply job that never reached its agent (Jobs `abandon`). */
+  readonly abandon: (id: string) => Effect.Effect<void>;
+  /** Keeps a system in the binary cache as its host's, best effort (Cache `pin`). */
+  readonly pin: (host: string, system: string) => Effect.Effect<void>;
   /**
    * Host deploys that a controller from before promotions placed as steps' jobs and a restart adopted, such
    * as the one whose switch restarted the controller into this one: each switches its host until `done`.
@@ -438,6 +475,12 @@ const fenceOf = (host: string) => `fence:host:${host}`;
 const keptGenerations = 50;
 
 const keptSwitches = 200;
+
+/**
+ * How many died applies of its generation end a `Deploy.host` wait died, as the path before promotions ran a
+ * lost deploy three times in all. The host's reconciler goes on retrying; a host that is away only waits.
+ */
+const diedAttempts = 3;
 
 /** How long a desired generation whose apply died waits before it runs again: 30 s, doubling to 30 minutes. */
 export const backoff = (died: number) => Math.min(30_000 * 2 ** Math.max(0, died - 1), 1_800_000);
@@ -502,11 +545,15 @@ const listener = () => {
   };
 };
 
-/** How a worker's result counts for the host: a lost worker, or one that died, switched nothing for sure. */
+/**
+ * How a worker's result counts for the host: only its own `DeployFailed` fails the generation. A worker that
+ * was lost, died or timed out says nothing for sure of the switch, which may go on without it, as Darwin's
+ * activation does: that attempt died, and the next one finds what the host runs.
+ */
 const statusOf = (result: JobResult) =>
   result._tag === "Passed"
     ? { status: "applied", reason: "" }
-    : result._tag === "Failed"
+    : result._tag === "Failed" && result.tag === "DeployFailed"
       ? { status: "failed", reason: result.message }
       : { status: "died", reason: "message" in result ? result.message : result._tag };
 
@@ -577,7 +624,11 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
     const pruned = (host: string) =>
       sql`delete from host_applies where host = ${host} and status != 'applying'
         and id < (select min(id) from (select id from host_applies where host = ${host}
-          order by id desc limit ${keptSwitches}))`.pipe(Effect.ignoreCause);
+          order by id desc limit ${keptSwitches}))
+        and not (kind = 'apply'
+          and generation = (select max(generation) from host_generations where host = ${host}))`.pipe(
+        Effect.ignoreCause,
+      );
 
     const opened = (spec: ApplyJob, job: string, step: { run: string; step: string } | null) =>
       Effect.gen(function* () {
@@ -643,7 +694,16 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
 
     // Apply jobs whose workers ran on while the controller restarted: followed before anything else may
     // switch their hosts. A row whose worker none runs any more ended unseen.
-    const adopted = world.adopted();
+    // One whose row is missing never reached its agent, which hears of a job only once its row is in
+    // (`placedUnlessNewer`): its placement was journaled, and the controller stopped before the row.
+    const journaled = world.adopted();
+
+    const recorded = new Set(
+      (yield* db(sql<{ job: string }>`select job from host_applies`)).map((r) => r.job),
+    );
+
+    for (const { id } of journaled.filter((a) => !recorded.has(a.id))) yield* world.abandon(id);
+    const adopted = journaled.filter((a) => recorded.has(a.id));
     const now = yield* Clock.currentTimeMillis;
 
     const open = yield* db(
@@ -757,7 +817,6 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
             : [];
 
         const owner = want[0] === undefined ? null : { run: want[0].run_id, step: want[0].step };
-        yield* opened(spec, id, owner);
         const followed = attempt(id, Effect.void);
         const key = spec.trial === null ? undefined : keyOf(spec.trial.run, spec.trial.step);
 
@@ -946,10 +1005,22 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
         return Effect.asVoid(Effect.forkIn(reconcile(host), scope));
       });
 
+    /** Puts the host's pin back on its newest generation's system, in turn with promotions. */
+    const repinned = (host: string) =>
+      hostOf(host).pinsInOrder.withPermits(1)(
+        Effect.flatMap(wantOf(host), (want) =>
+          want === undefined ? Effect.void : world.pin(host, want.system),
+        ),
+      );
+
+    // A promotion the last controller pinned but never recorded left the pin on a system the host shouldn't
+    // run, and the cache keeps the one it should only for its retention.
     for (const { host } of yield* db(
       sql<{ host: string }>`select distinct host from host_generations`,
-    ))
+    )) {
       yield* reconciling(host);
+      yield* Effect.forkIn(repinned(host), scope);
+    }
 
     const start = (trial: Trial, key: string) =>
       Effect.gen(function* () {
@@ -1045,8 +1116,7 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
       Effect.gen(function* () {
         // The newest generation first: a newer promotion leaves no later apply of this one (`placedUnlessNewer`).
         const want = yield* wantOf(host);
-        const recent = yield* db(switches(host));
-        const mine = recent.filter((s) => s.kind === "apply" && s.generation === generation);
+        const mine = yield* db(appliesOf(host, generation));
         const done = mine.find((s) => s.status === "applied" || s.status === "failed");
 
         if (done !== undefined)
@@ -1069,8 +1139,22 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
                 : (mine[0].result ?? { _tag: "Died", message: mine[0].reason }),
           };
 
+        const died = mine.filter((s) => s.status === "died");
+
+        if (died.length >= diedAttempts)
+          return {
+            _tag: "Ended",
+            result: died[0]!.result ?? { _tag: "Died", message: died[0]!.reason },
+          };
+
         const h = hostOf(host);
-        const decision = next(want, recent, yield* Clock.currentTimeMillis, wait);
+
+        const decision = next(
+          want,
+          yield* db(switches(host)),
+          yield* Clock.currentTimeMillis,
+          wait,
+        );
 
         const reason =
           h.applying?.generation === generation
@@ -1119,7 +1203,17 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
               Effect.as(promotion.stop, undefined),
             );
 
-            if (pinned === undefined) return { _tag: "Stopped" } as const;
+            /** Puts the host's pin back on what it should run, after this promotion's pin may have landed. */
+            const putBack = Effect.gen(function* () {
+              const want = yield* wantOf(host);
+              const failed = want === undefined ? undefined : yield* promotion.pin(want.system);
+
+              if (failed !== undefined)
+                yield* Effect.logWarning(`${host}'s pin stays on ${promotion.system}: ${failed}`);
+            });
+
+            if (pinned === undefined)
+              return yield* putBack.pipe(Effect.as({ _tag: "Stopped" } as const));
 
             if (pinned.reason !== undefined)
               return { _tag: "Unpinned", reason: pinned.reason } as const;
@@ -1134,9 +1228,7 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
             const moved = late?.reason;
 
             if (late === undefined || moved !== undefined) {
-              const want = yield* wantOf(host);
-
-              if (want !== undefined) yield* promotion.pin(want.system);
+              yield* putBack;
 
               return moved === undefined
                 ? ({ _tag: "Stopped" } as const)
@@ -1145,9 +1237,16 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
 
             const now = yield* Clock.currentTimeMillis;
 
+            // A cancel commits its row before it signals: one that came after the branch check is read here,
+            // in the transaction that would record the promotion.
             const generation = yield* db(
               sql.withTransaction(
                 Effect.gen(function* () {
+                  const [cancelled] = yield* sql<{
+                    id: string;
+                  }>`select id from runs where id = ${run.id} and status = 'cancelled'`;
+
+                  if (cancelled !== undefined) return undefined;
                   const generation = yield* Counters.nextAtLeast(fenceOf(host), now);
                   yield* sql`insert into host_generations (host, generation, system, probes, project, run_id,
                     run, step, revision, created_at) values (${host}, ${generation}, ${promotion.system},
@@ -1164,6 +1263,8 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
               ),
             );
 
+            if (generation === undefined)
+              return yield* putBack.pipe(Effect.as({ _tag: "Stopped" } as const));
             yield* reconciling(host);
             yield* changed(host);
 
@@ -1271,6 +1372,7 @@ const applyTimeout = (spec: ApplyJob) =>
 export const layer = Layer.effect(Hosts)(
   Effect.gen(function* () {
     const jobs = yield* Jobs;
+    const cache = yield* Cache;
     const sql = yield* SqlClient.SqlClient;
     const logTo = StepLog.logTo(yield* Live, yield* Telemetry);
 
@@ -1299,6 +1401,16 @@ export const layer = Layer.effect(Hosts)(
           neverStarted(done.result) ? null : done.result,
         ),
       forget: (id) => sql`delete from jobs where id = ${id}`.pipe(Effect.orDie, Effect.asVoid),
+      abandon: jobs.abandon,
+      pin: (host, system) =>
+        cache.pin(pinName(`host-${host}`), system).pipe(
+          Effect.catch((failed) =>
+            Effect.logWarning(
+              `keeping ${host}'s system ${system} in the binary cache failed: ${failed.reason}`,
+            ),
+          ),
+          Effect.asVoid,
+        ),
       deploying: () =>
         jobs
           .adopted()

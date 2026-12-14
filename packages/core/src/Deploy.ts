@@ -114,7 +114,9 @@ const deployStep = (
 
 /**
  * Makes `system` what a host should run, from the default branch: the controller pins the system in the
- * binary cache as `host-<host>`, records it as the host's newest generation, and the step passes. The host's
+ * binary cache as `host-<host>`, records it as the host's newest generation, and the step passes. The pin
+ * keeps the system past the cache's retention only on a controller that publishes to the cache
+ * (`cache.publish`); one that only reads it records the generation all the same. The host's
  * reconciler in the controller then has the agent that deploys `host` apply it, once no other switch of the
  * host runs and whenever that agent is connected, such as after a sleeping host wakes: it realises the system
  * with a garbage collector root, switches through the host's switch command, runs the probes, and goes back

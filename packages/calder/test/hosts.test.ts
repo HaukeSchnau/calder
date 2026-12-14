@@ -27,6 +27,7 @@ import * as Cli from "#/Cli.ts";
 import * as Values from "#/Values.ts";
 import * as Agents from "#/controller/Agents.ts";
 import { migrations } from "#/controller/Db.ts";
+import { hostGauges } from "#/controller/Health.ts";
 import * as Hosts from "#/controller/Hosts.ts";
 import { agentHandlers } from "#/controller/Remote.ts";
 import { agentToken } from "#/Keys.ts";
@@ -136,6 +137,18 @@ describe("host states", () => {
         yield* client.system({ ...as("tower"), system: system(3) });
         yield* Queue.take(written);
         expect((yield* states).map((s) => s.system)).toEqual([system(3)]);
+
+        // A reading keeps the time the agent took it, as one taken mid-switch that arrives once the switch
+        // ended does, and never a time ahead of the controller's clock.
+        yield* client.system({ ...as("tower"), system: system(4), at: 1_000 });
+        yield* Queue.take(written);
+        expect(yield* states).toEqual([
+          { host: "tower", agent: "tower", system: system(4), reportedAt: 1_000 },
+        ]);
+        const sent_ = Date.now();
+        yield* client.system({ ...as("tower"), system: system(5), at: sent_ + 3_600_000 });
+        yield* Queue.take(written);
+        expect((yield* states)[0]!.reportedAt).toBeLessThan(sent_ + 60_000);
 
         // An agent from before this change sends no system: it still connects, and its host's row says unknown.
         yield* Fiber.interrupt(again);
@@ -281,74 +294,100 @@ const reconcilers = (wait: (died: number) => number = Hosts.backoff) =>
 
     const asked = yield* Queue.unbounded<Asked>();
     let jobs = 0;
+    /** The systems the host's pin was set to, in order (Cache `pin`). */
+    const pinned: Array<string> = [];
+    /** The adopted jobs the reconcilers let go of (Jobs `abandon`). */
+    const abandoned: Array<string> = [];
 
-    const hosts = yield* Hosts.make(
-      {
-        run: (spec, options) =>
-          Effect.gen(function* () {
-            const id = `job-${++jobs}`;
-            const done = Deferred.makeUnsafe<JobResult>();
-            const broken = Deferred.makeUnsafe<void>();
-            const withdrawn = Deferred.makeUnsafe<void>();
-            let placed = false;
+    const world = (
+      adopted: ReadonlyArray<{ readonly id: string; readonly spec: ApplyJob }> = [],
+      reattach: Hosts.World["reattach"] = () => Effect.die(new Error("nothing to adopt")),
+    ): Hosts.World => ({
+      run: (spec, options) =>
+        Effect.gen(function* () {
+          const id = `job-${++jobs}`;
+          const done = Deferred.makeUnsafe<JobResult>();
+          const broken = Deferred.makeUnsafe<void>();
+          const withdrawn = Deferred.makeUnsafe<void>();
+          let placed = false;
 
-            yield* Queue.offer(asked, {
-              spec,
-              place: options
-                .onPlacing(id)
-                .pipe(Effect.andThen(Effect.sync(() => void (placed = true)))),
-              end: (result) => Deferred.succeed(done, result).pipe(Effect.asVoid),
-              fail: Deferred.succeed(broken, undefined).pipe(Effect.asVoid),
-              withdrawn,
-            });
+          yield* Queue.offer(asked, {
+            spec,
+            place: options
+              .onPlacing(id)
+              .pipe(Effect.andThen(Effect.sync(() => void (placed = true)))),
+            end: (result) => Deferred.succeed(done, result).pipe(Effect.asVoid),
+            fail: Deferred.succeed(broken, undefined).pipe(Effect.asVoid),
+            withdrawn,
+          });
 
-            const result = yield* Effect.raceFirst(
-              Effect.raceFirst(
-                Deferred.await(done),
-                Deferred.await(broken).pipe(
-                  Effect.andThen(Effect.die(new Error("ENOSPC: no space left on device"))),
+          const result = yield* Effect.raceFirst(
+            Effect.raceFirst(
+              Deferred.await(done),
+              Deferred.await(broken).pipe(
+                Effect.andThen(Effect.die(new Error("ENOSPC: no space left on device"))),
+              ),
+            ),
+            options.withdraw.pipe(
+              Effect.andThen(
+                Effect.suspend(() =>
+                  placed
+                    ? Effect.never
+                    : Deferred.succeed(withdrawn, undefined).pipe(
+                        Effect.as<JobResult>({ _tag: "Lost", message: "withdrawn" }),
+                      ),
                 ),
               ),
-              options.withdraw.pipe(
-                Effect.andThen(
-                  Effect.suspend(() =>
-                    placed
-                      ? Effect.never
-                      : Deferred.succeed(withdrawn, undefined).pipe(
-                          Effect.as<JobResult>({ _tag: "Lost", message: "withdrawn" }),
-                        ),
-                  ),
-                ),
-              ),
-            );
+            ),
+          );
 
-            return { result, id };
-          }),
-        adopted: () => [],
-        reattach: () => Effect.die(new Error("nothing to adopt")),
-        forget: () => Effect.void,
-        deploying: () => [],
-        log: () => () => Effect.void,
-      },
-      wait,
-    ).pipe(
-      Effect.provideService(Scope.Scope, yield* Scope.Scope),
-      Effect.provideService(SqlClient.SqlClient, sql),
-    );
+          return { result, id };
+        }),
+      adopted: () => adopted,
+      reattach,
+      forget: () => Effect.void,
+      abandon: (id) => Effect.sync(() => void abandoned.push(id)),
+      pin: (_host, system) => Effect.sync(() => void pinned.push(system)),
+      deploying: () => [],
+      log: () => () => Effect.void,
+    });
+
+    let scope = yield* Scope.make();
+    yield* Effect.addFinalizer(() => Effect.suspend(() => Scope.close(scope, Exit.void)));
+
+    const started = (w: Hosts.World) =>
+      Hosts.make(w, wait).pipe(
+        Effect.provideService(Scope.Scope, scope),
+        Effect.provideService(SqlClient.SqlClient, sql),
+      );
+
+    let hosts = yield* started(world());
+
+    /** A restart: the controller's memory goes, its database stays, and it adopts `adopted`. */
+    const restart = (...args: Parameters<typeof world>) =>
+      Effect.gen(function* () {
+        yield* Scope.close(scope, Exit.void);
+        scope = yield* Scope.make();
+        hosts = yield* started(world(...args));
+
+        return hosts;
+      });
 
     const promote = (run: number, overrides: Partial<Hosts.Promotion> = {}) =>
-      hosts.promote({
-        host: "tower",
-        system: sys(run),
-        probes,
-        project: "fleet",
-        run: { id: `fleet-${run}`, number: run, revision: "r" },
-        step: "deploy-tower",
-        stale: Effect.undefined,
-        pin: () => Effect.undefined,
-        stop: Effect.never,
-        ...overrides,
-      });
+      Effect.suspend(() =>
+        hosts.promote({
+          host: "tower",
+          system: sys(run),
+          probes,
+          project: "fleet",
+          run: { id: `fleet-${run}`, number: run, revision: "r" },
+          step: "deploy-tower",
+          stale: Effect.undefined,
+          pin: () => Effect.undefined,
+          stop: Effect.never,
+          ...overrides,
+        }),
+      );
 
     const generation = (run: number) =>
       Effect.flatMap(promote(run), (promoted) =>
@@ -358,17 +397,29 @@ const reconcilers = (wait: (died: number) => number = Hosts.backoff) =>
       );
 
     const waitFor = (generation: number, stop: Effect.Effect<void> = Effect.never) =>
-      hosts
-        .applied({
+      Effect.suspend(() =>
+        hosts.applied({
           host: "tower",
           generation,
           onStart: Effect.void,
           onWaiting: () => Effect.void,
           stop,
-        })
-        .pipe(Effect.forkChild);
+        }),
+      ).pipe(Effect.forkChild);
 
-    return { hosts, sql, asked, promote, generation, waitFor };
+    return {
+      get hosts() {
+        return hosts;
+      },
+      sql,
+      asked,
+      pinned,
+      abandoned,
+      restart,
+      promote,
+      generation,
+      waitFor,
+    };
   });
 
 describe("host promotions", () => {
@@ -687,6 +738,209 @@ describe("host promotions", () => {
     }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
+  it.live(
+    "put a host's pin back on its newest generation when the controller starts after a promotion it never recorded",
+    () =>
+      Effect.gen(function* () {
+        const { pinned, promote, generation, restart } = yield* reconcilers();
+        yield* generation(1);
+        const checking = Deferred.makeUnsafe<void>();
+        let asked = 0;
+
+        // B's promotion pins and is cut off in its second branch check, as by the controller stopping.
+        const cut = yield* promote(2, {
+          pin: (system) => Effect.sync(() => void pinned.push(system)),
+          stale: Effect.suspend(() =>
+            asked++ === 0
+              ? Effect.undefined
+              : Deferred.succeed(checking, undefined).pipe(Effect.andThen(Effect.never)),
+          ),
+        }).pipe(Effect.forkChild);
+
+        yield* Deferred.await(checking);
+        yield* Fiber.interrupt(cut);
+        expect(pinned).toEqual([sys(2)]);
+
+        yield* restart();
+        yield* Effect.sleep("50 millis");
+        expect(pinned).toEqual([sys(2), sys(1)]);
+      }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live("put the host's pin back when a cancel beats the pin", () =>
+    Effect.gen(function* () {
+      const { pinned, promote, generation } = yield* reconcilers();
+      yield* generation(1);
+      const cancelled = Deferred.makeUnsafe<void>();
+
+      expect(
+        yield* promote(2, {
+          // B's pin is under way, and may land in the cache, when the run is cancelled.
+          pin: (system) =>
+            system === sys(2)
+              ? Deferred.succeed(cancelled, undefined).pipe(Effect.andThen(Effect.never))
+              : Effect.sync(() => void pinned.push(system)),
+          stop: Deferred.await(cancelled),
+        }),
+      ).toEqual({ _tag: "Stopped" });
+      expect(pinned).toEqual([sys(1)]);
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live("keep a failed generation failed however many switches come after it", () =>
+    Effect.gen(function* () {
+      const { hosts, sql, asked, generation } = yield* reconcilers(() => 0);
+
+      yield* generation(1);
+      const apply = yield* Queue.take(asked);
+      yield* apply.place;
+      yield* apply.end(failed);
+
+      // Drills on the host since, more than a host keeps of its switches.
+      yield* sql`with recursive n(i) as (select 1 union all select i + 1 from n where i < 250)
+        insert into host_applies (host, kind, generation, system, job, status, started_at, ended_at)
+        select 'tower', 'trial', 1, ${sys(9)}, 'drill-' || i, 'failed', 4000, 4100 from n`;
+
+      // One more trial places a job, which prunes the host's switches, and its end wakes the reconciler.
+      const drill = yield* hosts
+        .trial({
+          host: "tower",
+          system: sys(9),
+          probes,
+          run: "fleet-2",
+          step: "drill-tower",
+          publish: Effect.undefined,
+          onEvent: () => Effect.void,
+          onStart: Effect.void,
+          onWaiting: () => Effect.void,
+          stop: Effect.never,
+        })
+        .pipe(Effect.forkChild);
+
+      const trial = yield* Queue.take(asked);
+      yield* trial.place;
+      yield* trial.end(failed);
+      yield* Fiber.join(drill);
+      yield* Effect.sleep("100 millis");
+
+      expect(yield* Queue.size(asked)).toBe(0);
+
+      const recent = yield* Hosts.switches("tower").pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+      );
+
+      const want = (yield* Hosts.desired.pipe(Effect.provideService(SqlClient.SqlClient, sql)))[0]!;
+      expect(Hosts.next(want, recent, Date.now())).toEqual({ _tag: "Idle" });
+      expect(
+        hostGauges(["tower"], [want], new Map([["tower", recent]]), [], Date.now())[0]!.failed,
+      ).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live("count an apply that timed out as died, and apply its generation again", () =>
+    Effect.gen(function* () {
+      const { sql, asked, generation } = yield* reconcilers(() => 0);
+
+      yield* generation(1);
+      const hung = yield* Queue.take(asked);
+      yield* hung.place;
+      // Jobs' own timeout for a worker that hung, as when Darwin's activation went on without it.
+      yield* hung.end({
+        _tag: "Failed",
+        error: null,
+        tag: "TimedOut",
+        message: "timed out after 1h 33m",
+        key: null,
+        outputs: {},
+      });
+
+      expect((yield* Queue.take(asked)).spec.system).toBe(sys(1));
+      expect(yield* sql`select status from host_applies order by id`).toEqual([{ status: "died" }]);
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live(
+    "let go of an adopted apply that never reached its agent, so its wait gives way to the newer generation",
+    () =>
+      Effect.gen(function* () {
+        const { abandoned, generation, restart, waitFor } = yield* reconcilers();
+
+        const first = yield* generation(1);
+        yield* generation(2);
+
+        const older = {
+          _tag: "Apply",
+          host: "tower",
+          fence: first,
+          system: sys(1),
+          probes,
+          trial: null,
+        } as const;
+
+        // The last controller journaled the older apply's placement and stopped before its row, so its agent
+        // never heard of it: following it would end it lost.
+        let followed = 0;
+
+        yield* restart([{ id: "placed-unheard", spec: older }], () =>
+          Effect.sync(() => void followed++).pipe(
+            Effect.as<JobResult>({ _tag: "Lost", message: "the agent has no such worker" }),
+          ),
+        );
+
+        expect(abandoned).toEqual(["placed-unheard"]);
+        expect(yield* Fiber.join(yield* waitFor(first))).toEqual({
+          _tag: "Skipped",
+          reason: "#2 promoted a newer generation of tower",
+        });
+        yield* Effect.sleep("50 millis");
+        expect(followed).toBe(0);
+      }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live("end a wait died after three died applies, while the reconciler goes on retrying", () =>
+    Effect.gen(function* () {
+      const { asked, generation, waitFor } = yield* reconcilers(() => 0);
+
+      const first = yield* generation(1);
+      const waiting = yield* waitFor(first);
+
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const apply = yield* Queue.take(asked);
+        yield* apply.place;
+        yield* apply.end({
+          _tag: "Died",
+          message: `${sys(1)} couldn't be realised from the binary cache`,
+        });
+      }
+
+      expect(yield* Fiber.join(waiting)).toEqual({
+        _tag: "Died",
+        message: `${sys(1)} couldn't be realised from the binary cache`,
+      });
+      expect((yield* Queue.take(asked)).spec.fence).toBe(first);
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live("promote nothing for a run whose cancel committed before its promotion would", () =>
+    Effect.gen(function* () {
+      const { sql, pinned, promote, generation } = yield* reconcilers();
+      yield* generation(1);
+
+      // The cancel's row is in, and its signal hasn't come.
+      yield* sql`insert into runs (id, project, number, event, sha, commit_title, author, commit_time, trust,
+        status, created_at, trace_id, span_id) values ('fleet-2', 'fleet', 2, '{}', 'r', 't', 'h', 1, 'trusted',
+        'cancelled', 1, 't', 's')`;
+
+      expect(
+        yield* promote(2, { pin: (system) => Effect.sync(() => void pinned.push(system)) }),
+      ).toEqual({ _tag: "Stopped" });
+      expect(pinned).toEqual([sys(2), sys(1)]);
+      expect(
+        yield* sql<{ run_id: string }>`select run_id from host_generations order by generation`,
+      ).toEqual([{ run_id: "fleet-1" }]);
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
   it.live("give a retried step a new generation", () =>
     Effect.gen(function* () {
       const { sql, generation } = yield* reconcilers();
@@ -763,6 +1017,31 @@ describe("a host's drift", () => {
     expect(
       Hosts.driftSince(want, [trial, apply("applied", sys(1), 5_000)], report(sys(9), 6_000)),
     ).toBe(null);
+  });
+
+  it("doesn't take a failure that didn't go back for the system the host boots", () => {
+    // The host runs the desired system, but going back failed, and its profile may still name the old one.
+    const stuck = {
+      ...apply("failed", null, 5_000),
+      result: {
+        _tag: "Failed",
+        error: Values.encode(
+          Deploy.DeployFailed.make({
+            host: "tower",
+            previous: sys(0),
+            current: sys(1),
+            reason: "sshd.service isn't active; going back exited with 1",
+            rolledBack: false,
+          }),
+        ),
+        tag: "DeployFailed",
+        message: "",
+        key: null,
+        outputs: {},
+      } as const,
+    };
+
+    expect(Hosts.driftSince(want, [stuck], report(sys(0), 2_000))).toBe(1_000);
   });
 
   it("starts at the promotion while the host hasn't applied it", () => {

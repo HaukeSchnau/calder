@@ -491,8 +491,9 @@ export const migrations = {
     yield* sql`create index host_generations_step on host_generations (run_id, step)`;
     // Host deploys take no lease any more. An older controller started on this database draws its fences
     // from the same counter and takes the lease rows anew as it needs them.
-    yield* sql`delete from lease_steps where project like 'host:%'`;
-    yield* sql`delete from lease_holders where project like 'host:%'`;
+    // GLOB, not LIKE: LIKE ignores case, and a project may be named `Host:…`.
+    yield* sql`delete from lease_steps where project glob 'host:*'`;
+    yield* sql`delete from lease_holders where project glob 'host:*'`;
   }),
 };
 

@@ -16,7 +16,7 @@ import { Cache } from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
 import { Fleet } from "#/controller/Fleet.ts";
 import { Gitea } from "#/controller/Gitea.ts";
-import { type ActiveJob, Jobs } from "#/controller/Jobs.ts";
+import { type ActiveJob, Jobs, notStarted } from "#/controller/Jobs.ts";
 import { Leases } from "#/controller/Leases.ts";
 import { Live } from "#/controller/Live.ts";
 import { Projects } from "#/controller/Projects.ts";
@@ -112,5 +112,64 @@ describe("the worker server", () => {
       );
       expect(yield* Fiber.join(asked)).toEqual(Exit.succeed("d31f3c4edb15"));
     }).pipe(Effect.scoped),
+  );
+
+  // The lock bump's restart adopts a deploy that a controller before promotions placed: its worker held the
+  // host's lease, whose row migration 0043 dropped, or still asks for it.
+  it.live(
+    "lets a deploy from before promotions that held its lease go on, and promotes one that still asks for it",
+    () =>
+      Effect.gen(function* () {
+        const runtimeDir = mkdtempSync(join(tmpdir(), "calder-worker-calls-"));
+        const job = yield* deploy;
+        const system = `/nix/store/${"d".repeat(32)}-nixos-system-tower`;
+
+        job.spec = {
+          ...job.spec,
+          deploy: { host: "tower", system, probes: { units: [], urls: [], withinMs: 1000 } },
+        } as ActiveJob["spec"];
+
+        const services = Layer.mergeAll(
+          config({ runtimeDir }),
+          Layer.succeed(Jobs)({
+            authorize: () => Effect.succeed(job),
+          } as unknown as Jobs["Service"]),
+          Layer.succeed(Leases)({} as unknown as Leases["Service"]),
+          Layer.succeed(Fleet)({} as unknown as Fleet["Service"]),
+          Layer.succeed(Live)({ publish: () => Effect.void } as unknown as Live["Service"]),
+          Layer.succeed(Gitea)({} as unknown as Gitea["Service"]),
+          Layer.succeed(Projects)({} as unknown as Projects["Service"]),
+          // Nothing publishes: its system is in the cache already.
+          Layer.succeed(Cache)({} as unknown as Cache["Service"]),
+          Layer.succeed(Comments)({} as unknown as Comments["Service"]),
+          noHosts,
+          noEstimates,
+          Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(
+            {} as unknown as ChildProcessSpawner.ChildProcessSpawner["Service"],
+          ),
+        );
+
+        yield* Layer.build(WorkerServer.layer.pipe(Layer.provide(services), Layer.provide(sqlite)));
+        const socket = yield* Layer.build(layerClient(join(runtimeDir, "worker.sock")));
+        const client = yield* RpcClient.make(WorkerRpcs).pipe(Effect.provideContext(socket));
+        const auth = { job: job.id, token: "" };
+
+        // As before promotions: its own system only, which the cache has, and its job goes on.
+        expect(yield* Effect.exit(client.cachePublish({ ...auth, path: system }))).toEqual(
+          Exit.succeed(undefined),
+        );
+        expect(
+          Exit.isFailure(
+            yield* Effect.exit(client.cachePublish({ ...auth, path: `${system}-other` })),
+          ),
+        ).toBe(true);
+        expect(Deferred.isDoneUnsafe(job.result)).toBe(false);
+
+        // One that never got the lease switched nothing: its job never started, and its step promotes.
+        expect(
+          Exit.isFailure(yield* Effect.exit(client.fleetAcquire({ ...auth, project: "fleet" }))),
+        ).toBe(true);
+        expect(yield* Deferred.await(job.result)).toEqual(notStarted);
+      }).pipe(Effect.scoped),
   );
 });
