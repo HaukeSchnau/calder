@@ -55,21 +55,14 @@ const valueFile = ".calder-npm-release.json";
  * The token goes into a user config of its own rather than onto a command line, where other users
  * of the host could read it. `$1` is the token's file, `$2` the registry, `$3` the package's
  * directory and `$4` the access. A repository that installs with Bun has its `bun.lock` at the root
- * or in the package's directory. Bun's pack reads only `access`, `registry` and `tag` from
- * `publishConfig`, where pnpm's also applies fields such as `exports`, so a package that relies on
- * that fails here rather than shipping a tarball whose entry points don't exist.
+ * or in the package's directory. pnpm's pack moves the manifest fields in `publishConfig`, such as
+ * `exports`, into the package, and Bun's leaves them where npm ignores them, so a Bun tarball that
+ * still carries one fails before staging rather than shipping entry points that don't exist.
  */
 const script = `set -euo pipefail
 value="$PWD/${valueFile}"
 if [ -f bun.lock ] || [ -f "$3/bun.lock" ]; then packer=(bun pm pack --destination); else packer=(pnpm pack --pack-destination); fi
 cd "$3"
-if [ "\${packer[0]}" = bun ]; then
-  ignored=$(node -p 'Object.keys(require("./package.json").publishConfig ?? {}).filter((key) => !["access", "registry", "tag"].includes(key)).join(", ")')
-  if [ -n "$ignored" ]; then
-    echo "bun pm pack ignores publishConfig's $ignored: set the published values in the package's own fields" >&2
-    exit 1
-  fi
-fi
 name=$(node -p 'require("./package.json").name')
 version=$(node -p 'require("./package.json").version')
 export NPM_CONFIG_USERCONFIG=$(mktemp)
@@ -101,6 +94,16 @@ if [ -n "$stage" ]; then
 fi
 case "$version" in *-*) tag=next ;; *) tag=latest ;; esac
 "\${packer[@]}" "$pack"
+if [ "\${packer[0]}" = bun ]; then
+  dropped=$(tar -xzOf "$pack"/*.tgz package/package.json | node -e '
+    const overrides = ["bin", "main", "exports", "types", "typings", "module", "browser", "esnext", "es2015", "unpkg", "umd:main", "typesVersions", "cpu", "os"]
+    const publishConfig = JSON.parse(require("fs").readFileSync(0, "utf8")).publishConfig ?? {}
+    process.stdout.write(overrides.filter((field) => field in publishConfig).join(", "))')
+  if [ -n "$dropped" ]; then
+    echo "bun pm pack leaves publishConfig's $dropped out of the package, where pnpm pack moves them in: set them in the package's own fields" >&2
+    exit 1
+  fi
+fi
 npm stage publish "$pack"/*.tgz --tag "$tag" --access "$4" --registry "$registry"
 stage=$(staged)
 echo "Staged $name@$version as $stage. Approve it with 2FA: npm stage approve $stage"

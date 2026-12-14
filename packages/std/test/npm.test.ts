@@ -88,7 +88,7 @@ esac
   );
   writeFileSync(
     join(bin, "bun"),
-    `#!/usr/bin/env bash\n[ "$1 $2 $3" = "pm pack --destination" ] || exit 2\necho "bun $PWD" >> ${join(repo, "packed")}\ntouch "$4/scope-pkg.tgz"\n`,
+    `#!/usr/bin/env bash\n[ "$1 $2 $3" = "pm pack --destination" ] || exit 2\necho "bun $PWD" >> ${join(repo, "packed")}\nstaging=$(mktemp -d)\nmkdir "$staging/package"\ncp package.json "$staging/package/"\ntar -czf "$4/scope-pkg.tgz" -C "$staging" package\n`,
     { mode: 0o755 },
   );
 
@@ -224,14 +224,14 @@ describe("Npm.publish", () => {
     expect(own.value.staged).toBe(true);
   });
 
-  it("refuses a publishConfig override that Bun's pack would drop", () => {
+  it("refuses a Bun tarball whose publishConfig still holds a field pnpm would move in", () => {
     expect(() =>
       run(step, {
         version: "1.2.0",
         bunLock: "root",
-        publishConfig: { access: "public", exports: { ".": "./dist/index.js" } },
+        publishConfig: { provenance: false, exports: { ".": "./dist/index.js" } },
       }),
-    ).toThrow(/ignores publishConfig's exports/);
+    ).toThrow(/leaves publishConfig's exports out of the package/);
   });
 
   it("holds the deploy lease and runs on every push", () => {
