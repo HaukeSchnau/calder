@@ -229,4 +229,70 @@ describe("Fleet", () => {
         expect(woken).toEqual(["wake-tower", "wake-tower", "wake-tower"]);
       }),
   );
+
+  it.effect(
+    "reads an older host's status as not updating, and a deferred task by its name alone",
+    () =>
+      Effect.gen(function* () {
+        const base = {
+          revision: "a",
+          storePath: "/nix/store/a",
+          previous: null,
+          pending: null,
+          since: 1,
+          healthy: true,
+        };
+
+        const statuses: Record<string, unknown> = {
+          old: base,
+          new: {
+            ...base,
+            pending: "b",
+            deferred: { task: "wait-for-idle", output: "editing main.ts", checkedAt: 2 },
+            updating: false,
+            lastFailure: null,
+            future: "ignored",
+          },
+        };
+
+        const client = HttpClient.make((request) =>
+          Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              new Response(JSON.stringify(statuses[new URL(request.url).hostname])),
+            ),
+          ),
+        );
+
+        const fleet = yield* Effect.provide(
+          Effect.service(Fleet.Fleet),
+          Fleet.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                config({ fleet: [] }),
+                Layer.succeed(Telemetry.Telemetry)({} as Telemetry.Telemetry["Service"]),
+                Layer.succeed(HttpClient.HttpClient)(client),
+                Layer.succeed(Exec.SpawnerTag)(
+                  ChildProcessSpawner.make(() => Effect.die("unused")),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        expect(yield* fleet.status("http://old:18100", "calder")).toEqual({
+          ...base,
+          deferred: null,
+          updating: false,
+          lastFailure: null,
+        });
+        expect(yield* fleet.status("http://new:18100", "calder")).toEqual({
+          ...base,
+          pending: "b",
+          deferred: { task: "wait-for-idle" },
+          updating: false,
+          lastFailure: null,
+        });
+      }),
+  );
 });
