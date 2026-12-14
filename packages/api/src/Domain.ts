@@ -99,6 +99,17 @@ export const MergeRequest = Schema.Struct({
 
 export type MergeRequest = typeof MergeRequest.Type;
 
+/**
+ * A request as asking for it left it, with what Calder said when it last dropped, set aside or refused the
+ * pull request, which asking again cleared.
+ */
+export const MergeRequested = Schema.Struct({
+  ...MergeRequest.fields,
+  refused: Schema.optional(Schema.String),
+});
+
+export type MergeRequested = typeof MergeRequested.Type;
+
 /** A run as the merge queue names it, with its first step that waits and what for, while it is pending. */
 export const QueueRun = Schema.Struct({
   id: Schema.String,
