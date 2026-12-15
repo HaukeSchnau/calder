@@ -21,6 +21,7 @@ import {
   realiseWithin,
 } from "#/Protocol.ts";
 import { Cache, pinName } from "./Cache.ts";
+import { Config } from "./Config.ts";
 import * as Counters from "./Counters.ts";
 import { Jobs, neverStarted } from "./Jobs.ts";
 import { staleAfter } from "./Leases.ts";
@@ -159,6 +160,11 @@ export interface Switch {
   readonly endedAt: number | null;
   /** For a trial, since when its host hadn't run what it should as the trial was placed (`driftSince`). */
   readonly driftBefore: number | null;
+  /**
+   * The generation `driftBefore` describes, the host's newest as the trial was placed, or 0 before any; null
+   * on a row from before 0044 kept it.
+   */
+  readonly driftFor: number | null;
 }
 
 interface SwitchRow {
@@ -176,6 +182,7 @@ interface SwitchRow {
   started_at: number;
   ended_at: number | null;
   drift_before: number | null;
+  drift_for: number | null;
 }
 
 const switchOf = (row: SwitchRow): Switch => ({
@@ -193,6 +200,7 @@ const switchOf = (row: SwitchRow): Switch => ({
   startedAt: row.started_at,
   endedAt: row.ended_at,
   driftBefore: row.drift_before,
+  driftFor: row.drift_for,
 });
 
 /**
@@ -205,7 +213,7 @@ export const switches = (host: string) =>
 
     const rows =
       yield* sql<SwitchRow>`select id, job, records, kind, generation, system, status, reason, run_id, step,
-      result, started_at, ended_at, drift_before from host_applies where host = ${host}
+      result, started_at, ended_at, drift_before, drift_for from host_applies where host = ${host}
         and (id >= coalesce((select min(id) from (select id from host_applies where host = ${host}
             order by id desc limit 50)), 0)
           or (kind = 'apply' and generation = (select max(generation) from host_generations where host = ${host})))
@@ -221,7 +229,7 @@ const appliesOf = (host: string, generation: number) =>
 
     const rows =
       yield* sql<SwitchRow>`select id, job, records, kind, generation, system, status, reason, run_id, step,
-      result, started_at, ended_at, drift_before from host_applies where host = ${host} and kind = 'apply'
+      result, started_at, ended_at, drift_before, drift_for from host_applies where host = ${host} and kind = 'apply'
         and generation = ${generation} order by id desc`;
 
     return rows.map(switchOf);
@@ -297,14 +305,22 @@ const excursion = (newest: ReadonlyArray<Switch>, want: Desired) => {
 };
 
 /**
+ * What a trial stored of its host's drift as it was placed, while that describes `want`: undefined once a
+ * newer generation was promoted, which the host never ran. A row from before 0044 stored none.
+ */
+const storedFor = (s: Switch, want: Desired) =>
+  s.driftFor === null || s.driftFor === want.generation ? s.driftBefore : undefined;
+
+/**
  * Since when a host hasn't run what it should, or null while it does or should run nothing. What it runs is
  * its agent's reading if the agent took it after the host's newest switch ended (`tookAfter`). Otherwise the
  * newest switch that ended says it by its own outcome, and one whose worker died says nothing, so the host
  * counts as drifting until its reconciler's next attempt.
  * A drill's trial leaves on purpose and its reconciler brings the host back after it: while that lasts, the
  * host stands as Calder found it when the drill's first trial was placed (`driftBefore`), since no reading
- * during the drill says what it ran before. Once bringing it back failed, or its generation failed there so
- * nothing brings it back, it left at that trial, or earlier if it already drifted then.
+ * during the drill says what it ran before, until a newer promotion makes that say nothing of now. Once
+ * bringing it back failed, or its generation failed there so nothing brings it back, it left at that trial,
+ * or earlier if it already drifted then.
  * Drift starts when the host last ran what it should, as far as Calder knows: the latest of the promotion,
  * the end of the newest switch that left it there, the start of the switch after that one, and the agent's
  * last report of it there (`desiredAt`), so moving between two wrong systems keeps the start.
@@ -315,9 +331,10 @@ export const driftSince = (
   kept: Kept | undefined,
 ): number | null => {
   if (want === undefined) return null;
-  const away = excursion(newest, want);
+  const drill = newest[excursion(newest, want) - 1];
+  const before = drill === undefined ? undefined : storedFor(drill, want);
 
-  if (away > 0) return newest[away - 1]!.driftBefore;
+  if (before !== undefined) return before;
   const reading = kept?.system ?? null;
 
   const left = tookAfter(reading, newest[0])
@@ -331,7 +348,7 @@ export const driftSince = (
   return Math.max(
     want.at,
     newest[there]?.endedAt ?? 0,
-    departed === undefined ? 0 : (departed.driftBefore ?? departed.startedAt),
+    departed === undefined ? 0 : (storedFor(departed, want) ?? departed.startedAt),
     kept?.desiredAt ?? 0,
   );
 };
@@ -584,6 +601,8 @@ export interface World {
   }>;
   /** Writes into the log of a promotion's step, where the applies of its generation log. */
   readonly log: (run: string, step: string) => (event: JobEvent) => Effect.Effect<void>;
+  /** The agent that deploys `host` (Config `agents.deploys`), whose reports alone say what it runs (`view`). */
+  readonly agentOf: (host: string) => string | undefined;
 }
 
 /** The counter generations come from, which host leases drew their fences from: every fence a host saw is older. */
@@ -772,19 +791,23 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
         const now = yield* Clock.currentTimeMillis;
         const owner = spec.trial ?? step;
 
+        const want = spec.trial === null ? undefined : yield* wantOf(spec.host);
+        const agent = world.agentOf(spec.host);
+
         const before =
           spec.trial === null
             ? null
             : driftSince(
-                yield* wantOf(spec.host),
+                want,
                 yield* db(switches(spec.host)),
-                (yield* db(list)).find((kept) => kept.host === spec.host),
+                (yield* db(list)).find((kept) => kept.host === spec.host && kept.agent === agent),
               );
 
         yield* db(sql`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at,
-            records, drift_before)
+            records, drift_before, drift_for)
           values (${spec.host}, ${spec.trial === null ? "apply" : "trial"}, ${spec.fence}, ${spec.system}, ${job},
-            ${owner?.run ?? null}, ${owner?.step ?? null}, 'applying', ${now}, ${records ? 1 : 0}, ${before})
+            ${owner?.run ?? null}, ${owner?.step ?? null}, 'applying', ${now}, ${records ? 1 : 0}, ${before},
+            ${spec.trial === null ? null : (want?.generation ?? 0)})
           on conflict (job) do nothing`);
         yield* pruned(spec.host);
       });
@@ -1573,6 +1596,7 @@ export const layer = Layer.effect(Hosts)(
     const jobs = yield* Jobs;
     const cache = yield* Cache;
     const sql = yield* SqlClient.SqlClient;
+    const config = yield* Config;
 
     return yield* make({
       run: (spec, options) =>
@@ -1615,6 +1639,7 @@ export const layer = Layer.effect(Hosts)(
               : [],
           ),
       log: stepLog(sql, StepLog.logTo(yield* Live, yield* Telemetry)),
+      agentOf: (host) => config.agents?.deploys[host]?.agent,
     });
   }),
 );

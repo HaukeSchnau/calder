@@ -72,6 +72,7 @@ const switched = (
   startedAt: id * 10_000,
   endedAt: fields.status === "applying" ? null : id * 10_000 + 5_000,
   driftBefore: null,
+  driftFor: fields.kind === "trial" ? 7 : null,
   ...fields,
 });
 
@@ -239,6 +240,26 @@ describe("a host's drift", () => {
 
     const lost = switched(4, { status: "died", reason: "the agent lost its worker", result: null });
     expect(Hosts.driftSince(want, [lost, trial(), applied], undefined)).toBe(trial().startedAt);
+  });
+
+  it("takes what a drill's trial stored only while no newer generation was promoted", () => {
+    // The trial found the host on generation 7's system, and generation 8 was promoted while it held the host
+    // (CodeRabbit 21419): the host never ran 8.
+    const newer = { ...want, generation: 8, system: sys(3), at: 50_000 };
+    const running = trial({ status: "applying", result: null, endedAt: null });
+    const during = kept(sys(1), { pending: true, settled: ["job-2"] });
+    expect(Hosts.driftSince(want, [running, applied], during)).toBeNull();
+    expect(Hosts.driftSince(newer, [running, applied], during)).toBe(50_000);
+
+    const after = kept(sys(9), { pending: false, settled: ["job-2", "job-3"] });
+    expect(Hosts.driftSince(newer, [trial(), applied], after)).toBe(50_000);
+  });
+
+  it("takes a trial placed before 0044 kept its drift as having found its host running what it should", () => {
+    // Its controller stored nothing as it was placed, and no reading during the drill says it (21419).
+    const legacy = trial({ driftFor: null });
+    const after = kept(sys(9), { pending: false, settled: ["job-2", "job-3"] });
+    expect(Hosts.driftSince(want, [legacy, applied], after)).toBeNull();
   });
 
   it("starts at the trial that began the current departure, not one the host came back from before", () => {

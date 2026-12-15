@@ -849,6 +849,7 @@ export const drive = ({
               Effect.sync(() => {
                 if (event._tag === "Log") logs.push(`${run} ${step}: ${event.text}`);
               }),
+            agentOf: (host) => deploys?.[host]?.agent,
           }),
           (hosts) => (trials === undefined ? hosts : { ...hosts, trial: trials }),
         ),

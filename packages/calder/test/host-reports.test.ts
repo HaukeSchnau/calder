@@ -104,6 +104,7 @@ const appliedAt = (endedAt: number): Hosts.Switch => ({
   startedAt: endedAt - 5_000,
   endedAt,
   driftBefore: null,
+  driftFor: null,
 });
 
 const database = Effect.gen(function* () {

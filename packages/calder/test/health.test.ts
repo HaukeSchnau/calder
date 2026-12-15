@@ -345,6 +345,7 @@ describe("hostGauges", () => {
     job: `job-${generation}`,
     records: true,
     driftBefore: null,
+    driftFor: null,
     kind: "apply" as const,
     generation,
     system: sys(generation),

@@ -236,6 +236,7 @@ describe("host states", () => {
       job: "job-1",
       records: true,
       driftBefore: null,
+      driftFor: null,
     };
 
     const row = (apply: Omit<Hosts.Switch, "id" | "result">) =>
@@ -451,6 +452,7 @@ const reconcilers = (wait: (died: number) => number = Hosts.backoff) =>
       pin: (_host, system) => Effect.sync(() => void pinned.push(system)),
       deploying: () => [],
       log: (run, step) => log(run, step),
+      agentOf: () => "tower",
     });
 
     let scope = yield* Scope.make();
@@ -1349,6 +1351,7 @@ describe("a host's next switch", () => {
     startedAt: endedAt - 100,
     endedAt,
     driftBefore: null,
+    driftFor: null,
   });
 
   it("waits out a died apply's backoff, counted across the trials since", () => {
