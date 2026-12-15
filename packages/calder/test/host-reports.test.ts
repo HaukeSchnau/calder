@@ -524,6 +524,25 @@ describe("a host's kept report", () => {
   );
 
   it.live(
+    "moves when the host runs what it should only by a reading taken after its newest switch",
+    () =>
+      Effect.gen(function* () {
+        const { db, write, row } = yield* kept;
+
+        db.exec(`insert into host_applies (host, kind, generation, system, job, records, status, started_at)
+          values ('tower', 'apply', 7, '${system(1).running}', 'job-2', 1, 'applied', 1),
+            ('tower', 'trial', 7, '${system(9).running}', 'job-3', 1, 'applied', 2)`);
+
+        // Taken before the drill's trial, it arrives after: the host may have left since.
+        yield* write({ ...system(1), settled: ["job-2"] }, 1_000);
+        expect((yield* row)!.desiredAt).toBeNull();
+
+        yield* write({ ...system(1), settled: ["job-2", "job-3"] }, 2_000);
+        expect((yield* row)!.desiredAt).toBe(2_000);
+      }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live(
     "fills in a row migrated without one once the agent says the host runs what it should",
     () =>
       Effect.gen(function* () {

@@ -20,14 +20,14 @@ const want: Hosts.Desired = {
 };
 
 // As JSON, the way the controller reads a worker's result back: this file never makes a Deployed first.
-const passed = (current: string): JobResult => ({
+const passed = (current: string, previous = ""): JobResult => ({
   _tag: "Passed",
   value: {
     $calder: "@calder-ci/core/Deployed",
     value: {
       _tag: "Deployed",
       host: "tower",
-      previous: "",
+      previous,
       current,
       healthy: true,
       failedUnits: [],
@@ -86,13 +86,13 @@ const kept = (
   return { host: "tower", agent: "tower", system, reportedAt: 90_000, desiredAt };
 };
 
-/** A drill's trial of sys(9) after the apply, as switch 3. */
+/** A drill's trial of sys(9) after the apply, as switch 3, which found the host on sys(1). */
 const trial = (fields: Partial<Hosts.Switch> = {}) =>
   switched(3, {
     kind: "trial",
     system: sys(9),
     status: "applied",
-    result: passed(sys(9)),
+    result: passed(sys(9), sys(1)),
     run: "fleet-2",
     step: "drill-tower",
     ...fields,
@@ -159,8 +159,9 @@ describe("a host's drift", () => {
       ),
     ).toBeNull();
 
-    // The trial passed: the host runs its system until the reconciler applies the generation again.
-    const left = kept(sys(9), { pending: false, settled: ["job-3"] }, 21_000);
+    // The trial passed: the host runs its system until the reconciler applies the generation again. The
+    // host's record names the apply before the trial too.
+    const left = kept(sys(9), { pending: false, settled: ["job-2", "job-3"] }, 21_000);
     expect(Hosts.driftSince(want, [trial(), applied], left)).toBeNull();
 
     // Bringing it back has run for 31 minutes.
@@ -172,9 +173,23 @@ describe("a host's drift", () => {
       Hosts.driftSince(
         want,
         [brought, trial(), applied],
-        kept(sys(1), { pending: false, settled: ["job-4"] }),
+        kept(sys(1), { pending: false, settled: ["job-2", "job-3", "job-4"] }),
       ),
     ).toBeNull();
+  });
+
+  it("keeps the drift of a hand switch before a drill while its trial runs and the host is brought back", () => {
+    const byHand = kept(sys(5), { pending: false, settled: ["job-2"] }, 30_000);
+    const running = trial({ status: "applying", result: null, endedAt: null });
+    expect(Hosts.driftSince(want, [running, applied], byHand)).toBe(30_000);
+
+    // The trial found the host on the system it was switched to by hand.
+    const found = trial({ result: passed(sys(9), sys(5)) });
+    const after = kept(sys(9), { pending: false, settled: ["job-2", "job-3"] }, 30_000);
+    expect(Hosts.driftSince(want, [found, applied], after)).toBe(30_000);
+
+    const back = switched(4, { status: "applying", result: null, startedAt: 40_000 });
+    expect(Hosts.driftSince(want, [back, found, applied], after)).toBe(30_000);
   });
 
   it("counts a drill whose host wasn't brought back as drifting since its trial started", () => {
