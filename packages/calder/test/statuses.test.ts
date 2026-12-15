@@ -1,11 +1,17 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import type * as HttpClientError from "effect/http/HttpClientError";
 import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
+import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import { Gitea } from "#/controller/Gitea.ts";
+import { RunsCore } from "#/controller/Runs.ts";
 import * as Statuses from "#/controller/Statuses.ts";
-import { unused } from "./drive.ts";
+import * as Workflow from "#/controller/Workflow.ts";
+import type { JobResult, PlannedStep } from "#/Protocol.ts";
+import { drive, step, unused } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -86,5 +92,169 @@ describe("the status outbox", () => {
         expect(sent[2]!.at - sent[0]!.at).toBeGreaterThanOrEqual(900);
       }).pipe(Effect.provide(sqlite)),
     10_000,
+  );
+});
+
+const task = (name: string): PlannedStep => ({
+  ...step,
+  name,
+  kind: "task",
+  needs: [],
+  detail: name,
+  task: {
+    shell: null,
+    keyBase: name,
+    inputs: [],
+    interpolates: [],
+    shards: null,
+    each: null,
+    deps: "deps",
+    outputs: [],
+    secrets: [],
+    platform: null,
+  },
+});
+
+const action = (name: string): PlannedStep => ({
+  ...step,
+  name,
+  kind: "action",
+  needs: [],
+  detail: name,
+  action: { deploy: false, secrets: [] },
+});
+
+const failed: JobResult = {
+  _tag: "Failed",
+  tag: "TaskFailed",
+  message: "exited with 1",
+  error: null,
+  key: null,
+};
+
+const until = <A>(
+  select: Effect.Effect<A, unknown, SqlClient.SqlClient>,
+  done: (a: A) => boolean,
+) =>
+  select.pipe(
+    Effect.repeat({ until: done, schedule: Schedule.spaced("10 millis") }),
+    Effect.timeout("5 seconds"),
+    Effect.orDie,
+  );
+
+const runStatus = Effect.flatMap(
+  SqlClient.SqlClient,
+  (sql) => sql<{ status: string }>`select status from runs where id = 'app-2'`,
+).pipe(Effect.map((rows) => rows[0]?.status));
+
+const stepStatus = (name: string) =>
+  Effect.flatMap(
+    SqlClient.SqlClient,
+    (sql) =>
+      sql<{ status: string }>`select status from steps where run_id = 'app-2' and name = ${name}`,
+  ).pipe(Effect.map((rows) => rows[0]?.status));
+
+describe("the run's status", () => {
+  it.live("fails with a step that failed while a slower step still runs", () =>
+    Effect.gen(function* () {
+      const red = yield* Deferred.make<void>();
+      let sawRed = false;
+
+      const { status, history, statuses } = yield* drive({
+        steps: [task("fast"), action("slow")],
+        result: (name) => (name === "fast" ? failed : undefined),
+        work: (name) =>
+          name === "slow"
+            ? Deferred.await(red).pipe(
+                Effect.andThen(Effect.sync(() => (sawRed = true))),
+                Effect.timeout("3 seconds"),
+                Effect.ignore,
+              )
+            : Effect.void,
+        statusDelay: (context, state) => {
+          if (context === "calder" && state === "failure") Deferred.doneUnsafe(red, Effect.void);
+
+          return undefined;
+        },
+      });
+
+      expect(sawRed).toBe(true);
+      expect(status).toBe("failed");
+      expect(history.indexOf("calder: failure: failed: fast; 1 steps left")).toBeLessThan(
+        history.findIndex((h) => h.startsWith("calder/slow: success")),
+      );
+      expect(history.indexOf("calder: failure: failed: fast; 1 steps left")).toBeGreaterThan(
+        history.indexOf("calder/fast: failure: exited with 1"),
+      );
+      expect(statuses.get("calder")).toBe("failure: failed: fast");
+    }),
+  );
+
+  it.live("turns green again once a rerun of the failed step passes", () =>
+    Effect.gen(function* () {
+      let calls = 0;
+      const again = yield* Deferred.make<void>();
+
+      const { status, history, statuses } = yield* drive({
+        steps: [task("fast"), action("slow")],
+        result: (name) => (name === "fast" && calls++ === 0 ? failed : undefined),
+        work: (name) => (name === "slow" ? Deferred.await(again) : Effect.void),
+        meanwhile: Effect.gen(function* () {
+          yield* until(stepStatus("fast"), (s) => s === "failed");
+          const runs = yield* Workflow.Runs;
+          yield* runs.rerun("app-2").pipe(Effect.orDie);
+          yield* Deferred.succeed(again, undefined);
+          yield* until(runStatus, (s) => s === "passed");
+        }),
+      });
+
+      expect(status).toBe("passed");
+      expect(history).toContain("calder: failure: failed: fast; 1 steps left");
+      expect(history.indexOf("calder: pending: running again: fast")).toBeGreaterThan(
+        history.indexOf("calder: failure: failed: fast; 1 steps left"),
+      );
+      expect(statuses.get("calder")).toMatch(/^success: passed in/);
+    }),
+  );
+
+  it.live("doesn't fail with a skipped step", () =>
+    Effect.gen(function* () {
+      const { status, history, statuses } = yield* drive({
+        steps: [task("fast"), action("slow")],
+        result: (name) =>
+          name === "fast" ? { _tag: "Skipped", reason: "mbp is offline" } : undefined,
+        work: (name) => (name === "slow" ? Effect.sleep("200 millis") : Effect.void),
+      });
+
+      expect(status).toBe("passed");
+      expect(history.filter((h) => h.startsWith("calder: failure"))).toEqual([]);
+      expect(statuses.get("calder")).toMatch(/^success/);
+    }),
+  );
+
+  it.live("doesn't fail early once a newer run superseded the run", () =>
+    Effect.gen(function* () {
+      const superseded = yield* Deferred.make<void>();
+
+      const { history, steps } = yield* drive({
+        steps: [
+          action("outlivesSupersede"),
+          { ...task("stillPending"), after: ["outlivesSupersede"] },
+        ],
+        result: (name) => (name === "outlivesSupersede" ? failed : undefined),
+        work: (name) => (name === "outlivesSupersede" ? Deferred.await(superseded) : Effect.void),
+        meanwhile: Effect.gen(function* () {
+          yield* until(stepStatus("outlivesSupersede"), (s) => s === "running");
+          const core = yield* RunsCore;
+          yield* core.supersede("app-2", "a newer run");
+          yield* Deferred.succeed(superseded, undefined);
+        }),
+      });
+
+      expect(steps.get("outlivesSupersede")?.status).toBe("failed");
+      expect(
+        history.filter((h) => h.startsWith("calder: failure") && h.includes("steps left")),
+      ).toEqual([]);
+    }),
   );
 });
