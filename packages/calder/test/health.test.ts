@@ -1,3 +1,4 @@
+import type * as Hosts from "#/controller/Hosts.ts";
 import { Deploy } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -397,7 +398,7 @@ describe("hostGauges", () => {
   });
 
   it("say how many applies of what a host should run died in a row, as a system the cache couldn't serve", () => {
-    const died = (...switches: ReadonlyArray<ReturnType<typeof ended>>) =>
+    const died = (...switches: ReadonlyArray<Hosts.Switch>) =>
       hostGauges(
         { mbp: { agent: "mbp" } },
         [want("mbp", 3)],
@@ -413,6 +414,11 @@ describe("hostGauges", () => {
     expect(died(ended(3, "died", 1, 12), ended(3, "applied", 3, 11), ended(3, "died", 1, 10))).toBe(
       1,
     );
+    // A retry under way doesn't end the streak, or the gauge would drop to 0 at every attempt.
+    const retrying = { ...ended(3, "died", 1, 13), status: "applying" as const, endedAt: null };
+    expect(
+      died(retrying, ended(3, "died", 1, 12), ended(3, "died", 1, 11), ended(3, "died", 1, 10)),
+    ).toBe(3);
   });
 
   it("say how long each host hasn't run what it should, by the agent the config names for it", () => {

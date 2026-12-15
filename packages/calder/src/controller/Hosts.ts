@@ -363,12 +363,15 @@ export const driftSince = (
   const there = newest.findIndex((s) => s.status !== "applying" && leftOnSystem(s, want.system));
   const departed = there > 0 ? newest[there - 1]! : undefined;
 
-  return Math.max(
-    want.driftBefore ?? want.at,
+  // What says the host ran this system before it was promoted says nothing of now: until the promotion,
+  // `driftBefore` says how it stood.
+  const ran = [
     newest[there]?.endedAt ?? 0,
     departed === undefined ? 0 : (storedFor(departed, want) ?? departed.startedAt),
     kept?.desiredAt ?? 0,
-  );
+  ].filter((at) => at > want.at);
+
+  return Math.max(want.driftBefore ?? want.at, ...ran);
 };
 
 /**
@@ -649,12 +652,12 @@ const appliesOfWant = (want: Desired, newest: ReadonlyArray<Switch>) =>
   newest.filter((s) => s.kind === "apply" && s.generation === want.generation);
 
 /**
- * How many of the newest applies of the host's desired generation died in a row, trials between them or not:
- * 0 once one applied or failed, and before any.
+ * How many of the newest applies of the host's desired generation died in a row, trials between them or not,
+ * whether another attempt runs or not: 0 once one applied or failed, and before any.
  */
 export const diedInARow = (want: Desired | undefined, newest: ReadonlyArray<Switch>) => {
   if (want === undefined) return 0;
-  const mine = appliesOfWant(want, newest);
+  const mine = appliesOfWant(want, newest).filter((s) => s.status !== "applying");
   const alive = mine.findIndex((s) => s.status !== "died");
 
   return alive === -1 ? mine.length : alive;

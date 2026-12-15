@@ -441,7 +441,7 @@ describe("a host's drift", () => {
     ).toBe(20_000);
 
     // Running what it should ends the drift; leaving it again starts anew from then.
-    const caught = switched(4, {
+    const caught = switched(8, {
       generation: 8,
       system: sys(3),
       status: "applied",
@@ -453,9 +453,31 @@ describe("a host's drift", () => {
       Hosts.driftSince(
         newer,
         [caught, applied],
-        kept(sys(2), { pending: false, settled: ["job-4"] }),
+        kept(sys(2), { pending: false, settled: ["job-8"] }),
       ),
     ).toBe(caught.endedAt);
+  });
+
+  it("keeps the start through a revert to a system the host left while it was already behind", () => {
+    // Behind since generation 8's promotion at 50_000: its apply at 60_000 failed and couldn't go back, so the
+    // host runs sys(5). Generation 9 reverts to sys(1), which the host left only at 60_000.
+    const broken = switched(6, {
+      generation: 8,
+      system: sys(3),
+      status: "failed",
+      result: failed(sys(5), false),
+    });
+
+    const revert = { ...want, generation: 9, system: sys(1), at: 90_000, driftBefore: 50_000 };
+
+    expect(Hosts.driftSince(revert, [broken, applied], undefined)).toBe(50_000);
+    expect(
+      Hosts.driftSince(
+        revert,
+        [broken, applied],
+        kept(sys(5), { pending: false, settled: ["job-6"] }),
+      ),
+    ).toBe(50_000);
   });
 
   it("counts a host that boots something else as drifting", () => {
