@@ -11,7 +11,14 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -631,6 +638,10 @@ describe("an evaluation on an agent", () => {
               [`trace: calder-flake-${tag}`, `trace: calder-derivation-${tag} ${report}`],
             );
           }
+
+          // `nix build --out-link` of the derivation roots it, as the agent's evaluation asks.
+          if (argv.includes("--out-link"))
+            symlinkSync(argv.at(-1)!, argv[argv.indexOf("--out-link") + 1]!);
 
           return answer([]);
         });
