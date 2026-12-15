@@ -804,6 +804,8 @@ export class AgentRpcs extends RpcGroup.make(
       system: Schema.NullOr(HostSystem).pipe(
         Schema.withDecodingDefaultKey(Effect.succeed<HostSystem | null>(null)),
       ),
+      /** Its deploy workers write the host's record of switches (Deploy `reading`). Older agents send none. */
+      records: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
       /**
        * Bytes its jobs may hold together (`calder agent --memory`): it takes a job only while the job's
        * expected peak fits beside what its running jobs reserved. Without it, only `slots` count.

@@ -70,7 +70,7 @@ interface Connection {
   readonly orders: Queue.Queue<AgentOrder, Unauthorized | Cause.Done>;
   /** The socket its `work` call came on (Effect RPC's client id, which rises within a controller run). */
   readonly socket: number;
-  /** Its readings carry the host's record of switches, so its workers write it. */
+  /** Its deploy workers write the host's record of switches (its `work` call's `records`). */
   readonly records: boolean;
 }
 
@@ -499,6 +499,7 @@ export class Agents extends Context.Service<
         readonly pools?: ReadonlyArray<Pool>;
         readonly deploys?: string | null;
         readonly system?: HostSystem | null;
+        readonly records?: boolean;
         readonly memory?: number | null;
         readonly each?: number | null;
         readonly host?: string | null;
@@ -2005,7 +2006,7 @@ export const make = (
                 refusing: agent.refusing ?? null,
                 orders,
                 socket,
-                records: agent.system?.pending !== undefined,
+                records: agent.records === true,
               };
 
               connections.set(auth.name, connection);
