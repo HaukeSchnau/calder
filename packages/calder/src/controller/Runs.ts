@@ -296,6 +296,14 @@ export const RefuseAfterStart = Context.Reference<Duration.Input>(
   { defaultValue: () => "3 minutes" },
 );
 
+/**
+ * How long the controller checks and roots the derivations an evaluation's worker reports as it goes
+ * (`reported`) before it refuses the report.
+ */
+export const ReportLimit = Context.Reference<Duration.Input>("calder/controller/ReportLimit", {
+  defaultValue: () => "30 seconds",
+});
+
 /** RunsCore, and what takes the builds a run's evaluation reports before it ends (WorkerServer `evaluated`). */
 export const layerCore = Layer.effectContext(
   Effect.gen(function* () {
@@ -312,6 +320,7 @@ export const layerCore = Layer.effectContext(
     const projects = yield* Projects;
     const spawner = yield* Exec.SpawnerTag;
     const registered = yield* Roots.Registered;
+    const reportLimit = yield* ReportLimit;
     const cache = yield* Cache;
     const hosts = yield* Hosts.Hosts;
     const comments = yield* Comments;
@@ -2777,9 +2786,11 @@ export const layerCore = Layer.effectContext(
           })
         : Effect.void;
 
-    /** The derivations of `drvs` this host's store lacks. */
+    /** The derivations of `drvs` this host's store lacks. Interrupted, it ends within seconds. */
     const invalid = (drvs: ReadonlyArray<string>) =>
-      Exec.exec(["nix-store", "--check-validity", "--print-invalid", ...only(drvs)]).pipe(
+      Exec.exec(["nix-store", "--check-validity", "--print-invalid", ...only(drvs)], {
+        forceKillAfter: "5 seconds",
+      }).pipe(
         // A path that isn't a store path never went to nix-store, and isn't valid.
         Effect.map((r) =>
           r.exitCode === 0
@@ -3302,13 +3313,28 @@ export const layerCore = Layer.effectContext(
           named.length === 0
         )
           return [];
-        const missing = new Set(yield* invalid(named.map(([, d]) => d.drv)));
 
-        const held = yield* rooted(
-          run,
-          named.flatMap(([, d]) => (missing.has(d.drv) ? [] : [d.drv])),
-        );
+        // `finish` waits for the report, so a store that stops answering would hold the ended run's roots and
+        // its retry: the report gets `ReportLimit`, its commands' exit included (`invalid`, `rooted`). One
+        // out of time takes nothing, and its builds wait for the evaluation's result.
+        const checked = yield* Effect.gen(function* () {
+          const missing = new Set(yield* invalid(named.map(([, d]) => d.drv)));
 
+          return yield* rooted(
+            run,
+            named.flatMap(([, d]) => (missing.has(d.drv) ? [] : [d.drv])),
+          );
+        }).pipe(Effect.timeoutOption(reportLimit));
+
+        if (Option.isNone(checked)) {
+          yield* Effect.logWarning(
+            `${runId}: this host's store didn't check and root the derivations of ${named.length} builds its evaluation reported in time; they wait for its result`,
+          );
+
+          return [];
+        }
+
+        const held = checked.value;
         const derivations = Object.fromEntries(named.filter(([, d]) => held.has(d.drv)));
         const refused = new Set(Object.keys(builds.derivations).filter((n) => !(n in derivations)));
 
@@ -3992,8 +4018,17 @@ export const layerCore = Layer.effectContext(
             };
 
             // The uses its evaluation's worker found as it went stay out of the plan (`applyEvaluated`): it
-            // waits for them, but only the plan's, which its evaluation's result adds to, can block it.
-            if ((yield* unpassed([...evaluated.needs, ...found])).length > 0) {
+            // waits for them until one didn't pass or the evaluation ended, whose result may drop one, such as
+            // a use the worker found before it got the build between them. Only the plan's, which that result
+            // adds to, can block it.
+            const provisional = yield* Effect.raceFirst(
+              unpassed([...evaluated.needs, ...found]).pipe(
+                Effect.map((failed) => (failed.length === 0 ? "passed" : "failed")),
+              ),
+              Deferred.await(result).pipe(Effect.as("evaluated")),
+            );
+
+            if (provisional !== "passed") {
               yield* Deferred.await(result);
               const needs = Rows.spec((yield* db(Rows.loadStep(runId, name))) ?? now).needs;
 

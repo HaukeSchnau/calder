@@ -282,17 +282,22 @@ export const push = (store: string, drvs: ReadonlyArray<string>) =>
     if (drvs.length === 0) return { ok: true, message: "nothing to push" };
     const started = Date.now();
 
-    const copy = yield* Exec.exec([
-      "nix",
-      "--extra-experimental-features",
-      "nix-command",
-      "copy",
-      "--derivation",
-      "--to",
-      store,
-      "--",
-      ...drvs,
-    ]);
+    // The worker's stop of a push answers once the copy exited, and the worker waits for that at most 20 s
+    // before it gives up on its roots (Steps.ts `push`).
+    const copy = yield* Exec.exec(
+      [
+        "nix",
+        "--extra-experimental-features",
+        "nix-command",
+        "copy",
+        "--derivation",
+        "--to",
+        store,
+        "--",
+        ...drvs,
+      ],
+      { forceKillAfter: "5 seconds" },
+    );
 
     return copy.exitCode === 0
       ? {

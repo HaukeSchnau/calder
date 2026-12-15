@@ -1,3 +1,4 @@
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -41,6 +42,8 @@ export interface Options {
   readonly cwd?: string;
   readonly env?: Record<string, string | undefined>;
   readonly stdin?: string;
+  /** How long an interrupted command has after SIGTERM before SIGKILL; without it, as long as it takes. */
+  readonly forceKillAfter?: Duration.Input;
 }
 
 // A child's stdin is a socket unless ignored, and NixOS's bash takes a socket on stdin for sshd and
@@ -51,6 +54,7 @@ const command = (argv: ReadonlyArray<string>, options: Options) =>
     ...(options.env === undefined ? {} : { env: options.env, extendEnv: true }),
     stdin:
       options.stdin === undefined ? "ignore" : Stream.make(new TextEncoder().encode(options.stdin)),
+    ...(options.forceKillAfter === undefined ? {} : { forceKillAfter: options.forceKillAfter }),
   });
 
 /** Runs a command to completion and returns stdout. Fails with its stderr on a non-zero exit. */

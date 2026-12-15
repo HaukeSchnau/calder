@@ -79,9 +79,10 @@ const pushBytes = 2 * 1024 ** 2;
  * `POST /push` with `{ "drvs": [...] }` has the agent push those derivations to the controller's store and
  * answers with `Pushed`, so the store's key never enters the worker's sandbox: one push at a time, which
  * `push` ends once its `signal` aborts, when the scope closes or the worker asks with `POST /push/stop`,
- * which answers once the push ended. With `publish`, for a build's worker, `POST
- * /publish` has the agent publish the outputs of the derivation the job builds to the binary cache and
- * answers with `Published`, one publish at a time, which also ends with the scope. Closes with the scope.
+ * which answers once the push ended and refuses every push after. With `publish`, for a build's worker,
+ * `POST /publish` has the agent publish the outputs of the derivation the job builds to the binary cache
+ * and answers with `Published`, one publish at a time, which also ends with the scope. Closes with the
+ * scope.
  */
 export const serve = (
   path: string,
@@ -95,11 +96,11 @@ export const serve = (
     Effect.sync(() => {
       if (existsSync(path)) rmSync(path);
       const base = controller.replace(/\/$/, "");
-      // The job's push, which runs as the agent and outside the job's limits, ends with the job.
+      // The job's push, which runs as the agent and outside the job's limits, ends with the job, or once
+      // its worker stops, after which none starts.
       const ended = new AbortController();
-
-      let pushing: { readonly stop: AbortController; readonly answered: Promise<unknown> } | null =
-        null;
+      const stopped = new AbortController();
+      let pushing: Promise<unknown> | null = null;
 
       // The publish that runs, which the scope waits for once it aborted it: its command still holds the
       // agent's build slot until it exited.
@@ -126,7 +127,6 @@ export const serve = (
               return refuse(411, "a push says its length");
 
             if (pushing !== null) return refuse(409, "a push of this job's runs already");
-            const stop = new AbortController();
             // It answers once the derivations are in the store, minutes later for a large closure.
             server.timeout(request, 0);
 
@@ -136,28 +136,32 @@ export const serve = (
                 const drvs =
                   typeof body === "object" && body !== null && "drvs" in body ? body.drvs : null;
 
+                if (stopped.signal.aborted)
+                  return refuse(409, "this job's worker stopped its pushes");
+
                 return Array.isArray(drvs) &&
                   drvs.length <= pushLimit &&
                   drvs.every((d) => typeof d === "string")
                   ? push(
                       drvs as ReadonlyArray<string>,
-                      AbortSignal.any([ended.signal, stop.signal]),
+                      AbortSignal.any([ended.signal, stopped.signal]),
                     ).then((pushed) => Response.json(pushed, { status: pushed.ok ? 200 : 502 }))
                   : refuse(400, `expected { "drvs": [...] } of at most ${pushLimit}`);
               })
               .catch((error: unknown) => refuse(400, String(error)));
 
-            pushing = { stop, answered };
+            pushing = answered;
 
             return answered.finally(() => (pushing = null));
           }
 
-          // A worker that stops holds its roots of the derivations until the push it asked for ended.
+          // A worker that stops holds its roots of the derivations until the push it asked for ended, which
+          // this answers once it has, also when that push's request is still on its way.
           if (url.pathname === "/push/stop" && push !== null && request.method === "POST") {
-            pushing?.stop.abort();
+            stopped.abort();
             server.timeout(request, 0);
 
-            return (pushing?.answered ?? Promise.resolve()).then(() =>
+            return (pushing ?? Promise.resolve()).then(() =>
               Response.json({ ok: true, message: "the push ended" } satisfies Pushed),
             );
           }

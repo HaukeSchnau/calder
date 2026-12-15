@@ -1,3 +1,4 @@
+import type { Domain } from "@calder-ci/api";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import type * as Duration from "effect/Duration";
@@ -12,6 +13,7 @@ import { join } from "node:path";
 import { vi } from "vite-plus/test";
 import type { Job, JobResult, PlannedStep } from "#/Protocol.ts";
 import { Live } from "#/controller/Live.ts";
+import * as Rows from "#/controller/Rows.ts";
 import { RunsCore } from "#/controller/Runs.ts";
 import { Reported } from "#/controller/WorkerServer.ts";
 import { drive, step } from "./drive.ts";
@@ -845,5 +847,140 @@ describe("a run's builds, evaluated together", () => {
         expect(steps.get("c")?.status).toBe("died");
         expect(steps.get("a")?.status).toBe("passed");
       }),
+  );
+
+  it.live("build once the result drops a use the worker found through a build it then reused", () =>
+    Effect.gen(function* () {
+      const evaluating = yield* Deferred.make<void>();
+      const reported = yield* Deferred.make<void>();
+      const leaf = yield* Deferred.make<void>();
+      let builtBeforeLeaf: boolean | undefined;
+
+      const { steps } = yield* drive({
+        steps: [build("c"), build("a"), build("b")],
+        evaluator: true,
+        // c builds in one slot while a may in the other.
+        buildSlots: 2,
+        stateDir: state(),
+        valid: (path) => path.endsWith(".drv"),
+        cache: {
+          has: (path) => Effect.succeed(path === derivation("b").out),
+          publish: () => Effect.void,
+          pin: () => Effect.succeed(true),
+        },
+        work: (name, _emit, _gate, job) =>
+          job.evaluate !== undefined
+            ? Deferred.succeed(evaluating, undefined).pipe(Effect.andThen(Deferred.await(reported)))
+            : name === "c"
+              ? Deferred.await(leaf)
+              : name === "a"
+                ? Effect.sync(() => void (builtBeforeLeaf = !Deferred.isDoneUnsafe(leaf)))
+                : Effect.void,
+        // a uses b, whose output exists, and b uses c.
+        result: (_name, job) =>
+          job.evaluate === undefined
+            ? undefined
+            : { ...evaluated(["a", "b", "c"]), uses: { a: ["b"], b: ["c"] } },
+        meanwhile: Effect.gen(function* () {
+          yield* Deferred.await(evaluating);
+          const { reported: report } = yield* Reported;
+          // The worker got c and a before b, so it found that a uses c.
+          yield* report("app-2", { derivations: { c: derivation("c") }, uses: {} }, pool);
+
+          yield* report(
+            "app-2",
+            { derivations: { a: derivation("a"), c: derivation("c") }, uses: { a: ["c"] } },
+            pool,
+          );
+
+          yield* Deferred.succeed(reported, undefined);
+          const sql = yield* SqlClient.SqlClient;
+
+          // c builds until a ended, or for 3 s.
+          yield* sql<{
+            status: Domain.StepStatus;
+          }>`select status from steps where run_id = 'app-2' and name = 'a'`.pipe(
+            Effect.repeat({
+              until: (rows) => rows[0] !== undefined && Rows.terminal(rows[0].status),
+              schedule: Schedule.spaced("10 millis"),
+            }),
+            Effect.timeoutOption("3 seconds"),
+            Effect.orDie,
+          );
+        }).pipe(Effect.ensuring(Deferred.succeed(leaf, undefined))),
+      });
+
+      expect(steps.get("b")?.status).toBe("reused");
+      expect(steps.get("a")?.status).toBe("passed");
+      expect(builtBeforeLeaf).toBe(true);
+    }),
+  );
+
+  it.live("end the run without the report whose store stopped answering, which it refuses", () =>
+    Effect.gen(function* () {
+      const stateDir = state();
+      const evaluating = yield* Deferred.make<void>();
+      const checking = yield* Deferred.make<void>();
+      const answered = yield* Deferred.make<void>();
+      const done = yield* Deferred.make<void>();
+      let stalls = 1;
+      let ended: { readonly finished: boolean; readonly rooted: boolean } | undefined;
+      let refused: Option.Option<ReadonlyArray<string>> | undefined;
+
+      const { steps } = yield* drive({
+        steps: [build("a")],
+        evaluator: true,
+        stateDir,
+        reportLimit: "300 millis",
+        valid: (path) => path === derivation("a").drv,
+        // The store's first check of the derivation never answers, until the test ends.
+        beforeValidity: Effect.suspend(() =>
+          stalls-- > 0
+            ? Deferred.succeed(checking, undefined).pipe(Effect.andThen(Deferred.await(answered)))
+            : Effect.void,
+        ),
+        work: (_name, _emit, _gate, job) =>
+          job.evaluate === undefined
+            ? Effect.void
+            : Deferred.succeed(evaluating, undefined).pipe(Effect.andThen(Deferred.await(done))),
+        result: (_name, job) => (job.evaluate === undefined ? undefined : evaluated(["a"])),
+        meanwhile: Effect.gen(function* () {
+          yield* Deferred.await(evaluating);
+
+          const report = yield* Effect.forkChild(
+            (yield* Reported).reported(
+              "app-2",
+              { derivations: { a: derivation("a") }, uses: {} },
+              pool,
+            ),
+          );
+
+          yield* Deferred.await(checking);
+          // a takes its derivation from the result, builds, and the run ends.
+          yield* Deferred.succeed(done, undefined);
+          const sql = yield* SqlClient.SqlClient;
+          const roots = join(stateDir, "derivations", "app-2");
+
+          const finished = yield* sql<{
+            finished_at: number | null;
+          }>`select finished_at from runs where id = 'app-2'`.pipe(
+            Effect.repeat({
+              until: (rows) => (rows[0]?.finished_at ?? null) !== null && !existsSync(roots),
+              schedule: Schedule.spaced("10 millis"),
+            }),
+            Effect.timeoutOption("3 seconds"),
+            Effect.orDie,
+          );
+
+          ended = { finished: Option.isSome(finished), rooted: existsSync(roots) };
+          yield* Deferred.succeed(answered, undefined);
+          refused = yield* Fiber.join(report).pipe(Effect.timeoutOption("3 seconds"));
+        }).pipe(Effect.ensuring(Deferred.succeed(answered, undefined))),
+      });
+
+      expect(ended).toEqual({ finished: true, rooted: false });
+      expect(refused).toEqual(Option.some([]));
+      expect(steps.get("a")?.status).toBe("passed");
+    }),
   );
 });

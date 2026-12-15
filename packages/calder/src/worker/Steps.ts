@@ -564,16 +564,41 @@ const streaming = (what: NonNullable<StepJob["evaluate"]>) =>
     };
   });
 
+/**
+ * Hears why a push through the agent may still copy what the evaluation's roots hold: the agent never said
+ * it ended. Those roots then stay (`withDerivationRoots`).
+ */
+const Unended = Context.Reference<(why: string) => Effect.Effect<void>>(
+  "calder/worker/Steps/Unended",
+  { defaultValue: () => () => Effect.void },
+);
+
+/**
+ * Roots the evaluation's derivations in a directory of the job's, which it removes once the evaluation
+ * ended, unless a push through the agent may still copy them (`Unended`): the pool's retention removes it
+ * then, once no job of the pool runs (agent-retention.py).
+ */
 const withDerivationRoots = <A, E, R>(evaluation: Effect.Effect<A, E, R>) =>
   Effect.gen(function* () {
-    const { id, remote } = yield* Job;
+    const { id, remote, log } = yield* Job;
 
     if (remote === null) return yield* evaluation;
     const dir = join(remote.workspaces, ".derivations", id);
+    let kept: string | null = null;
 
     return yield* evaluation.pipe(
       Effect.provideService(Resolve.DerivationRoots, dir),
-      Effect.ensuring(Effect.sync(() => rmSync(dir, { recursive: true, force: true }))),
+      Effect.provideService(Unended, (why) => Effect.sync(() => void (kept ??= why))),
+      Effect.ensuring(
+        Effect.suspend(() =>
+          kept === null
+            ? Effect.sync(() => rmSync(dir, { recursive: true, force: true }))
+            : log(
+                "calder",
+                `keeps the roots of its derivations, which a push may still copy: ${kept}`,
+              ),
+        ),
+      ),
     );
   });
 
@@ -707,6 +732,10 @@ const push = (drvs: ReadonlyArray<string>) =>
     if (remote === null || drvs.length === 0) return { ok: true, said: null } as const;
 
     if (remote.store === undefined && remote.bridged === true) {
+      const unended = yield* Unended;
+
+      // The agent answers once its copy ended. A broken connection says nothing of the copy, which runs on
+      // until the job ends (ControllerProxy `serve`).
       const answer = fetch(`${remote.url}/push`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -721,6 +750,7 @@ const push = (drvs: ReadonlyArray<string>) =>
           } | null;
 
           return {
+            answered: true,
             ok: response.ok && body?.ok === true,
             message:
               typeof body?.message === "string"
@@ -729,23 +759,25 @@ const push = (drvs: ReadonlyArray<string>) =>
           };
         })
         .catch((error: unknown) => ({
+          answered: false,
           ok: false,
           message: `the agent couldn't be asked: ${error instanceof Error ? error.message : String(error)}`,
         }));
 
-      // The agent's copy runs on until the job ends (ControllerProxy `serve`), so this host's roots hold
-      // until it answers. A worker that stops asks it to stop too, within its 30 seconds to stop (Agent
-      // `runInUnit`).
+      // This host's roots hold until the agent said its copy ended (`withDerivationRoots`). A worker that
+      // stops asks the agent to stop too, within its 30 seconds to stop (Agent `runInUnit`).
       const asked = yield* Effect.promise(() => answer).pipe(
         Effect.onInterrupt(() =>
-          Effect.promise(() =>
-            fetch(`${remote.url}/push/stop`, { method: "POST" }).then(
-              () => answer,
-              () => answer,
+          stopped(remote.url, answer).pipe(
+            Effect.timeout("20 seconds"),
+            Effect.catch(() =>
+              unended("the agent didn't say its push ended within 20 s of the stop"),
             ),
-          ).pipe(Effect.timeoutOption("20 seconds"), Effect.asVoid),
+          ),
         ),
       );
+
+      if (!asked.answered) yield* unended(asked.message);
 
       return asked.ok
         ? ({ ok: true, said: `: ${asked.message}` } as const)
@@ -776,6 +808,30 @@ const push = (drvs: ReadonlyArray<string>) =>
       ? ({ ok: true, said: ` in ${Math.round((Date.now() - started) / 1000)} s` } as const)
       : ({ ok: false, message: copy.stderr.trim().split("\n").slice(-3).join(" ") } as const);
   });
+
+/**
+ * Asks the agent to stop the push `answer` waits for, and succeeds once the agent said that push ended, in
+ * its answer to the stop, which an agent older than the stop answers 404, or to the push.
+ */
+const stopped = (url: string, answer: Promise<{ readonly answered: boolean }>) => {
+  const ended = (said: () => Promise<boolean>) =>
+    Effect.flatMap(Effect.promise(said), (yes) => (yes ? Effect.void : Effect.fail("unsaid")));
+
+  return Effect.race(
+    ended(() =>
+      // Bun's server resets a request without a body after its 10 s idle timeout, whatever its handler sets.
+      fetch(`${url}/push/stop`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      }).then(
+        (response) => response.ok,
+        () => false,
+      ),
+    ),
+    ended(() => answer.then(({ answered }) => answered)),
+  );
+};
 
 // ----------------------------------------------------------------------------------------------- task
 

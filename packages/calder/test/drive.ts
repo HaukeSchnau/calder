@@ -36,6 +36,7 @@ import {
   InfrastructureRetries,
   layerCore,
   RefuseAfterStart,
+  ReportLimit,
   RouseAfterStart,
   type RunsCore,
   SpillEvery,
@@ -208,6 +209,8 @@ export interface Drive {
   readonly stateDir?: string;
   /** How many plan slots the controller has, one by default. */
   readonly planSlots?: number;
+  /** How many build slots the controller has, one by default. */
+  readonly buildSlots?: number;
   /** Bytes one of the controller's jobs may hold (Config `jobs.memory`), unlimited by default. */
   readonly jobMemory?: number;
   /**
@@ -270,6 +273,8 @@ export interface Drive {
   readonly rouseAfterStart?: Duration.Input;
   /** RefuseAfterStart: none, unless a test asks for the controller's wait for agents. */
   readonly refuseAfterStart?: Duration.Input;
+  /** ReportLimit: the controller's own unless a test asks for less. */
+  readonly reportLimit?: Duration.Input;
   /**
    * What `nix-store --check-validity --print-invalid` finds valid, such as an evaluator agent's derivations, and
    * what `nix-store --realise` can make valid; without it, the store answers nothing.
@@ -334,6 +339,7 @@ export const drive = ({
   placementKey,
   stateDir,
   planSlots,
+  buildSlots,
   jobMemory,
   hostMemory,
   nix,
@@ -344,6 +350,7 @@ export const drive = ({
   takes = () => Effect.succeed(true),
   rouseAfterStart = "0 millis",
   refuseAfterStart = "0 millis",
+  reportLimit,
   adoptedEvaluations = [],
   adoptedOn,
   adoptedBuild,
@@ -618,12 +625,15 @@ export const drive = ({
           ? { cache: { url: "http://cache.test", publish: ["nix-cache-publish"] } }
           : {}),
         ...(stateDir === undefined ? {} : { stateDir }),
-        ...(planSlots === undefined && jobMemory === undefined && hostMemory === undefined
+        ...(planSlots === undefined &&
+        buildSlots === undefined &&
+        jobMemory === undefined &&
+        hostMemory === undefined
           ? {}
           : {
               jobs: {
                 mode: "process",
-                slots: { plans: planSlots ?? 1, builds: 1, tasks: 1, actions: 1 },
+                slots: { plans: planSlots ?? 1, builds: buildSlots ?? 1, tasks: 1, actions: 1 },
                 ...(jobMemory === undefined ? {} : { memory: jobMemory }),
                 ...(hostMemory === undefined ? {} : { headroom: 1 }),
               },
@@ -636,6 +646,7 @@ export const drive = ({
       ...(hostMemory === undefined ? [] : [Layer.succeed(HostLive)(() => hostMemory.live())]),
       Layer.succeed(RouseAfterStart)(rouseAfterStart),
       Layer.succeed(RefuseAfterStart)(refuseAfterStart),
+      ...(reportLimit === undefined ? [] : [Layer.succeed(ReportLimit)(reportLimit)]),
       Layer.succeed(Workflow.GiteaPatience)({ within: "1 second", again: "20 millis" }),
       Live.layer,
       Layer.succeed(Agents)({
