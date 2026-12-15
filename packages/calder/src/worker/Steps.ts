@@ -395,6 +395,14 @@ export const evaluate = (job: StepJob, what: NonNullable<StepJob["evaluate"]>) =
   Effect.gen(function* () {
     const { log } = yield* Job;
     const say = (text: string) => log("calder", text);
+
+    // This worker drops its roots of the derivations once it stops, which a push still copying would need.
+    if (!(yield* pushesHoldRoots))
+      return {
+        _tag: "Died",
+        message:
+          "this worker's agent is older than it and holds no roots of what it pushes, so the controller evaluates these builds",
+      } satisfies JobResult;
     const repo = yield* Repo.make(job.run.mirror, job.run.revision);
     const recorder = yield* Resolve.recorder(job.run, repo);
     const attrs = [...new Set(what.builds.map((b) => b.attr))];
@@ -506,15 +514,6 @@ const streaming = (what: NonNullable<StepJob["evaluate"]>) =>
     /** Derivations it pushed that the controller holds roots of, and the closures it found uses from. */
     const pushed = new Set<string>();
     const closures = new Map<string, ReadonlySet<string>>();
-
-    // An evaluation that stops drops its roots at once, which an agent's push still copying needs unless it
-    // holds its own: an older agent gets no push before the end, as before.
-    if (!(yield* pushesHoldRoots))
-      return {
-        reported: () => Effect.void,
-        drained: Effect.succeed(pushed as ReadonlySet<string>),
-        closures,
-      };
     const known = [...what.planned];
     /** The derivations it reported, by build: an edge to one names it again (Runs `applyEvaluated`). */
     const given = new Map<string, Resolve.Derivation>();
@@ -734,7 +733,7 @@ const push = (drvs: ReadonlyArray<string>) =>
 
     if (remote.store === undefined && remote.bridged === true) {
       // The agent holds roots of what it copies until its copy ended (Agent `push`), so this host's may go
-      // whenever this stops. An older agent holds none, and gets only the push at the end (`streaming`).
+      // whenever this stops. An older agent holds none, and gets no push (`evaluate`).
       const asked = yield* Effect.promise(() =>
         fetch(`${remote.url}/push`, {
           method: "POST",

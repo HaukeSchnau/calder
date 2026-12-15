@@ -7,7 +7,7 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as SqlClient from "effect/sql/SqlClient";
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { vi } from "vite-plus/test";
@@ -16,6 +16,7 @@ import { Live } from "#/controller/Live.ts";
 import * as Rows from "#/controller/Rows.ts";
 import { RunsCore } from "#/controller/Runs.ts";
 import { Reported } from "#/controller/WorkerServer.ts";
+import { Runs } from "#/controller/Workflow.ts";
 import { drive, step } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -68,6 +69,14 @@ const task = (name: string): PlannedStep => ({
     platform: null,
   },
 });
+
+/** The roots in `dir` and the directories below it. */
+const links = (dir: string) =>
+  existsSync(dir)
+    ? readdirSync(dir, { recursive: true, withFileTypes: true }).flatMap((entry) =>
+        entry.isSymbolicLink() ? [join(entry.parentPath, entry.name)] : [],
+      )
+    : [];
 
 /** The controller's state directory, where it roots each run's derivations. */
 const state = () => mkdtempSync(join(tmpdir(), "calder-streamed-evaluation-"));
@@ -985,5 +994,109 @@ describe("a run's builds, evaluated together", () => {
       expect(refused).toEqual(Option.some([]));
       expect(steps.get("a")?.status).toBe("passed");
     }),
+  );
+
+  it.live.each(["out of time", "whose worker went"] as const)(
+    "keep the run, begun again, free of roots a report %s made once it gave up",
+    (end) =>
+      Effect.gen(function* () {
+        const stateDir = state();
+        const roots = join(stateDir, "derivations", "app-2");
+        // The worker reported a derivation of a that the run's result doesn't keep.
+        const reported = derivation("a", "1");
+        const evaluating = yield* Deferred.make<void>();
+        const rooting = yield* Deferred.make<void>();
+        const rooted = yield* Deferred.make<void>();
+        const done = yield* Deferred.make<void>();
+        const again = yield* Deferred.make<void>();
+        const ended = yield* Deferred.make<void>();
+        let builds = 0;
+        let left: ReadonlyArray<string> | undefined;
+
+        const { steps } = yield* drive({
+          steps: [build("a")],
+          evaluator: true,
+          stateDir,
+          reportLimit: end === "out of time" ? "300 millis" : "1 minute",
+          valid: (path) => path === derivation("a").drv || path === reported.drv,
+          // The report's root comes only once the run began again, as from a command stuck past SIGKILL.
+          beforeRooting: (drvs) =>
+            drvs.includes(reported.drv)
+              ? Deferred.succeed(rooting, undefined).pipe(Effect.andThen(Deferred.await(rooted)))
+              : Effect.void,
+          work: (_name, _emit, _gate, job) =>
+            job.evaluate !== undefined
+              ? Deferred.succeed(evaluating, undefined).pipe(Effect.andThen(Deferred.await(done)))
+              : ++builds === 1
+                ? Effect.void
+                : Deferred.succeed(again, undefined).pipe(Effect.andThen(Deferred.await(ended))),
+          // The first build's builder dies, so the run fails and begins again.
+          result: (_name, job) =>
+            job.evaluate !== undefined
+              ? evaluated(["a"])
+              : builds === 1
+                ? { _tag: "Died", message: "builder lost" }
+                : undefined,
+          meanwhile: Effect.gen(function* () {
+            yield* Deferred.await(evaluating);
+
+            const report = yield* Effect.forkChild(
+              (yield* Reported).reported("app-2", { derivations: { a: reported }, uses: {} }, pool),
+            );
+
+            yield* Deferred.await(rooting);
+
+            if (end === "out of time") yield* Fiber.join(report);
+            else yield* Fiber.interrupt(report);
+
+            yield* Deferred.succeed(done, undefined);
+            const sql = yield* SqlClient.SqlClient;
+
+            yield* sql<{
+              finished_at: number | null;
+            }>`select finished_at from runs where id = 'app-2'`.pipe(
+              Effect.repeat({
+                until: (rows) => (rows[0]?.finished_at ?? null) !== null && !existsSync(roots),
+                schedule: Schedule.spaced("10 millis"),
+              }),
+              Effect.timeout("3 seconds"),
+              Effect.orDie,
+            );
+
+            yield* (yield* Runs).rerun("app-2").pipe(Effect.orDie);
+            yield* Deferred.await(again).pipe(Effect.timeout("3 seconds"), Effect.orDie);
+            yield* Deferred.succeed(rooted, undefined);
+            const held = Effect.sync(() => links(roots).map((link) => readlinkSync(link)));
+
+            // The late root shows, then goes with its report, while the run runs again.
+            yield* held.pipe(
+              Effect.repeat({
+                until: (l) => l.includes(reported.drv),
+                schedule: Schedule.spaced("10 millis"),
+              }),
+              Effect.timeoutOption("1 second"),
+            );
+
+            left = yield* held.pipe(
+              Effect.repeat({
+                until: (l) => !l.includes(reported.drv),
+                schedule: Schedule.spaced("10 millis"),
+              }),
+              Effect.timeoutOption("2 seconds"),
+              Effect.andThen(held),
+            );
+          }).pipe(
+            Effect.ensuring(
+              Deferred.succeed(rooted, undefined).pipe(
+                Effect.andThen(Deferred.succeed(ended, undefined)),
+              ),
+            ),
+          ),
+        });
+
+        expect(steps.get("a")?.status).toBe("passed");
+        expect(left).toBeDefined();
+        expect(left).not.toContain(reported.drv);
+      }),
   );
 });

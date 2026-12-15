@@ -295,9 +295,9 @@ describe("an agent's evaluation of a run's builds", () => {
   );
 
   it.live.each([
-    { agent: "an agent older than its pushes' own roots", says: 404, early: false },
-    { agent: "an agent whose pushes hold their own roots", says: 200, early: true },
-  ])("pushes as it goes through $agent: $early", ({ says, early }) => {
+    { agent: "an agent older than its pushes' own roots", says: 404, evaluates: false },
+    { agent: "an agent whose pushes hold their own roots", says: 200, evaluates: true },
+  ])("evaluates through $agent: $evaluates", ({ says, evaluates }) => {
     const fake = nix("300 millis");
     const reported: Array<string> = [];
 
@@ -325,10 +325,12 @@ describe("an agent's evaluation of a run's builds", () => {
       vi.stubGlobal("fetch", agent);
       const result: JobResult = yield* evaluate;
 
-      expect(result._tag).toBe("Evaluated");
-      expect(fake.seen.indexOf("pushed") < fake.seen.indexOf("nix eval ended")).toBe(early);
-      expect(reported.length > 0).toBe(early);
-      expect(sent(fake.copied)).toEqual(attrs.map(drvOf).toSorted());
+      // An older agent's copy would outlive this worker's roots, so it gets none, and the controller
+      // evaluates the builds.
+      expect(result._tag).toBe(evaluates ? "Evaluated" : "Died");
+      expect(fake.seen.indexOf("pushed") < fake.seen.indexOf("nix eval ended")).toBe(evaluates);
+      expect(reported.length > 0).toBe(evaluates);
+      expect(sent(fake.copied)).toEqual(evaluates ? attrs.map(drvOf).toSorted() : []);
     }).pipe(Effect.ensuring(Effect.sync(() => vi.unstubAllGlobals())));
   });
 });

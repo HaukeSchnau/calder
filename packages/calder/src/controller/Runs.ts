@@ -13,7 +13,8 @@ import * as Semaphore from "effect/Semaphore";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
-import { existsSync, readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, join } from "node:path";
 import * as Exec from "#/Exec.ts";
@@ -3316,26 +3317,42 @@ export const layerCore = Layer.effectContext(
           return [];
 
         // `finish` waits for the report, so a store that stops answering would hold the ended run's roots and
-        // its retry: the report waits for the store at most `ReportLimit`, and one out of time takes nothing,
-        // and its builds wait for the evaluation's result. Its commands end in the controller's scope, which
-        // a command the kernel can't kill would hold. One that roots late leaves a root in the run's
-        // directory, which its end or the controller's next start drops (`sweepDerivations`).
+        // its retry: the report waits for the store at most `ReportLimit`, and one out of time, or whose
+        // worker went, takes nothing, and its builds wait for the evaluation's result. Its commands then end
+        // in the controller's scope, which a command the kernel can't kill would hold, before the roots they
+        // made go, which are the report's own: a run that ended or began again meanwhile keeps none of them.
+        const dir = join(
+          Outputs.derivationRoots(config.stateDir),
+          run.id,
+          `report-${randomUUID()}`,
+        );
+
         const checking = yield* Effect.forkIn(
           Effect.gen(function* () {
             const missing = new Set(yield* invalid(named.map(([, d]) => d.drv)));
 
             return yield* rooted(
-              run,
+              dir,
               named.flatMap(([, d]) => (missing.has(d.drv) ? [] : [d.drv])),
             );
           }),
           scope,
         );
 
-        const checked = yield* Fiber.join(checking).pipe(Effect.timeoutOption(reportLimit));
+        const dropped = Effect.forkIn(
+          Fiber.interrupt(checking).pipe(
+            Effect.andThen(Effect.sync(() => rmSync(dir, { recursive: true, force: true }))),
+          ),
+          scope,
+        );
+
+        const checked = yield* Fiber.join(checking).pipe(
+          Effect.timeoutOption(reportLimit),
+          Effect.onInterrupt(() => Effect.asVoid(dropped)),
+        );
 
         if (Option.isNone(checked)) {
-          yield* Effect.forkIn(Fiber.interrupt(checking), scope);
+          yield* dropped;
 
           yield* Effect.logWarning(
             `${runId}: this host's store didn't check and root the derivations of ${named.length} builds its evaluation reported in time; they wait for its result`,
@@ -5367,10 +5384,14 @@ export const layerCore = Layer.effectContext(
         ),
       );
 
-    /** Roots `drvs` (`rootDerivations`) and returns the run's derivations Nix holds a root of now. */
-    const rooted = (run: Rows.RunRow, drvs: ReadonlyArray<string>) =>
-      rootDerivations(run, drvs).pipe(
-        Effect.andThen(Roots.held(join(Outputs.derivationRoots(config.stateDir), run.id))),
+    /** Roots `drvs` in `dir`, which `finish` drops with the run's, and returns those Nix holds a root of there now. */
+    const rooted = (dir: string, drvs: ReadonlyArray<string>) =>
+      Roots.rootDerivations(dir, drvs).pipe(
+        Effect.provideService(Exec.SpawnerTag, spawner),
+        Effect.catch((e) =>
+          Effect.logWarning(`could not keep derivations in ${dir} from the garbage collector`, e),
+        ),
+        Effect.andThen(Roots.held(dir)),
         Effect.provideService(Roots.Registered, registered),
         Effect.orElseSucceed(() => new Set<string>()),
       );

@@ -13,9 +13,9 @@ import type * as Duration from "effect/Duration";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
-import { mkdtempSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { type AgentUsage, Agents, make as makeAgents } from "#/controller/Agents.ts";
 import { Cache } from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
@@ -283,6 +283,11 @@ export interface Drive {
   /** What each `nix-store --check-validity` waits for before it answers, nothing by default. */
   readonly beforeValidity?: Effect.Effect<void>;
   /**
+   * What each `nix build --out-link` of the derivations given waits for before it links, nothing by
+   * default. It links once that ended, also when interrupted meanwhile, as a command stuck past SIGKILL may.
+   */
+  readonly beforeRooting?: (drvs: ReadonlyArray<string>) => Effect.Effect<void>;
+  /**
    * Of the derivations `valid` finds, those `nix build --out-link` roots and Nix registers a root of (Roots
    * `rootDerivations`) once `stateDir` exists: all of them by default.
    */
@@ -359,6 +364,7 @@ export const drive = ({
   adoptedPlan = false,
   valid,
   beforeValidity = Effect.void,
+  beforeRooting = () => Effect.void,
   roots = () => true,
 }: Drive) =>
   Effect.gen(function* () {
@@ -749,16 +755,18 @@ export const drive = ({
               .slice(command.args.indexOf("--") + 1)
               .every((drv) => valid(drv) && roots(drv));
 
-          if (rooted) {
+          // Nix makes the link's directory if it is gone.
+          const linked = Effect.sync(() => {
             const { args } = command as ChildProcess.StandardCommand;
             const link = args[args.indexOf("--out-link") + 1]!;
+            mkdirSync(dirname(link), { recursive: true });
 
             args.slice(args.indexOf("--") + 1).forEach((drv, i) => {
               const at = i === 0 ? link : `${link}-${i}`;
               symlinkSync(drv, at);
               symlinkSync(at, join(registry, Roots.registration(at)));
             });
-          }
+          });
 
           const realises =
             ChildProcess.isStandardCommand(command) &&
@@ -768,7 +776,15 @@ export const drive = ({
 
           return ChildProcess.isStandardCommand(command) &&
             (command.command === "nix-store" || collected || rooted)
-            ? Effect.succeed(
+            ? Effect.as(
+                rooted
+                  ? Effect.uninterruptible(
+                      Effect.andThen(
+                        beforeRooting(command.args.slice(command.args.indexOf("--") + 1)),
+                        linked,
+                      ),
+                    )
+                  : Effect.void,
                 ChildProcessSpawner.makeHandle({
                   pid: ChildProcessSpawner.ProcessId(1),
                   exitCode: Effect.succeed(

@@ -150,8 +150,7 @@ export const serve = (
             return answered.finally(() => (pushing = null));
           }
 
-          // An older agent's push holds no roots, and its worker pushes to it only at the end (Steps.ts
-          // `streaming`).
+          // An older agent's push holds no roots, and a worker pushes nothing to it (Steps.ts `evaluate`).
           if (url.pathname === "/push" && push !== null && request.method === "GET")
             return Response.json({
               ok: true,
