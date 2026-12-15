@@ -24,17 +24,20 @@ interface Follower {
 }
 
 /**
- * A run's or a step's lines: those `live` still keeps, and for every other step those `stored` has.
- * Live keeps a step's output only for a while after it ends, so a run's later steps can still be
- * there when its earlier ones are only in storage.
+ * A run's or a step's lines: of each step, those `stored` has from before the first line `live` keeps of
+ * it, then live's. Live keeps a step's output only for a while after it ends, so a run's later steps can
+ * still be there when its earlier ones are only in storage. And it has a step only from the first line
+ * this controller saw, so a step a restart adopted has its earlier lines only in storage.
  */
 export const combine = (
   live: ReadonlyArray<Domain.LogLine>,
   stored: ReadonlyArray<Domain.LogLine>,
 ): ReadonlyArray<Domain.LogLine> => {
-  const kept = new Set(live.map((l) => l.step));
+  const first = new Map<string, number>();
 
-  return [...live, ...stored.filter((l) => !kept.has(l.step))].toSorted(
+  for (const l of live) first.set(l.step, Math.min(first.get(l.step) ?? l.timestamp, l.timestamp));
+
+  return [...live, ...stored.filter((l) => l.timestamp < (first.get(l.step) ?? Infinity))].toSorted(
     (a, b) => a.timestamp - b.timestamp,
   );
 };
@@ -52,6 +55,8 @@ export class Live extends Context.Service<
     readonly publish: (change: Unsequenced<Domain.Change>) => Effect.Effect<void>;
     /** The seq of the last published change, for snapshots. */
     readonly seq: () => number;
+    /** When it began to keep lines: a step that started before has its earlier ones only in storage. */
+    readonly since: number;
     readonly changes: Stream.Stream<Domain.Change>;
     readonly append: (runId: string, line: Domain.LogLine) => void;
     readonly finish: (runId: string, step: string) => void;
@@ -76,6 +81,7 @@ export const layer = Layer.effect(Live)(
     /** Runs whose end was published lately, so following one that just ended stops at once. */
     const ended = new Set<string>();
     let seq = 0;
+    const since = Date.now();
     const id = (runId: string, step: string) => `${runId}/${step}`;
 
     const buffer = (runId: string, step: string) => {
@@ -113,6 +119,7 @@ export const layer = Layer.effect(Live)(
           return PubSub.publish(pubsub, { ...change, seq: ++seq } as Domain.Change);
         }).pipe(Effect.asVoid),
       seq: () => seq,
+      since,
       changes: Stream.fromPubSub(pubsub),
       append: (runId, line) => {
         const b = buffer(runId, line.step);

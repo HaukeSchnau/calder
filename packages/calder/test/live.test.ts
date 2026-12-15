@@ -69,11 +69,19 @@ describe("following a run's logs", () => {
 });
 
 describe("a run's lines", () => {
-  it("take each step from live while live keeps it, and the other steps from storage", () => {
+  it("take each step from live from its first line there, and the rest from storage", () => {
+    // A restart adopted mbp's step, so live has its lines only from the restart on.
     const live = [line("mbp", "building mbp", 3)];
-    const stored = [line("lint", "not formatted", 1), line("mbp", "building mbp, as stored", 2)];
+
+    const stored = [
+      line("lint", "not formatted", 1),
+      line("mbp", "realising mbp", 2),
+      line("mbp", "building mbp, as stored", 3),
+    ];
+
     expect(Live.combine(live, stored).map((l) => l.text)).toEqual([
       "not formatted",
+      "realising mbp",
       "building mbp",
     ]);
   });

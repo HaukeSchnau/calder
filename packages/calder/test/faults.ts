@@ -1167,6 +1167,7 @@ export const simulate = (scenario: Scenario) =>
         Layer.succeed(Live)({
           publish: () => Effect.void,
           seq: () => 0,
+          since: 0,
           changes: Stream.empty,
           append: () => undefined,
           finish: () => undefined,
