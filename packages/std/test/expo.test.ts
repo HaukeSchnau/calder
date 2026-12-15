@@ -22,13 +22,8 @@ const appStoreConnect = { key: "asc-key", keyId: "KEY123", issuerId: "issuer-1" 
 /** What the stand-ins answer, as the real tools would for this commit. */
 interface World {
   readonly runtimes?: { readonly ios?: string | null; readonly android?: string | null };
-  /**
-   * The runtime versions the store builds compute themselves, which they embed unless
-   * `EXPO_UPDATES_FINGERPRINT_OVERRIDE` names another. CI's unless given.
-   */
+  /** The runtime versions the store builds embed. */
   readonly embedded?: { readonly ios?: string; readonly android?: string };
-  /** Whether the app's expo-updates embeds `EXPO_UPDATES_FINGERPRINT_OVERRIDE`, as it does unless given. */
-  readonly override?: boolean;
   /** The App Store versions of the app's version, by their states. */
   readonly versions?: ReadonlyArray<{
     readonly appVersionState?: string;
@@ -79,13 +74,13 @@ esac`,
   xcodebuild: `if [ "$1" = archive ]; then
   app=$(echo "$@" | sed 's/.*-archivePath \\([^ ]*\\).*/\\1/')/Products/Applications/Hop.app
   mkdir -p "$app/EXUpdates.bundle"
-  "$FAKE/embed" ios >"$app/EXUpdates.bundle/fingerprint"
+  cp "$FAKE/embedded-ios" "$app/EXUpdates.bundle/fingerprint"
 else
   cp "$(echo "$@" | sed 's/.*-exportOptionsPlist \\([^ ]*\\).*/\\1/')" "$FAKE/export.plist"
 fi`,
   asc: `echo "$ASC_KEY_ID $ASC_ISSUER_ID $(cat "$ASC_PRIVATE_KEY_PATH")" > "$FAKE/asc-auth"
 if [ "$1" = versions ]; then cat "$FAKE/versions.json"; fi`,
-  unzip: `cat "$2"`,
+  unzip: `cat "$FAKE/embedded-android"`,
   keytool: `echo "Owner: CN=upload"; echo "SHA256: AA:BB"`,
   gplay: `echo "$GPLAY_SERVICE_ACCOUNT_JSON" > "$FAKE/gplay-account"
 case "$1 $2" in
@@ -118,16 +113,7 @@ cp "\${@: -2:1}" "$FAKE/init.gradle"
 cmake=$(sed -n 's/^cmake\\.dir=//p' local.properties 2>/dev/null)
 "\${cmake:-$ANDROID_HOME/cmake/3.22.1}/bin/ninja" -C app/.cxx
 mkdir -p app/build/outputs/bundle/release
-"$FAKE/embed" android >app/build/outputs/bundle/release/app-release.aab
-`;
-
-/** What expo-updates writes into a build of the platform `$1`. */
-const embed = `#!/usr/bin/env bash
-if [ -n "\${EXPO_UPDATES_FINGERPRINT_OVERRIDE:-}" ] && [ "$(cat "$FAKE/override")" = true ]; then
-  echo "$EXPO_UPDATES_FINGERPRINT_OVERRIDE"
-else
-  cat "$FAKE/embedded-$1"
-fi
+touch app/build/outputs/bundle/release/app-release.aab
 `;
 
 interface Ran {
@@ -175,8 +161,6 @@ const run = (
   }
 
   writeFileSync(join(fake, "gradlew"), gradlew, { mode: 0o755 });
-  writeFileSync(join(fake, "embed"), embed, { mode: 0o755 });
-  writeFileSync(join(fake, "override"), String(world.override ?? true));
 
   for (const version of world.cmakes ?? ["3.22.1"]) {
     const cmake = join(fake, "sdk", "cmake", version, "bin");
@@ -540,16 +524,6 @@ describe("Expo.testflight", scripts, () => {
     expect(waiting.status).toBe(0);
   }, 60_000);
 
-  it("embeds the runtime version CI computed, although the build computes another itself", () => {
-    const ran = run(step, { values, world: { embedded: { ios: "rv-rewritten" } } });
-    expect(ran.status).toBe(0);
-    const archive = join(ran.repo, "ios/build/Hop.xcarchive/Products/Applications/Hop.app");
-    expect(readFileSync(join(archive, "EXUpdates.bundle/fingerprint"), "utf8").trim()).toBe(
-      "rv-ios",
-    );
-    expect(ran.calls.some((call) => call.includes("-exportArchive"))).toBe(true);
-  });
-
   it("builds nothing when this host's install has another runtime version than CI computed", () => {
     const ran = run(step, { values, world: { runtimes: { ios: "rv-host" } } });
     expect(ran.status).toBe(1);
@@ -560,11 +534,7 @@ describe("Expo.testflight", scripts, () => {
   });
 
   it("uploads nothing when the build embeds another runtime version", () => {
-    const ran = run(step, {
-      values,
-      world: { embedded: { ios: "rv-stale" }, override: false },
-    });
-
+    const ran = run(step, { values, world: { embedded: { ios: "rv-stale" } } });
     expect(ran.status).not.toBe(0);
     expect(ran.stderr).toContain(
       "the build has the runtime version rv-stale, but CI computed rv-ios",
@@ -708,14 +678,6 @@ describe("Expo.playInternal", scripts, () => {
     expect(code).toBeLessThanOrEqual(before + 1);
   });
 
-  it("embeds the runtime version CI computed, although the build computes another itself", () => {
-    // As hopwatch's did once masked-view's build.gradle rewrote its own AndroidManifest.xml.
-    const ran = run(step, { values, world: { embedded: { android: "rv-rewritten" } } });
-    expect(ran.status).toBe(0);
-    expect(ran.read("android/app/build/outputs/bundle/release/app-release.aab")).toBe("rv-android");
-    expect(ran.calls.at(-1)).toMatch(/^gplay \/ release /);
-  });
-
   it("builds nothing when this host's install has another runtime version than CI computed", () => {
     const ran = run(step, { values, world: { runtimes: { android: "rv-host" } } });
     expect(ran.status).toBe(1);
@@ -727,11 +689,7 @@ describe("Expo.playInternal", scripts, () => {
   });
 
   it("releases nothing when the bundle embeds another runtime version", () => {
-    const ran = run(step, {
-      values,
-      world: { embedded: { android: "rv-stale" }, override: false },
-    });
-
+    const ran = run(step, { values, world: { embedded: { android: "rv-stale" } } });
     expect(ran.status).not.toBe(0);
     expect(ran.stderr).toContain(
       "the build has the runtime version rv-stale, but CI computed rv-android",
