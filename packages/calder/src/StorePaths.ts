@@ -3,8 +3,10 @@
  * whatever the flake's Nix made `drvPath` and `outPath`, so a pull request's flake could report
  * `--plugin-files` and have a Nix command load its code. `nix` takes `--` before them; `nix-store` reads
  * an argument that starts with `-` as an option even after `--`, so it gets only absolute paths (`only`).
+ * `nix build` reads `<drv>^<outputs>` as outputs to build, even after `--`, so a derivation's path may
+ * hold only what Nix allows in a store path's hash and name.
  */
-export const storeDrv = /^\/nix\/store\/[0-9a-z]{32}-[^/\s]+\.drv$/;
+export const storeDrv = /^\/nix\/store\/[0-9a-df-np-sv-z]{32}-[A-Za-z0-9+._?=-]+\.drv$/;
 export const storePath = /^\/nix\/store\/[0-9a-z]{32}-[^/\s]+$/;
 
 /** `paths` that are absolute, which no Nix command reads as an option. */
