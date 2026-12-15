@@ -695,10 +695,15 @@ const derivationsOf = (
               .map((attr) => [attr, known[attr] ?? null]),
           );
 
-          yield* keep(
+          const holding = yield* kept(
             [...hits.values()].flatMap((d) => (d === null ? [] : [d.drv])),
             log,
           );
+
+          const reported = yield* Reported;
+
+          for (const [attr, d] of hits)
+            if (d !== null && holding.has(d.drv)) yield* reported(attr, d);
           const missing = attrs.filter((attr) => !hits.has(attr));
 
           if (missing.length === 0)
@@ -1106,6 +1111,15 @@ export const DerivationRoots = Context.Reference<string | null>("calder/worker/D
   defaultValue: () => null,
 });
 
+/**
+ * Hears an attribute's derivation as the evaluation gets it, once this host holds a root of it (`kept`):
+ * from the cache, from each evaluator's report, and from an evaluation again of one whose root failed.
+ * An attribute it doesn't hear of still ends up in the result.
+ */
+export const Reported = Context.Reference<
+  (attr: string, derivation: Derivation) => Effect.Effect<void>
+>("calder/worker/Reported", { defaultValue: () => () => Effect.void });
+
 const keep = (drvs: ReadonlyArray<string>, log: Log) =>
   Effect.gen(function* () {
     const dir = yield* DerivationRoots;
@@ -1117,6 +1131,17 @@ const keep = (drvs: ReadonlyArray<string>, log: Log) =>
         log(`could not keep derivations from the garbage collector: ${e.message}`),
       ),
     );
+  });
+
+/** Roots `drvs` (`keep`) and returns those this host holds a root of now: all of them where nothing roots. */
+const kept = (drvs: ReadonlyArray<string>, log: Log) =>
+  Effect.gen(function* () {
+    yield* keep(drvs, log);
+    const dir = yield* DerivationRoots;
+
+    return dir === null
+      ? new Set(drvs)
+      : yield* held(dir).pipe(Effect.orElseSucceed(() => new Set<string>()));
   });
 
 /** `text` as a Nix string literal: JSON's quoting leaves `${` to Nix's interpolation. */
@@ -1257,7 +1282,11 @@ const evaluator = (
 
         if (bad !== null) refused.set(index, bad);
         // Before it counts, while this `nix eval` still holds it.
-        else if (derivation !== null) yield* keep([derivation.drv], beat.log);
+        else if (
+          derivation !== null &&
+          (yield* kept([derivation.drv], beat.log)).has(derivation.drv)
+        )
+          yield* (yield* Reported)(attrs[index]!, derivation);
         got.push(bad === null ? derivation : null);
 
         if (got.length < attrs.length && full()) return yield* Stopped.make();
@@ -2257,20 +2286,27 @@ export const directUses = (
   return edges;
 };
 
+/** `directUses` of `builds`, with the closures of their derivations kept in `closures` for the next call. */
 export const buildEdges = (
   builds: ReadonlyArray<{ readonly name: string; readonly drv: string }>,
+  closures: Map<string, ReadonlySet<string>> = new Map(),
 ) =>
   builds.length < 2
     ? Effect.succeed(new Map<string, Array<string>>())
     : Effect.forEach(
-        builds,
-        (b) =>
-          Exec.run(["nix-store", "--query", "--requisites", ...only([b.drv])]).pipe(
-            Effect.map((out) => [b.name, new Set(out.split("\n").filter(Boolean))] as const),
-            Effect.orElseSucceed(() => [b.name, new Set<string>()] as const),
+        [...new Set(builds.map((b) => b.drv))].filter((drv) => !closures.has(drv)),
+        (drv) =>
+          Exec.run(["nix-store", "--query", "--requisites", ...only([drv])]).pipe(
+            Effect.map((out) => new Set(out.split("\n").filter(Boolean))),
+            Effect.orElseSucceed(() => new Set<string>()),
+            Effect.map((closure) => void closures.set(drv, closure)),
           ),
-        { concurrency: 4 },
-      ).pipe(Effect.map((closures) => directUses(builds, new Map(closures))));
+        { concurrency: 4, discard: true },
+      ).pipe(
+        Effect.map(() =>
+          directUses(builds, new Map(builds.map((b) => [b.name, closures.get(b.drv)!]))),
+        ),
+      );
 
 /** The other Linux systems a portable task's dev shells evaluate for beside the run's own. */
 const othersOf = (system: string) =>

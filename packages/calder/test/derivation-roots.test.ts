@@ -121,7 +121,8 @@ const nix = (
   const commands: Array<ReadonlyArray<string>> = [];
   const asked: Array<ReadonlyArray<string>> = [];
   const evaluators: Array<number> = [];
-  const atPush: Array<ReadonlyArray<string>> = [];
+  /** What each push sent, and the roots held as it did. */
+  const atPush: Array<{ copied: ReadonlyArray<string>; rooted: ReadonlyArray<string> }> = [];
   /** The links Nix registered as roots, each also as Nix's registry holds it. */
   const registered = new Set<string>();
   const registry = mkdtempSync(join(tmpdir(), "calder-derivation-roots-registry-"));
@@ -249,7 +250,7 @@ const nix = (
       }
 
       if (argv.includes("copy")) {
-        atPush.push(kept());
+        atPush.push({ copied: drvs, rooted: kept() });
         exit = options.push ?? 0;
       }
 
@@ -292,10 +293,20 @@ const self = (remote: Job["Service"]["remote"]) =>
     id,
     token: "token",
     remote,
+    // The controller takes each build's derivation as it comes.
+    client: { evaluated: () => Effect.void },
     emit: () => Effect.void,
     log: () => Effect.void,
     redact: (t: string) => t,
   }) as unknown as Job["Service"];
+
+/** The derivations the pushes sent, and those of them that had no root as one sent them. */
+const sent = (atPush: ReturnType<typeof nix>["atPush"]) => ({
+  drvs: [...new Set(atPush.flatMap((p) => p.copied))].toSorted(),
+  unrooted: atPush.flatMap((p) => p.copied.filter((drv) => !p.rooted.includes(drv))),
+});
+
+const everyRooted = { drvs: attrs.map(drvOf).toSorted(), unrooted: [] };
 
 const onAgent = (options: Parameters<typeof nix>[1] = {}) => {
   const workspaces = mkdtempSync(join(tmpdir(), "calder-derivation-roots-"));
@@ -338,12 +349,13 @@ describe("an agent's evaluation", () => {
         const first: JobResult = yield* evaluate;
         expect(first._tag).toBe("Evaluated");
         expect(ran().filter((c) => c === "nix eval")).toHaveLength(1);
-        expect(atPush[0]?.toSorted()).toEqual(attrs.map(drvOf).toSorted());
+        expect(sent(atPush)).toEqual(everyRooted);
         expect(existsSync(roots)).toBe(false);
 
+        atPush.length = 0;
         yield* evaluate;
         expect(ran().filter((c) => c === "nix eval")).toHaveLength(1);
-        expect(atPush[1]?.toSorted()).toEqual(attrs.map(drvOf).toSorted());
+        expect(sent(atPush)).toEqual(everyRooted);
         expect(existsSync(roots)).toBe(false);
       }),
   );
@@ -355,7 +367,7 @@ describe("an agent's evaluation", () => {
       const result: JobResult = yield* evaluate;
 
       expect(result._tag).toBe("Died");
-      expect(atPush[0]?.toSorted()).toEqual(attrs.map(drvOf).toSorted());
+      expect(sent(atPush)).toEqual(everyRooted);
       expect(existsSync(roots)).toBe(false);
     }),
   );
@@ -371,7 +383,7 @@ describe("an agent's evaluation", () => {
 
       expect(result._tag).toBe("Evaluated");
       expect(asked).toEqual([attrs, lost]);
-      expect(atPush[0]?.toSorted()).toEqual(attrs.map(drvOf).toSorted());
+      expect(sent(atPush)).toEqual(everyRooted);
       expect(existsSync(roots)).toBe(false);
     }),
   );
@@ -386,7 +398,7 @@ describe("an agent's evaluation", () => {
         const result: JobResult = yield* evaluate;
 
         expect(result._tag).toBe("Evaluated");
-        expect(atPush[0]?.toSorted()).toEqual(attrs.map(drvOf).toSorted());
+        expect(sent(atPush)).toEqual(everyRooted);
       }),
   );
 
@@ -401,7 +413,7 @@ describe("an agent's evaluation", () => {
       const result: JobResult = yield* evaluate;
 
       expect(result._tag).toBe("Evaluated");
-      expect(atPush[0]?.toSorted()).toEqual(attrs.map(drvOf).toSorted());
+      expect(sent(atPush)).toEqual(everyRooted);
     }),
   );
 
@@ -413,7 +425,7 @@ describe("an agent's evaluation", () => {
       const result: JobResult = yield* evaluate;
 
       expect(result._tag).toBe("Evaluated");
-      expect(atPush[0]?.toSorted()).toEqual(attrs.map(drvOf).toSorted());
+      expect(sent(atPush)).toEqual(everyRooted);
     }),
   );
 
@@ -427,11 +439,12 @@ describe("an agent's evaluation", () => {
 
       expect(result._tag).toBe("Evaluated");
       expect(asked).toEqual([attrs, lost]);
-      expect(atPush[0]?.toSorted()).toEqual(attrs.map(drvOf).toSorted());
+      expect(sent(atPush)).toEqual(everyRooted);
     }),
   );
 
-  it.live("fails before the push when a collection takes a derivation again after its retry", () =>
+  // The others went to the controller as they came, rooted, and their builds keep them (Runs `reported`).
+  it.live("fails without pushing a derivation a collection takes again after its retry", () =>
     Effect.gen(function* () {
       const [lost] = attrs.slice(4);
 
@@ -443,7 +456,8 @@ describe("an agent's evaluation", () => {
 
       expect(result).toMatchObject({ _tag: "Died" });
       expect(result._tag === "Died" && result.message).toContain(lost);
-      expect(atPush).toEqual([]);
+      expect(sent(atPush).drvs).not.toContain(drvOf(lost!));
+      expect(sent(atPush).unrooted).toEqual([]);
     }),
   );
 
@@ -472,12 +486,13 @@ describe("an agent's evaluation", () => {
         _tag: "Evaluated",
         derivations: { "host-1": null, "host-2": null },
       });
-      expect(atPush[0]?.toSorted()).toEqual(
-        attrs
+      expect(sent(atPush)).toEqual({
+        drvs: attrs
           .filter((attr) => !(attr in selector))
           .map(drvOf)
           .toSorted(),
-      );
+        unrooted: [],
+      });
     }),
   );
 
