@@ -68,7 +68,8 @@ export const summarize = (trace: Trace, outcomes: ReadonlyArray<Outcome>): Summa
 
   const builds = new Map<string, { recorded: number; simulated: number }>();
 
-  for (const { run, step, startedAt } of measured)
+  // Starts only, so a step's queue stamp doesn't matter here.
+  for (const { run, step, startedAt } of window)
     if (run.project === "fleet" && run.event === "PullRequest" && step.kind === "build") {
       const last = builds.get(run.id) ?? { recorded: 0, simulated: 0 };
       builds.set(run.id, {
