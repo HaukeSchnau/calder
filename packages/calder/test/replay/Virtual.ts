@@ -94,18 +94,9 @@ export const run = <A, E>(effect: Effect.Effect<A, E>, start: number) => {
       }),
   };
 
-  const tasks: Array<() => void> = [];
-
-  const drain = () => {
-    while (tasks.length > 0) for (const task of tasks.splice(0)) task();
-  };
-
-  const dispatcher: Scheduler.SchedulerDispatcher = {
-    scheduleTask: (task) => void tasks.push(task),
-    flush: drain,
-  };
-
-  const mixed = new Scheduler.MixedScheduler();
+  // Every fiber shares one dispatcher, which never schedules itself: the loop below flushes it.
+  const mixed = new Scheduler.MixedScheduler("async", () => () => {});
+  const dispatcher = mixed.makeDispatcher();
 
   const scheduler: Scheduler.Scheduler = {
     executionMode: "async",
@@ -120,7 +111,7 @@ export const run = <A, E>(effect: Effect.Effect<A, E>, start: number) => {
   let exit: Exit.Exit<A, E> | undefined;
 
   while (true) {
-    drain();
+    dispatcher.flush();
     exit = fiber.pollUnsafe();
 
     if (exit !== undefined) break;

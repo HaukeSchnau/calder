@@ -1,8 +1,10 @@
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import * as Agents from "#/controller/Agents.ts";
+import { evaluatorWait } from "#/controller/Jobs.ts";
 import * as Slots from "#/controller/Slots.ts";
 import { agentToken } from "#/Keys.ts";
 import { compatibility } from "#/Protocol.ts";
@@ -92,40 +94,30 @@ export const replay = (trace: Trace, fleet: Fleet) => {
     const placement = Placement.make(fleet, agents.usage, agents.load, now);
 
     const jobs = new Map<string, { readonly ms: number; readonly peak: number }>();
-    const held = new Map<string, number>();
 
     for (const agent of fleet.agents) {
       const auth = { token: agentToken(key, agent.name), name: agent.name };
-
-      const room = () => ({ free: (agent.memory ?? 0) - (held.get(agent.name) ?? 0), pressure: 0 });
+      // What CI may reach of its host's memory, less what its running jobs hold.
+      let held = 0;
+      const room = () => ({ free: (agent.memory ?? 0) - held, pressure: 0 });
 
       const work = (id: string) =>
         Effect.gen(function* () {
           const job = jobs.get(id)!;
-          held.set(agent.name, (held.get(agent.name) ?? 0) + job.peak);
+          held += job.peak;
           yield* Effect.sleep(job.ms);
-          held.set(agent.name, held.get(agent.name)! - job.peak);
+          held -= job.peak;
           yield* agents.exited(auth, id, 0);
         });
 
       yield* agents
         .connect(auth, {
-          platform: agent.platform,
-          slots: agent.slots,
+          ...agent,
           running: [],
           build: "replay",
           compatibility,
-          evaluates: agent.evaluates,
-          portableOnly: agent.portableOnly,
           reachesHosts: true,
-          pools: agent.pools,
-          memory: agent.memory,
-          each: agent.each,
-          host: agent.host,
-          builds: agent.builds,
-          ...(agent.headroom === null
-            ? {}
-            : { headroom: agent.headroom, reach: agent.memory, room: room() }),
+          ...(agent.headroom === null ? {} : { reach: agent.memory, room: room() }),
         })
         .pipe(
           Stream.runForEach((order) =>
@@ -137,7 +129,7 @@ export const replay = (trace: Trace, fleet: Fleet) => {
 
       if (agent.headroom !== null)
         yield* Effect.sleep(offerEvery).pipe(
-          Effect.andThen(agents.offer(auth, agent.slots, room())),
+          Effect.andThen(Effect.suspend(() => agents.offer(auth, agent.slots, room()))),
           Effect.forever,
           Effect.orDie,
           Effect.forkChild,
@@ -169,11 +161,15 @@ export const replay = (trace: Trace, fleet: Fleet) => {
       claim: Slots.Claim,
       platform: string,
       ms: number,
-      options: {
+      {
+        peak = step.peak,
+        ...options
+      }: {
         readonly wait: boolean;
         readonly also?: ReadonlyArray<string>;
         readonly build?: string;
         readonly evaluation?: boolean;
+        readonly within?: Duration.Input;
         readonly memory?: number | null;
         /** The most memory the job held; the step's own peak by default. */
         readonly peak?: number | null;
@@ -181,16 +177,12 @@ export const replay = (trace: Trace, fleet: Fleet) => {
     ) =>
       Effect.gen(function* () {
         const id = `${run.id}/${step.name}/${attempts++}`;
-        jobs.set(id, { ms, peak: (options.peak === undefined ? step.peak : options.peak) ?? 0 });
+        jobs.set(id, { ms, peak: peak ?? 0 });
         let ran = null as Ran | null;
 
-        const code = yield* agents.run({ id, token: id }, platform, {
+        yield* agents.run({ id, token: id }, platform, {
+          ...options,
           pool: run.pool,
-          wait: options.wait,
-          also: options.also ?? [],
-          ...(options.build === undefined ? {} : { build: options.build }),
-          evaluation: options.evaluation === true,
-          memory: options.memory ?? null,
           rank: claim,
           onPlaced: (agent) =>
             Effect.sync(() => {
@@ -200,7 +192,7 @@ export const replay = (trace: Trace, fleet: Fleet) => {
 
         jobs.delete(id);
 
-        return code === -2 ? null : ran;
+        return ran;
       });
 
     /** Runs.ts `execute`'s claim. */
@@ -247,7 +239,8 @@ export const replay = (trace: Trace, fleet: Fleet) => {
     /**
      * The run's evaluation as Runs.ts `evaluateBuilds` places it (2887-2950): on an agent that evaluates,
      * in its pool, ranked as expected to take no time, or here where none is around. Then the evaluating
-     * build's own job, if it built, once the builds it turned out to use ended (`uses`).
+     * build's own job, if it built, once the builds it turned out to use ended (`uses`); it settles only
+     * once they ended, also when it built nothing.
      */
     const evaluate = (
       run: Run,
@@ -266,6 +259,7 @@ export const replay = (trace: Trace, fleet: Fleet) => {
           remote(run, step, claim, fleet.system, ms, {
             wait: true,
             evaluation: true,
+            within: evaluatorWait,
             memory,
             peak: evaluation.peak,
           }),
@@ -275,9 +269,9 @@ export const replay = (trace: Trace, fleet: Fleet) => {
         };
 
         yield* Deferred.succeed(done, now());
+        yield* uses;
 
         if (evaluation.build === null) return ran;
-        yield* uses;
         const built = yield* build(run, step, step.finishedAt - evaluation.build);
 
         return { startedAt: ran.startedAt, on: `${ran.on}, then ${built.on}` };
@@ -290,8 +284,10 @@ export const replay = (trace: Trace, fleet: Fleet) => {
     const task = (run: Run, step: Step) =>
       Effect.gen(function* () {
         const ms = step.finishedAt - step.startedAt;
-        const here = step.critical && (run.pool === "pr" || run.pool === "fork");
         const systems = step.portable ? ["x86_64-linux"] : [];
+
+        const here =
+          step.kind === "task" && step.critical && (run.pool === "pr" || run.pool === "fork");
 
         let p = placement.place(
           run.pool,
@@ -336,94 +332,100 @@ export const replay = (trace: Trace, fleet: Fleet) => {
         }
       });
 
-    const ends = new Map<string, Deferred.Deferred<number>>();
-    const endOf = (run: Run, step: string) => ends.get(`${run.id}\0${step}`)!;
-    /** When each run's evaluation ended, by run. */
-    const evaluated = new Map<string, Deferred.Deferred<number>>();
-
-    for (const run of trace.runs) {
-      for (const step of run.steps) ends.set(`${run.id}\0${step.name}`, Deferred.makeUnsafe());
-
-      if (run.evaluation !== null) evaluated.set(run.id, Deferred.makeUnsafe());
-    }
+    const until = (at: number) => Effect.suspend(() => Effect.sleep(Math.max(0, at - now())));
 
     const latest = (all: ReadonlyArray<Deferred.Deferred<number>>) =>
       Effect.forEach(all, Deferred.await).pipe(Effect.map((times) => Math.max(0, ...times)));
 
-    const kindOf = (run: Run, name: string) => run.steps.find((s) => s.name === name)!.kind;
+    const ends: Array<Deferred.Deferred<number>> = [];
 
-    const execute = (run: Run, step: Step): Effect.Effect<Ran> =>
-      step.name === run.evaluation?.step
-        ? evaluate(
-            run,
-            step,
-            run.evaluation,
-            evaluated.get(run.id)!,
-            latest(step.deps.filter((d) => kindOf(run, d) === "build").map((d) => endOf(run, d))),
-          )
-        : step.kind === "build"
-          ? build(run, step, step.finishedAt - step.startedAt)
-          : step.kind === "task" || step.kind === "setup"
-            ? task(run, step)
-            : local(
-                slots.actions,
-                claimOf(run, step, { deploy: step.kind === "deploy" }),
-                step.finishedAt - step.startedAt,
-              ).pipe(Effect.map((startedAt) => ({ startedAt, on: "actions" })));
+    for (const run of trace.runs) {
+      const steps = new Map(
+        run.steps.map((step) => [step.name, { step, end: Deferred.makeUnsafe<number>() }]),
+      );
 
-    const until = (at: number) => Effect.suspend(() => Effect.sleep(Math.max(0, at - now())));
+      const evaluated = Deferred.makeUnsafe<number>();
 
-    /**
-     * Queues the step as it queued, or, where it queued once its dependencies ended, as long after they
-     * ended here; it takes a slot only once they ended. A build that doesn't evaluate counts its run's
-     * evaluation among them. The one that does evaluates before the builds it turned out to use ended: the
-     * plan didn't know them (Runs.ts `step`'s `uses`).
-     */
-    const drive = (run: Run, step: Step) =>
-      Effect.gen(function* () {
-        const byName = new Map(run.steps.map((s) => [s.name, s]));
-        const evaluates = step.name === run.evaluation?.step;
+      const execute = (step: Step): Effect.Effect<Ran> =>
+        step.name === run.evaluation?.step
+          ? evaluate(
+              run,
+              step,
+              run.evaluation,
+              evaluated,
+              latest(
+                step.deps.flatMap((d) => {
+                  const dep = steps.get(d)!;
 
-        const deps = [
-          ...step.deps
-            .filter((d) => !evaluates || byName.get(d)!.kind !== "build")
-            .map((d) => ({ end: endOf(run, d), finishedAt: byName.get(d)!.finishedAt })),
-          ...(run.evaluation !== null && step.kind === "build" && !evaluates
-            ? [{ end: evaluated.get(run.id)!, finishedAt: run.evaluation.finishedAt }]
-            : []),
-        ];
+                  return dep.step.kind === "build" ? [dep.end] : [];
+                }),
+              ),
+            )
+          : step.kind === "build"
+            ? build(run, step, step.finishedAt - step.startedAt)
+            : step.kind === "task" || step.kind === "setup"
+              ? task(run, step)
+              : step.kind === "action"
+                ? local(slots.actions, claimOf(run, step), step.finishedAt - step.startedAt).pipe(
+                    Effect.map((startedAt) => ({ startedAt, on: "actions" })),
+                  )
+                : // A host's reconciler deploys it through the host's agent, in no slot (Hosts.ts).
+                  Effect.sync(now).pipe(
+                    Effect.tap(() => Effect.sleep(step.finishedAt - step.startedAt)),
+                    Effect.map((startedAt) => ({ startedAt, on: "deploys" })),
+                  );
 
-        const last = Math.max(Number.NEGATIVE_INFINITY, ...deps.map((d) => d.finishedAt));
-        const ended = latest(deps.map((d) => d.end));
+      /**
+       * Queues the step as it queued, or, where it queued once its dependencies ended, as long after
+       * they ended here; it takes a slot only once they ended. A build that doesn't evaluate counts its
+       * run's evaluation among them. The one that does evaluates before the builds it turned out to use
+       * ended: the plan didn't know them (Runs.ts `step`'s `uses`).
+       */
+      const drive = (step: Step, end: Deferred.Deferred<number>) =>
+        Effect.gen(function* () {
+          const evaluates = step.name === run.evaluation?.step;
 
-        // The evaluating build arrives when its evaluation asked for an agent: its own `queuedAt` may be a
-        // retry's later stamp.
-        const asked = evaluates ? run.evaluation!.queuedAt : step.queuedAt;
-        let arrives = asked;
+          const deps = [
+            ...step.deps
+              .map((d) => steps.get(d)!)
+              .filter((d) => !evaluates || d.step.kind !== "build")
+              .map((d) => ({ end: d.end, finishedAt: d.step.finishedAt })),
+            ...(run.evaluation !== null && step.kind === "build" && !evaluates
+              ? [{ end: evaluated, finishedAt: run.evaluation.finishedAt }]
+              : []),
+          ];
 
-        if (deps.length > 0 && asked >= last) {
-          arrives = (yield* ended) + (asked - last);
-          yield* until(arrives);
-        } else {
-          yield* until(arrives);
-          yield* ended;
-        }
+          const last = Math.max(Number.NEGATIVE_INFINITY, ...deps.map((d) => d.finishedAt));
+          const ended = latest(deps.map((d) => d.end));
 
-        const queuedAt = step.queuedAt + (arrives - asked);
+          // The evaluating build arrives when its evaluation asked for an agent: its own `queuedAt` may
+          // be a retry's later stamp.
+          const asked = evaluates ? run.evaluation!.queuedAt : step.queuedAt;
+          let arrives = asked;
 
-        const { startedAt, on } = yield* execute(run, step);
-        outcomes.push({ run, step, queuedAt, startedAt, finishedAt: now(), on });
-        yield* Deferred.succeed(endOf(run, step.name), now());
-      });
+          if (deps.length > 0 && asked >= last) {
+            arrives = (yield* ended) + (asked - last);
+            yield* until(arrives);
+          } else {
+            yield* until(arrives);
+            yield* ended;
+          }
 
-    yield* Effect.forEach(
-      trace.runs.flatMap((run) => run.steps.map((step) => drive(run, step))),
-      (d) => Effect.forkChild(d),
-      { discard: true },
-    );
+          const queuedAt = step.queuedAt + (arrives - asked);
+
+          const { startedAt, on } = yield* execute(step);
+          outcomes.push({ run, step, queuedAt, startedAt, finishedAt: now(), on });
+          yield* Deferred.succeed(end, now());
+        });
+
+      for (const { step, end } of steps.values()) {
+        ends.push(end);
+        yield* Effect.forkChild(drive(step, end));
+      }
+    }
 
     yield* Effect.raceFirst(
-      Effect.forEach([...ends.values()], Deferred.await, { discard: true }),
+      Effect.forEach(ends, Deferred.await, { discard: true }),
       until(trace.to + grace),
     );
   });

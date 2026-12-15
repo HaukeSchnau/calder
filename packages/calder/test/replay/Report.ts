@@ -21,6 +21,8 @@ export interface Summary {
   };
   /** Steps of the window the replay never ran to the end. */
   readonly unfinished: number;
+  /** Steps left out of the waits because the dump has them start before they queued, as a retry's queue stamp does. */
+  readonly restamped: number;
 }
 
 const add = (
@@ -53,7 +55,8 @@ const median = (values: ReadonlyArray<number>) => {
 export const summarize = (trace: Trace, outcomes: ReadonlyArray<Outcome>): Summary => {
   const kinds = new Map<string, Waits>();
   const projects = new Map<string, Waits>();
-  const measured = outcomes.filter((o) => o.run.createdAt >= trace.from && ended(o.step));
+  const window = outcomes.filter((o) => o.run.createdAt >= trace.from && ended(o.step));
+  const measured = window.filter((o) => o.step.startedAt >= o.step.queuedAt);
 
   for (const { run, step, queuedAt, startedAt } of measured) {
     const recorded = step.startedAt - step.queuedAt;
@@ -98,6 +101,7 @@ export const summarize = (trace: Trace, outcomes: ReadonlyArray<Outcome>): Summa
     unfinished: trace.runs
       .filter((r) => r.createdAt >= trace.from)
       .reduce((n, r) => n + r.steps.filter((s) => !finished.has(`${r.id}\0${s.name}`)).length, 0),
+    restamped: window.length - measured.length,
   };
 };
 
@@ -129,5 +133,6 @@ export const format = (summary: Summary) => {
     "",
     `fleet pull requests, plan to last build start, median of ${f.runs}: recorded ${f.recorded.toFixed(1)} min, simulated ${f.simulated.toFixed(1)} min, ${pct(error(f.recorded, f.simulated))}`,
     `steps the replay didn't finish: ${summary.unfinished}`,
+    `steps left out because the dump has them start before they queued: ${summary.restamped}`,
   ].join("\n");
 };

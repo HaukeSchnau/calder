@@ -7,7 +7,7 @@ import type { Fleet } from "./Fleet.ts";
 import { december } from "./Fleet.ts";
 import { agentsFirst } from "./Placement.ts";
 import { replay } from "./Replay.ts";
-import { error, format, perHour, summarize } from "./Report.ts";
+import { format, perHour, summarize } from "./Report.ts";
 import { load, type Run, type Step, type Trace } from "./Trace.ts";
 
 const minute = 60_000;
@@ -121,6 +121,30 @@ describe("replay", () => {
     expect(b.startedAt - b.queuedAt - 9 * minute).toBeLessThanOrEqual(5_000);
   });
 
+  it("leaves an agent that admits by its host's memory less room while its jobs hold memory", () => {
+    // Each task is expected to hold 3 GiB and holds 6: beside a-1's, the host has 4 GiB free, which a-1's
+    // reservation and b-1's 3 GiB outgrow, so b-1 waits for a-1 though the agent has a free slot.
+    const gib = 1024 ** 3;
+
+    const fleet: Fleet = {
+      ...small,
+      agents: [{ ...small.agents[0]!, slots: 2, memory: 10 * gib, headroom: gib }],
+    };
+
+    const memory = { portable: true, memory: 3 * gib, peak: 6 * gib };
+
+    const t = trace(
+      run("a-1", [step("test", 0, 10, memory)]),
+      run("b-1", [step("test", 1, 1, memory)]),
+    );
+
+    const b = replay(t, fleet).outcomes.find((o) => o.run.id === "b-1")!;
+
+    expect(b.on).toBe("agent");
+    expect(b.startedAt - b.queuedAt - 9 * minute).toBeGreaterThanOrEqual(0);
+    expect(b.startedAt - b.queuedAt - 9 * minute).toBeLessThanOrEqual(10_000);
+  });
+
   it("gives a portable task the controller's slot once it waited for agents for agentsFirst", () => {
     const t = trace(
       run("a-1", [step("test", 0, 60, { portable: true })]),
@@ -201,14 +225,9 @@ describe.skipIf(path === undefined)("12 to 14 Dec", () => {
     const { outcomes, ticks } = replay(recorded, december);
     const seconds = (performance.now() - started) / 1000;
     const summary = summarize(recorded, outcomes);
-    const f = summary.fleetPlanToLastBuild;
 
     console.log(
-      [
-        format(summary),
-        `replayed ${outcomes.length} steps on ${ticks} timers in ${seconds.toFixed(1)} s`,
-        `against the baselines: build ${perHour(summary.kinds.get("build")!, "simulated").toFixed(2)} h/h (2.5), task ${perHour(summary.kinds.get("task")!, "simulated").toFixed(2)} h/h (0.5), fleet ${f.simulated.toFixed(1)} min (13.2), ${Math.round(error(f.recorded, f.simulated) * 100)}% off its own recorded median`,
-      ].join("\n"),
+      `${format(summary)}\nreplayed ${outcomes.length} steps on ${ticks} timers in ${seconds.toFixed(1)} s`,
     );
 
     expect(summary.unfinished).toBe(0);

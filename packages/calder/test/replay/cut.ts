@@ -1,51 +1,15 @@
 // Cuts a replay trace (Trace.ts) from dumps of the controller's UI RPC: JSONL with one RunDetail per line,
 // as calder-bench's dump scripts write them. Of two dumps that hold a run, the later one given wins. Every
-// dump given feeds the steps' memory history; the window takes the runs created in it, and those created
+// dump given feeds the steps' duration and memory history; the window takes the runs created in it, and those created
 // up to `--warmup` hours before as warm-up. The dump has no build evaluations: `--evaluations` adds those
 // calder-bench's evaluations.ts read from the runs' logs.
 //
 //   node packages/calder/test/replay/cut.ts --from 2026-12-12T00:00+01:00 --to 2026-12-14T14:00+01:00 \
 //     [--warmup 2] [--overview overview.json] [--evaluations evaluations.jsonl] runs.jsonl ... > trace.json
+import type { Domain } from "@calder-ci/api";
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import type { Evaluation, Kind, Run, Step, Trace } from "./Trace.ts";
-
-interface DumpStep {
-  readonly name: string;
-  readonly kind: string;
-  readonly status: string;
-  readonly needs: ReadonlyArray<string>;
-  readonly after: ReadonlyArray<string>;
-  readonly exits: ReadonlyArray<string>;
-  readonly deploys: boolean;
-  readonly detail: string;
-  readonly queuedAt: number | null;
-  readonly startedAt: number | null;
-  readonly finishedAt: number | null;
-  readonly expectedMs: number | null;
-  readonly platform: string | null;
-  readonly memoryPeakBytes: number | null;
-  readonly outputs: ReadonlyArray<unknown>;
-  readonly critical?: boolean | null;
-}
-
-interface Detail {
-  readonly run: {
-    readonly id: string;
-    readonly project: string;
-    readonly event: {
-      readonly _tag: string;
-      readonly branch?: string;
-      readonly fork?: boolean;
-      readonly background?: boolean;
-    };
-    readonly trust: string;
-    readonly status: string;
-    readonly createdAt: number;
-    readonly plannedAt?: number | null;
-  };
-  readonly steps: ReadonlyArray<DumpStep>;
-}
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -74,53 +38,78 @@ const branches = new Map<string, string>(
   values.overview === undefined
     ? []
     : (
-        JSON.parse(readFileSync(values.overview, "utf8").trim().split("\n").at(-1)!) as {
-          projects: ReadonlyArray<{ name: string; defaultBranch: string }>;
-        }
+        JSON.parse(
+          readFileSync(values.overview, "utf8").trim().split("\n").at(-1)!,
+        ) as Domain.Overview
       ).projects.map((p) => [p.name, p.defaultBranch]),
 );
 
-const details = new Map<string, Detail>();
+const details = new Map<string, Domain.RunDetail>();
 
 for (const path of positionals)
   for (const line of readFileSync(path, "utf8").split("\n"))
     if (line !== "") {
-      const detail = JSON.parse(line) as Detail;
+      const detail = JSON.parse(line) as Domain.RunDetail;
       details.set(detail.run.id, detail);
     }
 
-// Each step's measured peaks, oldest first, as Estimates reads them from the journal.
-const peaks = new Map<string, Array<{ readonly at: number; readonly peak: number }>>();
-const stepsOf = new Map<string, Set<string>>();
+/** Values measured over time by key, oldest first, as Estimates reads them from the journal. */
+type History = Map<string, Array<{ readonly at: number; readonly value: number }>>;
 
-for (const { run, steps } of details.values())
-  for (const s of steps)
-    if (s.finishedAt !== null && (s.memoryPeakBytes ?? 0) > 0) {
-      const key = `${run.project}\0${s.name}`;
-      peaks.set(key, [...(peaks.get(key) ?? []), { at: s.finishedAt, peak: s.memoryPeakBytes! }]);
-      stepsOf.set(run.project, (stepsOf.get(run.project) ?? new Set()).add(s.name));
-    }
+const record = (history: History, key: string, at: number, value: number) =>
+  history.set(key, [...(history.get(key) ?? []), { at, value }]);
 
-for (const list of peaks.values()) list.sort((a, b) => a.at - b.at);
-
-const lastTen = (project: string, step: string, at: number) => {
-  const list = peaks.get(`${project}\0${step}`) ?? [];
+/** The last ten values of `key` measured before `at`. */
+const lastTen = (history: History, key: string, at: number) => {
+  const list = history.get(key) ?? [];
   let end = 0;
 
   while (end < list.length && list[end]!.at < at) end++;
 
-  return end === 0 ? null : Math.max(...list.slice(Math.max(0, end - 10), end).map((p) => p.peak));
+  return list.slice(Math.max(0, end - 10), end).map((p) => p.value);
 };
+
+const durations: History = new Map();
+const peaks: History = new Map();
+const stepsOf = new Map<string, Set<string>>();
+
+for (const { run, steps } of details.values())
+  for (const s of steps) {
+    const key = `${run.project}\0${s.name}`;
+
+    if (
+      s.startedAt !== null &&
+      s.finishedAt !== null &&
+      (s.status === "passed" || s.status === "failed")
+    )
+      record(durations, key, s.finishedAt, s.finishedAt - s.startedAt);
+
+    if (s.finishedAt !== null && (s.memoryPeakBytes ?? 0) > 0) {
+      record(peaks, key, s.finishedAt, s.memoryPeakBytes!);
+      stepsOf.set(run.project, (stepsOf.get(run.project) ?? new Set()).add(s.name));
+    }
+  }
+
+for (const history of [durations, peaks])
+  for (const list of history.values()) list.sort((a, b) => a.at - b.at);
+
+/** What Estimates `of` gave when the step queued: the median of its last ten, or 10 minutes for a new one. */
+const expectedOf = (project: string, step: string, at: number) => {
+  const last = lastTen(durations, `${project}\0${step}`, at).toSorted((a, b) => a - b);
+
+  return last.length === 0 ? 10 * 60_000 : last[Math.floor(last.length / 2)]!;
+};
+
+const most = (values: ReadonlyArray<number>) => (values.length === 0 ? null : Math.max(...values));
 
 /** What Runs `expectedMemory` gives: the step's own, or for a step never measured, the project's largest. */
-const memoryOf = (project: string, step: string, at: number) => {
-  const own = lastTen(project, step, at);
-
-  if (own !== null) return own;
-  const others = [...(stepsOf.get(project) ?? [])].flatMap((s) => lastTen(project, s, at) ?? []);
-
-  return others.length === 0 ? null : Math.max(...others);
-};
+const memoryOf = (project: string, step: string, at: number) =>
+  most(lastTen(peaks, `${project}\0${step}`, at)) ??
+  most(
+    [...(stepsOf.get(project) ?? [])].flatMap(
+      (s) => most(lastTen(peaks, `${project}\0${s}`, at)) ?? [],
+    ),
+  );
 
 /** An evaluation as calder-bench's evaluations.ts read it from the log of the build that ran it. */
 interface Logged {
@@ -143,36 +132,30 @@ const logged = new Map<string, Logged>(
         .map((e) => [e.run, e]),
 );
 
-// Each project's evaluation peaks, oldest first (Estimates `evaluations`).
-const evaluationPeaks = new Map<string, Array<{ readonly at: number; readonly peak: number }>>();
+// Each project's evaluation peaks (Estimates `evaluations`).
+const evaluationPeaks: History = new Map();
 
-for (const e of logged.values())
-  if (e.finishedAt !== null && (e.peak ?? 0) > 0) {
-    const project = details.get(e.run)?.run.project;
+for (const e of logged.values()) {
+  const project = details.get(e.run)?.run.project;
 
-    if (project !== undefined)
-      evaluationPeaks.set(project, [
-        ...(evaluationPeaks.get(project) ?? []),
-        { at: e.finishedAt, peak: e.peak! },
-      ]);
-  }
+  if (project !== undefined && e.finishedAt !== null && (e.peak ?? 0) > 0)
+    record(evaluationPeaks, project, e.finishedAt, e.peak!);
+}
 
 for (const list of evaluationPeaks.values()) list.sort((a, b) => a.at - b.at);
 
-const evaluationOf = (run: Detail["run"], steps: ReadonlyArray<DumpStep>): Evaluation | null => {
+const evaluationOf = (run: Domain.Run, steps: ReadonlyArray<Domain.StepRun>): Evaluation | null => {
   const e = logged.get(run.id);
 
   if (e === undefined || e.queuedAt === null || e.startedAt === null || e.finishedAt === null)
     return null;
-  const asked = e.queuedAt;
-  const before = (evaluationPeaks.get(run.project) ?? []).filter((p) => p.at < asked);
 
   return {
     step: e.step,
-    queuedAt: asked,
+    queuedAt: e.queuedAt,
     startedAt: e.startedAt,
     finishedAt: e.finishedAt,
-    memory: before.length === 0 ? null : Math.max(...before.slice(-10).map((p) => p.peak)),
+    memory: most(lastTen(evaluationPeaks, run.project, e.queuedAt)),
     peak: e.peak,
     critical: steps.some((s) => s.kind === "build" && s.critical === true),
     build: e.buildStartedAt,
@@ -182,14 +165,14 @@ const evaluationOf = (run: Detail["run"], steps: ReadonlyArray<DumpStep>): Evalu
 const kinds: ReadonlySet<string> = new Set(["build", "task", "setup", "action", "deploy"]);
 const systems = /\b(x86_64-linux|aarch64-linux|aarch64-darwin|x86_64-darwin|i686-linux)\b/;
 
-const poolOf = (run: Detail["run"]): Run["pool"] =>
+const poolOf = (run: Domain.Run): Run["pool"] =>
   run.trust === "trusted"
     ? run.event._tag === "Schedule" ||
       ((run.event._tag === "Push" || run.event._tag === "Manual") &&
         run.event.branch === (branches.get(run.project) ?? "main"))
       ? "default-branch"
       : "trusted"
-    : run.event.fork === true
+    : run.event._tag === "PullRequest" && run.event.fork === true
       ? "fork"
       : "pr";
 
@@ -204,10 +187,17 @@ for (const { run, steps } of details.values()) {
   );
 
   const names = new Set(ran.map((s) => s.name));
+  const byName = new Map(steps.map((s) => [s.name, s]));
+
+  // A step waits for the task behind an output it reads: the output settles once that task ended.
+  const depsOf = (s: Domain.StepRun): ReadonlyArray<string> =>
+    [...s.needs, ...s.after, ...s.exits].flatMap((d) =>
+      names.has(d) ? [d] : byName.get(d)?.kind === "output" ? depsOf(byName.get(d)!) : [],
+    );
 
   // Resolve.ts `portable`, as far as the dump tells it: a pull request's critical task is on a preview's
   // path, and outputs or a deploy lease depend on where the task ran.
-  const portable = (s: DumpStep) =>
+  const portable = (s: Domain.StepRun) =>
     s.kind === "task" &&
     s.platform === null &&
     s.outputs.length === 0 &&
@@ -219,7 +209,7 @@ for (const { run, steps } of details.values()) {
   const tasksOf = (setup: string) =>
     steps.filter((s) => s.kind === "task" && s.needs.includes(setup));
 
-  const platformOf = (s: DumpStep) => {
+  const platformOf = (s: Domain.StepRun) => {
     if (s.kind !== "setup") return s.platform;
     const platforms = new Set(tasksOf(s.name).map((t) => t.platform));
 
@@ -233,14 +223,14 @@ for (const { run, steps } of details.values()) {
     queuedAt: s.queuedAt!,
     startedAt: s.startedAt!,
     finishedAt: s.finishedAt!,
-    expected: s.expectedMs ?? 0,
+    expected: expectedOf(run.project, s.name, s.queuedAt!),
     memory: memoryOf(run.project, s.name, s.queuedAt!),
     peak: (s.memoryPeakBytes ?? 0) > 0 ? s.memoryPeakBytes : null,
     system: s.kind === "build" ? (systems.exec(s.detail)?.[1] ?? null) : platformOf(s),
     portable:
       s.kind === "setup" ? platformOf(s) === null && tasksOf(s.name).some(portable) : portable(s),
     critical: s.critical === true,
-    deps: [...new Set([...s.needs, ...s.after, ...s.exits])].filter((d) => names.has(d)),
+    deps: [...new Set(depsOf(s))],
   }));
 
   if (traced.length === 0) continue;
