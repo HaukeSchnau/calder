@@ -4,7 +4,7 @@ import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
 import {
@@ -122,32 +122,36 @@ export const linksAt = (
 ) => ({ running: () => resolved(running), profile: () => resolved(profile) });
 
 /**
- * What the host runs and boots, with its record of its deploys' switches: whether one hasn't settled
+ * What the host runs and boots, with its record of its deploys' switches: whether one is under way
  * (`pending`), and the job of the last whose worker ended (`settled`), which a reading of the host must name
  * to say more than the switch's own outcome (Hosts `driftSince`). Null where the host has no system.
  */
-export const reading = (on: Pick<Host, "running" | "profile" | "state">): HostSystem | null =>
-  linksAfter(recordOf(on.state), on);
-
-const recordOf = (state: string) => {
-  const pending = existsSync(join(state, "pending"));
-
-  try {
-    return { pending, settled: readFileSync(join(state, "settled"), "utf8").trim() || null };
-  } catch {
-    return { pending, settled: null };
-  }
-};
-
-const linksAfter = (
-  record: { readonly pending: boolean; readonly settled: string | null },
-  on: Pick<Host, "running" | "profile">,
-): HostSystem | null => {
+export const reading = (on: Pick<Host, "running" | "profile" | "state">): HostSystem | null => {
+  const record = recordOf(on.state);
   const running = on.running();
   const profile = on.profile();
 
   return running === "" || profile === "" ? null : { running, profile, ...record };
 };
+
+const contents = (path: string) => {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return undefined;
+  }
+};
+
+const recordOf = (state: string) => {
+  const pending = contents(join(state, "pending"));
+  const settled = contents(join(state, "settled"))?.trim() || null;
+
+  return { pending: switchUnderWay(pending, settled), settled };
+};
+
+/** A pending record whose job ended only says where to go back to; one that names no job counts as under way. */
+const switchUnderWay = (pending: string | undefined, settled: string | null) =>
+  pending !== undefined && pending.split("\n")[2] !== settled;
 
 /** Units a switch says it left failed: switch-to-configuration's `warning: the following units failed: a, b`. */
 export const failedUnits = (line: string): ReadonlyArray<string> => {
@@ -319,6 +323,7 @@ export const apply = (spec: ApplyJob, on: Host | string = thisHost()) =>
 
     if (pending === undefined && previous === spec.system && on.profile() === spec.system) {
       yield* log(`${spec.host} already runs ${spec.system}`);
+      yield* settled;
       const failing = yield* probed;
 
       return failing.length === 0 ? passed([]) : failed(failing.join("; "), false);
@@ -400,7 +405,7 @@ export const apply = (spec: ApplyJob, on: Host | string = thisHost()) =>
       return died(
         `a newer deploy of ${spec.host} (fence ${newer}) took it since, so it doesn't switch`,
       );
-    writeFileSync(pendingFile, `${spec.system}\n${previous}`);
+    writeFileSync(pendingFile, `${spec.system}\n${previous}\n${self.id}`);
     const switched = yield* switchTo(spec.system);
 
     if (switched.code !== 0 && switched.code !== 4)

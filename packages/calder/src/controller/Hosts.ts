@@ -222,13 +222,14 @@ const leftOn = (result: JobResult | null) => {
 
 /**
  * Since when a host hasn't run what it should, or null while it does or should run nothing. What it runs is
- * its agent's reading if the agent took it after the host's newest switch ended: no switch was pending, and
- * the host's record names that switch's job as the last that ended (Deploy `reading`). Otherwise the newest
- * switch that ended says it by its own outcome, and one whose worker died says nothing, so the host counts
- * as drifting until its reconciler's next attempt. No clock orders a reading against a switch: a reading
- * from before the switch, however late it arrives, names an older job. Drift starts at the latest of the
- * promotion, the end of the generation's last apply, the start of the switch that took the host off it since,
- * and since when the agent has said the host runs and boots what it does now.
+ * its agent's reading if the agent took it after the host's newest switch ended: no switch was under way,
+ * and the host's record names that switch's job as the last that ended (Deploy `reading`), or names none
+ * because no worker of this Calder ended one there yet, as on the host's first deploy after it. Otherwise
+ * the newest switch that ended says it by its own outcome, and one whose worker died says nothing, so the
+ * host counts as drifting until its reconciler's next attempt. No clock orders a reading against a switch: a
+ * reading from before the switch, however late it arrives, names an older job. Drift starts at the latest of
+ * the promotion, the end of the generation's last apply, the start of the switch that took the host off it
+ * since, and, for a change no switch made, since when the agent has said the host runs what it does now.
  */
 export const driftSince = (
   want: Desired | undefined,
@@ -241,11 +242,10 @@ export const driftSince = (
   const counts =
     reading !== null &&
     reading.pending === false &&
-    (newest[0] === undefined || reading.settled === newest[0].job);
+    (newest[0] === undefined || reading.settled === null || reading.settled === newest[0].job);
 
-  const left = counts
-    ? reading
-    : leftOn(newest.find((s) => s.status !== "applying")?.result ?? null);
+  const switched = leftOn(newest.find((s) => s.status !== "applying")?.result ?? null);
+  const left = counts ? reading : switched;
 
   if (left?.running === want.system && left.profile === want.system) return null;
 
@@ -253,11 +253,14 @@ export const driftSince = (
     (s) => s.kind === "apply" && s.generation === want.generation && s.status === "applied",
   );
 
+  const byHand =
+    counts && (reading.running !== switched?.running || reading.profile !== switched.profile);
+
   return Math.max(
     want.at,
     newest[applied]?.endedAt ?? 0,
     applied > 0 ? newest[applied - 1]!.startedAt : 0,
-    counts ? (kept?.unchangedSince ?? 0) : 0,
+    byHand ? (kept?.unchangedSince ?? 0) : 0,
   );
 };
 

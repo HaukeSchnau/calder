@@ -85,6 +85,7 @@ exit "$code"
   if (options.pending !== undefined)
     writeFileSync(join(dir, "pending"), options.pending.join("\n"));
   let pendingLeft = false;
+  let pendingRecord = "";
 
   const host: Deploy.Host = {
     name: "tower",
@@ -121,6 +122,7 @@ exit "$code"
         Effect.sync(() => {
           kept = switched();
           pendingLeft = existsSync(join(dir, "pending"));
+          pendingRecord = pendingLeft ? readFileSync(join(dir, "pending"), "utf8") : "";
           fenceLeft = existsSync(join(dir, "fence"))
             ? readFileSync(join(dir, "fence"), "utf8")
             : "";
@@ -174,6 +176,8 @@ exit "$code"
     /** The host's state directory, where its record of fences is. */
     state: dir,
     pendingLeft: () => pendingLeft,
+    /** What the pending record said when the deploy ended. */
+    pendingRecord: () => pendingRecord,
     fence: () => fenceLeft,
     settled: () => settledLeft,
     apply: (spec: ApplyJob, on: Deploy.Host = host) => ran(Deploy.apply(spec, on)),
@@ -531,6 +535,27 @@ describe("a host's record of the switches that ended", () => {
       expect((yield* drill.trial(9))._tag).toBe("Passed");
       expect(drill.settled()).toBe("job");
     }),
+  );
+
+  it.live("names its job in the record it leaves to go back to when going back failed", () =>
+    Effect.gen(function* () {
+      const t = tower({ codes: { [next]: 1, [old]: 1 } });
+      expect((yield* t.deploy())._tag).toBe("Failed");
+      expect(t.pendingRecord()).toBe(`${next}\n${old}\njob`);
+      expect(t.settled()).toBe("job");
+    }),
+  );
+
+  it.live(
+    "drops a record of systems the host runs neither of once it finds the host runs its system",
+    () =>
+      Effect.gen(function* () {
+        const stale = `/nix/store/${"c".repeat(32)}-nixos-system-tower-stale`;
+        const t = tower({ runs: next, pending: [stale, old] });
+        expect((yield* t.deploy())._tag).toBe("Passed");
+        expect(t.calls()).toEqual([]);
+        expect(t.pendingLeft()).toBe(false);
+      }),
   );
 
   it.live("keeps the record of the host its agent deploys, not a job's for another", () =>

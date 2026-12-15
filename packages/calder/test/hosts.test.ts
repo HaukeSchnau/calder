@@ -271,6 +271,11 @@ describe("host states", () => {
       pending: true,
       settled: "job-1",
     });
+    writeFileSync(join(state, "pending"), `${host.running}\n${host.profile}\njob-0`);
+    expect(Deploy.reading({ ...links, state })).toMatchObject({ pending: true });
+    writeFileSync(join(state, "pending"), `${host.running}\n${host.profile}\njob-1`);
+    expect(Deploy.reading({ ...links, state })).toMatchObject({ pending: false });
+    writeFileSync(join(state, "pending"), "");
     expect(
       Deploy.reading({ ...Deploy.linksAt(join(dir, "missing"), join(dir, "profile")), state }),
     ).toBeNull();

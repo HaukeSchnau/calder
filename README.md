@@ -300,20 +300,22 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   and how many seconds the host hasn't run it.
   No clock decides what a host runs. The agent reads the host's record of its deploys' switches just
   before `/run/current-system` and the system profile, and sends both with each reading, on connecting and
-  every minute: whether a switch is `pending`, and `settled`, the job of the last one whose worker ended,
-  which the worker writes to `<workspaces>/.deploys/settled` whatever came of it. A reading says what the
-  host runs only with no switch pending and `settled` naming the host's newest switch, so one taken before
-  or during that switch, however late it arrives, says nothing; otherwise the newest switch that ended says
-  it by its own outcome, and one whose worker died or was lost says nothing, so the host counts as drifting
-  until the reconciler's next attempt. Drift starts at the latest of the promotion, the end of the
-  generation's last apply, the start of the switch that took the host off it since, and when the agent
-  first said the host runs and boots what it does now. The controller takes an agent's readings only from
-  the connection its work stream came on, by Effect RPC's number for it, which rises within a controller
-  run, and in the order they arrived there: a reading an exited process left on its way, or its work call,
-  never replaces the newer process's, and a work call on an older connection than the one the agent works
-  on is refused. A controller that restarted takes the first reading as it comes, since every connection
-  is new. An agent older than this sends no record, so its host's drift comes from switches' outcomes alone
-  and a switch by other means doesn't show.
+  every minute: whether a switch is under way, by a `pending` record whose job hasn't ended, and `settled`,
+  the job of the last switch whose worker ended, which the worker writes to `<workspaces>/.deploys/settled`
+  whatever came of it. A reading says what the host runs only with no switch under way and `settled`
+  naming the host's newest switch, or naming none because no worker of this Calder ended one there yet, as
+  until the host's first deploy after it, so one taken before or during that switch, however late it
+  arrives, says nothing; otherwise the newest switch that ended says it by its own outcome, and one whose
+  worker died or was lost says nothing, so the host counts as drifting until the reconciler's next attempt.
+  Drift starts at the latest of the promotion, the end of the generation's last apply, and the start of the
+  switch that took the host off it since, or, for a change no switch made, when the agent first said the host
+  runs and boots what it does now. The controller takes an agent's readings only from the connection its
+  work stream came on, by Effect RPC's number for it, which rises within a controller run, while that
+  registration lasts, and in the order they arrived there: a reading an exited process left on its way, or
+  its work call, never replaces the newer process's, and a work call on an older connection than the one the
+  agent works on is refused. A controller that restarted takes the first reading as it comes, since every
+  connection is new. An agent older than this sends no record, so its host's drift comes from switches'
+  outcomes alone and a switch by other means doesn't show.
   While a waiting `Deploy.host`, and the steps after it, are all a run waits for, `calder runs`, `calder
   status` and the UI say so: `running: waits for mbp (offline since 21:30); nothing else failed`. Such a run
   holds nothing else: a newer push supersedes it, schedules run beside it, and merge trains don't wait for

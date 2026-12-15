@@ -195,6 +195,32 @@ describe("a host's drift", () => {
     );
   });
 
+  it("takes a reading of a host whose switches ran before this Calder's workers, which record none", () => {
+    expect(
+      Hosts.driftSince(want, [applied], kept(sys(1), { pending: false, settled: null })),
+    ).toBeNull();
+    expect(
+      Hosts.driftSince(want, [applied], kept(sys(2), { pending: false, settled: null }, 80_000)),
+    ).toBe(80_000);
+  });
+
+  it("keeps the start of a drift a switch made once a reading confirms what it left", () => {
+    const trial = switched(3, {
+      kind: "trial",
+      system: sys(9),
+      status: "applied",
+      result: passed(sys(9)),
+    });
+
+    expect(
+      Hosts.driftSince(
+        want,
+        [trial, applied],
+        kept(sys(9), { pending: false, settled: "job-3" }, 80_000),
+      ),
+    ).toBe(trial.startedAt);
+  });
+
   it("is none before any promotion", () => {
     expect(
       Hosts.driftSince(undefined, [applied], kept(sys(2), { pending: false, settled: "job-2" })),

@@ -72,12 +72,6 @@ interface Connection {
   readonly socket: number;
 }
 
-/** A call that carries a host's system: the socket it came on, and when it arrived among all such calls. */
-interface Arrival {
-  readonly socket: number;
-  readonly at: number;
-}
-
 /** Where a job's worker runs and what of its agent it takes, which a restarted controller takes over (`adopt`). */
 export interface Placement {
   readonly agent: string;
@@ -519,8 +513,9 @@ export class Agents extends Context.Service<
     ) => Effect.Effect<void, Unauthorized>;
     /**
      * What the host a connected agent deploys runs and boots now, which `report` records if it came on the
-     * socket the agent works on. Called as the call arrives, before its effect runs, since the RPC server
-     * runs each call's effect beside the socket's others: that order is the one its reports count in.
+     * socket the agent works on, while that registration lasts. Called as the call arrives, before its
+     * effect runs, since the RPC server runs each call's effect beside the socket's others: the arrival
+     * order and the registration then are what its reports count by.
      */
     readonly system: (
       auth: { readonly token: string; readonly name: string },
@@ -605,26 +600,41 @@ export const make = (
   const generations = new Map<string, number>();
   const newestSocket = new Map<string, number>();
   let arrivals = 0;
-  const lastRecorded = new Map<string, Arrival>();
+
+  const lastRecorded = new Map<
+    string,
+    { readonly registration: Connection; readonly at: number }
+  >();
+
   const recording = Semaphore.makeUnsafe(1);
 
-  const fromAnotherSocket = (name: string, arrival: Arrival) =>
-    connections.get(name)?.socket !== arrival.socket;
-
-  const arrivedBeforeLastRecorded = (name: string, arrival: Arrival) => {
+  const arrivedBeforeLastRecorded = (name: string, registration: Connection, at: number) => {
     const last = lastRecorded.get(name);
 
-    return last?.socket === arrival.socket && last.at > arrival.at;
+    return last?.registration === registration && last.at > at;
   };
 
-  const recordUnlessSuperseded = (name: string, arrival: Arrival, state: Hosts.Report) =>
+  const recordUnlessSuperseded = (
+    name: string,
+    registration: Connection,
+    at: number,
+    system: HostSystem | null,
+  ) =>
     recording.withPermits(1)(
-      Effect.suspend(() => {
-        if (fromAnotherSocket(name, arrival) || arrivedBeforeLastRecorded(name, arrival))
-          return Effect.void;
-        lastRecorded.set(name, arrival);
-
-        return report(state);
+      Effect.gen(function* () {
+        if (
+          connections.get(name) !== registration ||
+          registration.deploys === null ||
+          arrivedBeforeLastRecorded(name, registration, at)
+        )
+          return;
+        lastRecorded.set(name, { registration, at });
+        yield* report({
+          host: registration.deploys,
+          agent: name,
+          system,
+          reportedAt: yield* Clock.currentTimeMillis,
+        });
       }),
     );
 
@@ -1912,7 +1922,7 @@ export const make = (
         if (p !== undefined) stopJob(job, p);
       }),
     connect: (auth, agent, socket) => {
-      const arrival = { socket, at: ++arrivals };
+      const at = ++arrivals;
 
       return Stream.unwrap(
         Effect.gen(function* () {
@@ -2101,13 +2111,8 @@ export const make = (
               );
 
               // After the finalizer, so an agent that drops while this writes still leaves.
-              if (deploys !== null && onNewestSocket)
-                yield* recordUnlessSuperseded(auth.name, arrival, {
-                  host: deploys,
-                  agent: auth.name,
-                  system: agent.system ?? null,
-                  reportedAt: yield* Clock.currentTimeMillis,
-                });
+              if (onNewestSocket)
+                yield* recordUnlessSuperseded(auth.name, connection, at, agent.system ?? null);
             }),
           );
         }),
@@ -2123,21 +2128,14 @@ export const make = (
         ),
       ),
     system: (auth, system, socket) => {
-      const arrival = { socket, at: ++arrivals };
+      const at = ++arrivals;
+      const registration = connections.get(auth.name);
 
       return check(auth).pipe(
         Effect.andThen(
-          Effect.gen(function* () {
-            const deploys = connections.get(auth.name)?.deploys ?? null;
-
-            if (deploys !== null)
-              yield* recordUnlessSuperseded(auth.name, arrival, {
-                host: deploys,
-                agent: auth.name,
-                system,
-                reportedAt: yield* Clock.currentTimeMillis,
-              });
-          }),
+          registration?.socket === socket
+            ? recordUnlessSuperseded(auth.name, registration, at, system)
+            : Effect.void,
         ),
       );
     },

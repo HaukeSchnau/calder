@@ -230,38 +230,11 @@ const connect = (client: Effect.Success<ReturnType<typeof agent>>, reading: Host
   client.work(work(reading)).pipe(Stream.runDrain, Effect.forkScoped);
 
 describe("an agent's reports over its sockets", () => {
-  it.live("drop one an older socket carries once the agent works on a newer one", () =>
-    Effect.gen(function* () {
-      const c = yield* controller;
-      const late = hold("system");
-      const older = yield* agent(c.path, yield* Effect.scope, late);
-      const first = yield* connect(older, system(1));
-      yield* c.written;
-
-      const buffered = yield* Effect.forkScoped(older.system({ ...auth, system: system(2) }));
-      yield* Deferred.await(late.held);
-      const newer = yield* agent(c.path, yield* Effect.scope);
-      yield* connect(newer, system(3));
-      yield* c.written;
-      yield* Fiber.join(first);
-
-      yield* Deferred.succeed(late.release, undefined);
-      yield* Fiber.join(buffered);
-      expect(yield* c.runs).toBe(system(3).running);
-
-      yield* newer.system({ ...auth, system: system(4) });
-      yield* c.written;
-      expect(yield* c.runs).toBe(system(4).running);
-    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
-  );
-
   it.live(
-    "keep the drift a reading from before the switch would hide, held where it came from",
+    "drop a reading an older socket carries once the agent works on a newer one, and keep the drift it would hide",
     () =>
       Effect.gen(function* () {
         const c = yield* controller;
-        const before = { ...system(1), pending: true, settled: "job-1" };
-        const after = { ...system(3), settled: "job-2" };
 
         const drift = Effect.map(
           Hosts.list.pipe(Effect.provideService(SqlClient.SqlClient, c.sql)),
@@ -271,20 +244,28 @@ describe("an agent's reports over its sockets", () => {
 
         const late = hold("system");
         const older = yield* agent(c.path, yield* Effect.scope, late);
-        yield* connect(older, { ...system(1), settled: "job-1" });
+        const first = yield* connect(older, { ...system(1), settled: "job-1" });
         yield* c.written;
-        const held = yield* Effect.forkScoped(older.system({ ...auth, system: before }));
-        yield* Deferred.await(late.held);
 
+        const held = yield* Effect.forkScoped(
+          older.system({ ...auth, system: { ...system(1), pending: true, settled: "job-1" } }),
+        );
+
+        yield* Deferred.await(late.held);
         const newer = yield* agent(c.path, yield* Effect.scope);
-        yield* connect(newer, after);
+        yield* connect(newer, { ...system(3), settled: "job-2" });
         yield* c.written;
         expect(yield* drift).toEqual(expect.any(Number));
+        yield* Fiber.join(first);
 
         yield* Deferred.succeed(late.release, undefined);
         yield* Fiber.join(held);
         expect(yield* c.runs).toBe(system(3).running);
         expect(yield* drift).toEqual(expect.any(Number));
+
+        yield* newer.system({ ...auth, system: { ...system(4), settled: "job-2" } });
+        yield* c.written;
+        expect(yield* c.runs).toBe(system(4).running);
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
@@ -392,8 +373,10 @@ describe("an agent's reports, as Agents takes them", () => {
         const { agents, records, recorded } = yield* kept;
         yield* working(agents, system(1), 1);
         yield* recorded;
+        const late = agents.system(auth, system(8), 1);
         const newer = yield* working(agents, system(2), 2);
         yield* recorded;
+        const fromOlder = agents.system(auth, system(9), 1);
         yield* Fiber.interrupt(newer);
 
         const connected = yield* Queue.unbounded<void>();
@@ -410,6 +393,8 @@ describe("an agent's reports, as Agents takes them", () => {
         );
 
         yield* Queue.take(connected);
+        yield* late;
+        yield* fromOlder;
         yield* agents.system(auth, system(3), 1);
         yield* recorded;
         expect(records).toEqual([system(1).running, system(2).running, system(3).running]);
