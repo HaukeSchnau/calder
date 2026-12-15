@@ -79,12 +79,24 @@ const applied = switched(2, { status: "applied", result: passed(sys(1)) });
 const kept = (
   running: string,
   record: { readonly pending?: boolean; readonly settled?: string | null } = {},
-  unchangedSince: number | null = null,
+  desiredAt: number | null = null,
 ): Hosts.Kept => {
   const system: HostSystem = { running, profile: running, ...record };
 
-  return { host: "tower", agent: "tower", system, reportedAt: 90_000, unchangedSince };
+  return { host: "tower", agent: "tower", system, reportedAt: 90_000, desiredAt };
 };
+
+/** A drill's trial of sys(9) after the apply, as switch 3. */
+const trial = (fields: Partial<Hosts.Switch> = {}) =>
+  switched(3, {
+    kind: "trial",
+    system: sys(9),
+    status: "applied",
+    result: passed(sys(9)),
+    run: "fleet-2",
+    step: "drill-tower",
+    ...fields,
+  });
 
 describe("a host's drift", () => {
   it("is none while a reading from before the newest switch ended, however late, shows another system", () => {
@@ -99,7 +111,9 @@ describe("a host's drift", () => {
     ).toBeNull();
   });
 
-  it("shows a system changed after the newest switch ended, by no clock of the host's or the controller's", () => {
+  it("shows a system changed after the newest switch ended, from when the host last ran what it should", () => {
+    // The agent's last report of the host on its system came while the controller's clock stood an hour
+    // behind the apply's end: no clock orders the reading, and the apply's end bounds the start.
     const after = kept(sys(2), { pending: false, settled: "job-2" }, applied.endedAt! - 3_600_000);
     expect(Hosts.driftSince(want, [applied], after)).toBe(applied.endedAt);
 
@@ -108,41 +122,101 @@ describe("a host's drift", () => {
     ).toBe(80_000);
   });
 
+  it("keeps its start while the host moves from one wrong system to another", () => {
+    const first = kept(sys(2), { pending: false, settled: "job-2" }, 80_000);
+    const second = kept(sys(3), { pending: false, settled: "job-2" }, 80_000);
+
+    expect(Hosts.driftSince(want, [applied], first)).toBe(80_000);
+    expect(Hosts.driftSince(want, [applied], second)).toBe(80_000);
+  });
+
   it("is none once the host's reading after the newest switch shows what it should run", () => {
     expect(
       Hosts.driftSince(want, [applied], kept(sys(1), { pending: false, settled: "job-2" })),
     ).toBeNull();
   });
 
-  it("goes by the newest switch that ended while one runs, and by its outcome without a reading after it", () => {
-    const applying = switched(3, {
-      kind: "trial",
-      system: sys(9),
-      status: "applying",
-      result: null,
-    });
-
+  it("is none while a drill's trial runs and its host is brought back, however long that takes", () => {
     expect(
       Hosts.driftSince(
         want,
-        [applying, applied],
+        [trial({ status: "applying", result: null, endedAt: null }), applied],
         kept(sys(9), { pending: true, settled: "job-2" }),
       ),
     ).toBeNull();
 
-    const trial = switched(3, {
+    // The trial passed: the host runs its system until the reconciler applies the generation again.
+    const left = kept(sys(9), { pending: false, settled: "job-3" }, 21_000);
+    expect(Hosts.driftSince(want, [trial(), applied], left)).toBeNull();
+
+    // Bringing it back has run for 31 minutes.
+    const back = switched(4, { status: "applying", result: null, startedAt: 40_000 });
+    expect(Hosts.driftSince({ ...want, at: 0 }, [back, trial(), applied], left)).toBeNull();
+
+    const brought = switched(4, { status: "applied", result: passed(sys(1)) });
+    expect(
+      Hosts.driftSince(
+        want,
+        [brought, trial(), applied],
+        kept(sys(1), { pending: false, settled: "job-4" }),
+      ),
+    ).toBeNull();
+  });
+
+  it("counts a drill whose host wasn't brought back as drifting since its trial started", () => {
+    const stayed = switched(4, { status: "failed", result: failed(sys(9), true) });
+    expect(Hosts.driftSince(want, [stayed, trial(), applied], undefined)).toBe(trial().startedAt);
+
+    const lost = switched(4, { status: "died", reason: "the agent lost its worker", result: null });
+    expect(Hosts.driftSince(want, [lost, trial(), applied], undefined)).toBe(trial().startedAt);
+  });
+
+  it("starts at the trial that began the current departure, not one the host came back from before", () => {
+    // A applied; trial B; applying A again failed and went back to B; a trial of A put the host back on A;
+    // then a trial of C.
+    const b = switched(3, {
       kind: "trial",
-      system: sys(9),
+      system: sys(5),
       status: "applied",
-      result: passed(sys(9)),
+      result: passed(sys(5)),
     });
 
+    const again = switched(4, { status: "failed", result: failed(sys(5), true) });
+
+    const a = switched(5, {
+      kind: "trial",
+      system: sys(1),
+      status: "applied",
+      result: passed(sys(1)),
+    });
+
+    const c = switched(6, {
+      kind: "trial",
+      system: sys(6),
+      status: "applied",
+      result: passed(sys(6)),
+    });
+
+    const history = [c, a, again, b, applied];
+
+    expect(Hosts.driftSince(want, history, undefined)).toBeNull();
+
+    const stayed = switched(7, { status: "failed", result: failed(sys(6), true) });
+    expect(Hosts.driftSince(want, [stayed, ...history], undefined)).toBe(c.startedAt);
+  });
+
+  it("goes by the newest switch that ended while one runs", () => {
+    // A trial that went back to what the host should run, and the apply that runs after it.
+    const went = trial({ status: "failed", result: failed(sys(1), true) });
+    const again = switched(4, { status: "applying", result: null });
+
     expect(
-      Hosts.driftSince(want, [trial, applied], kept(sys(1), { pending: false, settled: "job-2" })),
-    ).toBe(trial.startedAt);
-    expect(
-      Hosts.driftSince(want, [trial, applied], kept(sys(9), { pending: false, settled: "job-3" })),
-    ).toBe(trial.startedAt);
+      Hosts.driftSince(
+        want,
+        [again, went, applied],
+        kept(sys(1), { pending: true, settled: "job-3" }),
+      ),
+    ).toBeNull();
   });
 
   it("counts a host whose newest switch says nothing as drifting until a reading after it", () => {
@@ -217,40 +291,6 @@ describe("a host's drift", () => {
     expect(
       Hosts.driftSince(want, [applied, installed], kept(sys(2), { pending: false, settled: null })),
     ).toBeNull();
-  });
-
-  it("keeps the start of a drift a trial left when going back failed too, once a reading confirms it", () => {
-    const stuck = switched(3, {
-      kind: "trial",
-      system: sys(9),
-      status: "failed",
-      result: failed(sys(9), false),
-    });
-
-    expect(
-      Hosts.driftSince(
-        want,
-        [stuck, applied],
-        kept(sys(9), { pending: false, settled: "job-3" }, 80_000),
-      ),
-    ).toBe(stuck.startedAt);
-  });
-
-  it("keeps the start of a drift a switch made once a reading confirms what it left", () => {
-    const trial = switched(3, {
-      kind: "trial",
-      system: sys(9),
-      status: "applied",
-      result: passed(sys(9)),
-    });
-
-    expect(
-      Hosts.driftSince(
-        want,
-        [trial, applied],
-        kept(sys(9), { pending: false, settled: "job-3" }, 80_000),
-      ),
-    ).toBe(trial.startedAt);
   });
 
   it("is none before any promotion", () => {

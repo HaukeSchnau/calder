@@ -136,7 +136,7 @@ describe("host states", () => {
             agent: "tower",
             system: system(1),
             reportedAt: expect.any(Number),
-            unchangedSince: expect.any(Number),
+            desiredAt: null,
           },
         ]);
 
@@ -185,7 +185,7 @@ describe("host states", () => {
       host: "tower",
       agent: "tower",
       reportedAt: now - 60_000,
-      unchangedSince: null,
+      desiredAt: null,
     };
 
     const at = { name: "tower", connected: false, leftAt: now - 120_000 };

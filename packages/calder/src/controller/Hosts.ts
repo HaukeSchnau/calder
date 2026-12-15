@@ -40,28 +40,34 @@ export interface Report {
 
 /** A host's last report as `host_states` keeps it. */
 export interface Kept extends Report {
-  /** Since when its agent has said it runs and boots what it says now, by the controller's clock, or null. */
-  readonly unchangedSince: number | null;
+  /**
+   * When its agent last said it runs and boots its newest generation's system with no switch under way, by
+   * the controller's clock, or null before any such report.
+   */
+  readonly desiredAt: number | null;
 }
 
 /**
- * Records what `agent`, the one that deploys `host`, reported (Agents orders its reports). `unchanged_since`
- * stays while the same agent says the host runs and boots the same.
+ * Records what `agent`, the one that deploys `host`, reported (Agents orders its reports). `desired_at` moves
+ * only with a report of the host on its newest generation's system, whatever it ran in between.
  */
 export const report = (state: Report) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const { host, agent, system, reportedAt } = state;
     const pending = system?.pending === undefined ? null : system.pending ? 1 : 0;
+    const running = system?.running ?? null;
+    const profile = system?.profile ?? null;
 
-    yield* sql`insert into host_states (host, running, profile, pending, settled, agent, reported_at, unchanged_since)
-      values (${host}, ${system?.running ?? null}, ${system?.profile ?? null}, ${pending},
-        ${system?.settled ?? null}, ${agent}, ${reportedAt}, ${reportedAt})
+    yield* sql`insert into host_states (host, running, profile, pending, settled, agent, reported_at, desired_at)
+      values (${host}, ${running}, ${profile}, ${pending}, ${system?.settled ?? null}, ${agent}, ${reportedAt},
+        (select ${reportedAt} where ${running} = ${profile} and coalesce(${pending}, 0) = 0 and ${running} =
+          (select system from host_generations where host = ${host} order by generation desc limit 1)))
       on conflict (host) do update set running = excluded.running, profile = excluded.profile,
         pending = excluded.pending, settled = excluded.settled, agent = excluded.agent,
         reported_at = excluded.reported_at,
-        unchanged_since = case when excluded.agent = host_states.agent and excluded.running is host_states.running
-          and excluded.profile is host_states.profile then host_states.unchanged_since else excluded.unchanged_since end`;
+        desired_at = coalesce(excluded.desired_at,
+          case when excluded.agent = host_states.agent then host_states.desired_at end)`;
   });
 
 /** A host's newest promotion: what it should run. */
@@ -230,16 +236,38 @@ const leftOn = (result: JobResult | null) => {
     : null;
 };
 
+const leftOnSystem = (s: Switch | undefined, system: string) => {
+  const left = leftOn(s?.result ?? null);
+
+  return left?.running === system && left.profile === system;
+};
+
+/**
+ * How many of the newest switches are a drill's departure still under way: trials that didn't leave the host
+ * on `system`, and the apply that brings it back after them while it runs.
+ */
+const excursion = (newest: ReadonlyArray<Switch>, system: string) => {
+  const away = (s: Switch | undefined) => s?.kind === "trial" && !leftOnSystem(s, system);
+  let i = newest[0]?.kind === "apply" && newest[0].status === "applying" && away(newest[1]) ? 1 : 0;
+
+  while (away(newest[i])) i++;
+
+  return i;
+};
+
 /**
  * Since when a host hasn't run what it should, or null while it does or should run nothing. What it runs is
  * its agent's reading if the agent took it after the host's newest switch ended: no switch was under way,
  * and the host's record names that switch's job as the last that ended (Deploy `reading`), or names none
- * while that switch was taken by an agent that keeps no record, as the deploy that installed this one. Otherwise
- * the newest switch that ended says it by its own outcome, and one whose worker died says nothing, so the
- * host counts as drifting until its reconciler's next attempt. No clock orders a reading against a switch: a
- * reading from before the switch, however late it arrives, names an older job. Drift starts at the latest of
- * the promotion, the end of the generation's last apply, the start of the switch that took the host off it
- * since, and, for a change no switch made, since when the agent has said the host runs what it does now.
+ * while that switch was taken by an agent that keeps no record, as the deploy that installed this one.
+ * Otherwise the newest switch that ended says it by its own outcome, and one whose worker died says nothing,
+ * so the host counts as drifting until its reconciler's next attempt. No clock orders a reading against a
+ * switch: a reading from before the switch, however late it arrives, names an older job.
+ * A drill's trial leaves on purpose and its reconciler brings the host back after it: while that lasts, the
+ * host stands as it did before the trial; once bringing it back failed, it left at the trial.
+ * Drift starts when the host last ran what it should, as far as Calder knows: the latest of the promotion,
+ * the end of the newest switch that left it there, the start of the switch after that one, and the agent's
+ * last report of it there (`desiredAt`), so moving between two wrong systems keeps the start.
  */
 export const driftSince = (
   want: Desired | undefined,
@@ -247,6 +275,9 @@ export const driftSince = (
   kept: Kept | undefined,
 ): number | null => {
   if (want === undefined) return null;
+  const away = excursion(newest, want.system);
+
+  if (away > 0) return driftSince(want, newest.slice(away), kept);
   const reading = kept?.system ?? null;
 
   const counts =
@@ -256,25 +287,18 @@ export const driftSince = (
       reading.settled === newest[0].job ||
       (reading.settled === null && !newest[0].records));
 
-  const switched = leftOn(newest.find((s) => s.status !== "applying")?.result ?? null);
-  const left = counts ? reading : switched;
+  const left = counts
+    ? reading
+    : leftOn(newest.find((s) => s.status !== "applying")?.result ?? null);
 
   if (left?.running === want.system && left.profile === want.system) return null;
-
-  const applied = newest.findIndex(
-    (s) => s.kind === "apply" && s.generation === want.generation && s.status === "applied",
-  );
-
-  const byHand =
-    counts &&
-    (reading.running !== switched?.running ||
-      (switched.profile !== null && reading.profile !== switched.profile));
+  const there = newest.findIndex((s) => s.status !== "applying" && leftOnSystem(s, want.system));
 
   return Math.max(
     want.at,
-    newest[applied]?.endedAt ?? 0,
-    applied > 0 ? newest[applied - 1]!.startedAt : 0,
-    byHand ? (kept?.unchangedSince ?? 0) : 0,
+    newest[there]?.endedAt ?? 0,
+    there > 0 ? newest[there - 1]!.startedAt : 0,
+    kept?.desiredAt ?? 0,
   );
 };
 
@@ -354,8 +378,8 @@ export const list = Effect.gen(function* () {
     settled: string | null;
     agent: string;
     reported_at: number;
-    unchanged_since: number | null;
-  }>`select host, running, profile, pending, settled, agent, reported_at, unchanged_since from host_states
+    desired_at: number | null;
+  }>`select host, running, profile, pending, settled, agent, reported_at, desired_at from host_states
     order by host`;
 
   return rows.map((r): Kept => ({
@@ -370,7 +394,7 @@ export const list = Effect.gen(function* () {
             ...(r.pending === null ? {} : { pending: r.pending === 1, settled: r.settled }),
           },
     reportedAt: r.reported_at,
-    unchangedSince: r.unchanged_since,
+    desiredAt: r.desired_at,
   }));
 });
 

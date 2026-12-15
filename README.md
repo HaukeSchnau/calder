@@ -307,9 +307,12 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   record, as the deploy that installs this Calder, so one taken before or during that switch, however late it
   arrives, says nothing; otherwise the newest switch that ended says it by its own outcome, and one whose
   worker died or was lost says nothing, so the host counts as drifting until the reconciler's next attempt.
-  Drift starts at the latest of the promotion, the end of the generation's last apply, and the start of the
-  switch that took the host off it since, or, for a change no switch made, when the agent first said the host
-  runs and boots what it does now. The controller takes an agent's readings only from the connection its
+  A drill's trial leaves on purpose and the reconciler brings the host back after it, so while the trial
+  and that apply run the host stands as it did before; one the reconciler couldn't bring back left at the
+  trial. Drift starts when the host last ran what it should, as far as Calder knows: the latest of the
+  promotion, the end of the newest switch that left it there, the start of the switch after that one, and
+  the agent's last report of it there, so moving from one wrong system to another keeps the start. The
+  controller takes an agent's readings only from the connection its
   work stream came on, by Effect RPC's number for it, which rises within a controller run, while that
   registration lasts, and in the order they arrived there: a reading an exited process left on its way, or
   its work call, never replaces the newer process's, and a work call on an older connection than the one the

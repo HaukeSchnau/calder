@@ -426,45 +426,81 @@ describe("an agent's reports, as Agents takes them", () => {
 });
 
 describe("a host's kept report", () => {
-  it.live("keeps the agent's record of switches, and since when the host runs what it does", () =>
-    Effect.gen(function* () {
-      const data = yield* database;
+  const kept = Effect.gen(function* () {
+    const data = yield* database;
 
-      const write = (system: HostSystem | null, reportedAt: number, agent = "tower") =>
-        Hosts.report({ host: "tower", agent, system, reportedAt }).pipe(
-          Effect.provideService(SqlClient.SqlClient, data.sql),
-          Effect.orDie,
-        );
-
-      const kept = Effect.map(
-        Hosts.list.pipe(Effect.provideService(SqlClient.SqlClient, data.sql)),
-        ([row]) => row,
+    const write = (system: HostSystem | null, reportedAt: number, agent = "tower") =>
+      Hosts.report({ host: "tower", agent, system, reportedAt }).pipe(
+        Effect.provideService(SqlClient.SqlClient, data.sql),
+        Effect.orDie,
       );
 
-      yield* write({ ...system(1), pending: true, settled: "job-1" }, 1_000);
-      expect(yield* kept).toMatchObject({
-        system: { ...system(1), pending: true, settled: "job-1" },
-        unchangedSince: 1_000,
-      });
+    const row = Effect.map(
+      Hosts.list.pipe(Effect.provideService(SqlClient.SqlClient, data.sql)),
+      ([kept]) => kept,
+    );
 
-      yield* write({ ...system(1), settled: "job-2" }, 2_000);
-      expect(yield* kept).toMatchObject({
-        system: { ...system(1), settled: "job-2" },
-        reportedAt: 2_000,
-        unchangedSince: 1_000,
-      });
+    // Generation 7 of tower should run system 1.
+    data.db
+      .exec(`insert into host_generations (host, generation, system, probes, project, run_id, run, step,
+      revision, created_at) values ('tower', 7, '${system(1).running}', '{}', 'fleet', 'fleet-1', 1,
+      'deploy-tower', 'r', 0)`);
 
-      yield* write({ ...system(1), profile: system(2).profile }, 3_000);
-      expect((yield* kept)!.unchangedSince).toBe(3_000);
-      yield* write(system(2), 4_000);
-      expect((yield* kept)!.unchangedSince).toBe(4_000);
+    return { ...data, write, row };
+  });
 
-      yield* write({ running: system(2).running, profile: system(2).profile }, 5_000, "mbp");
-      expect(yield* kept).toMatchObject({
-        system: { running: system(2).running, profile: system(2).profile },
-        unchangedSince: 5_000,
-      });
-      expect((yield* kept)!.system).not.toHaveProperty("pending");
-    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  it.live(
+    "keeps the agent's record of switches, and when it last said the host runs what it should",
+    () =>
+      Effect.gen(function* () {
+        const { write, row } = yield* kept;
+
+        // Mid-switch, it says nothing of the host running what it should.
+        yield* write({ ...system(1), pending: true, settled: "job-1" }, 1_000);
+        expect(yield* row).toMatchObject({
+          system: { ...system(1), pending: true, settled: "job-1" },
+          desiredAt: null,
+        });
+
+        yield* write({ ...system(1), settled: "job-2" }, 2_000);
+        expect(yield* row).toMatchObject({
+          system: { ...system(1), settled: "job-2" },
+          desiredAt: 2_000,
+        });
+
+        // Two wrong systems in a row, booting the right one or not: when it last ran what it should stays.
+        yield* write({ ...system(1), profile: system(2).profile, settled: "job-2" }, 3_000);
+        expect((yield* row)!.desiredAt).toBe(2_000);
+        yield* write({ ...system(3), settled: "job-2" }, 4_000);
+        expect((yield* row)!.desiredAt).toBe(2_000);
+        yield* write({ ...system(1), settled: "job-2" }, 5_000);
+        expect((yield* row)!.desiredAt).toBe(5_000);
+
+        // Another agent's word starts afresh; an older agent says nothing of switches.
+        yield* write({ running: system(2).running, profile: system(2).profile }, 6_000, "mbp");
+        expect(yield* row).toMatchObject({
+          system: { running: system(2).running, profile: system(2).profile },
+          desiredAt: null,
+        });
+        expect((yield* row)!.system).not.toHaveProperty("pending");
+      }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live(
+    "fills in a row migrated without one once the agent says the host runs what it should",
+    () =>
+      Effect.gen(function* () {
+        const { db, write, row } = yield* kept;
+
+        // As an older controller left it: no record and no `desired_at`.
+        db.exec(`insert into host_states (host, running, profile, agent, reported_at)
+        values ('tower', '${system(1).running}', '${system(1).profile}', 'tower', 500)`);
+        expect((yield* row)!.desiredAt).toBeNull();
+
+        yield* write({ ...system(1), settled: null }, 1_000);
+        expect((yield* row)!.desiredAt).toBe(1_000);
+        yield* write({ ...system(1), settled: null }, 2_000);
+        expect((yield* row)!.desiredAt).toBe(2_000);
+      }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 });

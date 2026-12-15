@@ -499,7 +499,7 @@ export const migrations = {
     const sql = yield* SqlClient.SqlClient;
     yield* sql`alter table host_states add column pending integer`;
     yield* sql`alter table host_states add column settled text`;
-    yield* sql`alter table host_states add column unchanged_since integer`;
+    yield* sql`alter table host_states add column desired_at integer`;
     // Whether the agent that took the switch reported the host's record, so its worker wrote it. Rows from
     // before took none.
     yield* sql`alter table host_applies add column records integer not null default 0`;
