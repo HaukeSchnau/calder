@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { vi } from "vite-plus/test";
 import type { Job, JobResult, PlannedStep } from "#/Protocol.ts";
+import * as Values from "#/Values.ts";
 import { Live } from "#/controller/Live.ts";
 import * as Rows from "#/controller/Rows.ts";
 import { RunsCore } from "#/controller/Runs.ts";
@@ -1067,6 +1068,67 @@ describe("a run's builds, evaluated together", () => {
         expect(steps.get("b")?.status).toBe("died");
         expect(steps.get("a")?.status).toBe("blocked");
       }),
+  );
+
+  it.live("ask the plan's uses again before a build's retry after an infrastructure failure", () =>
+    Effect.gen(function* () {
+      const evaluating = yield* Deferred.make<void>();
+      const finish = yield* Deferred.make<void>();
+      const aStarted = yield* Deferred.make<void>();
+      const releaseA = yield* Deferred.make<void>();
+      const bStarted = yield* Deferred.make<void>();
+      const releaseB = yield* Deferred.make<void>();
+      let attempts = 0;
+
+      const { steps } = yield* drive({
+        steps: [build("a"), build("b")],
+        evaluator: true,
+        buildSlots: 2,
+        stateDir: state(),
+        valid: (path) => path.endsWith(".drv"),
+        work: (name, _emit, _gate, job) =>
+          job.evaluate !== undefined
+            ? Deferred.succeed(evaluating, undefined).pipe(Effect.andThen(Deferred.await(finish)))
+            : name === "b"
+              ? Deferred.succeed(bStarted, undefined).pipe(Effect.andThen(Deferred.await(releaseB)))
+              : Effect.sync(() => void attempts++).pipe(
+                  Effect.andThen(Deferred.succeed(aStarted, undefined)),
+                  Effect.andThen(Deferred.await(releaseA)),
+                ),
+        result: (name, job) =>
+          job.evaluate !== undefined
+            ? { ...evaluated(["a", "b"]), uses: { a: ["b"] } }
+            : name === "b"
+              ? { _tag: "Died", message: "builder lost" }
+              : {
+                  _tag: "Failed",
+                  tag: "Infrastructure",
+                  message: "builder could not be reached",
+                  error: Values.encode({ cause: "builder could not be reached" }),
+                  key: derivation("a").drv,
+                },
+        meanwhile: Effect.gen(function* () {
+          yield* Deferred.await(evaluating);
+          const { reported: report } = yield* Reported;
+          // The worker got a before b, so a starts early, with no use.
+          yield* report("app-2", { derivations: { a: derivation("a") }, uses: {} }, pool);
+          yield* Deferred.await(aStarted);
+          yield* Deferred.succeed(finish, undefined);
+          // b starts once the result is in, which says a uses b.
+          yield* Deferred.await(bStarted);
+          yield* Deferred.succeed(releaseA, undefined);
+        }).pipe(
+          Effect.ensuring(Deferred.succeed(releaseA, undefined)),
+          Effect.ensuring(
+            Effect.sleep("500 millis").pipe(Effect.andThen(Deferred.succeed(releaseB, undefined))),
+          ),
+        ),
+      });
+
+      expect(attempts).toBe(1);
+      expect(steps.get("b")?.status).toBe("died");
+      expect(steps.get("a")?.status).toBe("blocked");
+    }),
   );
 
   it.live("end the run without the report whose store stopped answering, which it refuses", () =>

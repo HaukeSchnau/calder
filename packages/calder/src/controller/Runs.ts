@@ -4087,17 +4087,22 @@ export const layerCore = Layer.effectContext(
             }
           }
 
-          // The plan's uses as they are now, which a result adds to after this step began: one that landed
-          // while it checked its cache or waited for another run's build, or after a report gave it its
-          // derivation before it started. One that lands while it waits for a slot below goes unseen, and
-          // Nix builds that use inside it.
-          const latest = (yield* db(Rows.loadStep(runId, name))) ?? row;
-
-          if ((yield* unpassed(Rows.spec(latest).needs)).length > 0)
-            return yield* settle(run, latest, { status: "blocked" });
-
           // A rerun of a run that ended has no roots left; one the plan made holds already.
           if (drv !== null) yield* rootDerivations(run, [drv]);
+
+          // The step, when one of the plan's uses as they are now didn't pass. A result adds to them after
+          // this step began: one that landed while it checked its cache, waited for another run's build or
+          // rooted, or after a report gave it its derivation before it started. Asked again before each
+          // retry; one that lands while it waits for a slot goes unseen, and Nix builds that use inside it.
+          const blocked = Effect.gen(function* () {
+            const latest = (yield* db(Rows.loadStep(runId, name))) ?? row;
+
+            return (yield* unpassed(Rows.spec(latest).needs)).length > 0 ? latest : undefined;
+          });
+
+          const held = yield* blocked;
+
+          if (held !== undefined) return yield* settle(run, held, { status: "blocked" });
 
           const here = (): Effect.Effect<Executed> =>
             Effect.gen(function* () {
@@ -4288,6 +4293,9 @@ export const layerCore = Layer.effectContext(
             );
 
             if (ended) return yield* settle(run, row, { status: "cancelled" });
+            const heldNow = yield* blocked;
+
+            if (heldNow !== undefined) return yield* settle(run, heldNow, { status: "blocked" });
             r = yield* once();
           }
 
