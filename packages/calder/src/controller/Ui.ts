@@ -459,11 +459,17 @@ export const handlers = UiRpcs.toLayer(
 
             if (row === undefined) return Stream.fail(unknownRun(runId));
 
-            // A step's lines are all live or all stored; a run's can be some of each. Live is read after
-            // storage answers, so the lines that arrive during the query are in the page.
+            // Live has all of a step that started since it began; storage has the start of one that started
+            // before, as a restart's adopted steps. Live is read after each query answers, so the lines that
+            // arrive meanwhile are in the page, and a step Live let go of meanwhile reads from storage.
+            const started =
+              step === undefined ? null : (yield* db(Rows.loadStep(runId, step)))?.started_at;
+
+            const kept = live.lines(runId, step);
+
             const all =
-              step !== undefined && live.lines(runId, step).length > 0
-                ? live.lines(runId, step)
+              step !== undefined && kept.length > 0 && (started ?? 0) >= live.since
+                ? kept
                 : yield* telemetry
                     .logs({ run: runId, ...(step === undefined ? {} : { step }) })
                     .pipe(Effect.map((stored) => combine(live.lines(runId, step), stored)));
