@@ -294,9 +294,26 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   switch hasn't started; one that started is waited for. A cancelled run's promotion stays the host's newest until
   another, and its step stops waiting unless its switch started. `Deploy.promote` passes at once with
   `Promoted { host, generation, system }`, so its run waits for no host. `calder hosts` and the UI's Hosts
-  section show what each host's agent last said it runs, the run whose generation the host should run, and
-  the last switch its reconciler started; `calder.host.generation` and `calder.host.apply_failed` export
-  the generation and whether its apply failed.
+  section show what each host's agent last said it runs, whether the host runs its newest generation or
+  since when it hasn't, and the last switch its reconciler started; `calder.host.generation`,
+  `calder.host.apply_failed` and `calder.host.drift_seconds` export the generation, whether its apply failed,
+  and how many seconds the host hasn't run it.
+  No clock decides what a host runs. The agent reads the host's record of its deploys' switches just
+  before `/run/current-system` and the system profile, and sends both with each reading, on connecting and
+  every minute: whether a switch is `pending`, and `settled`, the job of the last one whose worker ended,
+  which the worker writes to `<workspaces>/.deploys/settled` whatever came of it. A reading says what the
+  host runs only with no switch pending and `settled` naming the host's newest switch, so one taken before
+  or during that switch, however late it arrives, says nothing; otherwise the newest switch that ended says
+  it by its own outcome, and one whose worker died or was lost says nothing, so the host counts as drifting
+  until the reconciler's next attempt. Drift starts at the latest of the promotion, the end of the
+  generation's last apply, the start of the switch that took the host off it since, and when the agent
+  first said the host runs and boots what it does now. The controller takes an agent's readings only from
+  the connection its work stream came on, by Effect RPC's number for it, which rises within a controller
+  run, and in the order they arrived there: a reading an exited process left on its way, or its work call,
+  never replaces the newer process's, and a work call on an older connection than the one the agent works
+  on is refused. A controller that restarted takes the first reading as it comes, since every connection
+  is new. An agent older than this sends no record, so its host's drift comes from switches' outcomes alone
+  and a switch by other means doesn't show.
   While a waiting `Deploy.host`, and the steps after it, are all a run waits for, `calder runs`, `calder
   status` and the UI say so: `running: waits for mbp (offline since 21:30); nothing else failed`. Such a run
   holds nothing else: a newer push supersedes it, schedules run beside it, and merge trains don't wait for
@@ -815,9 +832,10 @@ calder projects                        # the projects, the latest run of each de
                                      # deploying one's deploy is behind it
 calder hosts                           # the hosts agents deploy, whether each one's agent is connected, the
                                      # system it runs and boots as that agent last reported, "unknown"
-                                     # from an agent too old to say, or "never reported", the run whose
-                                     # generation it should run ("wants fleet-12"), and the last switch its
-                                     # reconciler started, and how it ended
+                                     # from an agent too old to say, or "never reported", whether it runs
+                                     # its newest promotion ("runs fleet-12") or since when it hasn't
+                                     # ("behind fleet-12 for 3m"), and the last switch its reconciler
+                                     # started, and how it ended
 calder status <run>                    # a run's steps, how long each waited for a slot and ran, what waiting
                                      # ones wait for, why failed ones failed, and links to outputs
 calder logs <run> [step] [-f] [--all]  # a step's output, or every step's with its name in front; of a failed

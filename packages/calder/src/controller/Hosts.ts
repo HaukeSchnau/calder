@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -125,6 +126,8 @@ export const promotionOf = (run: string, step: string) =>
 /** A switch a host's reconciler started, as `host_applies` keeps it. */
 export interface Switch {
   readonly id: number;
+  /** The Apply job that ran it, which the host records once it ended (Deploy `reading`). */
+  readonly job: string;
   readonly kind: Domain.HostApply["kind"];
   readonly generation: number;
   readonly system: string;
@@ -139,6 +142,7 @@ export interface Switch {
 
 interface SwitchRow {
   id: number;
+  job: string;
   kind: Domain.HostApply["kind"];
   generation: number;
   system: string;
@@ -153,6 +157,7 @@ interface SwitchRow {
 
 const switchOf = (row: SwitchRow): Switch => ({
   id: row.id,
+  job: row.job,
   kind: row.kind,
   generation: row.generation,
   system: row.system,
@@ -174,7 +179,7 @@ export const switches = (host: string) =>
     const sql = yield* SqlClient.SqlClient;
 
     const rows =
-      yield* sql<SwitchRow>`select id, kind, generation, system, status, reason, run_id, step,
+      yield* sql<SwitchRow>`select id, job, kind, generation, system, status, reason, run_id, step,
       result, started_at, ended_at from host_applies where host = ${host}
         and (id >= coalesce((select min(id) from (select id from host_applies where host = ${host}
             order by id desc limit 50)), 0)
@@ -190,20 +195,82 @@ const appliesOf = (host: string, generation: number) =>
     const sql = yield* SqlClient.SqlClient;
 
     const rows =
-      yield* sql<SwitchRow>`select id, kind, generation, system, status, reason, run_id, step,
+      yield* sql<SwitchRow>`select id, job, kind, generation, system, status, reason, run_id, step,
       result, started_at, ended_at from host_applies where host = ${host} and kind = 'apply'
         and generation = ${generation} order by id desc`;
 
     return rows.map(switchOf);
   });
 
+const isDeployed = Schema.is(Schema.Struct({ value: Schema.Struct({ current: Schema.String }) }));
+
+const isDeployFailed = Schema.is(
+  Schema.Struct({ value: Schema.Struct({ current: Schema.String, rolledBack: Schema.Boolean }) }),
+);
+
+/**
+ * What a switch's outcome says its host runs and boots once it ended, as Values encodes it. A deploy stands
+ * only once both name its system, and going back checks both; a failure that didn't go back leaves the
+ * profile unknown (null), and a worker that died or was lost says nothing.
+ */
+const leftOn = (result: JobResult | null) =>
+  result?._tag === "Passed" && isDeployed(result.value)
+    ? { running: result.value.value.current, profile: result.value.value.current }
+    : result?._tag === "Failed" && isDeployFailed(result.error)
+      ? {
+          running: result.error.value.current,
+          profile: result.error.value.rolledBack ? result.error.value.current : null,
+        }
+      : null;
+
+/**
+ * Since when a host hasn't run what it should, or null while it does or should run nothing. What it runs is
+ * its agent's reading if the agent took it after the host's newest switch ended: no switch was pending, and
+ * the host's record names that switch's job as the last that ended (Deploy `reading`). Otherwise the newest
+ * switch that ended says it by its own outcome, and one whose worker died says nothing, so the host counts
+ * as drifting until its reconciler's next attempt. No clock orders a reading against a switch: a reading
+ * from before the switch, however late it arrives, names an older job. Drift starts at the latest of the
+ * promotion, the end of the generation's last apply, the start of the switch that took the host off it since,
+ * and since when the agent has said the host runs and boots what it does now.
+ */
+export const driftSince = (
+  want: Desired | undefined,
+  newest: ReadonlyArray<Switch>,
+  kept: Kept | undefined,
+): number | null => {
+  if (want === undefined) return null;
+  const reading = kept?.system ?? null;
+
+  const counts =
+    reading !== null &&
+    reading.pending === false &&
+    (newest[0] === undefined || reading.settled === newest[0].job);
+
+  const left = counts
+    ? reading
+    : leftOn(newest.find((s) => s.status !== "applying")?.result ?? null);
+
+  if (left?.running === want.system && left.profile === want.system) return null;
+
+  const applied = newest.findIndex(
+    (s) => s.kind === "apply" && s.generation === want.generation && s.status === "applied",
+  );
+
+  return Math.max(
+    want.at,
+    newest[applied]?.endedAt ?? 0,
+    applied > 0 ? newest[applied - 1]!.startedAt : 0,
+    counts ? (kept?.seenAt ?? 0) : 0,
+  );
+};
+
 /**
  * Every host in `deploys` (Config `agents.deploys`), with its agent's connection as `agents` (Agents `usage`)
- * says, what it should run (`wants`), and the last switch its reconciler started.
+ * says, what it should run (`wants`), since when it doesn't, and the last switch its reconciler started.
  */
 export const view = (
   deploys: Readonly<Record<string, { readonly agent: string }>>,
-  reports: ReadonlyArray<Report>,
+  reports: ReadonlyArray<Kept>,
   agents: ReadonlyArray<{
     readonly name: string;
     readonly connected: boolean;
@@ -256,6 +323,7 @@ export const view = (
                 step: want.step,
                 at: want.at,
               },
+        driftSince: driftSince(want, recent, state),
       };
     });
 };

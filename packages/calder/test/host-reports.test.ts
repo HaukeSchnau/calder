@@ -1,3 +1,4 @@
+import { Deploy } from "@calder-ci/core";
 import { BunSocket, BunSocketServer } from "@effect/platform-bun";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
@@ -32,6 +33,7 @@ import * as Hosts from "#/controller/Hosts.ts";
 import { agentHandlers } from "#/controller/Remote.ts";
 import { agentToken } from "#/Keys.ts";
 import { AgentRpcs, compatibility, type HostSystem } from "#/Protocol.ts";
+import * as Values from "#/Values.ts";
 import { config } from "./config.ts";
 import { clientOf } from "./sqlite.ts";
 
@@ -62,6 +64,47 @@ const work = (reading: HostSystem | null) =>
     deploys: "tower",
     system: reading,
   });
+
+/** Generation 7 of tower, promoted at 1 s. */
+const want: Hosts.Desired = {
+  host: "tower",
+  generation: 7,
+  system: system(1).running,
+  probes: { units: [], urls: [], withinMs: 1000 },
+  run: "fleet-1",
+  number: 1,
+  step: "deploy-tower",
+  at: 1_000,
+};
+
+/** Generation 7's apply, which left tower on system 1 at `endedAt`. */
+const appliedAt = (endedAt: number): Hosts.Switch => ({
+  id: 2,
+  job: "job-2",
+  kind: "apply",
+  generation: 7,
+  system: system(1).running,
+  status: "applied",
+  reason: "",
+  run: "fleet-1",
+  step: "deploy-tower",
+  result: {
+    _tag: "Passed",
+    value: Values.encode(
+      Deploy.Deployed.make({
+        host: "tower",
+        previous: "",
+        current: system(1).running,
+        healthy: true,
+        failedUnits: [],
+      }),
+    ),
+    outputs: {},
+    key: null,
+  },
+  startedAt: endedAt - 5_000,
+  endedAt,
+});
 
 /** A migrated in-memory database that says each time a host's state is written, or a write of it was tried. */
 const database = Effect.gen(function* () {
@@ -222,6 +265,40 @@ describe("an agent's reports over its sockets", () => {
       yield* c.written;
       expect(yield* c.runs).toBe(system(4).running);
     }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live(
+    "keep the drift a reading from before the switch would hide, held where it came from",
+    () =>
+      Effect.gen(function* () {
+        const c = yield* controller;
+        const before = { ...system(1), pending: true, settled: "job-1" };
+        const after = { ...system(3), settled: "job-2" };
+
+        const drift = Effect.map(
+          Hosts.list.pipe(Effect.provideService(SqlClient.SqlClient, c.sql)),
+          ([row]) =>
+            Hosts.driftSince({ ...want, system: system(1).running }, [appliedAt(25_000)], row),
+        );
+
+        // Read mid-switch by the agent's first process, and held on its way while the agent restarted.
+        const late = hold("system");
+        const older = yield* agent(c.path, yield* Effect.scope, late);
+        yield* connect(older, { ...system(1), settled: "job-1" });
+        yield* c.written;
+        const held = yield* Effect.forkScoped(older.system({ ...auth, system: before }));
+        yield* Deferred.await(late.held);
+
+        const newer = yield* agent(c.path, yield* Effect.scope);
+        yield* connect(newer, after);
+        yield* c.written;
+        expect(yield* drift).toEqual(expect.any(Number));
+
+        yield* Deferred.succeed(late.release, undefined);
+        yield* Fiber.join(held);
+        expect(yield* c.runs).toBe(system(3).running);
+        expect(yield* drift).toEqual(expect.any(Number));
+      }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
   it.live("refuse a work call an older socket carries once the agent works on a newer one", () =>

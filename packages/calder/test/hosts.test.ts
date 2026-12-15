@@ -180,7 +180,7 @@ describe("host states", () => {
 
   it("show what a host runs and boots, and no report from an agent the config no longer names", () => {
     const now = 10 * 60_000;
-    const report = { host: "tower", agent: "tower", reportedAt: now - 60_000 };
+    const report = { host: "tower", agent: "tower", reportedAt: now - 60_000, seenAt: null };
     const at = { name: "tower", connected: false, leftAt: now - 120_000 };
 
     expect(
@@ -218,6 +218,7 @@ describe("host states", () => {
       run: "fleet-12",
       step: "drill-tower",
       startedAt: now - 180_000,
+      job: "job-1",
     };
 
     const row = (apply: Omit<Hosts.Switch, "id" | "result">) =>
@@ -875,7 +876,15 @@ describe("host promotions", () => {
 
       const want = (yield* Hosts.desired.pipe(Effect.provideService(SqlClient.SqlClient, sql)))[0]!;
       expect(Hosts.next(want, recent, Date.now())).toEqual({ _tag: "Idle" });
-      expect(hostGauges(["tower"], [want], new Map([["tower", recent]]))[0]!.failed).toBe(1);
+      expect(
+        hostGauges(
+          { tower: { agent: "tower" } },
+          [want],
+          new Map([["tower", recent]]),
+          [],
+          Date.now(),
+        )[0]!.failed,
+      ).toBe(1);
     }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
@@ -1248,6 +1257,7 @@ describe("a host's next switch", () => {
     endedAt: number,
   ): Hosts.Switch => ({
     id,
+    job: `job-${id}`,
     kind,
     generation: 7,
     system: kind === "apply" ? sys(1) : sys(9),
