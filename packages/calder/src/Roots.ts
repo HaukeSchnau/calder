@@ -1,10 +1,34 @@
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readlinkSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import * as Exec from "#/Exec.ts";
 import { only, storeDrv } from "#/StorePaths.ts";
+
+/**
+ * Where the host's Nix registers indirect roots: a link named `registration(root)` to each root (Nix 2.34
+ * `LocalStore::addIndirectRoot`). A collection keeps what a root links to only while it is registered here.
+ */
+export const Registered = Context.Reference<string>("calder/Roots/Registered", {
+  defaultValue: () => "/nix/var/nix/gcroots/auto",
+});
+
+const nix32 = "0123456789abcdfghijklmnpqrsvwxyz";
+
+/** The name Nix registers the root at `link` under: its absolute path's SHA-1 in Nix's base-32 (`BaseNix32`). */
+export const registration = (link: string) => {
+  const bytes = createHash("sha1").update(resolve(link)).digest();
+  let name = "";
+
+  for (let n = Math.ceil((bytes.length * 8) / 5) - 1; n >= 0; n--) {
+    const [i, j] = [(n * 5) >> 3, (n * 5) % 8];
+    name += nix32[((bytes[i]! >> j) | ((bytes[i + 1] ?? 0) << (8 - j))) & 0x1f];
+  }
+
+  return name;
+};
 
 /** The store paths `dir` holds roots for. */
 export const held = (dir: string) =>
