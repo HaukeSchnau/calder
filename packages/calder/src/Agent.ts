@@ -31,6 +31,7 @@ import { groupId } from "./Groups.ts";
 import * as HostMemory from "./HostMemory.ts";
 import * as Publish from "./Publish.ts";
 import { type AgentOrder, AgentRpcs, compatibility, type Pool, sandboxed } from "./Protocol.ts";
+import * as Roots from "./Roots.ts";
 import * as Deploy from "./worker/Deploy.ts";
 
 /**
@@ -271,8 +272,11 @@ export const { drvPath } = Publish;
  * Pushes derivations an evaluation's worker got, with their closure, to the controller's `store`, as the
  * agent's user, whose credentials hold the store's key. Only derivations: their closures hold derivations
  * and sources, which are content-addressed, so the store adds them as they are, whoever asks.
+ *
+ * The copy holds roots of them in `roots` until it exited, since the worker drops its own once it stops,
+ * which may be first (Steps.ts `streaming`). It pushes nothing it can't root.
  */
-export const push = (store: string, drvs: ReadonlyArray<string>) =>
+export const push = (store: string, drvs: ReadonlyArray<string>, roots: string) =>
   Effect.gen(function* () {
     const bad = drvs.find((d) => !drvPath.test(d));
 
@@ -282,8 +286,15 @@ export const push = (store: string, drvs: ReadonlyArray<string>) =>
     if (drvs.length === 0) return { ok: true, message: "nothing to push" };
     const started = Date.now();
 
-    // The worker's stop of a push answers once the copy exited, and the worker waits for that at most 20 s
-    // before it gives up on its roots (Steps.ts `push`).
+    const unrooted = yield* Roots.rootDerivations(roots, drvs, { substitute: false }).pipe(
+      Effect.andThen(Roots.held(roots)),
+      Effect.map((held) => drvs.filter((d) => !held.has(d)).join(" ")),
+      Effect.catch((e) => Effect.succeed(e.message)),
+    );
+
+    if (unrooted !== "") return { ok: false, message: `the agent could hold no root: ${unrooted}` };
+
+    // Ended within seconds, so the job, which waits for it (ControllerProxy `serve`), ends too.
     const copy = yield* Exec.exec(
       [
         "nix",
@@ -311,6 +322,7 @@ export const push = (store: string, drvs: ReadonlyArray<string>) =>
             `nix copy exited with ${copy.exitCode}`,
         };
   }).pipe(
+    Effect.ensuring(Effect.sync(() => rmSync(roots, { recursive: true, force: true }))),
     Effect.catchCause((cause) => Effect.succeed({ ok: false, message: Cause.pretty(cause) })),
   );
 
@@ -399,10 +411,14 @@ export const runInUnit = (
     readonly sandbox?: Sandbox | null;
     /**
      * For an evaluation's worker: pushes the derivations it asks for to the controller's store (`push`),
-     * until the signal aborts.
+     * until the signal aborts, holding roots of them in the given directory meanwhile.
      */
     readonly push?:
-      | ((drvs: ReadonlyArray<string>, signal: AbortSignal) => Promise<ControllerProxy.Pushed>)
+      | ((
+          drvs: ReadonlyArray<string>,
+          signal: AbortSignal,
+          roots: string,
+        ) => Promise<ControllerProxy.Pushed>)
       | null;
     /** Starts the pool's uncapped unit (`unitOf`). */
     readonly uncapped?: boolean;
@@ -444,8 +460,10 @@ export const runInUnit = (
     share(join(dir, "token"), 0o640);
     const build = order.build;
 
+    const push = order.evaluation === true ? (options.push ?? null) : null;
+
     yield* ControllerProxy.serve(join(dir, "controller.sock"), options.url, {
-      push: order.evaluation === true ? (options.push ?? null) : null,
+      push: push === null ? null : (drvs, signal) => push(drvs, signal, join(dir, "pushed")),
       publish:
         build === undefined || options.publish === undefined || options.publish === null
           ? null
@@ -552,9 +570,9 @@ export const run = (options: Options) =>
     const pushes =
       store === null
         ? null
-        : (drvs: ReadonlyArray<string>, signal: AbortSignal) =>
+        : (drvs: ReadonlyArray<string>, signal: AbortSignal, roots: string) =>
             Effect.runPromise(
-              push(store, drvs).pipe(
+              push(store, drvs, roots).pipe(
                 Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
               ),
               { signal },

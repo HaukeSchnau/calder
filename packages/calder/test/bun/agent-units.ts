@@ -18,6 +18,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Agent from "#/Agent.ts";
+import * as Roots from "#/Roots.ts";
 
 const root = mkdtempSync(join(tmpdir(), "calder-units-"));
 const units = join(root, "jobs");
@@ -43,11 +44,17 @@ for (const command of ["systemctl", "sandbox"]) {
   chmodSync(join(bin, command), 0o755);
 }
 
-// The store push an evaluation's agent runs: it writes its arguments and succeeds.
+// The store push an evaluation's agent runs, which roots what it pushes first (fake-nix.ts).
 writeFileSync(
   join(bin, "nix"),
-  `#!/bin/sh\ncase "$*" in *slow*) echo $$ > ${join(out, "nix-slow.pid")}; exec sleep 30;; esac\necho "$@" > ${join(out, "nix")}\n`,
+  `#!/bin/sh\nexec ${process.execPath} ${join(import.meta.dir, "fake-nix.ts")} "$@"\n`,
 );
+
+const registry = join(root, "registry");
+
+mkdirSync(registry);
+
+process.env.FAKE_REGISTRY = registry;
 
 chmodSync(join(bin, "nix"), 0o755);
 
@@ -103,9 +110,10 @@ const result = await Effect.runPromise(
       Agent.runInUnit(
         {
           ...options,
-          push: (drvs, signal) =>
+          push: (drvs, signal, roots) =>
             Effect.runPromise(
-              Agent.push("ssh-ng://nix-ssh@controller", drvs).pipe(
+              Agent.push("ssh-ng://nix-ssh@controller", drvs, roots).pipe(
+                Effect.provideService(Roots.Registered, registry),
                 Effect.provide(BunServices.layer),
               ),
               { signal },

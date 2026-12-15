@@ -933,10 +933,13 @@ describe("a run's builds, evaluated together", () => {
         stateDir,
         reportLimit: "300 millis",
         valid: (path) => path === derivation("a").drv,
-        // The store's first check of the derivation never answers, until the test ends.
+        // The store's first check of the derivation never answers, until the test ends, and its command
+        // outlives even SIGKILL, as one in an uninterruptible wait does.
         beforeValidity: Effect.suspend(() =>
           stalls-- > 0
-            ? Deferred.succeed(checking, undefined).pipe(Effect.andThen(Deferred.await(answered)))
+            ? Deferred.succeed(checking, undefined).pipe(
+                Effect.andThen(Effect.uninterruptible(Deferred.await(answered))),
+              )
             : Effect.void,
         ),
         work: (_name, _emit, _gate, job) =>

@@ -7,6 +7,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Layer from "effect/Layer";
@@ -3315,18 +3316,27 @@ export const layerCore = Layer.effectContext(
           return [];
 
         // `finish` waits for the report, so a store that stops answering would hold the ended run's roots and
-        // its retry: the report gets `ReportLimit`, its commands' exit included (`invalid`, `rooted`). One
-        // out of time takes nothing, and its builds wait for the evaluation's result.
-        const checked = yield* Effect.gen(function* () {
-          const missing = new Set(yield* invalid(named.map(([, d]) => d.drv)));
+        // its retry: the report waits for the store at most `ReportLimit`, and one out of time takes nothing,
+        // and its builds wait for the evaluation's result. Its commands end in the controller's scope, which
+        // a command the kernel can't kill would hold. One that roots late leaves a root in the run's
+        // directory, which its end or the controller's next start drops (`sweepDerivations`).
+        const checking = yield* Effect.forkIn(
+          Effect.gen(function* () {
+            const missing = new Set(yield* invalid(named.map(([, d]) => d.drv)));
 
-          return yield* rooted(
-            run,
-            named.flatMap(([, d]) => (missing.has(d.drv) ? [] : [d.drv])),
-          );
-        }).pipe(Effect.timeoutOption(reportLimit));
+            return yield* rooted(
+              run,
+              named.flatMap(([, d]) => (missing.has(d.drv) ? [] : [d.drv])),
+            );
+          }),
+          scope,
+        );
+
+        const checked = yield* Fiber.join(checking).pipe(Effect.timeoutOption(reportLimit));
 
         if (Option.isNone(checked)) {
+          yield* Effect.forkIn(Fiber.interrupt(checking), scope);
+
           yield* Effect.logWarning(
             `${runId}: this host's store didn't check and root the derivations of ${named.length} builds its evaluation reported in time; they wait for its result`,
           );

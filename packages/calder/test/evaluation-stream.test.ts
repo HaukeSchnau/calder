@@ -5,7 +5,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import { existsSync, mkdtempSync, symlinkSync } from "node:fs";
+import { mkdtempSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { vi } from "vite-plus/test";
@@ -294,151 +294,41 @@ describe("an agent's evaluation of a run's builds", () => {
     }),
   );
 
-  it.live(
-    "asks the agent to stop its copy when the evaluation dies, and keeps its roots until it has",
-    () => {
-      const fake = nix("300 millis", { unrooted: drvOf(attrs[1]!) });
-      const { evaluate, roots } = onAgent(fake, holdsAll, { bridged: true });
-      const copied = Promise.withResolvers<Response>();
-      const asked: Array<string> = [];
-      let rootedWhenStopped: boolean | undefined;
-
-      // The agent copies a until its job ends, or until the worker asks it to stop, which takes a moment.
-      const agent = (url: string) => {
-        asked.push(new URL(url).pathname);
-
-        if (!url.endsWith("/push/stop")) return copied.promise;
-
-        return new Promise<Response>((resolve) =>
-          setTimeout(() => {
-            rootedWhenStopped = existsSync(roots);
-            copied.resolve(Response.json({ ok: false, message: "stopped" }, { status: 502 }));
-            resolve(Response.json({ ok: true, message: "the push ended" }));
-          }, 300),
-        );
-      };
-
-      return Effect.gen(function* () {
-        vi.stubGlobal("fetch", agent);
-
-        // b never gets a root, so the evaluation dies while the agent copies a.
-        const result: JobResult = yield* evaluate;
-
-        expect(result).toMatchObject({ _tag: "Died" });
-        expect(asked).toEqual(["/push", "/push/stop"]);
-        expect(rootedWhenStopped).toBe(true);
-        expect(existsSync(roots)).toBe(false);
-      }).pipe(
-        Effect.ensuring(
-          Effect.sync(() => {
-            copied.resolve(Response.json({ ok: true, message: "copied" }));
-            vi.unstubAllGlobals();
-          }),
-        ),
-      );
-    },
-    15_000,
-  );
-
   it.live.each([
-    {
-      agent: "an agent older than the stop",
-      stop: () => Promise.resolve(new Response("not a worker's route\n", { status: 404 })),
-    },
-    {
-      agent: "a stop whose connection breaks",
-      stop: () => {
-        const broken = Promise.withResolvers<Response>();
-        broken.reject(new TypeError("The socket connection was closed unexpectedly"));
-
-        return broken.promise;
-      },
-    },
-  ])(
-    "keeps its roots when the evaluation dies and $agent never says the copy ended",
-    ({ stop }) => {
-      const fake = nix("300 millis", { unrooted: drvOf(attrs[1]!) });
-      const { evaluate, roots, logged } = onAgent(fake, holdsAll, { bridged: true });
-      const copy = Promise.withResolvers<Response>();
-
-      // The agent copies a until its job ends, and the push's connection breaks once the worker stopped.
-      const agent = (url: string) => {
-        if (url.endsWith("/push")) return copy.promise;
-
-        setTimeout(
-          () => copy.reject(new TypeError("The socket connection was closed unexpectedly")),
-          100,
-        );
-
-        return stop();
-      };
-
-      return Effect.gen(function* () {
-        vi.stubGlobal("fetch", agent);
-
-        // b never gets a root, so the evaluation dies while the agent copies a.
-        const result: JobResult = yield* evaluate;
-
-        expect(result).toMatchObject({ _tag: "Died" });
-        expect(existsSync(roots)).toBe(true);
-        expect(logged.some((l) => l.startsWith("keeps the roots of its derivations"))).toBe(true);
-      }).pipe(Effect.ensuring(Effect.sync(() => vi.unstubAllGlobals())));
-    },
-    15_000,
-  );
-
-  it.live(
-    "keeps its roots when the evaluation dies and the agent says nothing within 20 s of the stop",
-    () => {
-      const fake = nix("300 millis", { unrooted: drvOf(attrs[1]!) });
-      const { evaluate, roots } = onAgent(fake, holdsAll, { bridged: true });
-      const asked: Array<string> = [];
-
-      return Effect.gen(function* () {
-        vi.stubGlobal("fetch", (url: string) => {
-          asked.push(new URL(url).pathname);
-
-          return new Promise<Response>(() => {});
-        });
-
-        const result: JobResult = yield* evaluate;
-
-        expect(result).toMatchObject({ _tag: "Died" });
-        expect(asked).toEqual(["/push", "/push/stop"]);
-        expect(existsSync(roots)).toBe(true);
-      }).pipe(Effect.ensuring(Effect.sync(() => vi.unstubAllGlobals())));
-    },
-    30_000,
-  );
-
-  it.live("keeps its roots when a push's connection breaks while the agent copies", () => {
+    { agent: "an agent older than its pushes' own roots", says: 404, early: false },
+    { agent: "an agent whose pushes hold their own roots", says: 200, early: true },
+  ])("pushes as it goes through $agent: $early", ({ says, early }) => {
     const fake = nix("300 millis");
-    const { evaluate, roots } = onAgent(fake, holdsAll, { bridged: true });
-    let pushes = 0;
+    const reported: Array<string> = [];
 
-    // The first push's connection breaks while the agent copies on, so it refuses the next.
-    const agent = () => {
-      const answer = Promise.withResolvers<Response>();
+    const { evaluate } = onAgent(
+      fake,
+      (builds) =>
+        Effect.sync(() => void reported.push(...Object.keys(builds.derivations))).pipe(
+          Effect.andThen(holdsAll(builds)),
+        ),
+      { bridged: true },
+    );
 
-      if (pushes++ === 0)
-        answer.reject(new TypeError("The socket connection was closed unexpectedly"));
-      else
-        answer.resolve(
-          Response.json(
-            { ok: false, message: "a push of this job's runs already" },
-            { status: 409 },
-          ),
-        );
+    // The agent says whether its pushes hold roots of what they copy, and copies at once.
+    const agent = (_url: string, init?: RequestInit) => {
+      if (init?.method !== "POST")
+        return Promise.resolve(Response.json({ ok: true }, { status: says }));
+      const { drvs } = JSON.parse(String(init.body)) as { readonly drvs: ReadonlyArray<string> };
+      fake.copied.push(drvs);
+      fake.seen.push("pushed");
 
-      return answer.promise;
+      return Promise.resolve(Response.json({ ok: true, message: "copied" }));
     };
 
     return Effect.gen(function* () {
       vi.stubGlobal("fetch", agent);
       const result: JobResult = yield* evaluate;
 
-      expect(result).toMatchObject({ _tag: "Died" });
-      expect(existsSync(roots)).toBe(true);
+      expect(result._tag).toBe("Evaluated");
+      expect(fake.seen.indexOf("pushed") < fake.seen.indexOf("nix eval ended")).toBe(early);
+      expect(reported.length > 0).toBe(early);
+      expect(sent(fake.copied)).toEqual(attrs.map(drvOf).toSorted());
     }).pipe(Effect.ensuring(Effect.sync(() => vi.unstubAllGlobals())));
   });
 });

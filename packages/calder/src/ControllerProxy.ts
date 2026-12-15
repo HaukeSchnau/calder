@@ -78,11 +78,11 @@ const pushBytes = 2 * 1024 ** 2;
  * URL of it, and WebSockets to `/worker` are relayed both ways. With `push`, for an evaluation's worker,
  * `POST /push` with `{ "drvs": [...] }` has the agent push those derivations to the controller's store and
  * answers with `Pushed`, so the store's key never enters the worker's sandbox: one push at a time, which
- * `push` ends once its `signal` aborts, when the scope closes or the worker asks with `POST /push/stop`,
- * which answers once the push ended and refuses every push after. With `publish`, for a build's worker,
- * `POST /publish` has the agent publish the outputs of the derivation the job builds to the binary cache
- * and answers with `Published`, one publish at a time, which also ends with the scope. Closes with the
- * scope.
+ * `push` ends once its `signal` aborts, when the scope closes, which waits for it. `push` holds roots of
+ * the derivations until its copy ended (Agent `push`), which `GET /push` tells the worker. With `publish`,
+ * for a build's worker, `POST /publish` has the agent publish the outputs of the derivation the job builds
+ * to the binary cache and answers with `Published`, one publish at a time, which also ends with the scope.
+ * Closes with the scope.
  */
 export const serve = (
   path: string,
@@ -96,10 +96,9 @@ export const serve = (
     Effect.sync(() => {
       if (existsSync(path)) rmSync(path);
       const base = controller.replace(/\/$/, "");
-      // The job's push, which runs as the agent and outside the job's limits, ends with the job, or once
-      // its worker stops, after which none starts.
+      // The job's push, which runs as the agent and outside the job's limits, ends with the job, which
+      // waits for it: its roots are in the job's directory.
       const ended = new AbortController();
-      const stopped = new AbortController();
       let pushing: Promise<unknown> | null = null;
 
       // The publish that runs, which the scope waits for once it aborted it: its command still holds the
@@ -136,16 +135,12 @@ export const serve = (
                 const drvs =
                   typeof body === "object" && body !== null && "drvs" in body ? body.drvs : null;
 
-                if (stopped.signal.aborted)
-                  return refuse(409, "this job's worker stopped its pushes");
-
                 return Array.isArray(drvs) &&
                   drvs.length <= pushLimit &&
                   drvs.every((d) => typeof d === "string")
-                  ? push(
-                      drvs as ReadonlyArray<string>,
-                      AbortSignal.any([ended.signal, stopped.signal]),
-                    ).then((pushed) => Response.json(pushed, { status: pushed.ok ? 200 : 502 }))
+                  ? push(drvs as ReadonlyArray<string>, ended.signal).then((pushed) =>
+                      Response.json(pushed, { status: pushed.ok ? 200 : 502 }),
+                    )
                   : refuse(400, `expected { "drvs": [...] } of at most ${pushLimit}`);
               })
               .catch((error: unknown) => refuse(400, String(error)));
@@ -155,16 +150,13 @@ export const serve = (
             return answered.finally(() => (pushing = null));
           }
 
-          // A worker that stops holds its roots of the derivations until the push it asked for ended, which
-          // this answers once it has, also when that push's request is still on its way.
-          if (url.pathname === "/push/stop" && push !== null && request.method === "POST") {
-            stopped.abort();
-            server.timeout(request, 0);
-
-            return (pushing ?? Promise.resolve()).then(() =>
-              Response.json({ ok: true, message: "the push ended" } satisfies Pushed),
-            );
-          }
+          // An older agent's push holds no roots, and its worker pushes to it only at the end (Steps.ts
+          // `streaming`).
+          if (url.pathname === "/push" && push !== null && request.method === "GET")
+            return Response.json({
+              ok: true,
+              message: "a push holds roots of what it copies until its copy ended",
+            } satisfies Pushed);
 
           if (url.pathname === "/publish" && publish !== null && request.method === "POST") {
             if (publishing !== null)
@@ -269,11 +261,11 @@ export const serve = (
         },
       });
 
-      return { server, ended, publishing: () => publishing };
+      return { server, ended, publishing: () => publishing, pushing: () => pushing };
     }),
-    ({ server, ended, publishing }) =>
+    ({ server, ended, publishing, pushing }) =>
       Effect.sync(() => ended.abort()).pipe(
         Effect.andThen(Effect.promise(() => server.stop(true))),
-        Effect.andThen(Effect.promise(() => publishing() ?? Promise.resolve())),
+        Effect.andThen(Effect.promise(() => Promise.all([publishing(), pushing()]))),
       ),
   );
