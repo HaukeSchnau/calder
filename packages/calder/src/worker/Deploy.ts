@@ -165,7 +165,8 @@ const recordOf = (state: string) => {
 /**
  * A pending record whose job ended only says where to go back to. So does one that names no job, which only a
  * worker from before this wrote: the agent stopped every worker its earlier runs left before it reads the host
- * (Agent `stopLeftovers`), so none is still switching.
+ * (Agent `stopLeftovers`). A switch that worker started runs in a unit of its own (`calder-switch`) and may
+ * still be finishing; a reading taken then is wrong only until it ends.
  */
 const switchUnderWay = (pending: string | undefined, settled: ReadonlyArray<string>) => {
   const job = pending?.split("\n")[2] ?? "";
