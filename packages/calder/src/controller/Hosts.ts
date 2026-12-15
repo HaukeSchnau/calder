@@ -244,10 +244,17 @@ const leftOnSystem = (s: Switch | undefined, system: string) => {
 
 /**
  * How many of the newest switches are a drill's departure still under way: trials that didn't leave the host
- * on `system`, and the apply that brings it back after them while it runs.
+ * on what it should run, and the apply that brings it back after them while it runs. None once its
+ * generation failed there, since its reconciler then brings nothing back (`next`).
  */
-const excursion = (newest: ReadonlyArray<Switch>, system: string) => {
-  const away = (s: Switch | undefined) => s?.kind === "trial" && !leftOnSystem(s, system);
+const excursion = (newest: ReadonlyArray<Switch>, want: Desired) => {
+  if (
+    newest.some(
+      (s) => s.kind === "apply" && s.generation === want.generation && s.status === "failed",
+    )
+  )
+    return 0;
+  const away = (s: Switch | undefined) => s?.kind === "trial" && !leftOnSystem(s, want.system);
   let i = newest[0]?.kind === "apply" && newest[0].status === "applying" && away(newest[1]) ? 1 : 0;
 
   while (away(newest[i])) i++;
@@ -264,7 +271,8 @@ const excursion = (newest: ReadonlyArray<Switch>, system: string) => {
  * so the host counts as drifting until its reconciler's next attempt. No clock orders a reading against a
  * switch: a reading from before the switch, however late it arrives, names an older job.
  * A drill's trial leaves on purpose and its reconciler brings the host back after it: while that lasts, the
- * host stands as it did before the trial; once bringing it back failed, it left at the trial.
+ * host stands as it did before the trial; once bringing it back failed, or its generation failed there so
+ * nothing brings it back, it left at the trial.
  * Drift starts when the host last ran what it should, as far as Calder knows: the latest of the promotion,
  * the end of the newest switch that left it there, the start of the switch after that one, and the agent's
  * last report of it there (`desiredAt`), so moving between two wrong systems keeps the start.
@@ -275,7 +283,7 @@ export const driftSince = (
   kept: Kept | undefined,
 ): number | null => {
   if (want === undefined) return null;
-  const away = excursion(newest, want.system);
+  const away = excursion(newest, want);
 
   if (away > 0) return driftSince(want, newest.slice(away), kept);
   const reading = kept?.system ?? null;

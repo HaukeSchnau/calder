@@ -172,8 +172,8 @@ describe("a host's drift", () => {
   });
 
   it("starts at the trial that began the current departure, not one the host came back from before", () => {
-    // A applied; trial B; applying A again failed and went back to B; a trial of A put the host back on A;
-    // then a trial of C.
+    // A applied; trial B; applying A again failed and went back to B, so the reconciler brings nothing back
+    // any more; a trial of A put the host back on A; then a trial of C (CodeRabbit 21355).
     const b = switched(3, {
       kind: "trial",
       system: sys(5),
@@ -197,12 +197,56 @@ describe("a host's drift", () => {
       result: passed(sys(6)),
     });
 
-    const history = [c, a, again, b, applied];
+    expect(Hosts.driftSince(want, [c, a, again, b, applied], undefined)).toBe(c.startedAt);
+    expect(
+      Hosts.driftSince(
+        want,
+        [c, a, again, b, applied],
+        kept(sys(6), { pending: false, settled: "job-6" }),
+      ),
+    ).toBe(c.startedAt);
+    expect(Hosts.driftSince(want, [a, again, b, applied], undefined)).toBeNull();
+  });
 
-    expect(Hosts.driftSince(want, history, undefined)).toBeNull();
+  it("takes a trial that put the host back on what it should run as the end of a departure, not one", () => {
+    // A applied; trial B; bringing A back died; a trial of A put the host on A; a trial of C is under way.
+    const b = switched(3, {
+      kind: "trial",
+      system: sys(5),
+      status: "applied",
+      result: passed(sys(5)),
+    });
 
-    const stayed = switched(7, { status: "failed", result: failed(sys(6), true) });
-    expect(Hosts.driftSince(want, [stayed, ...history], undefined)).toBe(c.startedAt);
+    const died = switched(4, { status: "died", reason: "the agent lost its worker", result: null });
+
+    const a = switched(5, {
+      kind: "trial",
+      system: sys(1),
+      status: "applied",
+      result: passed(sys(1)),
+    });
+
+    const c = switched(6, {
+      kind: "trial",
+      system: sys(6),
+      status: "applied",
+      result: passed(sys(6)),
+    });
+
+    expect(Hosts.driftSince(want, [c, a, died, b, applied], undefined)).toBeNull();
+  });
+
+  it("counts a drill on a host its generation failed on as drifting, since nothing brings it back", () => {
+    const again = switched(4, { status: "failed", result: failed(sys(1), true) });
+
+    const after = switched(5, {
+      kind: "trial",
+      system: sys(9),
+      status: "applied",
+      result: passed(sys(9)),
+    });
+
+    expect(Hosts.driftSince(want, [after, again, applied], undefined)).toBe(after.startedAt);
   });
 
   it("goes by the newest switch that ended while one runs", () => {
