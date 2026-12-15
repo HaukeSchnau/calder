@@ -1131,6 +1131,67 @@ describe("a run's builds, evaluated together", () => {
     }),
   );
 
+  it.live("take back a build a restart left running, though the result added a use since", () =>
+    Effect.gen(function* () {
+      const checking = yield* Deferred.make<void>();
+      const answer = yield* Deferred.make<void>();
+      const evaluating = yield* Deferred.make<void>();
+      const finish = yield* Deferred.make<void>();
+      const bStarted = yield* Deferred.make<void>();
+
+      const { jobs, steps } = yield* drive({
+        steps: [build("a", derivation("a")), build("b")],
+        adoptedBuild: "a",
+        adoptedEvaluations: ["b"],
+        buildSlots: 2,
+        stateDir: state(),
+        valid: (path) => path.endsWith(".drv"),
+        resume: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+
+          yield* sql`update steps set status = 'running', started_at = 1, attempts = 1
+            where run_id = 'app-2' and name = 'a'`;
+        }),
+        cache: {
+          has: (path) =>
+            path === derivation("a").out
+              ? Deferred.succeed(checking, undefined).pipe(
+                  Effect.andThen(Deferred.await(answer)),
+                  Effect.as(false),
+                )
+              : Effect.succeed(false),
+          publish: () => Effect.void,
+          pin: () => Effect.succeed(false),
+        },
+        work: (name, _emit, _gate, job) =>
+          job.evaluate !== undefined
+            ? Deferred.succeed(evaluating, undefined).pipe(Effect.andThen(Deferred.await(finish)))
+            : name === "b"
+              ? Deferred.succeed(bStarted, undefined)
+              : Effect.void,
+        result: (name, job) =>
+          job.evaluate !== undefined
+            ? { ...evaluated(["a", "b"]), uses: { a: ["b"] } }
+            : name === "b"
+              ? { _tag: "Died", message: "builder lost" }
+              : // An adopted worker's result comes from the worker, which says it passed.
+                { _tag: "Passed", value: null, outputs: {}, key: null },
+        meanwhile: Effect.gen(function* () {
+          yield* Deferred.await(evaluating);
+          // The result says a uses b while the restarted controller checks a's cache.
+          yield* Deferred.await(checking);
+          yield* Deferred.succeed(finish, undefined);
+          yield* Deferred.await(bStarted);
+          yield* Deferred.succeed(answer, undefined);
+        }).pipe(Effect.ensuring(Deferred.succeed(answer, undefined))),
+      });
+
+      expect(jobs).toContain("a (adopted)");
+      expect(steps.get("b")?.status).toBe("died");
+      expect(steps.get("a")?.status).toBe("passed");
+    }),
+  );
+
   it.live("end the run without the report whose store stopped answering, which it refuses", () =>
     Effect.gen(function* () {
       const stateDir = state();

@@ -4093,14 +4093,26 @@ export const layerCore = Layer.effectContext(
           // The step, when one of the plan's uses as they are now didn't pass. A result adds to them after
           // this step began: one that landed while it checked its cache, waited for another run's build or
           // rooted, or after a report gave it its derivation before it started. Asked again before each
-          // retry; one that lands while it waits for a slot goes unseen, and Nix builds that use inside it.
+          // retry. One that lands while the job waits for a slot, is sized or falls back from an agent goes
+          // unseen, and Nix builds that use inside it.
           const blocked = Effect.gen(function* () {
             const latest = (yield* db(Rows.loadStep(runId, name))) ?? row;
 
             return (yield* unpassed(Rows.spec(latest).needs)).length > 0 ? latest : undefined;
           });
 
-          const held = yield* blocked;
+          // A worker a restart left building it started before any use could hold it: it's taken back.
+          const running = jobs
+            .adopted()
+            .some(
+              (a) =>
+                a.spec._tag === "Step" &&
+                a.spec.run.id === runId &&
+                a.spec.step === name &&
+                a.spec.evaluate === undefined,
+            );
+
+          const held = running ? undefined : yield* blocked;
 
           if (held !== undefined) return yield* settle(run, held, { status: "blocked" });
 
