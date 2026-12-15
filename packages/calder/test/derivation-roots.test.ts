@@ -1,14 +1,18 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import { vi } from "vite-plus/test";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import type * as NodeCrypto from "node:crypto";
 import {
   existsSync,
   mkdtempSync,
   readdirSync,
   readlinkSync,
+  renameSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -21,6 +25,22 @@ import * as Footprint from "#/worker/Footprint.ts";
 import * as Resolve from "#/worker/Resolve.ts";
 import * as Steps from "#/worker/Steps.ts";
 import { askedAttrs, reportTag } from "./expression.ts";
+
+/** While on, every UUID starts alike, as two random ones may. */
+const alike = vi.hoisted(() => ({ on: false }));
+
+vi.mock("node:crypto", async (original) => {
+  const crypto = await original<typeof NodeCrypto>();
+
+  return {
+    ...crypto,
+    randomUUID: () => {
+      const uuid = crypto.randomUUID();
+
+      return alike.on ? `abcdef01${uuid.slice(8)}` : uuid;
+    },
+  };
+});
 
 const attrs = Array.from({ length: 5 }, (_, i) => `checks.x86_64-linux.host-${i}`);
 const drvOf = (attr: string) => `/nix/store/${"0".repeat(32)}-${attr.split(".").at(-1)}.drv`;
@@ -59,10 +79,11 @@ const rooted = (dir: string, counts: (link: string) => boolean = () => true) =>
 
 /**
  * What happened to a derivation while one evaluation ran: a collection took it (`collected`), took it
- * after the recorder read its closure (`late`), its first root failed though Nix held it (`unrooted`), or
- * its first root left a link Nix couldn't register as a root (`unregistered`).
+ * after the recorder read its closure (`late`), its first root failed though Nix held it (`unrooted`), its
+ * first root left the temporary link Nix couldn't rename into place (`unrenamed`), or a link Nix couldn't
+ * register as a root (`unregistered`).
  */
-type Fate = "kept" | "collected" | "late" | "unrooted" | "unregistered";
+type Fate = "kept" | "collected" | "late" | "unrooted" | "unrenamed" | "unregistered";
 
 const source = `/nix/store/${"1".repeat(32)}-source`;
 const nonce = "5eed";
@@ -93,14 +114,22 @@ const nix = (
     readonly report?: (attr: string, pass: number) => string;
     /** `nix-store --check-validity` fails, as when the daemon errs. */
     readonly checkFails?: boolean;
+    /** A collection runs before this `nix build`, the first's 1, and takes what no registered root holds. */
+    readonly collectsBefore?: number;
   } = {},
 ) => {
   const commands: Array<ReadonlyArray<string>> = [];
   const asked: Array<ReadonlyArray<string>> = [];
   const evaluators: Array<number> = [];
   const atPush: Array<ReadonlyArray<string>> = [];
-  /** The links Nix registered as roots. */
+  /** The links Nix registered as roots, each also as Nix's registry holds it. */
   const registered = new Set<string>();
+  const registry = mkdtempSync(join(tmpdir(), "calder-derivation-roots-registry-"));
+  /** What a collection would keep: the derivations registered links hold. */
+  const kept = () => rooted(roots, (link) => registered.has(link));
+  const seen = new Set<string>();
+  const gone = new Set<string>();
+  let builds = 0;
   const line = (text: string) => new TextEncoder().encode(`${text}\n`);
   const scratch = mkdtempSync(join(tmpdir(), "calder-derivation-roots-closure-"));
   const closure = join(scratch, `${"2".repeat(32)}-closure.drv`);
@@ -163,20 +192,47 @@ const nix = (
       };
 
       const unrootable = (drv: string) =>
+        gone.has(drv) ||
         failsOnce(drv, "unrooted") ||
         ((fate(drv) === "collected" || fate(drv) === "late") &&
           !(substitutes && options.cache?.includes(drv)));
 
+      if (argv.includes("build")) {
+        drvs.forEach((drv) => seen.add(drv));
+        builds += 1;
+
+        if (builds === options.collectsBefore) {
+          const keeps = kept();
+          seen.forEach((drv) => keeps.includes(drv) || gone.add(drv));
+        }
+      }
+
       if (argv.includes("build") && drvs.some(unrootable)) exit = 1;
       else if (argv.includes("build")) {
         const link = argv[argv.indexOf("--out-link") + 1]!;
-        const links = drvs.map((_, i) => (i === 0 ? link : `${link}-${i}`));
 
-        // Nix makes each link before it registers the root, which can fail and leave the link.
-        drvs.forEach((drv, i) => symlinkSync(drv, links[i]!));
+        // As Nix does, link by link: made at a temporary name, renamed into place, then registered.
+        for (const [i, drv] of drvs.entries()) {
+          const final = i === 0 ? link : `${link}-${i}`;
+          const temporary = `${final}.tmp-${pid}-${i}`;
+          symlinkSync(drv, temporary);
 
-        if (drvs.some((drv) => failsOnce(drv, "unregistered"))) exit = 1;
-        else links.forEach((l) => registered.add(l));
+          if (failsOnce(drv, "unrenamed")) {
+            exit = 1;
+            break;
+          }
+
+          renameSync(temporary, final);
+
+          if (failsOnce(drv, "unregistered")) {
+            exit = 1;
+            break;
+          }
+
+          registered.add(final);
+          rmSync(join(registry, Roots.registration(final)), { force: true });
+          symlinkSync(final, join(registry, Roots.registration(final)));
+        }
       }
 
       if (argv.includes("--requisites")) {
@@ -193,7 +249,7 @@ const nix = (
       }
 
       if (argv.includes("copy")) {
-        atPush.push(rooted(roots, (link) => registered.has(link)));
+        atPush.push(kept());
         exit = options.push ?? 0;
       }
 
@@ -222,7 +278,13 @@ const nix = (
 
   const ran = () => commands.map((argv) => argv.slice(0, 2).join(" "));
 
-  return { commands, ran, asked, atPush, spawner, memory };
+  const provide = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    effect.pipe(
+      Effect.provideService(Roots.Registered, registry),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
+
+  return { commands, ran, asked, atPush, kept, provide, memory };
 };
 
 const self = (remote: Job["Service"]["remote"]) =>
@@ -243,7 +305,7 @@ const onAgent = (options: Parameters<typeof nix>[1] = {}) => {
 
   const evaluate = Steps.evaluate(job(workspaces), what).pipe(
     Effect.provideService(Job, self(remote)),
-    Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake.spawner),
+    fake.provide,
   );
 
   return { ...fake, roots, evaluate };
@@ -261,10 +323,7 @@ const recordedOnAgent = (options: Parameters<typeof nix>[1] = {}) => {
     undefined,
     fake.memory,
     { recorder },
-  ).pipe(
-    Effect.provideService(Resolve.DerivationRoots, roots),
-    Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake.spawner),
-  );
+  ).pipe(Effect.provideService(Resolve.DerivationRoots, roots), fake.provide);
 
   return { ...fake, roots, derivations };
 };
@@ -338,6 +397,18 @@ describe("an agent's evaluation", () => {
       const { atPush, evaluate } = onAgent({
         fates: { [drvOf(unregistered!)]: ["unregistered"] },
       });
+
+      const result: JobResult = yield* evaluate;
+
+      expect(result._tag).toBe("Evaluated");
+      expect(atPush[0]?.toSorted()).toEqual(attrs.map(drvOf).toSorted());
+    }),
+  );
+
+  it.live("roots again a derivation whose link Nix couldn't rename into place", () =>
+    Effect.gen(function* () {
+      const [unrenamed] = attrs.slice(2);
+      const { atPush, evaluate } = onAgent({ fates: { [drvOf(unrenamed!)]: ["unrenamed"] } });
 
       const result: JobResult = yield* evaluate;
 
@@ -464,13 +535,56 @@ describe("the controller's derivation roots", () => {
     Effect.gen(function* () {
       const dir = mkdtempSync(join(tmpdir(), "calder-derivation-roots-"));
       const [drv] = attrs.map(drvOf);
-      const { spawner } = nix(dir, { fates: { [drv!]: ["collected"] }, cache: [drv!] });
+      const { provide, kept } = nix(dir, { fates: { [drv!]: ["collected"] }, cache: [drv!] });
 
-      yield* Roots.rootDerivations(dir, [drv!]).pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      );
+      yield* provide(Roots.rootDerivations(dir, [drv!]));
 
-      expect(rooted(dir)).toEqual([drv]);
+      expect(kept()).toEqual([drv]);
+    }),
+  );
+});
+
+describe("derivation roots", () => {
+  const drvs = attrs.map(drvOf);
+  const roots = () => mkdtempSync(join(tmpdir(), "calder-derivation-roots-"));
+
+  it("are registered under the name Nix gives each link's path", () => {
+    // From srv-2's /nix/var/nix/gcroots/auto, which Nix 2.34.8 wrote for the controller's root.
+    expect(Roots.registration("/var/lib/calder/derivations/fleet-2677/1ae03125")).toBe(
+      "bpg9l3ssawlr4l0zajiq7b16is1lmwvs",
+    );
+  });
+
+  it.live(
+    "keep those a failed batch registered through a collection before each is rooted alone",
+    () =>
+      Effect.gen(function* () {
+        const dir = roots();
+        const [first, second] = drvs;
+
+        const { provide, kept } = nix(dir, {
+          fates: { [second!]: ["unregistered"] },
+          collectsBefore: 2,
+        });
+
+        yield* Effect.exit(provide(Roots.rootDerivations(dir, [first!, second!])));
+
+        expect(new Set(kept())).toEqual(new Set([first]));
+      }),
+  );
+
+  it.live("never take an earlier call's root, though their links' names start alike", () =>
+    Effect.gen(function* () {
+      const dir = roots();
+      const [first, second, absent] = drvs;
+      const { provide, kept } = nix(dir, { fates: { [absent!]: ["collected"] } });
+
+      alike.on = true;
+      yield* Effect.forEach([first!, second!, absent!], (drv) =>
+        Effect.exit(provide(Roots.rootDerivations(dir, [drv]))),
+      ).pipe(Effect.ensuring(Effect.sync(() => (alike.on = false))));
+
+      expect(kept().toSorted()).toEqual([first, second].toSorted());
     }),
   );
 });
