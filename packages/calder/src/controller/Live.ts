@@ -24,22 +24,32 @@ interface Follower {
 }
 
 /**
- * A run's or a step's lines: of each step, those `stored` has from before the first line `live` keeps of
- * it, then live's. Live keeps a step's output only for a while after it ends, so a run's later steps can
- * still be there when its earlier ones are only in storage. And it has a step only from the first line
- * this controller saw, so a step a restart adopted has its earlier lines only in storage.
+ * A run's or a step's lines: `live`'s, and those of `stored` that aren't live's stored copies. Live keeps a
+ * step's output only for a while after it ends, so a run's later steps can still be there when its earlier
+ * ones are only in storage. And it has a step only from the first line this controller saw, so a step a
+ * restart adopted has its earlier lines only in storage, as do a sharded step's lines that another shard's
+ * worker sent across the restart. Each stored line matches at most one live line, as storage keeps a batch
+ * that a worker sent again to the next controller twice.
  */
 export const combine = (
   live: ReadonlyArray<Domain.LogLine>,
   stored: ReadonlyArray<Domain.LogLine>,
 ): ReadonlyArray<Domain.LogLine> => {
-  const first = new Map<string, number>();
+  const key = (l: Domain.LogLine) =>
+    JSON.stringify([l.step, l.shard, l.stream, l.timestamp, l.text]);
 
-  for (const l of live) first.set(l.step, Math.min(first.get(l.step) ?? l.timestamp, l.timestamp));
+  const copies = new Map<string, number>();
 
-  return [...live, ...stored.filter((l) => l.timestamp < (first.get(l.step) ?? Infinity))].toSorted(
-    (a, b) => a.timestamp - b.timestamp,
-  );
+  for (const l of live) copies.set(key(l), (copies.get(key(l)) ?? 0) + 1);
+
+  const only = stored.filter((l) => {
+    const n = copies.get(key(l)) ?? 0;
+    copies.set(key(l), n - 1);
+
+    return n <= 0;
+  });
+
+  return [...live, ...only].toSorted((a, b) => a.timestamp - b.timestamp);
 };
 
 /**

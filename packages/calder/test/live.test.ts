@@ -69,14 +69,19 @@ describe("following a run's logs", () => {
 });
 
 describe("a run's lines", () => {
-  it("take each step from live from its first line there, and the rest from storage", () => {
+  const shard = (index: number, text: string, timestamp: number): Domain.LogLine => ({
+    ...line("test", text, timestamp),
+    shard: index,
+  });
+
+  it("take each step's lines from live, and those only storage has", () => {
     // A restart adopted mbp's step, so live has its lines only from the restart on.
     const live = [line("mbp", "building mbp", 3)];
 
     const stored = [
       line("lint", "not formatted", 1),
       line("mbp", "realising mbp", 2),
-      line("mbp", "building mbp, as stored", 3),
+      line("mbp", "building mbp", 3),
     ];
 
     expect(Live.combine(live, stored).map((l) => l.text)).toEqual([
@@ -84,5 +89,35 @@ describe("a run's lines", () => {
       "realising mbp",
       "building mbp",
     ]);
+  });
+
+  it("keep stored lines of a step that live's start doesn't cover", () => {
+    // Shard 1's worker sent a line it held across the restart; shard 2's later line reached storage before it.
+    const live = [shard(1, "shard 1 held this", 5), shard(1, "shard 1 after", 9)];
+
+    const stored = [
+      shard(2, "shard 2 before", 7),
+      line("mbp", "the old controller's last line", 3),
+      line("mbp", "the next controller's first", 3),
+    ];
+
+    expect(
+      Live.combine([...live, line("mbp", "the next controller's first", 3)], stored).map(
+        (l) => l.text,
+      ),
+    ).toEqual([
+      "the next controller's first",
+      "the old controller's last line",
+      "shard 1 held this",
+      "shard 2 before",
+      "shard 1 after",
+    ]);
+  });
+
+  it("match each stored line to one live line", () => {
+    // A step printed the same line twice in one millisecond, once on each side of the restart.
+    const live = [line("mbp", ".", 4)];
+    const stored = [line("mbp", ".", 4), line("mbp", ".", 4)];
+    expect(Live.combine(live, stored).map((l) => l.text)).toEqual([".", "."]);
   });
 });
