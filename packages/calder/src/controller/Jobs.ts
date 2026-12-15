@@ -157,10 +157,9 @@ export const neverStarted = (result: JobResult) =>
  */
 export const agentLost: JobResult = { _tag: "Lost", message: "the agent lost the worker" };
 
-/** Whether a job ended because its agent went or never fetched it (`agentLost`, `notStarted`), as its host didn't. */
+/** Whether a job ended because its agent went (`agentLost`), as its host didn't. */
 export const agentWent = (result: JobResult) =>
-  result._tag === "Lost" &&
-  (result.message === agentLost.message || result.message === notStarted.message);
+  result._tag === "Lost" && result.message === agentLost.message;
 
 /** Why an agent's worker ended without a result, by the code its agent reported (Agents `run`). */
 const lostWith = (code: number, evaluation: boolean): JobResult => ({

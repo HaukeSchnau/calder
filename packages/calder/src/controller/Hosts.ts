@@ -172,7 +172,7 @@ export interface Switch {
    * on a row from before 0044 kept it.
    */
   readonly driftFor: number | null;
-  /** Whether it died because its agent went or never fetched it (Jobs `agentWent`), rather than on the host. */
+  /** Whether it died because its agent went (Jobs `agentWent`), rather than on the host. */
   readonly agentWent: boolean;
 }
 
@@ -657,19 +657,11 @@ const appliesOfWant = (want: Desired, newest: ReadonlyArray<Switch>) =>
 
 /**
  * How many of the newest applies of the host's desired generation died in a row, trials between them or not,
- * whether another attempt runs or not: 0 once one applied or failed, and before any. Deaths `counts` refuses
- * neither count nor end the streak.
+ * whether another attempt runs or not: 0 once one applied or failed, and before any.
  */
-export const diedInARow = (
-  want: Desired | undefined,
-  newest: ReadonlyArray<Switch>,
-  counts: (s: Switch) => boolean = () => true,
-) => {
+export const diedInARow = (want: Desired | undefined, newest: ReadonlyArray<Switch>) => {
   if (want === undefined) return 0;
-
-  const mine = appliesOfWant(want, newest).filter(
-    (s) => s.status !== "applying" && (s.status !== "died" || counts(s)),
-  );
+  const mine = appliesOfWant(want, newest).filter((s) => s.status !== "applying");
 
   const alive = mine.findIndex((s) => s.status !== "died");
 
@@ -1472,24 +1464,19 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
                   const recent = yield* switches(host);
                   const kept = (yield* list).find((k) => k.host === host && k.agent === agent);
 
-                  const promoted: Desired = {
-                    host,
-                    generation,
-                    system: promotion.system,
-                    probes: promotion.probes,
-                    run: run.id,
-                    number: run.number,
-                    step,
-                    at: now,
-                    driftBefore: null,
-                  };
+                  const want = yield* wantOf(host);
 
                   // How long the host has been behind, which this promotion's drift starts from
                   // (`driftSince`): none if it already runs this system, however far behind the one before.
                   const before =
-                    driftSince(promoted, recent, kept) === null
+                    want === undefined ||
+                    driftSince(
+                      { ...want, generation, system: promotion.system, at: now, driftBefore: null },
+                      recent,
+                      kept,
+                    ) === null
                       ? null
-                      : driftSince(yield* wantOf(host), recent, kept);
+                      : driftSince(want, recent, kept);
 
                   yield* sql`insert into host_generations (host, generation, system, probes, project, run_id,
                     run, step, revision, created_at, drift_before) values (${host}, ${generation},

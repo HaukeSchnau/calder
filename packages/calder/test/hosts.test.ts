@@ -380,6 +380,21 @@ const deployed = (current: string): JobResult => ({
   key: null,
 });
 
+/** tower's gauges as Health exports them, from the reconcilers' database. */
+const towerGauges = (sql: SqlClient.SqlClient) =>
+  Effect.gen(function* () {
+    const read = <A>(e: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
+      Effect.provideService(e, SqlClient.SqlClient, sql);
+
+    return hostGauges(
+      { tower: { agent: "tower" } },
+      yield* read(Hosts.desired),
+      new Map([["tower", yield* read(Hosts.switches("tower"))]]),
+      [],
+      Date.now(),
+    )[0]!;
+  });
+
 const timedOut: JobResult = {
   _tag: "Failed",
   error: null,
@@ -1343,21 +1358,7 @@ describe("host promotions", () => {
         const day = 86_400_000;
         const start = Date.now() - 10 * day;
 
-        const gauges = Effect.gen(function* () {
-          const wants = yield* Hosts.desired.pipe(Effect.provideService(SqlClient.SqlClient, sql));
-
-          const recent = yield* Hosts.switches("tower").pipe(
-            Effect.provideService(SqlClient.SqlClient, sql),
-          );
-
-          return hostGauges(
-            { tower: { agent: "tower" } },
-            wants,
-            new Map([["tower", recent]]),
-            [],
-            Date.now(),
-          )[0]!;
-        });
+        const gauges = towerGauges(sql);
 
         // A push a day for ten days while the host's agent is away, so no apply is ever placed. Each promotion
         // is moved back to its day once recorded, so the next one finds the host behind since then.
@@ -1403,18 +1404,7 @@ describe("host promotions", () => {
       Effect.gen(function* () {
         const { sql, asked, generation, waitFor } = yield* reconcilers();
 
-        const gauges = Effect.gen(function* () {
-          const read = <A>(e: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
-            Effect.provideService(e, SqlClient.SqlClient, sql);
-
-          return hostGauges(
-            { tower: { agent: "tower" } },
-            yield* read(Hosts.desired),
-            new Map([["tower", yield* read(Hosts.switches("tower"))]]),
-            [],
-            Date.now(),
-          )[0]!;
-        });
+        const gauges = towerGauges(sql);
 
         // The host runs A, then B is promoted four days ago and its apply starts.
         const a = yield* generation(1);
@@ -1448,18 +1438,7 @@ describe("host promotions", () => {
     Effect.gen(function* () {
       const { sql, asked, generation } = yield* reconcilers(() => 0);
 
-      const died = Effect.gen(function* () {
-        const read = <A>(e: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
-          Effect.provideService(e, SqlClient.SqlClient, sql);
-
-        return hostGauges(
-          { tower: { agent: "tower" } },
-          yield* read(Hosts.desired),
-          new Map([["tower", yield* read(Hosts.switches("tower"))]]),
-          [],
-          Date.now(),
-        )[0]!.died;
-      });
+      const died = Effect.map(towerGauges(sql), (g) => g.died);
 
       yield* generation(1);
       // A laptop asleep past its agent's grace: the agent lost the worker.

@@ -219,10 +219,29 @@ describe("migrations", () => {
         yield* migrate("0043_host_generations");
         yield* sql`insert into host_applies (host, kind, generation, system, job, status, started_at)
         values ('tower', 'apply', 1, ${`/nix/store/${"1".repeat(32)}-nixos-system-tower`}, 'job-1', 'applied', 1)`;
+
+        // Deaths from before 0045: two whose agent went, one bare and one naming what the host ran, and one on
+        // the host.
+        for (const [job, reason] of [
+          ["job-2", "the agent lost the worker"],
+          [
+            "job-3",
+            `the agent lost the worker; tower runs /nix/store/${"2".repeat(32)}-nixos-system-tower`,
+          ],
+          ["job-4", "couldn't be realised from the binary cache"],
+        ])
+          yield* sql`insert into host_applies (host, kind, generation, system, job, status, reason, started_at)
+            values ('tower', 'apply', 1, ${`/nix/store/${"1".repeat(32)}-nixos-system-tower`}, ${job}, 'died',
+              ${reason}, 1)`;
         yield* migrate("0045_promotion_drift");
 
-        expect((yield* Hosts.switches("tower")).map((s) => [s.records, s.agentWent])).toEqual([
-          [false, false],
+        expect(
+          (yield* Hosts.switches("tower")).map((s) => [s.job, s.records, s.agentWent]),
+        ).toEqual([
+          ["job-4", false, false],
+          ["job-3", false, true],
+          ["job-2", false, true],
+          ["job-1", false, false],
         ]);
       }).pipe(
         Effect.provide(

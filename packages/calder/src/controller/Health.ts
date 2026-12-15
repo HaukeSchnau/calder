@@ -397,7 +397,10 @@ export const hostGauges = (
         ? 1
         : 0,
       // A laptop asleep loses its apply's worker; only deaths on the host say its system can't apply.
-      died: Hosts.diedInARow(want, recent, (s) => !s.agentWent),
+      died: Hosts.diedInARow(
+        want,
+        recent.filter((s) => !s.agentWent),
+      ),
       drift: since === null ? 0 : Math.max(0, Math.floor((now - since) / 1000)),
     };
   });

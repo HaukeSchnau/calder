@@ -321,7 +321,7 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   start. A promotion counts only if the host ran what it should until then: the controller stores the host's
   drift as it promotes, and a promotion that found it behind keeps when that began, so pushes that come faster
   than a sleeping host applies them don't restart its drift. One of the system the host already runs finds it
-  behind nothing, and what said it ran that system before the promotion counts for nothing after it. The controller takes an agent's readings only from the connection its work stream came on, by Effect
+  behind nothing. The controller takes an agent's readings only from the connection its work stream came on, by Effect
   RPC's number for it, which rises within a controller run, while that registration lasts, and in the order
   they arrived there: a reading an exited process left on its way, or its work call, never replaces the newer
   process's, and a work call on an older connection than the one the agent works on is refused. A controller
