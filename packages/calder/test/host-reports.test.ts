@@ -314,6 +314,27 @@ describe("an agent's reports over its sockets", () => {
     }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
+  it.live("keep the agent working after a write of a periodic one fails", () =>
+    Effect.gen(function* () {
+      const c = yield* controller;
+      const tower = yield* agent(c.path, yield* Effect.scope);
+      const working = yield* connect(tower, system(1));
+      yield* c.written;
+      c.db.exec(`create trigger refused before update on host_states
+        begin select raise(abort, 'injected: the disk is full'); end`);
+
+      expect(Exit.isSuccess(yield* Effect.exit(tower.system({ ...auth, system: system(2) })))).toBe(
+        true,
+      );
+      expect(working.pollUnsafe()).toBeUndefined();
+
+      c.db.exec("drop trigger refused");
+      yield* tower.system({ ...auth, system: system(3) });
+      yield* c.written;
+      expect(yield* c.runs).toBe(system(3).running);
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
   it.live("go on after a write of one fails", () =>
     Effect.gen(function* () {
       const c = yield* controller;
@@ -364,6 +385,22 @@ describe("an agent's reports, as Agents takes them", () => {
       yield* later;
       yield* earlier;
       expect(records).toEqual([system(1).running, system(3).running]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.live("count a newer registration's reading after an older one's that arrived later", () =>
+    Effect.gen(function* () {
+      const { agents, records, recorded } = yield* kept;
+      yield* working(agents, system(1), 1);
+      yield* recorded;
+
+      // The newer process's work call arrives, then the older one's report while it still works.
+      const newer = agents.connect(auth, work(system(3)), 2);
+      yield* agents.system(auth, system(2), 1);
+      yield* recorded;
+      yield* newer.pipe(Stream.runDrain, Effect.forkScoped);
+      yield* recorded;
+      expect(records).toEqual([system(1).running, system(2).running, system(3).running]);
     }).pipe(Effect.scoped),
   );
 
