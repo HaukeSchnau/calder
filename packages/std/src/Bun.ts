@@ -29,9 +29,26 @@ const check = strict<InstallOptions>("Bun.install", {
 });
 
 /**
+ * `$1` is the directory with the lockfile, the rest are arguments after `bun install --frozen-lockfile`.
+ * A slot keeps `node_modules`, and bun installs over one from pnpm without replacing every package pnpm
+ * linked into `.pnpm` (hopwatch-152 on srv-2: react-native-worklets stayed pnpm's, and Expo computed
+ * the runtime version of the pnpm install). The first install after a move to Bun starts from none,
+ * so it also removes the workspace packages' `node_modules`, whose links point into the root's `.pnpm`.
+ */
+const installScript = `set -euo pipefail
+cd "$1"
+shift
+if [ -d node_modules/.pnpm ]; then
+  echo "removing the node_modules directories pnpm installed: bun would keep packages they link" >&2
+  find . -name node_modules -type d -prune -exec rm -rf {} +
+fi
+bun install --frozen-lockfile "$@"`;
+
+/**
  * `bun install` of the committed lockfile as a setup: current as long as manifests, the lockfile,
  * Bun's configuration and the patches it applies are. `node_modules` and TypeScript build info stay
- * across tasks, and `node_modules/.bin` is on PATH.
+ * across tasks, and `node_modules/.bin` is on PATH. A `node_modules` that pnpm installed is removed
+ * first.
  */
 export const install = (options: InstallOptions = {}) => {
   check(options, options.name);
@@ -50,10 +67,7 @@ export const install = (options: InstallOptions = {}) => {
         ),
       ),
     ),
-    run:
-      dir === "."
-        ? cmd`bun install --frozen-lockfile ${args}`
-        : cmd`bun --cwd=${dir} install --frozen-lockfile ${args}`,
+    run: cmd`bash -c ${installScript} calder-bun ${dir} ${args}`,
     keep: ["node_modules", "*.tsbuildinfo", ...(options.keep ?? [])],
     path: [inDir("node_modules/.bin")],
   });

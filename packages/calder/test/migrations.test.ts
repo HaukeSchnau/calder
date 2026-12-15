@@ -6,6 +6,7 @@ import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import { fillFileProvenance, migrations } from "#/controller/Db.ts";
+import * as Hosts from "#/controller/Hosts.ts";
 import * as Rows from "#/controller/Rows.ts";
 import { client } from "./sqlite.ts";
 
@@ -203,6 +204,22 @@ describe("migrations", () => {
       expect(yield* sql`select project, job from lease_holders`).toEqual([
         { project: "studienbuch#testflight", job: "job-2" },
       ]);
+    }).pipe(
+      Effect.provide(
+        Layer.effect(SqlClient.SqlClient)(client).pipe(Layer.provide(Reactivity.layer)),
+      ),
+    ),
+  );
+
+  it.effect("0044 counts switches from before it as taken by an agent that keeps no record", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* migrate("0043_host_generations");
+      yield* sql`insert into host_applies (host, kind, generation, system, job, status, started_at)
+        values ('tower', 'apply', 1, ${`/nix/store/${"1".repeat(32)}-nixos-system-tower`}, 'job-1', 'applied', 1)`;
+      yield* migrate("0044_host_drift");
+
+      expect((yield* Hosts.switches("tower")).map((s) => s.records)).toEqual([false]);
     }).pipe(
       Effect.provide(
         Layer.effect(SqlClient.SqlClient)(client).pipe(Layer.provide(Reactivity.layer)),
