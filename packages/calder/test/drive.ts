@@ -283,10 +283,10 @@ export interface Drive {
   /** What each `nix-store --check-validity` waits for before it answers, nothing by default. */
   readonly beforeValidity?: Effect.Effect<void>;
   /**
-   * What each `nix build --out-link` of the derivations given waits for before it links, nothing by
+   * What each `nix build --out-link <link>` of the derivations given waits for before it links, nothing by
    * default. It links once that ended, also when interrupted meanwhile, as a command stuck past SIGKILL may.
    */
-  readonly beforeRooting?: (drvs: ReadonlyArray<string>) => Effect.Effect<void>;
+  readonly beforeRooting?: (drvs: ReadonlyArray<string>, link: string) => Effect.Effect<void>;
   /**
    * Of the derivations `valid` finds, those `nix build --out-link` roots and Nix registers a root of (Roots
    * `rootDerivations`) once `stateDir` exists: all of them by default.
@@ -780,7 +780,10 @@ export const drive = ({
                 rooted
                   ? Effect.uninterruptible(
                       Effect.andThen(
-                        beforeRooting(command.args.slice(command.args.indexOf("--") + 1)),
+                        beforeRooting(
+                          command.args.slice(command.args.indexOf("--") + 1),
+                          command.args[command.args.indexOf("--out-link") + 1]!,
+                        ),
                         linked,
                       ),
                     )

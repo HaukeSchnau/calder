@@ -9,7 +9,7 @@ import * as Schedule from "effect/Schedule";
 import * as SqlClient from "effect/sql/SqlClient";
 import { existsSync, mkdtempSync, readdirSync, readlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { vi } from "vite-plus/test";
 import type { Job, JobResult, PlannedStep } from "#/Protocol.ts";
 import { Live } from "#/controller/Live.ts";
@@ -992,6 +992,55 @@ describe("a run's builds, evaluated together", () => {
 
       expect(ended).toEqual({ finished: true, rooted: false });
       expect(refused).toEqual(Option.some([]));
+      expect(steps.get("a")?.status).toBe("passed");
+    }),
+  );
+
+  it.live("answer a report in its time, rooting nothing in the run's own directory meanwhile", () =>
+    Effect.gen(function* () {
+      const stateDir = state();
+      const evaluating = yield* Deferred.make<void>();
+      const done = yield* Deferred.make<void>();
+      const stuck = yield* Deferred.make<void>();
+      let reporting = false;
+      let answer: Option.Option<ReadonlyArray<string>> | undefined;
+
+      const { steps } = yield* drive({
+        steps: [build("a")],
+        evaluator: true,
+        stateDir,
+        reportLimit: "300 millis",
+        valid: (path) => path === derivation("a").drv,
+        // A root in the run's own directory never comes while the report runs.
+        beforeRooting: (_drvs, link) =>
+          reporting && dirname(link) === join(stateDir, "derivations", "app-2")
+            ? Deferred.await(stuck)
+            : Effect.void,
+        work: (_name, _emit, _gate, job) =>
+          job.evaluate === undefined
+            ? Effect.void
+            : Deferred.succeed(evaluating, undefined).pipe(Effect.andThen(Deferred.await(done))),
+        result: (_name, job) => (job.evaluate === undefined ? undefined : evaluated(["a"])),
+        meanwhile: Effect.gen(function* () {
+          yield* Deferred.await(evaluating);
+          reporting = true;
+
+          const report = yield* Effect.forkChild(
+            (yield* Reported).reported(
+              "app-2",
+              { derivations: { a: derivation("a") }, uses: {} },
+              pool,
+            ),
+          );
+
+          answer = yield* Fiber.join(report).pipe(Effect.timeoutOption("1 second"));
+          reporting = false;
+          yield* Deferred.succeed(stuck, undefined);
+          yield* Deferred.succeed(done, undefined);
+        }).pipe(Effect.ensuring(Deferred.succeed(stuck, undefined))),
+      });
+
+      expect(answer).toEqual(Option.some([derivation("a").drv]));
       expect(steps.get("a")?.status).toBe("passed");
     }),
   );

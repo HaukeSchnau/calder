@@ -2,7 +2,7 @@
 // `build --out-link <link> -- <drvs>` links each derivation and registers the link in $FAKE_REGISTRY, as Nix
 // registers an indirect root (Roots `registration`), except a derivation named `unrootable`. `copy` writes
 // its arguments to $FAKE_OUT/nix, or, for a `slow` derivation, its pid to $FAKE_OUT/nix-slow.pid and runs
-// 30 s, ignoring SIGTERM for a `stubborn` one.
+// 60 s, ignoring SIGTERM for a `stubborn` one.
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import * as Roots from "#/Roots.ts";
@@ -26,5 +26,5 @@ if (args.includes("build")) {
 
   if (args.join(" ").includes("stubborn")) process.on("SIGTERM", () => {});
 
-  await Bun.sleep(30_000);
+  await Bun.sleep(60_000);
 } else writeFileSync(join(out, "nix"), `${args.join(" ")}\n`);

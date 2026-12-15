@@ -3107,10 +3107,13 @@ export const layerCore = Layer.effectContext(
     ) =>
       Effect.gen(function* () {
         const { derivations, uses } = result;
-        yield* rootDerivations(
-          run,
-          Object.values(derivations).flatMap((d) => (d === null ? [] : [d.drv])),
-        );
+
+        // A report holds roots of its own, within its time (`take`).
+        if (!reported)
+          yield* rootDerivations(
+            run,
+            Object.values(derivations).flatMap((d) => (d === null ? [] : [d.drv])),
+          );
 
         for (const { recorded, pool } of records) yield* db(Rows.keepRecords(run, pool, recorded));
 
