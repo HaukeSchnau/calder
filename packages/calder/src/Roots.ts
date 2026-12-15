@@ -2,7 +2,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readdirSync, readlinkSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import * as Exec from "#/Exec.ts";
 import { only, storeDrv } from "#/StorePaths.ts";
@@ -30,12 +30,29 @@ export const registration = (link: string) => {
   return name;
 };
 
-/** The store paths `dir` holds roots for. */
+/**
+ * The store paths `dir` holds roots for: its links Nix registered. Nix makes a link at a temporary name,
+ * renames it into place and registers it last, so a failed call can leave a link that holds nothing.
+ */
 export const held = (dir: string) =>
-  Effect.try(() => {
-    mkdirSync(dir, { recursive: true });
+  Effect.gen(function* () {
+    const registered = yield* Registered;
 
-    return new Set(readdirSync(dir).map((name) => readlinkSync(join(dir, name))));
+    return yield* Effect.try(() => {
+      mkdirSync(dir, { recursive: true });
+
+      return new Set(
+        readdirSync(dir).flatMap((name) => {
+          const link = resolve(dir, name);
+          const entry = join(registered, registration(link));
+
+          return lstatSync(entry, { throwIfNoEntry: false }) !== undefined &&
+            readlinkSync(entry) === link
+            ? [readlinkSync(link)]
+            : [];
+        }),
+      );
+    });
   });
 
 /**
@@ -58,29 +75,18 @@ export const rootDerivations = (
 
     if (missing.length === 0) return;
 
-    const root = (some: ReadonlyArray<string>) => {
-      const link = join(dir, randomUUID().slice(0, 8));
-      const paths = only(some);
-
-      return Exec.run([
+    const root = (some: ReadonlyArray<string>) =>
+      Exec.run([
         "nix",
         "--extra-experimental-features",
         "nix-command",
         "build",
         ...(options.substitute === false ? ["--option", "substitute", "false"] : []),
         "--out-link",
-        link,
+        join(dir, randomUUID()),
         "--",
-        ...paths,
-      ]).pipe(
-        // Nix makes each link before it registers the root, so a failed call can leave a link that holds nothing.
-        Effect.tapError(() =>
-          Effect.sync(() =>
-            paths.forEach((_, i) => rmSync(i === 0 ? link : `${link}-${i}`, { force: true })),
-          ),
-        ),
-      );
-    };
+        ...only(some),
+      ]);
 
     yield* root(missing).pipe(
       Effect.catch((e) =>
