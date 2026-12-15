@@ -38,7 +38,9 @@ const connect = (
     room = null,
     builds,
     refusing = null,
+    records,
   }: {
+    records?: boolean;
     builds?: number;
     refusing?: string | null;
     memory?: number | null;
@@ -64,27 +66,32 @@ const connect = (
     const orders: Array<AgentOrder> = [];
 
     const fiber = yield* agents
-      .connect(auth(name), {
-        platform,
-        slots,
-        running,
-        build: "b1",
-        compatibility,
-        evaluator,
-        evaluates,
-        portableOnly,
-        reachesHosts,
-        ...(pools === undefined ? {} : { pools }),
-        deploys,
-        memory,
-        each,
-        ...(host === undefined ? {} : { host }),
-        headroom,
-        reach,
-        room,
-        ...(builds === undefined ? {} : { builds }),
-        refusing,
-      })
+      .connect(
+        auth(name),
+        {
+          platform,
+          slots,
+          running,
+          build: "b1",
+          compatibility,
+          evaluator,
+          evaluates,
+          portableOnly,
+          reachesHosts,
+          ...(pools === undefined ? {} : { pools }),
+          deploys,
+          memory,
+          each,
+          ...(host === undefined ? {} : { host }),
+          headroom,
+          reach,
+          room,
+          ...(builds === undefined ? {} : { builds }),
+          refusing,
+          ...(records === undefined ? {} : { records }),
+        },
+        0,
+      )
       .pipe(
         Stream.runForEach((order) => Effect.sync(() => orders.push(order))),
         Effect.forkChild,
@@ -1135,13 +1142,17 @@ describe("Agents", () => {
   it.effect("without a key no agent may connect", () =>
     Effect.gen(function* () {
       const refused = yield* Agents.make(null)
-        .connect(auth(), {
-          platform: "aarch64-darwin",
-          slots: 1,
-          running: [],
-          build: "b1",
-          compatibility: 1,
-        })
+        .connect(
+          auth(),
+          {
+            platform: "aarch64-darwin",
+            slots: 1,
+            running: [],
+            build: "b1",
+            compatibility: 1,
+          },
+          0,
+        )
         .pipe(Stream.runDrain, Effect.flip);
 
       expect(refused._tag).toBe("Unauthorized");
@@ -1165,14 +1176,14 @@ describe("Agents", () => {
 
         for (const token of [agentToken("key", "m1"), agentToken("other", "tower")]) {
           const refused = yield* agents
-            .connect({ token, name: "tower" }, tower)
+            .connect({ token, name: "tower" }, tower, 0)
             .pipe(Stream.runDrain, Effect.flip);
 
           expect(refused._tag).toBe("Unauthorized");
         }
 
         yield* agents
-          .connect({ token: agentToken("key", "tower"), name: "tower" }, tower)
+          .connect({ token: agentToken("key", "tower"), name: "tower" }, tower, 0)
           .pipe(Stream.runDrain, Effect.forkChild);
         yield* ticks;
         expect(agents.usage().map((a) => [a.name, a.connected])).toEqual([["tower", true]]);
@@ -3502,6 +3513,36 @@ describe("a job's placement, which the journal keeps for the next controller", (
       yield* Deferred.succeed(journaled, undefined);
       yield* ticks;
       expect(mac.orders.map((o) => o._tag)).toEqual(["Start"]);
+    }),
+  );
+
+  it.effect("says of a host deploy whether its agent's worker writes the host's record", () =>
+    Effect.gen(function* () {
+      const placed = (records?: boolean) =>
+        Effect.gen(function* () {
+          const agents = Agents.make("key", 1, [], null, { tower: "tower" });
+          const placements: Array<Agents.Placement> = [];
+
+          yield* connect(agents, {
+            name: "tower",
+            platform: "x86_64-linux",
+            deploys: "tower",
+            ...(records === undefined ? {} : { records }),
+          });
+
+          yield* Effect.forkChild(
+            agents.run({ id: "d", token: "td" }, "x86_64-linux", {
+              host: "tower",
+              placing: (p) => Effect.sync(() => void placements.push(p)),
+            }),
+          );
+          yield* ticks;
+
+          return placements.map((p) => p.records);
+        });
+
+      expect(yield* placed()).toEqual([false]);
+      expect(yield* placed(true)).toEqual([true]);
     }),
   );
 

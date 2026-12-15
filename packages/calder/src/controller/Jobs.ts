@@ -255,7 +255,7 @@ export class Jobs extends Context.Service<
          * Runs once an agent took the adoptable job and it is journaled, before the agent hears of it, with
          * the job's id: a controller that dies after it adopts the worker.
          */
-        readonly onPlacing?: (id: string) => Effect.Effect<void>;
+        readonly onPlacing?: (id: string, placement: Placement) => Effect.Effect<void>;
         /** For a job that waits for an agent: completes once it is no longer wanted (Agents `run`'s `withdraw`). */
         readonly withdraw?: Effect.Effect<void>;
         /**
@@ -1074,7 +1074,7 @@ export const layer = Layer.effect(Jobs)(
                       db(
                         sql`update jobs set placed = ${JSON.stringify(placement)}, spec = ${journaled(job.spec)},
                         created_at = ${Date.now()} where id = ${id}`,
-                      ).pipe(Effect.andThen(options.onPlacing?.(id) ?? Effect.void)),
+                      ).pipe(Effect.andThen(options.onPlacing?.(id, placement) ?? Effect.void)),
                   }
                 : {}),
               onPlaced: (agent) =>

@@ -30,35 +30,14 @@ import * as Exec from "./Exec.ts";
 import { groupId } from "./Groups.ts";
 import * as HostMemory from "./HostMemory.ts";
 import * as Publish from "./Publish.ts";
-import {
-  type AgentOrder,
-  AgentRpcs,
-  compatibility,
-  type HostSystem,
-  type Pool,
-  sandboxed,
-} from "./Protocol.ts";
+import { type AgentOrder, AgentRpcs, compatibility, type Pool, sandboxed } from "./Protocol.ts";
+import * as Deploy from "./worker/Deploy.ts";
 
 /**
  * How often an agent with a headroom tells the controller its host's memory: a job that waits for room
  * starts within this of the room coming free, and one large job's growth shows within it.
  */
 const reportEvery = "5 seconds";
-
-/**
- * The system the host runs and the one it boots, which NixOS and nix-darwin both link at these paths, or
- * null where it has neither.
- */
-export const hostSystem = (
-  running = "/run/current-system",
-  profile = "/nix/var/nix/profiles/system",
-): HostSystem | null => {
-  try {
-    return { running: realpathSync(running), profile: realpathSync(profile) };
-  } catch {
-    return null;
-  }
-};
 
 /**
  * How often an agent that deploys a host tells the controller what the host runs and boots, beside its
@@ -781,6 +760,9 @@ export const run = (options: Options) =>
       );
     }
 
+    const hostSystem = () =>
+      Deploy.reading({ ...Deploy.linksAt(), state: Deploy.stateOf(options.workspaces) });
+
     // An older controller doesn't know the call, and answers with a defect.
     if (options.deploys !== null)
       yield* Effect.suspend(() => client.system({ ...auth, system: hostSystem() })).pipe(
@@ -840,6 +822,7 @@ export const run = (options: Options) =>
           pools,
           deploys: options.deploys?.host ?? null,
           system: options.deploys === null ? null : hostSystem(),
+          records: true,
           memory: options.memory,
           each: options.each,
           host: hostname(),
