@@ -667,7 +667,7 @@ const hosts = Command.make("hosts", { url }, ({ url }) =>
   }).pipe(Effect.scoped, Effect.provide(Remote.layer(url))),
 ).pipe(
   Command.withDescription(
-    "List the hosts agents deploy with their agent, the system each runs and boots, and when its agent reported it",
+    "List the hosts agents deploy with their agent, the system each runs and boots, when its agent reported it, the run whose generation it should run, and its last switch",
   ),
 );
 

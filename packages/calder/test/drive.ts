@@ -1,4 +1,5 @@
 // Drives one push run through the real workflow, with stub services around it.
+import { Deploy } from "@calder-ci/core";
 import type { Domain } from "@calder-ci/api";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -16,8 +17,11 @@ import { type AgentUsage, Agents, make as makeAgents } from "#/controller/Agents
 import { Cache } from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
 import type { Config } from "#/controller/Config.ts";
-import { Gitea } from "#/controller/Gitea.ts";
 import type { Gate } from "#/controller/Gate.ts";
+import { Estimates } from "#/controller/Estimates.ts";
+import { Gitea } from "#/controller/Gitea.ts";
+import * as HostsService from "#/controller/Hosts.ts";
+import { Hosts } from "#/controller/Hosts.ts";
 import { type Adopted, Jobs } from "#/controller/Jobs.ts";
 import * as Live from "#/controller/Live.ts";
 import { Mirror } from "#/controller/Mirror.ts";
@@ -38,7 +42,9 @@ import { Telemetry } from "#/controller/Telemetry.ts";
 import * as Workflow from "#/controller/Workflow.ts";
 import type * as HostMemory from "#/HostMemory.ts";
 import { taskKey } from "#/Keys.ts";
+import * as Values from "#/Values.ts";
 import {
+  type ApplyJob,
   compatibility,
   type Job,
   type JobEvent,
@@ -51,6 +57,19 @@ import { config } from "./config.ts";
 import { insertRun, insertStep, layer as sqlite } from "./sqlite.ts";
 
 export const unused = () => Effect.die(new Error("not used by these tests"));
+
+/** No step has an estimate yet. */
+export const noEstimates: Layer.Layer<Estimates> = Layer.succeed(Estimates)({
+  steps: () => Effect.succeed(new Map()),
+} as unknown as Estimates["Service"]);
+
+/** Hosts nothing promotes or tries. */
+export const noHosts: Layer.Layer<Hosts> = Layer.succeed(Hosts)({
+  promote: unused,
+  applied: unused,
+  trial: unused,
+  settled: () => Effect.undefined,
+});
 
 /** `app-2`'s commit. */
 export const sha = "5".repeat(40);
@@ -138,12 +157,24 @@ export interface Drive {
     readonly ancestors?: ReadonlyArray<string>;
     readonly unanswered?: number;
   };
+  /** Runs the trials the run's steps ask for instead of the hosts' reconcilers (Hosts `trial`). */
+  readonly trials?: Hosts["Service"]["trial"];
+  /**
+   * What the Apply jobs of the hosts' reconcilers do once the host's agent took them, which ends them with
+   * the result: by default, the host runs the system and passes. `applied` lists every one they got.
+   */
+  readonly applies?: (spec: ApplyJob) => Effect.Effect<JobResult>;
   /** The controller's `agents.deploys`: who deploys each host, and which projects may. None by default. */
   readonly deploys?: Readonly<
     Record<string, { readonly agent: string; readonly projects: ReadonlyArray<string> }>
   >;
   /** The controller's `untrustedBranches`, none by default. */
   readonly untrustedBranches?: ReadonlyArray<string>;
+  /**
+   * A run Calder doesn't trust whatever its event, as Workflow `create` makes a fork's rerun or a push to a
+   * branch `untrustedBranches` lists: trust `pr`, run as a fork's.
+   */
+  readonly untrusted?: boolean;
   /** Whether the controller publishes to the binary cache (Config `cache.publish`), which agents' builds need. */
   readonly publishes?: boolean;
   /** How long Gitea takes to take a commit status, none by default. */
@@ -192,6 +223,8 @@ export interface Drive {
     readonly files?: ReadonlyArray<string>;
     /** Its result is journaled (Jobs `keepsResult`), as an action's, a host deploy's or a leased task's is. */
     readonly keeps?: boolean;
+    /** A deploy of this host, as a controller before promotions placed one on its agent. */
+    readonly deploys?: string;
   }>;
   /**
    * `app-2`'s plan job's worker, which this controller adopted, with the earlier plan it was handed (none by
@@ -244,7 +277,8 @@ export interface Drive {
 export const drive = ({
   steps: planned,
   passed = [],
-  cache = { has: () => Effect.succeed(false), publish: unused },
+  cache = { has: () => Effect.succeed(false), publish: unused, pin: () => Effect.succeed(true) },
+  trials,
   value = () => null,
   work = () => Effect.void,
   result = () => undefined,
@@ -264,11 +298,13 @@ export const drive = ({
   defaultBranchLater,
   meanwhile = Effect.void,
   untrustedBranches,
+  untrusted = false,
   publishes = false,
   deploys,
   defaultBranch,
   requisites,
   rerunOf,
+  applies,
   placementKey,
   stateDir,
   planSlots,
@@ -292,7 +328,10 @@ export const drive = ({
 }: Drive) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const trust = event._tag === "PullRequest" || event._tag === "Check" ? "pr" : "trusted";
+
+    const trust =
+      untrusted || event._tag === "PullRequest" || event._tag === "Check" ? "pr" : "trusted";
+
     const pr = event._tag === "PullRequest" ? event.number : null;
 
     const plan: PlanSpec = {
@@ -325,7 +364,7 @@ export const drive = ({
         yield* sql`insert into lease_steps (project, step, run) values ('app', ${s.name}, ${s.lease})`;
     }
 
-    const fork = event._tag === "PullRequest" && event.fork ? 1 : 0;
+    const fork = untrusted || (event._tag === "PullRequest" && event.fork) ? 1 : 0;
     yield* sql`insert into runs (id, project, number, event, sha, branch, pr, commit_title, author, commit_time, trust, status, created_at,
         started_at, trace_id, span_id, rerun_of, fork, reuse, app, shells)
       values ('app-2', 'app', ${number}, ${JSON.stringify(event)}, ${sha}, 'main', ${pr}, 'title', 'hauke', 2, ${trust}, ${unplanned ? "queued" : "running"},
@@ -344,6 +383,10 @@ export const drive = ({
     yield* resume;
 
     const jobs: Array<string> = [];
+    /** The Apply jobs the hosts' reconcilers started, in order. */
+    const applied: Array<ApplyJob> = [];
+    /** The lines the hosts' reconcilers wrote into promotions' steps' logs, as `<run> <step>: <text>`. */
+    const logs: Array<string> = [];
     /** Every command Calder ran, with its arguments. */
     const commands: Array<ReadonlyArray<string>> = [];
     /** The plan job the controller ran, with the earlier plan it handed the worker. */
@@ -420,7 +463,7 @@ export const drive = ({
               } as unknown as Extract<Job, { _tag: "Step" }>,
             },
           ]),
-      ...adoptedSteps.map(({ step, agent, build, shard, files, keeps }) => ({
+      ...adoptedSteps.map(({ step, agent, build, shard, files, keeps, deploys: host }) => ({
         id: `adopted-${step}-${shard?.index ?? 0}`,
         startedAt: 1,
         pool: adoptedPool,
@@ -435,6 +478,7 @@ export const drive = ({
           shard: shard ?? null,
           workspace: null,
           files: files ?? null,
+          ...(host === undefined ? {} : { deploy: { host, system: "", probes: [] } }),
         } as unknown as Extract<Job, { _tag: "Step" }>,
       })),
       ...(adoptedPlan !== false
@@ -760,9 +804,60 @@ export const drive = ({
         openPulls: unused,
         closedPulls: unused,
       }),
+      Layer.effect(Hosts)(
+        Effect.map(
+          HostsService.make({
+            run: (spec, options) =>
+              Effect.gen(function* () {
+                const id = `apply-${applied.length + 1}`;
+                applied.push(spec);
+                jobs.push(`apply ${spec.host}`);
+                yield* options.onPlacing(id);
+
+                const result = yield* (
+                  applies?.(spec) ??
+                  Effect.succeed<JobResult>({
+                    _tag: "Passed",
+                    value: Values.encode(
+                      Deploy.Deployed.make({
+                        host: spec.host,
+                        previous: "",
+                        current: spec.system,
+                        healthy: true,
+                        failedUnits: [],
+                      }),
+                    ),
+                    outputs: {},
+                    key: null,
+                  })
+                );
+
+                return { result, id };
+              }),
+            adopted: () => [],
+            reattach: unused,
+            forget: () => Effect.void,
+            abandon: () => Effect.void,
+            pin: () => Effect.void,
+            deploying: () =>
+              adopted.flatMap((a) =>
+                a.spec._tag === "Step" && a.spec.deploy !== undefined
+                  ? [{ host: a.spec.deploy.host, done: Deferred.await(settledOf(a.id)) }]
+                  : [],
+              ),
+            log: (run, step) => (event) =>
+              Effect.sync(() => {
+                if (event._tag === "Log") logs.push(`${run} ${step}: ${event.text}`);
+              }),
+          }),
+          (hosts) => (trials === undefined ? hosts : { ...hosts, trial: trials }),
+        ),
+      ),
       Layer.succeed(Jobs)({
         run: (job, options) =>
           Effect.gen(function* () {
+            if (job._tag === "Apply") return yield* unused();
+
             if (job._tag === "Step" && options.offload === true && !(yield* takes(job.step))) {
               return {
                 result: { _tag: "Lost", message: "no agent had a free slot" },
@@ -868,6 +963,8 @@ export const drive = ({
             const job = adopted.find((a) => a.id === id)!;
             adopted.splice(adopted.indexOf(job), 1);
             const spec = job.spec;
+
+            if (spec._tag === "Apply") return yield* unused();
             const usage = { cpuSeconds: null, memoryPeakBytes: null };
 
             if (spec._tag === "Plan") {
@@ -897,7 +994,7 @@ export const drive = ({
 
             if (job === undefined) return;
             adopted.splice(adopted.indexOf(job), 1);
-            jobs.push(`${job.spec._tag === "Plan" ? "plan" : job.spec.step} (abandoned)`);
+            jobs.push(`${job.spec._tag === "Step" ? job.spec.step : "plan"} (abandoned)`);
             yield* Deferred.succeed(settledOf(id), undefined);
           }),
         authorize: unused,
@@ -962,6 +1059,8 @@ export const drive = ({
     return {
       status,
       jobs,
+      applied,
+      logs,
       handed,
       statuses,
       history,

@@ -11,7 +11,7 @@ import type { Gate } from "#/controller/Gate.ts";
 import { RunsCore } from "#/controller/Runs.ts";
 import { taskKey } from "#/Keys.ts";
 import type { PlannedStep } from "#/Protocol.ts";
-import { drive, step } from "./drive.ts";
+import { drive, step, unused } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -314,7 +314,12 @@ describe("a superseded run's running job", () => {
     () =>
       Effect.gen(function* () {
         let built = false;
-        const cache = { has: () => Effect.sync(() => built), publish: () => Effect.void };
+
+        const cache = {
+          has: () => Effect.sync(() => built),
+          publish: () => Effect.void,
+          pin: unused,
+        };
 
         const { steps, jobs } = yield* superseded(build(old), {
           // Workflow.create supersedes older runs as soon as it created the run, before that one planned.

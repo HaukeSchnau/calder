@@ -1,18 +1,15 @@
 import { Deploy } from "@calder-ci/core";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
-import type { Job as JobSpec, JobResult, Probes } from "#/Protocol.ts";
+import { type ApplyJob, type JobResult, type Probes, realiseWithin } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
-import { Job, reconnecting } from "./Client.ts";
-
-type StepJob = Extract<JobSpec, { readonly _tag: "Step" }>;
-
-type Spec = NonNullable<StepJob["deploy"]>;
+import { Job } from "./Client.ts";
 
 /** The host an agent deploys (`calder agent --deploys <host> --switch <command>`), and how. */
 export interface Host {
@@ -75,8 +72,11 @@ export const thisHost = (env: NodeJS.ProcessEnv = process.env): Host | string =>
       Exec.exec(["nix-store", "--realise", system, "--add-root", root]).pipe(
         Effect.mapError((e) => e.message),
         Effect.timeoutOrElse({
-          duration: "1 hour",
-          orElse: () => Effect.fail("nix-store --realise didn't finish within an hour"),
+          duration: realiseWithin,
+          orElse: () =>
+            Effect.fail(
+              `nix-store --realise didn't finish within ${Duration.format(realiseWithin)}`,
+            ),
         }),
         Effect.flatMap((r) =>
           r.exitCode === 0
@@ -158,80 +158,50 @@ export const probe = (
   });
 
 /**
- * Deploys `deploy.system` to the host this worker's agent deploys: takes the host's lease, puts the system
- * in the binary cache, realises it with a root, switches, and runs the probes. When the switch exits with
- * anything but 0 or 4, or a probe still fails at its deadline, the host goes back to the system it ran.
+ * Makes the host this worker's agent deploys run `spec.system`: realises it with a root, switches, and runs
+ * the probes. When the switch exits with anything but 0 or 4, or a probe still fails at its deadline, the
+ * host goes back to the system it ran. The host refuses a fence older than the newest it deployed with and
+ * takes the same one again, so an apply of the same generation runs again; a trial leaves that record as
+ * it was. The controller pinned the system in the binary cache before it promoted it.
  */
-export const host = (job: StepJob, deploy: Spec, on: Host | string = thisHost()) =>
+export const apply = (spec: ApplyJob, on: Host | string = thisHost()) =>
   Effect.gen(function* () {
     const self = yield* Job;
-    const auth = { job: self.id, token: self.token };
     const log = (text: string) => self.log("calder", text);
     const died = (message: string) => ({ _tag: "Died", message }) satisfies JobResult;
 
     if (typeof on === "string") return died(on);
 
-    if (on.name !== deploy.host) return died(`this agent deploys ${on.name}, not ${deploy.host}`);
+    if (on.name !== spec.host) return died(`this agent deploys ${on.name}, not ${spec.host}`);
 
-    if (!storePath.test(deploy.system))
-      return died(`${deploy.system} is not a store path, so ${deploy.host} can't run it`);
-
-    const skip = (reason: string) =>
-      log(reason).pipe(Effect.as({ _tag: "Skipped", reason } satisfies JobResult));
-
-    const lease = yield* Effect.acquireRelease(
-      Effect.orDie(reconnecting(self.client.fleetAcquire({ ...auth, project: job.run.project }))),
-      () => Effect.orDie(reconnecting(self.client.fleetRelease(auth))),
-    );
-
-    if (lease._tag === "Replaced")
-      return yield* skip(
-        `#${lease.by} took ${job.step}'s deploy lease, so this older run doesn't deploy`,
-      );
-
-    if (lease._tag === "Stale") return yield* skip(`${lease.reason}, so this run doesn't deploy`);
+    if (!storePath.test(spec.system))
+      return died(`${spec.system} is not a store path, so ${spec.host} can't run it`);
 
     // The host's own record of the newest fence it deployed with refuses a holder the controller replaced.
     mkdirSync(on.state, { recursive: true });
     const fenceFile = join(on.state, "fence");
 
-    const last = (() => {
+    // Read again before each switch: a newer deploy may record its fence while this worker runs on past its
+    // apply's timeout, and the host's switch doesn't check it.
+    const newerFence = () => {
       try {
-        return Number(readFileSync(fenceFile, "utf8"));
+        const recorded = Number(readFileSync(fenceFile, "utf8"));
+
+        // Only a fence some deploy wrote: a record that holds `Infinity` would refuse every one for good.
+        return Number.isFinite(recorded) && recorded > spec.fence ? recorded : undefined;
       } catch {
-        return 0;
+        return undefined;
       }
-    })();
+    };
 
-    if (last >= lease.fence)
-      return died(
-        `${deploy.host} deployed with fence ${last} already, newer than this run's ${lease.fence}`,
-      );
-    writeFileSync(fenceFile, String(lease.fence));
-    yield* log(`holding ${deploy.host}'s deploy lease, fence ${lease.fence}`);
+    const already = newerFence();
 
-    const published = yield* Effect.exit(
-      reconnecting(self.client.cachePublish({ ...auth, path: deploy.system, artifact: "system" })),
-    );
+    if (already !== undefined)
+      return died(`${spec.host} deployed with fence ${already} already, newer than ${spec.fence}`);
 
-    if (Exit.isFailure(published)) {
-      const message = Cause.squash(published.cause);
-
-      return died(message instanceof Error ? message.message : String(message));
-    }
-
-    if (job.run.branch !== null) {
-      const head = yield* Effect.exit(
-        reconnecting(self.client.gitHead({ ...auth, branch: job.run.branch })).pipe(
-          Effect.timeout("10 seconds"),
-        ),
-      );
-
-      if (Exit.isSuccess(head) && head.value !== job.run.revision)
-        return yield* skip(
-          `${job.run.branch} moved on to ${head.value.slice(0, 12)}, so this run doesn't deploy`,
-        );
-    }
+    // A trial leaves the record alone, so it never refuses what the host should run next.
+    if (spec.trial === null) writeFileSync(fenceFile, String(spec.fence));
+    else yield* log(`a trial of ${spec.system} under ${spec.host}'s fence ${spec.fence}`);
 
     // An earlier attempt at a deploy that didn't end, such as one whose agent restarted in its switch, left
     // the system the host ran before it: going back goes there, whatever the host runs now.
@@ -265,9 +235,9 @@ export const host = (job: StepJob, deploy: Spec, on: Host | string = thisHost())
         _tag: "Passed",
         value: Values.encode(
           Deploy.Deployed.make({
-            host: deploy.host,
+            host: spec.host,
             previous,
-            current: deploy.system,
+            current: spec.system,
             healthy: true,
             failedUnits: [...failed],
           }),
@@ -278,7 +248,7 @@ export const host = (job: StepJob, deploy: Spec, on: Host | string = thisHost())
 
     const failed = (reason: string, rolledBack: boolean) => {
       const failure = Deploy.DeployFailed.make({
-        host: deploy.host,
+        host: spec.host,
         previous,
         current: on.running(),
         reason,
@@ -296,28 +266,28 @@ export const host = (job: StepJob, deploy: Spec, on: Host | string = thisHost())
     };
 
     const probed = Effect.gen(function* () {
-      if (deploy.probes.units.length + deploy.probes.urls.length === 0) return [];
+      if (spec.probes.units.length + spec.probes.urls.length === 0) return [];
       yield* log(
-        `probing ${[...deploy.probes.units, ...deploy.probes.urls].join(", ")} for up to ${Math.round(deploy.probes.withinMs / 1000)} s`,
+        `probing ${[...spec.probes.units, ...spec.probes.urls].join(", ")} for up to ${Math.round(spec.probes.withinMs / 1000)} s`,
       );
 
-      return yield* probe(on, deploy.probes);
+      return yield* probe(on, spec.probes);
     });
 
-    if (pending === undefined && previous === deploy.system && on.profile() === deploy.system) {
-      yield* log(`${deploy.host} already runs ${deploy.system}`);
+    if (pending === undefined && previous === spec.system && on.profile() === spec.system) {
+      yield* log(`${spec.host} already runs ${spec.system}`);
       const failing = yield* probed;
 
       return failing.length === 0 ? passed([]) : failed(failing.join("; "), false);
     }
 
     const root = join(on.state, "system");
-    yield* log(`realising ${deploy.system}`);
-    const realised = yield* Effect.exit(on.realise(deploy.system, root));
+    yield* log(`realising ${spec.system}`);
+    const realised = yield* Effect.exit(on.realise(spec.system, root));
 
     if (Exit.isFailure(realised))
       return died(
-        `${deploy.system} couldn't be realised from the binary cache: ${Cause.squash(realised.cause)}`,
+        `${spec.system} couldn't be realised from the binary cache: ${Cause.squash(realised.cause)}`,
       );
 
     /** Runs the host's switch to `system`: its exit code and the units it says it left failed. */
@@ -341,7 +311,7 @@ export const host = (job: StepJob, deploy: Spec, on: Host | string = thisHost())
 
     const back = (reason: string) =>
       Effect.gen(function* () {
-        if (previous === "") return failed(`${reason}; ${deploy.host} ran no system before`, false);
+        if (previous === "") return failed(`${reason}; ${spec.host} ran no system before`, false);
 
         // A switch that failed before the host left its system, such as one whose switch daemon never
         // took the request, leaves nothing to undo.
@@ -351,7 +321,14 @@ export const host = (job: StepJob, deploy: Spec, on: Host | string = thisHost())
           return failed(reason, false);
         }
 
-        yield* log(`${reason}; ${deploy.host} goes back to ${previous}`);
+        const newer = newerFence();
+
+        if (newer !== undefined)
+          return failed(
+            `${reason}; a newer deploy of ${spec.host} (fence ${newer}) took it since, so it doesn't go back`,
+            false,
+          );
+        yield* log(`${reason}; ${spec.host} goes back to ${previous}`);
         const undone = yield* switchTo(previous);
 
         // Unless the host is back, the record stays, so the next deploy goes back there too.
@@ -362,7 +339,7 @@ export const host = (job: StepJob, deploy: Spec, on: Host | string = thisHost())
         return failed(reason, true);
       });
 
-    yield* log(`${deploy.host} runs ${on.running()}; switching to ${deploy.system}`);
+    yield* log(`${spec.host} runs ${on.running()}; switching to ${spec.system}`);
 
     // The system to go back to keeps a root while the record names it, so no collection takes it.
     if (previous !== "") {
@@ -374,15 +351,21 @@ export const host = (job: StepJob, deploy: Spec, on: Host | string = thisHost())
         );
     }
 
-    writeFileSync(pendingFile, `${deploy.system}\n${previous}`);
-    const switched = yield* switchTo(deploy.system);
+    const newer = newerFence();
+
+    if (newer !== undefined)
+      return died(
+        `a newer deploy of ${spec.host} (fence ${newer}) took it since, so it doesn't switch`,
+      );
+    writeFileSync(pendingFile, `${spec.system}\n${previous}`);
+    const switched = yield* switchTo(spec.system);
 
     if (switched.code !== 0 && switched.code !== 4)
       return yield* back(`the switch exited with ${switched.code}`);
 
     if (!switched.runs)
       return yield* back(
-        `the switch exited with ${switched.code}, but ${deploy.host} runs ${on.running()} and its profile names ${on.profile()}`,
+        `the switch exited with ${switched.code}, but ${spec.host} runs ${on.running()} and its profile names ${on.profile()}`,
       );
 
     if (switched.units.length > 0)
@@ -391,13 +374,13 @@ export const host = (job: StepJob, deploy: Spec, on: Host | string = thisHost())
       );
 
     yield* log(
-      `probing ${[...deploy.probes.units, ...deploy.probes.urls, "the controller"].join(", ")} for up to ${Math.round(deploy.probes.withinMs / 1000)} s`,
+      `probing ${[...spec.probes.units, ...spec.probes.urls, "the controller"].join(", ")} for up to ${Math.round(spec.probes.withinMs / 1000)} s`,
     );
-    const failing = yield* probe(on, deploy.probes, on.reaches);
+    const failing = yield* probe(on, spec.probes, on.reaches);
 
     if (failing.length > 0) return yield* back(failing.join("; "));
     yield* settled;
-    yield* log(`${deploy.host} runs ${deploy.system}`);
+    yield* log(`${spec.host} runs ${spec.system}`);
 
-    return passed(switched.units.filter((unit) => !deploy.probes.units.includes(unit)));
-  }).pipe(Effect.scoped);
+    return passed(switched.units.filter((unit) => !spec.probes.units.includes(unit)));
+  });

@@ -88,10 +88,11 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   has them until it ends, so a build that waits hours for a slot still finds its derivation; Nix's nightly
   collection on srv-2 once deleted one that infra-909's mbp build had waited 100 minutes for. A derivation
   the store lost anyway is evaluated again before the build gives up. A build's output has its root there too,
-  so a release that waits for its promotion stays. A deploy that didn't deploy, such as infra's of a host that
-  was asleep or a promotion that failed, keeps the builds it reads rooted in `deploys/<project>/<step>/<run>`
-  after its run ends, so the later run that deploys them, such as infra's hourly one or the rerun of the
-  promotion, finds them in this store instead of fetching them from the binary cache or building them again.
+  so a release that waits for its promotion stays. A deploy that didn't deploy, such as a promotion that
+  failed, keeps the builds it reads rooted in `deploys/<project>/<step>/<run>` after its run ends, so the
+  later run that deploys them, such as the rerun of the promotion, finds them in this store instead of
+  fetching them from the binary cache or building them again. A host deploy keeps none: the binary cache
+  keeps its system as the host's pin.
   They go once the same step of that run or a newer one deploys. A step keeps only its newest run's builds,
   since no later run deploys an older one's, and a run whose step a newer run's already held the lease keeps
   none. Runs of pull requests keep none either, and a step no run reached for `retention.days`, such as the
@@ -252,42 +253,76 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   body reads, `after` the steps that must pass first, `grants` what it may do (`deploy`, `secrets`).
   Pull-request rules refuse steps with grants. Actions with grants also wait for the checks branch
   protection requires (`calder/<step>`).
-- **deploy** (`Deploy.host`): makes a host run the output of a build, such as its NixOS toplevel, through
-  the agent on that host. The controller's config (`agents.deploys`) names, per host, the agent that
-  deploys it and the projects that may; only their default branch's runs deploy, and a deploy of any
-  other host, project or branch dies before it starts, since the host runs the system it gets as root.
-  The controller hands the step only to that agent (`calder agent --deploys <host> --switch <command>`;
-  an agent of another name that says it deploys the host gets nothing), in no slot of the agent's, and
-  while the agent is away the step waits without waking its host, so a laptop or a sleeping desktop
-  deploys once it is up. Such a run holds nothing else: a newer push supersedes it, schedules run beside
-  it, merge trains don't wait for it, and the host's deploy lease is taken only once the deploy starts.
-  While such deploys, and the steps after them, are all it waits for, `calder runs`, `calder status` and
-  the UI say so: `running: waits for mbp (offline since 21:30); nothing else failed`. A deploy outlasts 30 minutes of its agent's absence, a switch that cuts the host
-  off for a while among them; other jobs count as lost after 5.
+- **deploy** (`Deploy.host`, `Deploy.promote`): makes a host run the output of a build, such as its NixOS
+  toplevel, through the agent on that host. The controller's config (`agents.deploys`) names, per host, the
+  agent that deploys it and the projects that may; only their default branch's runs deploy, and a deploy of
+  any other host, project or branch fails with `DeployRefused` before anything happens, since the host runs
+  the system it gets as root.
+  The step promotes the system: the controller pins it in the binary cache as `host-<host>` until the
+  host's next promotion pins another (only the pin when the cache serves the system, otherwise a publish
+  from the controller's store), so a host away longer than the cache keeps what it was sent, about a day,
+  still finds it. When the cache doesn't serve the system and publishing it fails, the step dies with the
+  reason and promotes nothing, unless the host is the controller's own, which has the system in its store;
+  any other failed pin is logged and the promotion goes on. Then it records the system as the host's
+  newest generation in `host_generations`, drawn from the counter the host's fences come from, so the
+  host's record of the newest fence it deployed with refuses every older worker. A newer run's promotion
+  of the same step replaces an older one's, which is skipped (`#12 promoted deploy-tower of tower since`),
+  and so is a run whose branch moved on; a check Gitea can't answer within 10 s counts as current. The
+  same step asking again, as after a restart, gets the generation it has, without pinning again, until a
+  retry of the step promotes anew. A host keeps its newest 50 generations.
+  One reconciler per host, in the controller, applies the host's newest generation whenever the agent
+  that deploys it is connected (`calder agent --deploys <host> --switch <command>`; an agent of another
+  name that says it deploys the host gets nothing). It starts each switch as an Apply job on that agent, in
+  no slot of the agent's, one switch at a time per host, trials included, and records each in
+  `host_applies` from the moment the agent took it. While the agent is away the apply waits without waking
+  its host, so a laptop or a sleeping desktop applies once it is up; a newer promotion meanwhile replaces
+  the apply nobody took, so the host switches once, to the newest. An apply the agent took runs to its
+  end. One that died, as when its worker was lost or timed out, runs again after 30 s, doubling up to 30
+  minutes, and the next attempt finds what the host runs; one that failed, because its worker said the
+  switch or a probe did, never runs again: only a newer promotion goes on. After a trial the reconciler
+  applies the newest generation again, which on a host that went back only runs the probes. An Apply job
+  may run 6 hours 20 minutes plus twice its probes' time, and Jobs' 5 minutes' grace, before the controller
+  stops it: once to switch and once to go back, each an hour to realise the system, the switch command's
+  own 2-hour deadline plus 10 minutes, and the probes. A worker that runs on past that refuses to switch,
+  or to go back, once the host's record names a newer generation's fence. A restarted controller puts each host's pin back on its newest
+  generation's system, since a promotion it cut off may have pinned another; an agent older than the
+  reconcilers (before Calder #250) can't read an Apply job, which then dies and runs again after its backoff
+  until the agent follows the controller's build.
+  `Deploy.host` then waits for its generation's apply and takes its `Deployed` or `DeployFailed`, or dies
+  after three died applies of it while the reconciler goes on retrying; while the host's agent is away it
+  only waits. A newer promotion of the host, by any run, ends the wait as skipped while its generation's
+  switch hasn't started; one that started is waited for. A cancelled run's promotion stays the host's newest until
+  another, and its step stops waiting unless its switch started. `Deploy.promote` passes at once with
+  `Promoted { host, generation, system }`, so its run waits for no host. `calder hosts` and the UI's Hosts
+  section show what each host's agent last said it runs, the run whose generation the host should run, and
+  the last switch its reconciler started; `calder.host.generation` and `calder.host.apply_failed` export
+  the generation and whether its apply failed.
+  While a waiting `Deploy.host`, and the steps after it, are all a run waits for, `calder runs`, `calder
+  status` and the UI say so: `running: waits for mbp (offline since 21:30); nothing else failed`. Such a run
+  holds nothing else: a newer push supersedes it, schedules run beside it, and merge trains don't wait for
+  it. An apply outlasts 30 minutes of its agent's absence, a switch that cuts the host off for a while
+  among them; other jobs count as lost after 5.
   The agent's worker runs as the agent's user, runs no `.calder/` code and gets everything with its job.
-  It takes the host's deploy lease, `host:<host>`, which every project's deploys of the host share, so one
-  switch runs at a time (latest wins per step and project, as for other leases), and refuses a fence older
-  than the newest the host deployed with. Then it puts the system in the binary cache, unless the host is
-  the controller's, looks at the branch's head once more, realises the system with a garbage collector
-  root under `<workspaces>/.deploys`, and runs `<command> <system>`. The command makes the host run the
-  system and exits 0, or 4 when it does but some units failed, as NixOS's `switch-to-configuration` does;
-  it must finish the switch when the worker goes away, so on NixOS it starts a unit that switches. Then
-  the probes run: `units` must be active and `urls` answer 2xx, within `within` (3 minutes by default),
-  and the controller's `/health` must answer the host, as deploy-rs required SSH to answer. A switch that exits
-  otherwise, or a probe that still fails at its deadline, sends the host back to the system it ran,
-  through the same command. Before it switches, the worker roots the system the host ran and records it in
-  `<workspaces>/.deploys/pending` until the deploy stood or the host went back, so a later attempt after
-  one that didn't end, such as one whose agent restarted in its switch, goes back there too, while the host
-  runs one of the two systems the record names. A deploy the controller refuses fails with
-  `DeployRefused`, and like `DeployFailed` it starts no automatic rerun. Units the switch left failed that no probe names don't fail
-  the deploy; the step's value (`Deployed`) lists them with the previous and current system, and a
-  failure (`DeployFailed`) says what failed and whether the host went back. A host that already runs the
-  system, which `/run/current-system` and the system profile both name, only runs the probes; one whose
-  profile names another system switches again, since a reboot would undo the deploy, and a switch counts
-  only once both name the system. Pull-request rules refuse deploys.
-  Each time the agent that deploys a host connects, it reports the systems those two paths name, and the
-  controller keeps the latest report per host, which `calder hosts` and the UI's Hosts section show. An
-  agent of another name that says it deploys the host changes nothing there.
+  It refuses a generation older than the newest the host deployed with and takes the same one again,
+  realises the system with a garbage collector root under `<workspaces>/.deploys`, and runs `<command>
+  <system>`. The command makes the host run the system and exits 0, or 4 when it does but some units
+  failed, as NixOS's `switch-to-configuration` does; it must finish the switch when the worker goes away, so
+  on NixOS it starts a unit that switches. Then the probes run: `units` must be active and `urls` answer
+  2xx, within `within` (3 minutes by default), and the controller's `/health` must answer the host, as
+  deploy-rs required SSH to answer. A switch that exits otherwise, or a probe that still fails at its
+  deadline, sends the host back to the system it ran, through the same command. Before it switches, the
+  worker roots the system the host ran and records it in `<workspaces>/.deploys/pending` until the deploy
+  stood or the host went back, so a later attempt after one that didn't end, such as one whose agent
+  restarted in its switch, goes back there too, while the host runs one of the two systems the record
+  names. `DeployRefused`, like `DeployFailed`, starts no automatic rerun. Units the switch left failed that
+  no probe names don't fail the deploy; the step's value (`Deployed`) lists them with the previous and
+  current system, and a failure (`DeployFailed`) says what failed and whether the host went back. A host
+  that already runs the system, which `/run/current-system` and the system profile both name, only runs
+  the probes; one whose profile names another system switches again, since a reboot would undo the
+  deploy, and a switch counts only once both name the system. Pull-request rules refuse deploys.
+  The agent that deploys a host reports the systems those two paths name each time it connects and every
+  minute after, with when it read them, and the controller keeps the latest report per host. An agent of another name that says it
+  deploys the host changes nothing there.
 
   ```ts
   const tower = Nix.build(Flake.attr("checks.x86_64-linux.tower"), { name: "tower" });
@@ -297,6 +332,29 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
     after: checks,
     probes: { units: ["calder-agent.service"] },
   });
+  ```
+
+- **trial** (`Deploy.trial`): switches a host and probes it like `Deploy.host`, going back when the switch
+  or a probe fails, as a drill that proves a host goes back from a broken system does, without making the
+  system what the host should run. It takes the same options and is named `trial-<host>` by default. It
+  runs where `Deploy.host` may, from the default branch of a project the controller's config lets deploy
+  the host, as an Apply job the host's reconciler starts once no other switch of the host runs. A trial
+  runs under the host's newest generation and never draws one; the host refuses it once it deployed with
+  a newer one, and leaves its record of the newest fence as it was, so a trial never makes the host refuse
+  what it should run next. The step waits for its trial and takes its `Deployed` or `DeployFailed`, and a
+  trial whose worker was lost ends the step as died, with what the host runs then. A trial runs once per
+  attempt of its step: a restart finds the one the step has, and runs it again only if its worker never
+  fetched its job; otherwise only a retry of the step runs it again. A run cancelled before the host's
+  agent took its trial withdraws it, and one that started finishes, also across a restart. A trial is no
+  deploy of its run's, so a schedule that only runs one doesn't count as deploying.
+
+  A restarted controller follows the Apply jobs its agents still run, applies and trials alike, before it
+  starts any switch, so two never run on a host at once, and each one's outcome counts as if no restart
+  happened: srv-2's own apply restarts the controller in its switch, and the next one takes it over.
+
+  ```ts
+  const broken = Nix.build(Flake.attr("checks.x86_64-linux.tower-broken"), { name: "broken" });
+  const drill = Deploy.trial({ host: "tower", system: broken, name: "drill-tower" });
   ```
 
 Steps wait for a slot of their kind: plans, builds, tasks and actions each have a number the controller's
@@ -756,9 +814,11 @@ calder runs [project] [--limit n]      # recent runs with their status (and fail
                                      # and the away hosts a run only waits for), event, commit and age
 calder projects                        # the projects, the latest run of each default branch, and how far a
                                      # deploying one's deploy is behind it
-calder hosts                           # the hosts agents deploy, whether each one's agent is connected, and
-                                     # the system it runs and boots as that agent last reported, "unknown"
-                                     # from an agent too old to say, or "never reported"
+calder hosts                           # the hosts agents deploy, whether each one's agent is connected, the
+                                     # system it runs and boots as that agent last reported, "unknown"
+                                     # from an agent too old to say, or "never reported", the run whose
+                                     # generation it should run ("wants fleet-12"), and the last switch its
+                                     # reconciler started, and how it ended
 calder status <run>                    # a run's steps, how long each waited for a slot and ran, what waiting
                                      # ones wait for, why failed ones failed, and links to outputs
 calder logs <run> [step] [-f] [--all]  # a step's output, or every step's with its name in front; of a failed

@@ -297,9 +297,9 @@ export const withReasons = (
 /** Whether a task holds a deploy lease: the project's (`true`), or one of the project's named leases. */
 export const leased = (task: PlannedStep["task"] | undefined) => (task?.lease ?? false) !== false;
 
-/** Whether a step deploys: holds a lease, has a deploy grant, or is a preview's. */
+/** Whether a step deploys: holds a lease, has a deploy grant, or is a preview's. A trial deploys nothing. */
 export const deploys = (step: PlannedStep) =>
-  (step.deploy ?? null) !== null ||
+  ((step.deploy ?? null) !== null && step.deploy?.trial !== true) ||
   leased(step.task) ||
   step.task?.preview === true ||
   step.action?.deploy === true ||

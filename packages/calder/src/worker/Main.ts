@@ -367,10 +367,6 @@ export const step = (spec: Extract<JobSpec, { readonly _tag: "Step" }>) =>
       return yield* evaluated.pipe(Effect.provideService(FetchEnv, fetching), withOwnNix);
     }
 
-    // A host deploy runs Calder's own code as the agent's user, which may switch the host, so it never
-    // loads the pipeline: everything it needs comes with the job.
-    if (spec.deploy !== undefined) return yield* Deploy.host(spec, spec.deploy);
-
     const project = yield* Load.project(yield* pipelineDir(spec, sdkPath).pipe(Effect.orDie));
     const step = yield* Load.step(project, spec.step);
     const def = step.def;
@@ -480,12 +476,13 @@ const job = (id: string, token: string, remote: Client.Remote | null, bridged: b
     const connected = yield* Client.make(id, token, remote);
     const fetched = yield* Client.reconnecting(connected.client.job({ job: id, token }));
 
+    // An apply reads no repository, so it has no run.
     const spec =
-      bridged && remote !== null
+      bridged && remote !== null && fetched._tag !== "Apply"
         ? { ...fetched, run: throughAgent(fetched.run, remote.url) }
         : fetched;
 
-    Object.assign(process.env, Repo.insteadOf(spec.run.mirrors));
+    if (spec._tag !== "Apply") Object.assign(process.env, Repo.insteadOf(spec.run.mirrors));
 
     // Nothing the job prints, says or fails with leaves the worker with its secrets or its token in it.
     const redact = Redact.make([
@@ -528,7 +525,9 @@ const job = (id: string, token: string, remote: Client.Remote | null, bridged: b
           ? withOwnNix(generate(spec))
           : spec._tag === "Regenerate"
             ? withOwnNix(regenerate(spec))
-            : step(spec)
+            : spec._tag === "Apply"
+              ? Deploy.apply(spec)
+              : step(spec)
     ).pipe(
       Effect.provideService(Client.Job, job),
       Effect.catchCause((cause) =>

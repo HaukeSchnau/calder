@@ -465,6 +465,36 @@ export const migrations = {
     yield* sql`create table host_states (host text primary key, running text, profile text,
       agent text not null, reported_at integer not null)`;
   }),
+  "0042_host_applies": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Each switch a host's reconciler started (Hosts.ts), from the moment its agent took the job: a trial
+    // (`Deploy.trial`) names the run and step that wait for it. `generation` is the fence it ran under,
+    // `result` its worker's JobResult, which the step that waits reads after a restart, until a retry of
+    // the step retires it.
+    yield* sql`create table host_applies (id integer primary key, host text not null, kind text not null,
+      generation integer not null, system text not null, job text not null unique, run_id text, step text,
+      status text not null, reason text not null default '', result text,
+      started_at integer not null, ended_at integer, retired integer not null default 0)`;
+    yield* sql`create index host_applies_host on host_applies (host, id)`;
+    yield* sql`create index host_applies_trial on host_applies (run_id, step)`;
+  }),
+  "0043_host_generations": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Each promotion of a host (Hosts.ts `promote`): the host's newest generation is what it should run.
+    // `generation` comes from the counter host leases drew their fences from, so the host's fence file
+    // refuses every worker from before. `run` is the run's number, by which a newer run's promotion of the
+    // same step replaces an older one's; `retired` marks one a retry of its step replaced.
+    yield* sql`create table host_generations (host text not null, generation integer not null,
+      system text not null, probes text not null, project text not null, run_id text not null,
+      run integer not null, step text not null, revision text not null, created_at integer not null,
+      retired integer not null default 0, primary key (host, generation))`;
+    yield* sql`create index host_generations_step on host_generations (run_id, step)`;
+    // Host deploys take no lease any more. An older controller started on this database draws its fences
+    // from the same counter and takes the lease rows anew as it needs them.
+    // GLOB, not LIKE: LIKE ignores case, and a project may be named `Host:…`.
+    yield* sql`delete from lease_steps where project glob 'host:*'`;
+    yield* sql`delete from lease_holders where project glob 'host:*'`;
+  }),
 };
 
 /**

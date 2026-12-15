@@ -72,7 +72,7 @@ import {
   WorkerRpcs,
 } from "#/Protocol.ts";
 import { config } from "./config.ts";
-import { step as fields, unused } from "./drive.ts";
+import { step as fields, noHosts, unused } from "./drive.ts";
 import { clientOf, type Rows as Found } from "./sqlite.ts";
 
 /** Something that must never happen, however the controller dies. */
@@ -1167,9 +1167,11 @@ export const simulate = (scenario: Scenario) =>
         Layer.succeed(Live)({
           publish: () => Effect.void,
           seq: () => 0,
+          since: 0,
           changes: Stream.empty,
           append: () => undefined,
           finish: () => undefined,
+          finished: () => false,
           lines: () => [],
           follow: () => Stream.empty,
           running: () => false,
@@ -1290,7 +1292,9 @@ export const simulate = (scenario: Scenario) =>
         Layer.provideMerge(layerCore),
         Layer.provideMerge(Statuses.layer),
         Layer.provideMerge(leases),
-        Layer.provideMerge(Layer.mergeAll(services, Layer.succeed(Jobs)(jobsOf(incarnation)))),
+        Layer.provideMerge(
+          Layer.mergeAll(services, noHosts, Layer.succeed(Jobs)(jobsOf(incarnation))),
+        ),
         Layer.provideMerge(sql),
       );
     };

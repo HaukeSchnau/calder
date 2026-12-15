@@ -381,6 +381,65 @@ describe("Calder.plan", () => {
     }),
   );
 
+  it.effect(
+    "a promotion is a host deploy that waits for no apply, in trusted runs only, and a host deploy one that does",
+    () =>
+      Effect.gen(function* () {
+        const tower = Nix.build(flake.packages.projectRelease, { name: "tower" });
+        const promote = Deploy.promote({ host: "tower", system: tower, after: [qa] });
+        const deploy = Deploy.host({ host: "tower", system: tower, name: "deploy-tower-waits" });
+
+        const pipeline = Calder.project({
+          rules: [On.push("main", [promote, deploy]), On.pullRequest([promote])],
+        });
+
+        const plan = yield* Calder.plan(pipeline, Event.push("main"));
+
+        expect(plan.get(promote)).toMatchObject({
+          kind: "deploy",
+          needs: ["tower"],
+          after: ["qa"],
+        });
+        expect(promote.name).toBe("deploy-tower");
+        expect(promote.def).toMatchObject({ _tag: "Deploy", host: "tower", promote: true });
+        expect(deploy.def).not.toHaveProperty("promote");
+        expect(deploy.def).not.toHaveProperty("trial");
+
+        const exit = yield* Effect.exit(Calder.plan(pipeline, Event.pullRequest({ number: 4 })));
+        expect(String(exit)).toContain(
+          `don't run steps with grants or secrets, but "deploy-tower" has them`,
+        );
+      }),
+  );
+
+  it.effect("a trial is a host deploy its host's reconciler runs, in trusted runs only", () =>
+    Effect.gen(function* () {
+      const broken = Nix.build(flake.packages.projectRelease, { name: "broken" });
+
+      const drill = Deploy.trial({
+        host: "tower",
+        system: broken,
+        probes: { units: ["sshd.service"] },
+        name: "drill-tower",
+      });
+
+      const pipeline = Calder.project({
+        rules: [On.push("main", [drill]), On.pullRequest([drill])],
+      });
+
+      const plan = yield* Calder.plan(pipeline, Event.push("main"));
+
+      expect(plan.get(drill)).toMatchObject({ kind: "deploy", needs: ["broken"] });
+      expect(drill.def).toMatchObject({ _tag: "Deploy", host: "tower", trial: true });
+      expect(Deploy.trial({ host: "tower", system: broken }).name).toBe("trial-tower");
+
+      const exit = yield* Effect.exit(Calder.plan(pipeline, Event.pullRequest({ number: 4 })));
+      expect(String(exit)).toContain(
+        `don't run steps with grants or secrets, but "drill-tower" has them`,
+      );
+    }),
+  );
+
   it.effect("outputs are steps that depend on their task", () =>
     Effect.gen(function* () {
       const archive = Task.make("archive", {

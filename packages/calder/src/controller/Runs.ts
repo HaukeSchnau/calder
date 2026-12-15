@@ -1,5 +1,6 @@
 import type { Domain } from "@calder-ci/api";
-import { Event, Flake, On } from "@calder-ci/core";
+import { Deploy, Event, Flake, On } from "@calder-ci/core";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -40,7 +41,7 @@ import {
   holdsWhole,
   reservation,
 } from "./Agents.ts";
-import { Cache, hashOf } from "./Cache.ts";
+import { Cache, hashOf, pinName } from "./Cache.ts";
 import { Comments } from "./Comments.ts";
 import { Config } from "./Config.ts";
 import * as Each from "./Each.ts";
@@ -48,6 +49,7 @@ import * as Estimates from "./Estimates.ts";
 import * as Gate from "./Gate.ts";
 import * as InFlight from "./InFlight.ts";
 import { Gitea, type StatusState } from "./Gitea.ts";
+import * as Hosts from "./Hosts.ts";
 import { type Pool, Jobs, notStarted, type Usage } from "./Jobs.ts";
 import { Live } from "./Live.ts";
 import { Mirror } from "./Mirror.ts";
@@ -56,10 +58,11 @@ import { Projects } from "./Projects.ts";
 import * as Rows from "./Rows.ts";
 import * as Slots from "./Slots.ts";
 import { Statuses } from "./Statuses.ts";
+import * as StepLog from "./StepLog.ts";
 import * as Telemetry from "./Telemetry.ts";
 import * as Tests from "./Tests.ts";
 import * as Trust from "./Trust.ts";
-import { deployRefusal, hostLeaseOf, leaseOf } from "./WorkerServer.ts";
+import { deployRefusal, leaseOf } from "./WorkerServer.ts";
 
 const activeStatuses = ["queued", "planning", "running"] as const;
 
@@ -239,15 +242,11 @@ export const retryable = (
   return steps.map((s) => s.name).filter((n) => picked.has(n));
 };
 
-/** Terminal colours and titles some tools write even without a terminal; the UI styles lines itself. */
-const plain = (text: string) =>
-  text.replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
-
 /** Why a publish failed, in one line: Nix's last `error:` line, or the error itself. */
 const publishFailure = (error: Exec.ExecError): string => {
   if (error._tag !== "CommandFailed") return error.message;
 
-  const lines = plain(error.stderr)
+  const lines = StepLog.plain(error.stderr)
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line !== "");
@@ -304,6 +303,7 @@ export const layerCore = Layer.effect(RunsCore)(
     const projects = yield* Projects;
     const spawner = yield* Exec.SpawnerTag;
     const cache = yield* Cache;
+    const hosts = yield* Hosts.Hosts;
     const comments = yield* Comments;
     const estimates = yield* Estimates.Estimates;
     const infrastructureRetries = yield* InfrastructureRetries;
@@ -366,9 +366,6 @@ export const layerCore = Layer.effect(RunsCore)(
       // Builds wait for agents' build slots in Agents itself, apart from other agent jobs: a fleet run's 80
       // builds would fill `agents` and keep tasks off idle agents.
       agentBuilds: Slots.make({ capacity: Number.POSITIVE_INFINITY }),
-      // Host deploys wait for their host's agent, which takes them without a slot, and each host's lease
-      // lets one through at a time; this only orders them.
-      deploys: Slots.make({ capacity: 64 }),
       // Jobs here that take no slot, such as a push's branch rules and the audit's: only this host's memory
       // holds them back.
       unslotted: Slots.make({ capacity: Number.MAX_SAFE_INTEGER, memory: hostMemory }),
@@ -384,7 +381,6 @@ export const layerCore = Layer.effect(RunsCore)(
       slots.actions,
       slots.agents,
       slots.agentBuilds,
-      slots.deploys,
       slots.unslotted,
     ];
 
@@ -480,8 +476,8 @@ export const layerCore = Layer.effect(RunsCore)(
     for (const adopted of jobs.adopted()) {
       const { spec, pool, placement } = adopted;
 
-      // One whose worker reported its result runs nothing.
-      if (adopted.finished) continue;
+      // One whose worker reported its result runs nothing, and a host's reconciler follows an apply.
+      if (adopted.finished || spec._tag === "Apply") continue;
 
       // Taken before any run is driven again, or the run would claim the same slots for new jobs.
       if (spec._tag === "Plan") {
@@ -512,11 +508,9 @@ export const layerCore = Layer.effect(RunsCore)(
 
       const held =
         placement !== null
-          ? placement.deploy
-            ? slots.deploys
-            : placement.build
-              ? slots.agentBuilds
-              : slots.agents
+          ? placement.build
+            ? slots.agentBuilds
+            : slots.agents
           : (planned?.action ?? null) !== null
             ? slots.actions
             : spec.evaluate !== undefined
@@ -645,6 +639,19 @@ export const layerCore = Layer.effect(RunsCore)(
       ),
     );
 
+    /** Marks a step running whose work started outside `execute`, such as a trial its host's agent took. */
+    const markRunning = (run: Rows.RunRow, name: string) =>
+      Effect.gen(function* () {
+        const started =
+          yield* db(sql`update steps set status = 'running', started_at = coalesce(started_at, ${Date.now()}),
+          attempts = max(attempts, 1), waiting = null where run_id = ${run.id} and name = ${name}
+          and status in ('pending', 'queued', 'running') returning name`);
+
+        if (started.length === 0) return;
+        yield* publishStep(run.id, name);
+        yield* status(run, `calder/${name}`, "pending", "running");
+      });
+
     /** Records what a step waits for, or that it no longer waits (null). */
     const waiting = (runId: string, name: string, reason: string | null) =>
       db(sql`update steps set waiting = ${reason} where run_id = ${runId} and name = ${name}`).pipe(
@@ -734,41 +741,7 @@ export const layerCore = Layer.effect(RunsCore)(
       system: config.system,
     });
 
-    const logTo =
-      (run: Rows.RunRow, step: string, spanId: string, shard: number | null) => (event: JobEvent) =>
-        Effect.gen(function* () {
-          if (event._tag !== "Log") return;
-          const text = plain(event.text);
-
-          const level: Domain.LogLine["level"] =
-            event.stream === "calder"
-              ? "info"
-              : event.stream === "stderr" && /\berror\b/i.test(text)
-                ? "error"
-                : "info";
-
-          live.append(run.id, {
-            step,
-            shard,
-            stream: event.stream,
-            level,
-            timestamp: event.timestamp,
-            text,
-          });
-          yield* telemetry.log({
-            parent: { traceId: run.trace_id, spanId },
-            timestamp: event.timestamp,
-            text,
-            level,
-            attributes: {
-              "calder.project": run.project,
-              "calder.run": run.id,
-              "calder.step": step,
-              "calder.stream": event.stream,
-              ...(shard === null ? {} : { "calder.shard": String(shard) }),
-            },
-          });
-        });
+    const logTo = StepLog.logTo(live, telemetry);
 
     // ------------------------------------------------------------------------------------------- plan
 
@@ -1411,7 +1384,9 @@ export const layerCore = Layer.effect(RunsCore)(
         if (!Rows.deploys(spec) || run.trust !== "trusted" || event._tag === "PullRequestClosed")
           return;
 
-        if (Rows.succeeded(status))
+        const pinnedByCache = (spec.deploy ?? null) !== null;
+
+        if (Rows.succeeded(status) || pinnedByCache)
           return yield* Outputs.releaseDeploy(config.stateDir, run.project, row.name, run.number);
 
         const lease = leaseOf(
@@ -3319,8 +3294,7 @@ export const layerCore = Layer.effect(RunsCore)(
         readonly secrets: Record<string, string>;
         /** The step's deploy lease, if it takes one (WorkerServer.ts `leaseOf`). */
         readonly lease: string | undefined;
-        /** The step as the lease knows it, when it isn't `name` (WorkerServer.ts `hostLeaseOf`). */
-        readonly leaseStep?: string;
+        readonly promotes?: string;
       },
     ) =>
       Effect.gen(function* () {
@@ -3355,11 +3329,16 @@ export const layerCore = Layer.effect(RunsCore)(
         // A newer run deployed the same step since, so what this one deployed no longer runs there.
         const origin = earlier.reused_from ?? of;
 
-        if (granted.lease !== undefined) {
+        if (granted.lease !== undefined || granted.promotes !== undefined) {
           const [newest] = yield* db(
-            sql<{
-              run: number;
-            }>`select run from lease_steps where project = ${granted.lease} and step = ${granted.leaseStep ?? name}`,
+            granted.promotes === undefined
+              ? sql<{
+                  run: number;
+                }>`select run from lease_steps where project = ${granted.lease} and step = ${name}`
+              : sql<{
+                  run: number;
+                }>`select run from host_generations where host = ${granted.promotes}
+                  and project = ${run.project} and step = ${name} order by generation desc limit 1`,
           );
 
           const deployed = yield* db(Rows.loadRun(origin));
@@ -4098,13 +4077,12 @@ export const layerCore = Layer.effect(RunsCore)(
           const path = system?._tag === "Passed" ? system.value : null;
 
           const refused =
-            typeof path !== "string"
+            typeof path !== "string" || hashOf(path) === undefined
               ? `${deploy.system} has no store path for ${deploy.host}`
               : deployRefusal(
                   config.agents?.deploys ?? {},
-                  { project: run.project, event: JSON.parse(run.event) as Domain.Event },
+                  { project: run.project, provenance: poolOf(run) },
                   deploy.host,
-                  projects.get(run.project)?.defaultBranch,
                 );
 
           // A refusal needs the pipeline or the controller's config changed, so no rerun retries it (Delivery).
@@ -4114,78 +4092,187 @@ export const layerCore = Layer.effect(RunsCore)(
               error: { tag: "DeployRefused", message: refused ?? "", json: null },
             });
 
-          const lease = hostLeaseOf(info, deploy.host, name);
+          const log = logTo(run, name, row.span_id, null);
+
+          const say = (text: string) =>
+            log({ _tag: "Log", stream: "calder", text, timestamp: Date.now() });
+
+          const noUsage = { cpuSeconds: null, memoryPeakBytes: null };
+
+          if (deploy.trial === true) {
+            const again = yield* fromRerun(
+              run,
+              name,
+              { inputs },
+              { secrets: {}, lease: undefined },
+            );
+
+            if (again !== undefined) return yield* settle(run, row, again);
+
+            const result = yield* hosts.trial({
+              host: deploy.host,
+              system: path,
+              probes: deploy.probes,
+              run: run.id,
+              step: name,
+              publish: publishSystem(run, deploy.host, path),
+              onEvent: log,
+              onStart: markRunning(run, name),
+              onWaiting: (reason) => waiting(run.id, name, reason),
+              stop: stopping(run),
+            });
+
+            return yield* settle(
+              run,
+              row,
+              result === null
+                ? { status: "cancelled" }
+                : fromResult(result, noUsage, { attempts: 1 }),
+            );
+          }
+
+          // The step's job from a controller before promotions, which a restart adopted, such as the deploy
+          // of srv-2 whose switch restarted the controller into this one: its worker's result stands, unless
+          // it never started or was lost, as the old path then ran it again.
+          const before = jobs
+            .adopted()
+            .find(
+              (a) => a.spec._tag === "Step" && a.spec.run.id === run.id && a.spec.step === name,
+            );
+
+          if (before !== undefined) {
+            yield* markRunning(run, name);
+            const done = yield* jobs.reattach(before.id, log, undefined, true);
+
+            if (done.result !== notStarted && done.result._tag !== "Lost")
+              return yield* settle(run, row, fromResult(done.result, done.usage, { attempts: 1 }));
+          }
 
           const again = yield* fromRerun(
             run,
             name,
             { inputs },
-            { secrets: {}, lease: lease.key, leaseStep: lease.step },
+            { secrets: {}, lease: undefined, promotes: deploy.host },
           );
 
           if (again !== undefined) return yield* settle(run, row, again);
-          const built = byName.get(deploy.system);
 
-          const platform =
-            (built === undefined ? null : Rows.spec(built).build?.system) ?? config.system;
+          if (deploy.promote === true) yield* markRunning(run, name);
+          const pin = pinName(`host-${deploy.host}`);
 
-          // The host's agent fetches what local workers read from disk, like any agent's worker.
-          const where = {
-            ...info,
-            flake: "",
-            mirror: `${config.url.replace(/\/$/, "")}/git/${run.project}.git`,
-            mirrors: {},
-            pipelineDir: "",
-            system: platform,
-          };
+          // The cache drops what it was sent after about a day, too soon for a host away longer, such as a
+          // sleeping laptop: 9 of mbp's 10 dead deploys from 30 Nov to 14 Dec couldn't fetch their system.
+          const pinned = (system: string) =>
+            Effect.gen(function* () {
+              const pinning = Date.now();
 
-          const once = execute(
-            run,
-            row,
-            () =>
-              stepJob({
-                run: where,
-                deploy: { host: deploy.host, system: path, probes: deploy.probes },
-              }),
-            {
-              slots: slots.deploys,
-              what: "a deploy slot",
-              expected,
-              action: false,
-              shard: null,
-              workspace: false,
-              platform,
-              remote: true,
-              host: deploy.host,
-            },
-            collect,
-          );
+              const failed = yield* cache.pin(pin, system).pipe(
+                Effect.flatMap((kept) =>
+                  // A controller that only reads the cache pins nothing.
+                  kept
+                    ? say(
+                        `the binary cache keeps ${system} as ${pin} (${Duration.format(Duration.millis(Date.now() - pinning))})`,
+                      )
+                    : Effect.void,
+                ),
+                Effect.as(undefined),
+                Effect.catch((reason) => Effect.succeed(reason)),
+              );
 
-          let r = yield* once;
+              if (failed === undefined) return undefined;
+              const message = `keeping ${system} in the binary cache as ${pin} failed: ${failed.reason}`;
 
-          // An agent that lost its deploy, such as one that restarted in it, left the host as its switch left
-          // it. The deploy runs again, and finds what the host runs then.
-          for (let lost = 1; !stopped(r) && r.result._tag === "Lost" && lost < 3; lost++) {
-            yield* logTo(
-              run,
-              name,
-              row.span_id,
-              null,
-            )({
-              _tag: "Log",
-              stream: "calder",
-              text: `${r.result.message}, so the deploy runs again`,
-              timestamp: Date.now(),
+              const inThisStore = deploy.host === config.host;
+
+              if (!failed.served && !inThisStore) return message;
+              yield* say(
+                `${message}; it deploys anyway, and the cache keeps the system only for its retention`,
+              );
+
+              return undefined;
             });
-            r = yield* once;
+
+          const branch = run.branch;
+
+          const stale =
+            branch === null
+              ? Effect.undefined
+              : gitea
+                  .head(repoOf(run.project), branch)
+                  .pipe(
+                    Effect.map((head) =>
+                      head === run.sha
+                        ? undefined
+                        : `${branch} moved on to ${head.slice(0, 12)}, so this run doesn't deploy`,
+                    ),
+                  );
+
+          const promoted = yield* hosts.promote({
+            host: deploy.host,
+            system: path,
+            probes: deploy.probes,
+            project: run.project,
+            run: { id: run.id, number: run.number, revision: run.sha },
+            step: name,
+            stale,
+            pin: pinned,
+            stop: stopping(run),
+          });
+
+          switch (promoted._tag) {
+            case "Stopped":
+              return yield* settle(run, row, { status: "cancelled" });
+            case "Unpinned":
+              return yield* settle(run, row, {
+                status: "died",
+                error: { tag: "Died", message: promoted.reason, json: null },
+              });
+            case "Skipped":
+              yield* say(promoted.reason);
+
+              return yield* settle(run, row, fromResult(promoted, noUsage));
+            case "Promoted":
+              break;
           }
 
-          if (stopped(r)) return yield* settle(run, row, { status: "cancelled" });
+          yield* say(`${deploy.host}'s generation ${promoted.generation} is ${path}`);
+
+          if (deploy.promote === true)
+            return yield* settle(
+              run,
+              row,
+              fromResult(
+                {
+                  _tag: "Passed",
+                  value: Values.encode(
+                    Deploy.Promoted.make({
+                      host: deploy.host,
+                      generation: promoted.generation,
+                      system: path,
+                    }),
+                  ),
+                  outputs: {},
+                  key: null,
+                },
+                noUsage,
+                { attempts: 1 },
+              ),
+            );
+
+          const result = yield* hosts.applied({
+            host: deploy.host,
+            generation: promoted.generation,
+            onStart: markRunning(run, name),
+            onWaiting: (reason) => waiting(run.id, name, reason),
+            stop: stopping(run),
+          });
 
           return yield* settle(
             run,
             row,
-            fromResult(r.result, r.usage, { attempts: collect.attempts }),
+            result === null
+              ? { status: "cancelled" }
+              : fromResult(result, noUsage, { attempts: 1 }),
           );
         }
 
@@ -5000,6 +5087,32 @@ export const layerCore = Layer.effect(RunsCore)(
         return false;
       });
 
+    /**
+     * Puts a host's system in the binary cache, where the host's agent realises it, as a host deploy's worker
+     * asks (WorkerServer `cachePublish`), or says why it couldn't. The controller's own host has it.
+     */
+    const publishSystem = (run: Rows.RunRow, host: string, path: string) =>
+      Effect.gen(function* () {
+        if (host === config.host || (yield* cache.has(path))) return undefined;
+
+        if (!existsSync(path))
+          yield* Outputs.realiseBuilt(config.stateDir, run.id, path).pipe(
+            Effect.provideService(Exec.SpawnerTag, spawner),
+            Effect.timeout("5 minutes"),
+          );
+        yield* cache.publish(path, { urgent: true });
+
+        return (yield* cache.has(path))
+          ? undefined
+          : `${path} is not in the binary cache after publishing`;
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.succeed(
+            `publishing ${path} to the binary cache failed: ${Cause.pretty(cause).split("\n")[0]}`,
+          ),
+        ),
+      );
+
     /** Whether a build output exists here or in the binary cache, which means its derivation built before. */
     const available = (out: string) =>
       Effect.gen(function* () {
@@ -5144,6 +5257,42 @@ export const layerCore = Layer.effect(RunsCore)(
      */
     const finishAdopted = (run: Rows.RunRow, name: string): Effect.Effect<void> =>
       Effect.gen(function* () {
+        const step = yield* db(Rows.loadStep(run.id, name));
+        const deploy = step === undefined ? null : (Rows.spec(step).deploy ?? null);
+        const noUsage = { cpuSeconds: null, memoryPeakBytes: null };
+
+        // A trial that started finishes too, which the host's reconciler follows (Hosts `settled`).
+        if (step !== undefined && deploy?.trial === true) {
+          if (Rows.terminal(step.status)) return;
+          const result = yield* hosts.settled(run.id, name);
+
+          if (result !== undefined)
+            yield* settle(run, step, fromResult(result, noUsage, { attempts: 1 }));
+
+          return;
+        }
+
+        const promoted =
+          step !== undefined && deploy !== null && deploy.promote !== true
+            ? yield* db(Hosts.promotionOf(run.id, name))
+            : undefined;
+
+        if (step !== undefined && promoted !== undefined) {
+          if (Rows.terminal(step.status)) return;
+
+          const result = yield* hosts.applied({
+            ...promoted,
+            onStart: Effect.void,
+            onWaiting: () => Effect.void,
+            stop: Effect.void,
+          });
+
+          if (result !== null)
+            yield* settle(run, step, fromResult(result, noUsage, { attempts: 1 }));
+
+          return;
+        }
+
         const mine = jobs.adopted().flatMap((a) =>
           a.spec._tag === "Step" && a.spec.run.id === run.id && a.spec.step === name
             ? [
@@ -5239,7 +5388,11 @@ export const layerCore = Layer.effect(RunsCore)(
     const settleAdopted = (runId: string, options: { readonly stop?: boolean } = {}) =>
       Effect.gen(function* () {
         const run = yield* db(Rows.loadRun(runId));
-        const adopted = jobs.adopted().filter((a) => a.spec.run.id === runId);
+
+        const adopted = jobs
+          .adopted()
+          .filter((a) => a.spec._tag !== "Apply" && a.spec.run.id === runId);
+
         const stops = run === undefined || options.stop === true;
 
         yield* Effect.forEach(
@@ -5255,6 +5408,18 @@ export const layerCore = Layer.effect(RunsCore)(
           (name) => finishAdopted(run, name),
           { concurrency: "unbounded", discard: true },
         );
+
+        const switching = (yield* db(Rows.loadSteps(runId))).filter(
+          (r) =>
+            !Rows.terminal(r.status) &&
+            (Rows.spec(r).deploy ?? null) !== null &&
+            Rows.spec(r).deploy?.promote !== true,
+        );
+
+        yield* Effect.forEach(switching, (row) => finishAdopted(run, row.name), {
+          concurrency: "unbounded",
+          discard: true,
+        });
       });
 
     // ----------------------------------------------------------------------------------------- finish
@@ -5491,6 +5656,7 @@ export const layerCore = Layer.effect(RunsCore)(
             attempts = 0
           where run_id = ${runId} and ${sql.in("name", picked)}`;
               yield* sql`delete from tests where run_id = ${runId} and ${sql.in("step", picked)}`;
+              yield* Hosts.retire(runId, picked);
               yield* sql`delete from shards where run_id = ${runId} and ${sql.in("step", picked)} and status != 'passed'`;
 
               return rows;
@@ -5593,7 +5759,7 @@ export const layerCore = Layer.effect(RunsCore)(
             // What its jobs say goes to this log, which tells where a slow audit spent its time.
             const told = (job: string) => (event: JobEvent) =>
               event._tag === "Log"
-                ? Effect.logInfo(`the audit of ${short} (${job}): ${plain(event.text)}`)
+                ? Effect.logInfo(`the audit of ${short} (${job}): ${StepLog.plain(event.text)}`)
                 : Effect.void;
 
             const info: RunInfo = {

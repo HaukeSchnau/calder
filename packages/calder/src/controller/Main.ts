@@ -13,6 +13,7 @@ import * as Egress from "./Egress.ts";
 import * as Fleet from "./Fleet.ts";
 import * as Gitea from "./Gitea.ts";
 import * as Health from "./Health.ts";
+import * as Hosts from "./Hosts.ts";
 import * as Http from "./Http.ts";
 import * as Jobs from "./Jobs.ts";
 import * as Leases from "./Leases.ts";
@@ -59,7 +60,8 @@ export const layer = (configPath: string) => {
     named("Statuses", Statuses.layer),
   ).pipe(Layer.provideMerge(projects));
 
-  const core = named("Runs", Runs.layerCore).pipe(Layer.provideMerge(fleet));
+  const hosts = named("Hosts", Hosts.layer).pipe(Layer.provideMerge(fleet));
+  const core = named("Runs", Runs.layerCore).pipe(Layer.provideMerge(hosts));
   const runs = named("Workflow", Workflow.layer).pipe(Layer.provideMerge(core));
   const closing = named("Closes", Closes.layer).pipe(Layer.provideMerge(runs));
   const merging = named("Merges", Merges.layer).pipe(Layer.provideMerge(closing));

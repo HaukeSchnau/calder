@@ -27,16 +27,23 @@ import { Comments } from "#/controller/Comments.ts";
 import * as Fleet from "#/controller/Fleet.ts";
 import * as Gate from "#/controller/Gate.ts";
 import { Gitea } from "#/controller/Gitea.ts";
-import { Jobs, layer as jobs } from "#/controller/Jobs.ts";
+import { Jobs, layer as jobs, neverStarted } from "#/controller/Jobs.ts";
 import * as Leases from "#/controller/Leases.ts";
 import { Live } from "#/controller/Live.ts";
 import { Projects } from "#/controller/Projects.ts";
 import { handlers } from "#/controller/WorkerServer.ts";
 import { agentToken } from "#/Keys.ts";
-import { type AgentOrder, compatibility, type Job, type JobEvent, WorkerRpcs } from "#/Protocol.ts";
+import {
+  type AgentOrder,
+  type ApplyJob,
+  compatibility,
+  type Job,
+  type JobEvent,
+  WorkerRpcs,
+} from "#/Protocol.ts";
 import { reconnecting } from "#/worker/Client.ts";
 import { config } from "./config.ts";
-import { step } from "./drive.ts";
+import { noEstimates, noHosts, step } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -131,7 +138,7 @@ const deployStep = (run: number, name: string) =>
       derivation: null,
       deps: null,
       files: null,
-    } as Job;
+    } as Extract<Job, { _tag: "Step" }>;
   });
 
 /**
@@ -213,7 +220,7 @@ const controllers = (
                 Layer.succeed(Fleet.Fleet)({
                   deployTargets: unused,
                 } as unknown as Fleet.Fleet["Service"]),
-                Layer.succeed(Live)({} as unknown as Live["Service"]),
+                Layer.succeed(Live)({ publish: () => Effect.void } as unknown as Live["Service"]),
                 Layer.succeed(Gitea)({
                   head: () => Effect.succeed("rev-10"),
                 } as unknown as Gitea["Service"]),
@@ -222,6 +229,8 @@ const controllers = (
                 } as unknown as Projects["Service"]),
                 Layer.succeed(Cache)(cache as unknown as Cache["Service"]),
                 Layer.succeed(Comments)({} as unknown as Comments["Service"]),
+                noHosts,
+                noEstimates,
               ),
             ),
           ),
@@ -740,6 +749,58 @@ describe("a controller restart under an agent's worker", () => {
           _tag: "Lost",
           message: "the controller restarted before the worker fetched its job",
         });
+      }).pipe(Effect.provide(sqlite), Effect.scoped),
+  );
+
+  it.effect(
+    "keeps it in the journal that an apply's worker asked only after the restart, for the controller after that",
+    () =>
+      Effect.gen(function* () {
+        const { start, client } = yield* controllers("process", () => makeAgents("key"));
+        const before = yield* start;
+        const mac = yield* m1(before.agents, []);
+
+        const apply: ApplyJob = {
+          _tag: "Apply",
+          host: "m1",
+          fence: 0,
+          system: `/nix/store/${"b".repeat(32)}-darwin-system-m1`,
+          probes: { units: [], urls: [], withinMs: 1000 },
+          trial: { run: "fleet-1", step: "drill-m1" },
+        };
+
+        yield* before.jobs
+          .run(apply, {
+            pool: "trusted",
+            platform: "aarch64-darwin",
+            adoptable: true,
+            keepsResult: true,
+            onEvent: () => Effect.void,
+          })
+          .pipe(Effect.forkIn(before.scope));
+        yield* Effect.yieldNow.pipe(Effect.repeat({ times: 20 }));
+        const [started] = mac.orders as Array<Extract<AgentOrder, { _tag: "Start" }>>;
+        const auth = { job: started!.job, token: started!.token };
+        process.emit("SIGTERM");
+        yield* before.stop;
+        yield* Fiber.interrupt(mac.fiber);
+
+        const after = yield* start;
+
+        const reattached = yield* after.jobs
+          .reattach(auth.job, () => Effect.void)
+          .pipe(Effect.forkChild);
+
+        expect((yield* Effect.exit(client.job(auth)))._tag).toBe("Failure");
+        expect(neverStarted((yield* Fiber.join(reattached)).result)).toBe(true);
+
+        // One that dies before the host's reconciler recorded it leaves the next one that answer.
+        process.emit("SIGTERM");
+        yield* after.stop;
+        const next = yield* start;
+        expect(next.jobs.adopted()).toMatchObject([{ id: auth.job, finished: true }]);
+        const again = yield* next.jobs.reattach(auth.job, () => Effect.void);
+        expect(neverStarted(again.result)).toBe(true);
       }).pipe(Effect.provide(sqlite), Effect.scoped),
   );
 

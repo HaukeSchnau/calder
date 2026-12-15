@@ -37,6 +37,17 @@ export class DeployFailed extends Failure<DeployFailed>("@calder-ci/core")("Depl
   }
 }
 
+/** What a promotion did: the generation it made the system the host should run, which its reconciler applies. */
+export class Promoted extends Result<Promoted>("@calder-ci/core")(
+  "Promoted",
+  {
+    host: Schema.String,
+    generation: Schema.Number,
+    system: Schema.String,
+  },
+  { render: "text", label: "promoted" },
+) {}
+
 export interface Options {
   /** The host, by the name its agent deploys it under (`calder agent --deploys <host>`). */
   readonly host: string;
@@ -60,34 +71,31 @@ export interface Options {
   readonly name?: string;
 }
 
-const check = strict<Options>("Deploy.host", {
+const known = {
   host: true,
   system: true,
   probes: true,
   after: true,
   afterEnded: true,
   name: true,
-});
+} as const;
 
-const checkProbes = strict<NonNullable<Options["probes"]>>("Deploy.host probes", {
-  units: true,
-  urls: true,
-  within: true,
-});
+const probeOptions = { units: true, urls: true, within: true } as const;
 
-/**
- * Deploys a host from the default branch: the controller hands the step to the agent that deploys `host`,
- * and waits while that agent is away, such as on a host that sleeps, without waking it. The agent takes
- * the host's deploy lease, which every project's deploys of the host share (latest wins per step), puts the
- * system in the binary cache unless the host is the controller's, realises it with a garbage collector root,
- * switches through the host's switch command, runs the probes, and goes back to the system it ran when the
- * switch or a probe fails. A host that already runs the system only runs the probes. Trusted runs only.
- */
-export const host = (options: Options): Step<Deployed, DeployFailed> => {
-  const name = options.name ?? `deploy-${options.host}`;
-  check(options, name);
+/** The step `Deploy.<fn>` makes, once its options and probes are ones this Calder knows. */
+const deployStep = (
+  fn: "host" | "promote" | "trial",
+  options: Options,
+  name: string,
+  kind: { readonly trial?: true; readonly promote?: true } = {},
+) => {
+  strict<Options>(`Deploy.${fn}`, known)(options, name);
 
-  if (options.probes !== undefined) checkProbes(options.probes, name);
+  if (options.probes !== undefined)
+    strict<NonNullable<Options["probes"]>>(`Deploy.${fn} probes`, probeOptions)(
+      options.probes,
+      name,
+    );
 
   return makeStep("deploy", name, {
     _tag: "Deploy",
@@ -100,5 +108,54 @@ export const host = (options: Options): Step<Deployed, DeployFailed> => {
     },
     after: options.after ?? [],
     afterEnded: options.afterEnded ?? [],
-  }) as Step<Deployed, DeployFailed>;
+    ...kind,
+  });
 };
+
+/**
+ * Makes `system` what a host should run, from the default branch: the controller pins the system in the
+ * binary cache as `host-<host>`, records it as the host's newest generation, and the step passes. The pin
+ * keeps the system past the cache's retention only on a controller that publishes to the cache
+ * (`cache.publish`); one that only reads it records the generation all the same. The host's
+ * reconciler in the controller then has the agent that deploys `host` apply it, once no other switch of the
+ * host runs and whenever that agent is connected, such as after a sleeping host wakes: it realises the system
+ * with a garbage collector root, switches through the host's switch command, runs the probes, and goes back
+ * to the system it ran when the switch or a probe fails. A host that already runs the system only runs the
+ * probes. A newer run's promotion of the same step replaces an older one's, which then promotes nothing, and
+ * so does a run whose branch moved on. Trusted runs of the default branch only.
+ */
+export const promote = (options: Options): Step<Promoted> =>
+  deployStep("promote", options, options.name ?? `deploy-${options.host}`, {
+    promote: true,
+  }) as Step<Promoted>;
+
+/**
+ * `promote`, then waits for the host's reconciler to apply that generation: the step passes with what the
+ * host ran before and runs now, or fails when the switch or a probe did and the host went back. It waits
+ * while the host's agent is away without waking it, and while another switch of the host runs first. A
+ * newer promotion of the host, by any run, ends the wait as skipped while this generation's switch hasn't
+ * started; one that started is waited for. A cancelled run's promotion stays the host's until a newer one.
+ */
+export const host = (options: Options): Step<Deployed, DeployFailed> =>
+  deployStep("host", options, options.name ?? `deploy-${options.host}`) as Step<
+    Deployed,
+    DeployFailed
+  >;
+
+export interface TrialOptions extends Omit<Options, "name"> {
+  /** `trial-<host>` by default. */
+  readonly name?: string;
+}
+
+/**
+ * Switches a host to a system and probes it like `Deploy.host`, going back when the switch or a probe
+ * fails, without making it what the host should run: a drill, such as one that proves a host goes back from
+ * a broken system. The controller's reconciler for the host runs it once no other switch of the host runs,
+ * under the fence the host already has, and the step waits for it, also while the host is away. A cancelled
+ * run's trial that started finishes. Trusted runs of the default branch only.
+ */
+export const trial = (options: TrialOptions): Step<Deployed, DeployFailed> =>
+  deployStep("trial", options, options.name ?? `trial-${options.host}`, { trial: true }) as Step<
+    Deployed,
+    DeployFailed
+  >;

@@ -12,10 +12,11 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { chmodSync, chownSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
-import { FleetRejected, type RunInfo, Unauthorized, WorkerRpcs } from "#/Protocol.ts";
+import { FleetRejected, type Pool, type RunInfo, Unauthorized, WorkerRpcs } from "#/Protocol.ts";
 import * as Cache from "./Cache.ts";
 import { Comments } from "./Comments.ts";
 import { Config } from "./Config.ts";
+import { Estimates } from "./Estimates.ts";
 import * as Fleet from "./Fleet.ts";
 import { Gitea } from "./Gitea.ts";
 import { type ActiveJob, Jobs, notStarted, workersGroup } from "./Jobs.ts";
@@ -56,37 +57,25 @@ export const leaseOf = (
 };
 
 /**
- * A host deploy's lease (`Deploy.host`): the host's own, which every project's deploys of the host share, so
- * one host switches once at a time. Latest wins per step and project, since run numbers are a project's.
- */
-export const hostLeaseOf = (
-  run: Pick<RunInfo, "project" | "branch">,
-  host: string,
-  step: string,
-) => ({
-  key: `host:${host}`,
-  step: `${run.project}/${step}`,
-  current: run.branch === null ? null : { branch: run.branch },
-});
-
-/**
- * Why a run may not deploy `host`, or undefined when it may: only the projects the controller's config
- * lists for the host (`agents.deploys`) may, and only from their default branch, the runs that get its
- * secrets. A host deploy runs the system it names as root, so another branch's pipeline must not name one.
+ * Why a run may not deploy `host` or try a system on it, or undefined when it may: only the projects the
+ * controller's config lists for the host (`agents.deploys`) may, and only from their default branch in a run
+ * Calder trusts, the default branch's pool (Rows `provenanceOf`), whose runs get its secrets. A host deploy
+ * runs the system it names as root, so no other pipeline may name one.
  */
 export const deployRefusal = (
   deploys: Readonly<Record<string, { readonly projects: ReadonlyArray<string> }>>,
-  run: { readonly project: string; readonly event: Domain.Event },
+  run: { readonly project: string; readonly provenance: Pool },
   host: string,
-  defaultBranch: string | undefined,
 ) =>
   deploys[host] === undefined
     ? `the controller's config lists no agent that deploys ${host}`
     : !deploys[host].projects.includes(run.project)
       ? `${run.project} may not deploy ${host} (agents.deploys in the controller's config)`
-      : !Rows.ofDefaultBranch(run.event, defaultBranch)
+      : run.provenance === "trusted"
         ? `only ${run.project}'s default branch deploys ${host}`
-        : undefined;
+        : run.provenance !== "default-branch"
+          ? `a run Calder doesn't trust deploys no host, ${host} included`
+          : undefined;
 
 /** Why a preview of `revision` no longer deploys: its pull request closed, or moved on to another head. */
 export const pullRequestStale = (
@@ -99,6 +88,11 @@ export const pullRequestStale = (
     : pull.sha !== revision
       ? `pull request #${number} moved on to ${pull.sha.slice(0, 12)}`
       : undefined;
+
+/** A step's job, which the calls of steps take. */
+type StepJob = ActiveJob & { spec: Extract<ActiveJob["spec"], { readonly _tag: "Step" }> };
+
+const isStep = (active: ActiveJob): active is StepJob => active.spec._tag === "Step";
 
 /** Lists each worker call in a stopping controller's report while the call runs. */
 export class Tracked extends RpcMiddleware.Service<Tracked>()(
@@ -117,6 +111,7 @@ export const handlers = WorkerRpcs.toLayer(
     const leases = yield* Leases;
     const fleet = yield* Fleet.Fleet;
     const live = yield* Live;
+    const estimates = yield* Estimates;
     const gitea = yield* Gitea;
     const sql = yield* SqlClient.SqlClient;
     const projects = yield* Projects;
@@ -134,10 +129,22 @@ export const handlers = WorkerRpcs.toLayer(
       Effect.gen(function* () {
         const active = yield* jobs.authorize(job, token);
 
-        if (active.spec._tag !== "Step" || active.spec.run.trust !== "trusted")
+        if (!isStep(active) || active.spec.run.trust !== "trusted")
           return yield* refuse("only steps of trusted runs may do this");
 
         return active;
+      });
+
+    /**
+     * A host deploy's worker from before promotions that asks for the host's lease, before it switches
+     * anything, so its job never started: its step promotes instead (Runs' deploy branch). One that held the
+     * lease before the restart goes on (`cachePublish`).
+     */
+    const promotesInstead = (active: StepJob) =>
+      Effect.gen(function* () {
+        yield* Deferred.succeed(active.result, notStarted);
+
+        return yield* refuse(`${active.spec.step} deploys its host through the host's reconciler`);
       });
 
     /** An action of a trusted run that declared `grants: { deploy: true }`, or a task that holds a lease. */
@@ -145,21 +152,17 @@ export const handlers = WorkerRpcs.toLayer(
       Effect.gen(function* () {
         const active = yield* trusted(job, token);
 
-        if (active.spec._tag !== "Step") return yield* refuse("not a step");
+        if (active.spec.deploy !== undefined) return yield* promotesInstead(active);
         const row = yield* db(Rows.loadStep(active.spec.run.id, active.spec.step));
         const spec = row === undefined ? undefined : Rows.spec(row);
 
-        if (
-          spec?.action?.deploy !== true &&
-          !Rows.leased(spec?.task) &&
-          (spec?.deploy ?? null) === null
-        )
+        if (spec?.action?.deploy !== true && !Rows.leased(spec?.task))
           return yield* refuse(`${active.spec.step} has no deploy grant`);
 
         return active;
       });
 
-    const runOf = (active: ActiveJob) => active.spec.run;
+    const runOf = (active: StepJob) => active.spec.run;
 
     const holding = (active: ActiveJob) => {
       const lease = active.lease;
@@ -191,6 +194,11 @@ export const handlers = WorkerRpcs.toLayer(
           // A worker fetches its job once, as it starts. The journal keeps no secrets or records, so one that
           // asks only after a restart can't have them: it runs again.
           if (active.adopted === true) {
+            // An apply keeps it past the next restart, which then knows its switch never ran (Hosts.ts).
+            if (active.spec._tag === "Apply")
+              yield* db(
+                sql`update jobs set result = ${JSON.stringify(notStarted)} where id = ${job} and result is null`,
+              );
             yield* Deferred.succeed(active.result, notStarted);
 
             return yield* refuse("the controller restarted before this worker fetched its job");
@@ -286,24 +294,21 @@ export const handlers = WorkerRpcs.toLayer(
         Effect.gen(function* () {
           const active = yield* trusted(job, token);
 
+          // Its system is in the cache already, as the controller before promotions answered: it goes on to
+          // the switch it holds the host for (Hosts `deploying`).
+          if (active.spec.deploy !== undefined)
+            return path === active.spec.deploy.system
+              ? undefined
+              : yield* refuse(`a deploy of ${active.spec.deploy.host} publishes only its system`);
+
           if (Cache.hashOf(path) === undefined)
             return yield* Effect.die(new Error(`not a store path: ${path}`));
           const lease = active.lease;
 
-          if (lease === undefined || active.spec._tag !== "Step")
+          if (lease === undefined)
             return yield* refuse(
               "publishing a release needs the project's lease (Fleet.deploying)",
             );
-
-          // A host deploy publishes its system, which the controller's own host already has.
-          const deploy = active.spec.deploy;
-
-          if (deploy !== undefined) {
-            if (path !== deploy.system)
-              return yield* refuse(`a deploy of ${deploy.host} publishes only its system`);
-
-            if (deploy.host === config.host) return;
-          }
 
           // A task's stack decides where it deploys, so the artifacts it declares always go to the cache,
           // each kept as that artifact's release of the step; a pull request's previews keep none. A
@@ -396,7 +401,7 @@ export const handlers = WorkerRpcs.toLayer(
         Effect.gen(function* () {
           const active = yield* jobs.authorize(job, token);
 
-          if (active.spec._tag !== "Step") return yield* refuse("not a step");
+          if (!isStep(active)) return yield* refuse("not a step");
           const run = runOf(active);
           const event = run.event as Domain.Event;
 
@@ -410,35 +415,14 @@ export const handlers = WorkerRpcs.toLayer(
       fleetAcquire: ({ job, token, project }) =>
         Effect.gen(function* () {
           const active = yield* deployer(job, token);
-
-          if (active.spec._tag !== "Step") return yield* refuse("not a step");
           const { run, step } = active.spec;
 
           if (project !== run.project)
             return yield* refuse(`a run of ${run.project} can't deploy ${project}`);
           const row = yield* db(Rows.loadStep(run.id, step));
           const lease = row === undefined ? undefined : Rows.spec(row).task?.lease;
-          const host = row === undefined ? null : (Rows.spec(row).deploy ?? null);
-
-          const task =
-            host !== null || Rows.leased(row === undefined ? undefined : Rows.spec(row).task);
-
-          const refused =
-            host === null
-              ? undefined
-              : deployRefusal(
-                  config.agents?.deploys ?? {},
-                  run,
-                  host.host,
-                  projects.get(project)?.defaultBranch,
-                );
-
-          if (refused !== undefined) return yield* refuse(refused);
-
-          const { key, current, ...named } =
-            host === null ? leaseOf(run, lease) : hostLeaseOf(run, host.host, step);
-
-          const leaseStep = "step" in named ? named.step : step;
+          const task = Rows.leased(row === undefined ? undefined : Rows.spec(row).task);
+          const { key, current } = leaseOf(run, lease);
           const repo = projects.get(project)!.repo;
 
           // Why the run no longer deploys what it was for; Leases treats a slow or failing Gitea as current.
@@ -470,8 +454,20 @@ export const handlers = WorkerRpcs.toLayer(
               ? null
               : `the deploy lease, which #${holder.run} ${holder.step} holds`;
 
+          // Said to the run's viewers too, as Runs' own waits are.
           const waits = (text: string | null) =>
-            db(sql`update steps set waiting = ${text} where run_id = ${run.id} and name = ${step}`);
+            Effect.gen(function* () {
+              const [changed] = yield* db(sql<Rows.StepRow>`update steps set waiting = ${text}
+                where run_id = ${run.id} and name = ${step} returning *`);
+
+              if (changed === undefined) return;
+              const expected = (yield* estimates.steps(run.project)).get(step) ?? null;
+              yield* live.publish({
+                _tag: "StepChanged",
+                step: Rows.step(changed, expected),
+                failingTests: [],
+              });
+            });
 
           if (reason !== null) yield* waits(reason);
 
@@ -480,7 +476,7 @@ export const handlers = WorkerRpcs.toLayer(
               leases.acquire(key, {
                 job: active.id,
                 run: run.number,
-                step: leaseStep,
+                step,
                 ...(stale === undefined ? {} : { stale }),
               }),
             ).pipe(

@@ -29,6 +29,7 @@ import { handlers } from "#/controller/WorkerServer.ts";
 import { type JobResult, WorkerRpcs } from "#/Protocol.ts";
 import { config } from "./config.ts";
 import { layer as sqlite } from "./sqlite.ts";
+import { noEstimates, noHosts } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -140,14 +141,17 @@ const publish = (fetch: "substitutes" | "fails" | "stalls") =>
       Layer.succeed(Jobs)({ authorize: () => Effect.succeed(job) } as unknown as Jobs["Service"]),
       Layer.succeed(Leases.Leases)({} as unknown as Leases.Leases["Service"]),
       Layer.succeed(Fleet.Fleet)({ deployTargets: unused } as unknown as Fleet.Fleet["Service"]),
-      Layer.succeed(Live)({} as unknown as Live["Service"]),
+      Layer.succeed(Live)({ publish: () => Effect.void } as unknown as Live["Service"]),
       Layer.succeed(Gitea)({} as unknown as Gitea["Service"]),
       Layer.succeed(Projects)({} as unknown as Projects["Service"]),
       Layer.succeed(Cache)({
         has: (path) => Effect.succeed(published.includes(path)),
         publish: (path) => Effect.sync(() => void published.push(path)),
+        pin: unused,
       }),
       Layer.succeed(Comments)({} as unknown as Comments["Service"]),
+      noHosts,
+      noEstimates,
       Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(nix),
     );
 

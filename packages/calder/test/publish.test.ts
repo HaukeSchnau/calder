@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import { vi } from "vite-plus/test";
 import { CommandFailed } from "#/Exec.ts";
 import type { PlannedStep } from "#/Protocol.ts";
-import { drive, step } from "./drive.ts";
+import { drive, step, unused } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -39,7 +39,11 @@ describe("publishing", () => {
     Effect.gen(function* () {
       const { status, steps } = yield* drive({
         steps: [app],
-        cache: { has: () => Effect.succeed(false), publish: () => Effect.fail(rejected) },
+        cache: {
+          has: () => Effect.succeed(false),
+          publish: () => Effect.fail(rejected),
+          pin: unused,
+        },
         value: () => out,
         settled: (steps) => steps.get("app")?.publishError !== null,
       });
@@ -61,6 +65,7 @@ describe("publishing", () => {
         cache: {
           has: () => Effect.succeed(false),
           publish: (path) => Effect.sync(() => void published.push(path)),
+          pin: unused,
         },
         value: () => out,
         settled: () => published.length > 0,
