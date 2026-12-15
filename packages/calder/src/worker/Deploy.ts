@@ -4,7 +4,18 @@ import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  closeSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
 import {
@@ -123,8 +134,9 @@ export const linksAt = (
 
 /**
  * What the host runs and boots, with its record of its deploys' switches: whether one is under way
- * (`pending`), and the job of the last whose worker ended (`settled`), which a reading of the host must name
- * to say more than the switch's own outcome (Hosts `driftSince`). Null where the host has no system.
+ * (`pending`), and the jobs whose workers ended last, oldest first (`settled`), which must name the newest
+ * switch for a reading of the host to say more than that switch's own outcome (Hosts `driftSince`). Null
+ * where the host has no system.
  */
 export const reading = (on: Pick<Host, "running" | "profile" | "state">): HostSystem | null => {
   const record = recordOf(on.state);
@@ -142,16 +154,45 @@ const contents = (path: string) => {
   }
 };
 
+/** More jobs than ever end after the newest switch's, since only workers the controller couldn't stop do. */
+const settledKept = 16;
+
 const recordOf = (state: string) => {
   const pending = contents(join(state, "pending"));
-  const settled = contents(join(state, "settled"))?.trim() || null;
+  const settled = lastLines(join(state, "settled"), settledKept);
 
   return { pending: switchUnderWay(pending, settled), settled };
 };
 
+/** The file's last `count` lines, from a tail that holds them: workers only ever append to it. */
+const lastLines = (path: string, count: number): ReadonlyArray<string> => {
+  try {
+    const file = openSync(path, "r");
+
+    try {
+      const size = fstatSync(file).size;
+      const tail = Buffer.alloc(Math.min(size, count * 64));
+      readSync(file, tail, 0, tail.length, size - tail.length);
+      const lines = tail.toString("utf8").split("\n");
+
+      return lines
+        .slice(tail.length < size ? 1 : 0)
+        .filter((line) => line !== "")
+        .slice(-count);
+    } finally {
+      closeSync(file);
+    }
+  } catch {
+    return [];
+  }
+};
+
 /** A pending record whose job ended only says where to go back to; one that names no job counts as under way. */
-const switchUnderWay = (pending: string | undefined, settled: string | null) =>
-  pending !== undefined && pending.split("\n")[2] !== settled;
+const switchUnderWay = (pending: string | undefined, settled: ReadonlyArray<string>) => {
+  const job = pending?.split("\n")[2];
+
+  return pending !== undefined && (job === undefined || !settled.includes(job));
+};
 
 /** Units a switch says it left failed: switch-to-configuration's `warning: the following units failed: a, b`. */
 export const failedUnits = (line: string): ReadonlyArray<string> => {
@@ -208,7 +249,8 @@ export const probe = (
  * the probes. When the switch exits with anything but 0 or 4, or a probe still fails at its deadline, the
  * host goes back to the system it ran. The host refuses a fence older than the newest it deployed with and
  * takes the same one again, so an apply of the same generation runs again; a trial leaves that record as
- * it was. Once it ended, whatever came of it, it records its job as the host's last that did. The
+ * it was. Once it ended, whatever came of it, it adds its job to the host's list of jobs that did, so a
+ * worker that ends after the one that replaced it doesn't take that one's place. The
  * controller pinned the system in the binary cache before it promoted it.
  */
 export const apply = (spec: ApplyJob, on: Host | string = thisHost()) =>
@@ -439,7 +481,7 @@ export const apply = (spec: ApplyJob, on: Host | string = thisHost()) =>
 
         try {
           mkdirSync(on.state, { recursive: true });
-          writeFileSync(join(on.state, "settled"), self.id);
+          appendFileSync(join(on.state, "settled"), `${self.id}\n`);
         } catch (error) {
           yield* self.log(
             "calder",

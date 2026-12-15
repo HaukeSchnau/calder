@@ -78,7 +78,7 @@ const applied = switched(2, { status: "applied", result: passed(sys(1)) });
 
 const kept = (
   running: string,
-  record: { readonly pending?: boolean; readonly settled?: string | null } = {},
+  record: { readonly pending?: boolean; readonly settled?: ReadonlyArray<string> } = {},
   desiredAt: number | null = null,
 ): Hosts.Kept => {
   const system: HostSystem = { running, profile: running, ...record };
@@ -101,30 +101,44 @@ const trial = (fields: Partial<Hosts.Switch> = {}) =>
 describe("a host's drift", () => {
   it("is none while a reading from before the newest switch ended, however late, shows another system", () => {
     expect(
-      Hosts.driftSince(want, [applied], kept(sys(2), { pending: false, settled: "job-1" })),
+      Hosts.driftSince(want, [applied], kept(sys(2), { pending: false, settled: ["job-1"] })),
     ).toBeNull();
     expect(
-      Hosts.driftSince(want, [applied], kept(sys(2), { pending: true, settled: "job-1" })),
+      Hosts.driftSince(want, [applied], kept(sys(2), { pending: true, settled: ["job-1"] })),
     ).toBeNull();
     expect(
-      Hosts.driftSince(want, [applied], kept(sys(2), { pending: true, settled: "job-2" })),
+      Hosts.driftSince(want, [applied], kept(sys(2), { pending: true, settled: ["job-2"] })),
     ).toBeNull();
   });
 
   it("shows a system changed after the newest switch ended, from when the host last ran what it should", () => {
     // The agent's last report of the host on its system came while the controller's clock stood an hour
     // behind the apply's end: no clock orders the reading, and the apply's end bounds the start.
-    const after = kept(sys(2), { pending: false, settled: "job-2" }, applied.endedAt! - 3_600_000);
+    const after = kept(
+      sys(2),
+      { pending: false, settled: ["job-2"] },
+      applied.endedAt! - 3_600_000,
+    );
+
     expect(Hosts.driftSince(want, [applied], after)).toBe(applied.endedAt);
 
     expect(
-      Hosts.driftSince(want, [applied], kept(sys(2), { pending: false, settled: "job-2" }, 80_000)),
+      Hosts.driftSince(
+        want,
+        [applied],
+        kept(sys(2), { pending: false, settled: ["job-2"] }, 80_000),
+      ),
     ).toBe(80_000);
   });
 
+  it("shows a system changed after the newest switch ended though a straggler that switch replaced ended after it", () => {
+    const straggled = kept(sys(2), { pending: false, settled: ["job-2", "job-1"] }, 80_000);
+    expect(Hosts.driftSince(want, [applied], straggled)).toBe(80_000);
+  });
+
   it("keeps its start while the host moves from one wrong system to another", () => {
-    const first = kept(sys(2), { pending: false, settled: "job-2" }, 80_000);
-    const second = kept(sys(3), { pending: false, settled: "job-2" }, 80_000);
+    const first = kept(sys(2), { pending: false, settled: ["job-2"] }, 80_000);
+    const second = kept(sys(3), { pending: false, settled: ["job-2"] }, 80_000);
 
     expect(Hosts.driftSince(want, [applied], first)).toBe(80_000);
     expect(Hosts.driftSince(want, [applied], second)).toBe(80_000);
@@ -132,7 +146,7 @@ describe("a host's drift", () => {
 
   it("is none once the host's reading after the newest switch shows what it should run", () => {
     expect(
-      Hosts.driftSince(want, [applied], kept(sys(1), { pending: false, settled: "job-2" })),
+      Hosts.driftSince(want, [applied], kept(sys(1), { pending: false, settled: ["job-2"] })),
     ).toBeNull();
   });
 
@@ -141,12 +155,12 @@ describe("a host's drift", () => {
       Hosts.driftSince(
         want,
         [trial({ status: "applying", result: null, endedAt: null }), applied],
-        kept(sys(9), { pending: true, settled: "job-2" }),
+        kept(sys(9), { pending: true, settled: ["job-2"] }),
       ),
     ).toBeNull();
 
     // The trial passed: the host runs its system until the reconciler applies the generation again.
-    const left = kept(sys(9), { pending: false, settled: "job-3" }, 21_000);
+    const left = kept(sys(9), { pending: false, settled: ["job-3"] }, 21_000);
     expect(Hosts.driftSince(want, [trial(), applied], left)).toBeNull();
 
     // Bringing it back has run for 31 minutes.
@@ -158,7 +172,7 @@ describe("a host's drift", () => {
       Hosts.driftSince(
         want,
         [brought, trial(), applied],
-        kept(sys(1), { pending: false, settled: "job-4" }),
+        kept(sys(1), { pending: false, settled: ["job-4"] }),
       ),
     ).toBeNull();
   });
@@ -202,7 +216,7 @@ describe("a host's drift", () => {
       Hosts.driftSince(
         want,
         [c, a, again, b, applied],
-        kept(sys(6), { pending: false, settled: "job-6" }),
+        kept(sys(6), { pending: false, settled: ["job-6"] }),
       ),
     ).toBe(c.startedAt);
     expect(Hosts.driftSince(want, [a, again, b, applied], undefined)).toBeNull();
@@ -258,7 +272,7 @@ describe("a host's drift", () => {
       Hosts.driftSince(
         want,
         [again, went, applied],
-        kept(sys(1), { pending: true, settled: "job-3" }),
+        kept(sys(1), { pending: true, settled: ["job-3"] }),
       ),
     ).toBeNull();
   });
@@ -266,11 +280,11 @@ describe("a host's drift", () => {
   it("counts a host whose newest switch says nothing as drifting until a reading after it", () => {
     const lost = switched(3, { status: "died", reason: "the agent lost its worker", result: null });
     expect(
-      Hosts.driftSince(want, [lost, applied], kept(sys(1), { pending: true, settled: "job-2" })),
+      Hosts.driftSince(want, [lost, applied], kept(sys(1), { pending: true, settled: ["job-2"] })),
     ).toBe(lost.startedAt);
 
     expect(
-      Hosts.driftSince(want, [lost, applied], kept(sys(1), { pending: false, settled: "job-3" })),
+      Hosts.driftSince(want, [lost, applied], kept(sys(1), { pending: false, settled: ["job-3"] })),
     ).toBeNull();
   });
 
@@ -285,18 +299,22 @@ describe("a host's drift", () => {
     });
 
     expect(
-      Hosts.driftSince(newer, [back, applied], kept(sys(1), { pending: false, settled: "job-4" })),
+      Hosts.driftSince(
+        newer,
+        [back, applied],
+        kept(sys(1), { pending: false, settled: ["job-4"] }),
+      ),
     ).toBe(50_000);
     expect(Hosts.driftSince(newer, [back, applied], undefined)).toBe(50_000);
     expect(
-      Hosts.driftSince(newer, [applied], kept(sys(1), { pending: false, settled: "job-2" })),
+      Hosts.driftSince(newer, [applied], kept(sys(1), { pending: false, settled: ["job-2"] })),
     ).toBe(50_000);
   });
 
   it("counts a host that boots something else as drifting", () => {
     const boots: Hosts.Kept = {
-      ...kept(sys(1), { pending: false, settled: "job-2" }),
-      system: { running: sys(1), profile: sys(4), pending: false, settled: "job-2" },
+      ...kept(sys(1), { pending: false, settled: ["job-2"] }),
+      system: { running: sys(1), profile: sys(4), pending: false, settled: ["job-2"] },
     };
 
     expect(Hosts.driftSince(want, [applied], boots)).toBe(applied.endedAt);
@@ -315,8 +333,8 @@ describe("a host's drift", () => {
   });
 
   it("takes a reading of a host no switch of Calder's ran on yet", () => {
-    expect(Hosts.driftSince(want, [], kept(sys(1), { pending: false, settled: null }))).toBeNull();
-    expect(Hosts.driftSince(want, [], kept(sys(2), { pending: false, settled: null }, 4_000))).toBe(
+    expect(Hosts.driftSince(want, [], kept(sys(1), { pending: false, settled: [] }))).toBeNull();
+    expect(Hosts.driftSince(want, [], kept(sys(2), { pending: false, settled: [] }, 4_000))).toBe(
       4_000,
     );
   });
@@ -325,21 +343,21 @@ describe("a host's drift", () => {
     // The deploy that installed this Calder ran on the worker before it, which records nothing.
     const installed = { ...applied, records: false };
     expect(
-      Hosts.driftSince(want, [installed], kept(sys(1), { pending: false, settled: null })),
+      Hosts.driftSince(want, [installed], kept(sys(1), { pending: false, settled: [] })),
     ).toBeNull();
     expect(
-      Hosts.driftSince(want, [installed], kept(sys(2), { pending: false, settled: null }, 80_000)),
+      Hosts.driftSince(want, [installed], kept(sys(2), { pending: false, settled: [] }, 80_000)),
     ).toBe(80_000);
 
     // Once this Calder's worker took a switch, a reading from before it, however late, says nothing.
     expect(
-      Hosts.driftSince(want, [applied, installed], kept(sys(2), { pending: false, settled: null })),
+      Hosts.driftSince(want, [applied, installed], kept(sys(2), { pending: false, settled: [] })),
     ).toBeNull();
   });
 
   it("is none before any promotion", () => {
     expect(
-      Hosts.driftSince(undefined, [applied], kept(sys(2), { pending: false, settled: "job-2" })),
+      Hosts.driftSince(undefined, [applied], kept(sys(2), { pending: false, settled: ["job-2"] })),
     ).toBeNull();
   });
 });

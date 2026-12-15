@@ -733,14 +733,14 @@ const refusing = Schema.NullOr(Schema.String).pipe(
 
 /**
  * What a host runs (`running`) and boots (`profile`), as store paths, with its record of its deploys'
- * switches read just before them (Deploy `reading`): whether one is under way, and the job of the last
- * whose worker ended. Older agents send neither, and older controllers ignore them.
+ * switches read just before them (Deploy `reading`): whether one is under way, and the jobs whose workers
+ * ended last. Older agents send neither, and older controllers ignore them.
  */
 export const HostSystem = Schema.Struct({
   running: Schema.String,
   profile: Schema.String,
   pending: Schema.optional(Schema.Boolean),
-  settled: Schema.optional(Schema.NullOr(Schema.String)),
+  settled: Schema.optional(Schema.Array(Schema.String)),
 });
 
 export type HostSystem = typeof HostSystem.Type;

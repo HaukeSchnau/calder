@@ -58,9 +58,10 @@ export const report = (state: Report) =>
     const pending = system?.pending === undefined ? null : system.pending ? 1 : 0;
     const running = system?.running ?? null;
     const profile = system?.profile ?? null;
+    const settled = system?.settled === undefined ? null : JSON.stringify(system.settled);
 
     yield* sql`insert into host_states (host, running, profile, pending, settled, agent, reported_at, desired_at)
-      values (${host}, ${running}, ${profile}, ${pending}, ${system?.settled ?? null}, ${agent}, ${reportedAt},
+      values (${host}, ${running}, ${profile}, ${pending}, ${settled}, ${agent}, ${reportedAt},
         (select ${reportedAt} where ${running} = ${profile} and coalesce(${pending}, 0) = 0 and ${running} =
           (select system from host_generations where host = ${host} order by generation desc limit 1)))
       on conflict (host) do update set running = excluded.running, profile = excluded.profile,
@@ -265,7 +266,7 @@ const excursion = (newest: ReadonlyArray<Switch>, want: Desired) => {
 /**
  * Since when a host hasn't run what it should, or null while it does or should run nothing. What it runs is
  * its agent's reading if the agent took it after the host's newest switch ended: no switch was under way,
- * and the host's record names that switch's job as the last that ended (Deploy `reading`), or names none
+ * and the host's record names that switch's job among the last that ended (Deploy `reading`), or names none
  * while that switch was taken by an agent that keeps no record, as the deploy that installed this one.
  * Otherwise the newest switch that ended says it by its own outcome, and one whose worker died says nothing,
  * so the host counts as drifting until its reconciler's next attempt. No clock orders a reading against a
@@ -287,13 +288,14 @@ export const driftSince = (
 
   if (away > 0) return driftSince(want, newest.slice(away), kept);
   const reading = kept?.system ?? null;
+  const settled = reading?.settled ?? [];
 
   const counts =
     reading !== null &&
     reading.pending === false &&
     (newest[0] === undefined ||
-      reading.settled === newest[0].job ||
-      (reading.settled === null && !newest[0].records));
+      settled.includes(newest[0].job) ||
+      (settled.length === 0 && !newest[0].records));
 
   const left = counts
     ? reading
@@ -399,7 +401,9 @@ export const list = Effect.gen(function* () {
         : {
             running: r.running,
             profile: r.profile,
-            ...(r.pending === null ? {} : { pending: r.pending === 1, settled: r.settled }),
+            ...(r.pending === null
+              ? {}
+              : { pending: r.pending === 1, settled: JSON.parse(r.settled ?? "[]") }),
           },
     reportedAt: r.reported_at,
     desiredAt: r.desired_at,

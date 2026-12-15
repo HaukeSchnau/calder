@@ -512,7 +512,7 @@ describe("a host's record of the switches that ended", () => {
     Effect.gen(function* () {
       const passed = tower({});
       expect((yield* passed.deploy())._tag).toBe("Passed");
-      expect(passed.settled()).toBe("job");
+      expect(passed.settled()).toBe("job\n");
 
       const back = tower({
         answering: (calls) => (calls.at(-1) === next ? [] : ["https://ci.test/up"]),
@@ -520,21 +520,33 @@ describe("a host's record of the switches that ended", () => {
 
       expect((yield* back.deploy({ urls: ["https://ci.test/up"] }))._tag).toBe("Failed");
       expect(back.calls()).toEqual([next, old]);
-      expect(back.settled()).toBe("job");
+      expect(back.settled()).toBe("job\n");
 
       const already = tower({ runs: next });
       expect((yield* already.deploy())._tag).toBe("Passed");
       expect(already.calls()).toEqual([]);
-      expect(already.settled()).toBe("job");
+      expect(already.settled()).toBe("job\n");
 
       const unrealised = tower({ realise: Effect.fail("not in the cache") });
       expect((yield* unrealised.deploy())._tag).toBe("Died");
-      expect(unrealised.settled()).toBe("job");
+      expect(unrealised.settled()).toBe("job\n");
 
       const drill = tower({});
       expect((yield* drill.trial(9))._tag).toBe("Passed");
-      expect(drill.settled()).toBe("job");
+      expect(drill.settled()).toBe("job\n");
     }),
+  );
+
+  it.live(
+    "adds its job after those that ended before, so a straggler leaves its replacement named",
+    () =>
+      Effect.gen(function* () {
+        const straggler = tower({ fence: 10 });
+        writeFileSync(join(straggler.state, "settled"), "job-newer\n");
+
+        expect((yield* straggler.deploy())._tag).toBe("Died");
+        expect(straggler.settled()).toBe("job-newer\njob\n");
+      }),
   );
 
   it.live("names its job in the record it leaves to go back to when going back failed", () =>
@@ -542,7 +554,7 @@ describe("a host's record of the switches that ended", () => {
       const t = tower({ codes: { [next]: 1, [old]: 1 } });
       expect((yield* t.deploy())._tag).toBe("Failed");
       expect(t.pendingRecord()).toBe(`${next}\n${old}\njob`);
-      expect(t.settled()).toBe("job");
+      expect(t.settled()).toBe("job\n");
     }),
   );
 

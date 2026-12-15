@@ -19,7 +19,15 @@ import type * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -264,18 +272,23 @@ describe("host states", () => {
     const links = Deploy.linksAt(join(dir, "current-system"), join(dir, "profile"));
     const host = { running: join(dir, "system-1"), profile: join(dir, "system-2") };
 
-    expect(Deploy.reading({ ...links, state })).toEqual({ ...host, pending: false, settled: null });
+    expect(Deploy.reading({ ...links, state })).toEqual({ ...host, pending: false, settled: [] });
     writeFileSync(join(state, "pending"), "");
-    writeFileSync(join(state, "settled"), "job-1");
+    writeFileSync(join(state, "settled"), "job-1\n");
     expect(Deploy.reading({ ...links, state })).toEqual({
       ...host,
       pending: true,
-      settled: "job-1",
+      settled: ["job-1"],
     });
     writeFileSync(join(state, "pending"), `${host.running}\n${host.profile}\njob-0`);
     expect(Deploy.reading({ ...links, state })).toMatchObject({ pending: true });
     writeFileSync(join(state, "pending"), `${host.running}\n${host.profile}\njob-1`);
     expect(Deploy.reading({ ...links, state })).toMatchObject({ pending: false });
+    appendFileSync(join(state, "settled"), "job-2\n");
+    expect(Deploy.reading({ ...links, state })).toMatchObject({
+      pending: false,
+      settled: ["job-1", "job-2"],
+    });
     writeFileSync(join(state, "pending"), "");
     expect(
       Deploy.reading({ ...Deploy.linksAt(join(dir, "missing"), join(dir, "profile")), state }),
@@ -283,7 +296,7 @@ describe("host states", () => {
 
     const ending = () => {
       rmSync(join(state, "pending"));
-      writeFileSync(join(state, "settled"), "job-2");
+      appendFileSync(join(state, "settled"), "job-3\n");
 
       return links.running();
     };
@@ -291,8 +304,21 @@ describe("host states", () => {
     expect(Deploy.reading({ ...links, running: ending, state })).toEqual({
       ...host,
       pending: true,
-      settled: "job-1",
+      settled: ["job-1", "job-2"],
     });
+  });
+
+  it("name the last jobs that ended, however many did", () => {
+    const dir = mkdtempSync(join(tmpdir(), "calder-system-"));
+    const state = join(dir, "deploys");
+    mkdirSync(state);
+    writeFileSync(join(dir, "system"), "");
+    symlinkSync(join(dir, "system"), join(dir, "current-system"));
+    const links = Deploy.linksAt(join(dir, "current-system"), join(dir, "current-system"));
+    const jobs = Array.from({ length: 300 }, (_, i) => `job-${i}`);
+    writeFileSync(join(state, "settled"), jobs.map((job) => `${job}\n`).join(""));
+
+    expect(Deploy.reading({ ...links, state })?.settled).toEqual(jobs.slice(-16));
   });
 });
 

@@ -392,7 +392,7 @@ describe("hostGauges", () => {
     const changed = (agent: string) => ({
       host: "srv-1",
       agent,
-      system: { running: sys(9), profile: sys(9), pending: false, settled: "job-2" },
+      system: { running: sys(9), profile: sys(9), pending: false, settled: ["job-2"] },
       reportedAt: 190_000,
       desiredAt: 150_000,
     });

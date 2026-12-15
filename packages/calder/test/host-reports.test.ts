@@ -50,7 +50,7 @@ const auth = { token: agentToken("key", "tower"), name: "tower" };
 const system = (n: number): HostSystem => {
   const path = `/nix/store/${String(n).repeat(32)}-nixos-system-tower`;
 
-  return { running: path, profile: path, pending: false, settled: null };
+  return { running: path, profile: path, pending: false, settled: [] };
 };
 
 const work = (reading: HostSystem | null) =>
@@ -245,16 +245,16 @@ describe("an agent's reports over its sockets", () => {
 
         const late = hold("system");
         const older = yield* agent(c.path, yield* Effect.scope, late);
-        const first = yield* connect(older, { ...system(1), settled: "job-1" });
+        const first = yield* connect(older, { ...system(1), settled: ["job-1"] });
         yield* c.written;
 
         const held = yield* Effect.forkScoped(
-          older.system({ ...auth, system: { ...system(1), pending: true, settled: "job-1" } }),
+          older.system({ ...auth, system: { ...system(1), pending: true, settled: ["job-1"] } }),
         );
 
         yield* Deferred.await(late.held);
         const newer = yield* agent(c.path, yield* Effect.scope);
-        yield* connect(newer, { ...system(3), settled: "job-2" });
+        yield* connect(newer, { ...system(3), settled: ["job-2"] });
         yield* c.written;
         expect(yield* drift).toEqual(expect.any(Number));
         yield* Fiber.join(first);
@@ -264,7 +264,7 @@ describe("an agent's reports over its sockets", () => {
         expect(yield* c.runs).toBe(system(3).running);
         expect(yield* drift).toEqual(expect.any(Number));
 
-        yield* newer.system({ ...auth, system: { ...system(4), settled: "job-2" } });
+        yield* newer.system({ ...auth, system: { ...system(4), settled: ["job-2"] } });
         yield* c.written;
         expect(yield* c.runs).toBe(system(4).running);
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
@@ -456,24 +456,24 @@ describe("a host's kept report", () => {
         const { write, row } = yield* kept;
 
         // Mid-switch, it says nothing of the host running what it should.
-        yield* write({ ...system(1), pending: true, settled: "job-1" }, 1_000);
+        yield* write({ ...system(1), pending: true, settled: ["job-1"] }, 1_000);
         expect(yield* row).toMatchObject({
-          system: { ...system(1), pending: true, settled: "job-1" },
+          system: { ...system(1), pending: true, settled: ["job-1"] },
           desiredAt: null,
         });
 
-        yield* write({ ...system(1), settled: "job-2" }, 2_000);
+        yield* write({ ...system(1), settled: ["job-2"] }, 2_000);
         expect(yield* row).toMatchObject({
-          system: { ...system(1), settled: "job-2" },
+          system: { ...system(1), settled: ["job-2"] },
           desiredAt: 2_000,
         });
 
         // Two wrong systems in a row, booting the right one or not: when it last ran what it should stays.
-        yield* write({ ...system(1), profile: system(2).profile, settled: "job-2" }, 3_000);
+        yield* write({ ...system(1), profile: system(2).profile, settled: ["job-2"] }, 3_000);
         expect((yield* row)!.desiredAt).toBe(2_000);
-        yield* write({ ...system(3), settled: "job-2" }, 4_000);
+        yield* write({ ...system(3), settled: ["job-2"] }, 4_000);
         expect((yield* row)!.desiredAt).toBe(2_000);
-        yield* write({ ...system(1), settled: "job-2" }, 5_000);
+        yield* write({ ...system(1), settled: ["job-2"] }, 5_000);
         expect((yield* row)!.desiredAt).toBe(5_000);
 
         // Another agent's word starts afresh; an older agent says nothing of switches.
@@ -497,9 +497,9 @@ describe("a host's kept report", () => {
         values ('tower', '${system(1).running}', '${system(1).profile}', 'tower', 500)`);
         expect((yield* row)!.desiredAt).toBeNull();
 
-        yield* write({ ...system(1), settled: null }, 1_000);
+        yield* write({ ...system(1), settled: [] }, 1_000);
         expect((yield* row)!.desiredAt).toBe(1_000);
-        yield* write({ ...system(1), settled: null }, 2_000);
+        yield* write({ ...system(1), settled: [] }, 2_000);
         expect((yield* row)!.desiredAt).toBe(2_000);
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
