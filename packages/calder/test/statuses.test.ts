@@ -156,6 +156,43 @@ describe("the run's status", () => {
     }),
   );
 
+  it.live("names an output that went missing while a slower step still runs", () =>
+    Effect.gen(function* () {
+      const red = yield* Deferred.make<void>();
+      const files = task("test-files");
+
+      const { history } = yield* drive({
+        steps: [
+          {
+            ...files,
+            task: {
+              ...files.task!,
+              each: [{ file: "a.test.ts", key: "a", always: false }],
+              outputs: ["report"],
+            },
+          },
+          {
+            ...step,
+            name: "test-files.report",
+            kind: "output",
+            needs: ["test-files"],
+            detail: "report",
+            output: { task: "test-files", output: "report" },
+          },
+          action("slow"),
+        ],
+        work: (name) => (name === "slow" ? Deferred.await(red) : Effect.void),
+        statusDelay: (context, state) => {
+          if (context === "calder" && state === "failure") Deferred.doneUnsafe(red, Effect.void);
+
+          return undefined;
+        },
+      });
+
+      expect(history).toContain("calder: failure: failed: test-files.report; 1 steps left");
+    }),
+  );
+
   it.live("doesn't fail early once a newer run superseded the run", () =>
     Effect.gen(function* () {
       const started = yield* Deferred.make<void>();

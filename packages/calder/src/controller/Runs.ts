@@ -202,14 +202,10 @@ export class RunsCore extends Context.Service<
 /** What a step waits for before it runs: its dependencies, the steps it reads and those it runs after. */
 const upstream = (s: PlannedStep) => [...s.needs, ...s.after, ...s.exits];
 
-const failingSoFar = (rows: ReadonlyArray<Rows.StepRow>) => {
-  const steps = rows.filter((x) => x.kind !== "output");
-
-  return {
-    failing: steps.filter((x) => x.status === "failed" || x.status === "died").map((x) => x.name),
-    left: steps.filter((x) => !Rows.terminal(x.status)).length,
-  };
-};
+const failingSoFar = (rows: ReadonlyArray<Rows.StepRow>) => ({
+  failing: rows.filter((x) => x.status === "failed" || x.status === "died").map((x) => x.name),
+  left: rows.filter((x) => !Rows.terminal(x.status)).length,
+});
 
 /**
  * The steps a rerun runs again in place: every failed or died step, and every step downstream of one that
