@@ -202,11 +202,6 @@ export class RunsCore extends Context.Service<
 /** What a step waits for before it runs: its dependencies, the steps it reads and those it runs after. */
 const upstream = (s: PlannedStep) => [...s.needs, ...s.after, ...s.exits];
 
-/**
- * The steps a rerun runs again in place: every failed or died step, and every step downstream of one that
- * ended without passing, such as one it blocked. Steps that passed or were reused keep their result, and
- * steps that haven't ended wait for what runs again.
- */
 const failingSoFar = (rows: ReadonlyArray<Rows.StepRow>) => {
   const steps = rows.filter((x) => x.kind !== "output");
 
@@ -216,6 +211,11 @@ const failingSoFar = (rows: ReadonlyArray<Rows.StepRow>) => {
   };
 };
 
+/**
+ * The steps a rerun runs again in place: every failed or died step, and every step downstream of one that
+ * ended without passing, such as one it blocked. Steps that passed or were reused keep their result, and
+ * steps that haven't ended wait for what runs again.
+ */
 export const retryable = (
   steps: ReadonlyArray<{
     readonly name: string;
@@ -5664,6 +5664,10 @@ export const layerCore = Layer.effect(RunsCore)(
               yield* sql`delete from shards where run_id = ${runId} and ${sql.in("step", picked)} and status != 'passed'`;
 
               if (options.quiet !== true) {
+                for (const r of rows)
+                  if (r.kind !== "output")
+                    yield* status(run, `calder/${r.name}`, "pending", "runs again");
+
                 const { failing, left } = failingSoFar(yield* Rows.loadSteps(runId));
 
                 yield* failing.length > 0
@@ -5702,8 +5706,6 @@ export const layerCore = Layer.effect(RunsCore)(
             text: `runs again: ${gone.get(r.name) ?? reason}`,
             timestamp: Date.now(),
           });
-
-          if (r.kind !== "output") yield* status(run, `calder/${r.name}`, "pending", "runs again");
         }
 
         yield* publishRun(runId);
