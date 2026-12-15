@@ -70,6 +70,8 @@ interface Connection {
   readonly orders: Queue.Queue<AgentOrder, Unauthorized | Cause.Done>;
   /** The socket its `work` call came on (Effect RPC's client id, which rises within a controller run). */
   readonly socket: number;
+  /** Its readings carry the host's record of switches, so its workers write it. */
+  readonly records: boolean;
 }
 
 /** Where a job's worker runs and what of its agent it takes, which a restarted controller takes over (`adopt`). */
@@ -89,6 +91,8 @@ export interface Placement {
   readonly reserves: number;
   /** Whose job it is, for the project's share of the agents (`load`). Unknown for one placed before it was recorded. */
   readonly project?: string;
+  /** A host deploy's: whether its agent's worker writes the host's record of switches (Deploy `reading`). */
+  readonly records?: boolean;
   /**
    * The slot it works in within the agent's workspaces, such as `pr/t3code/slot-0` (`run`'s `workspaces`).
    * The journal keeps it in the job's spec, which an adoption reads it from.
@@ -1414,6 +1418,7 @@ export const make = (
         // An unranked job (Waiter `rank`) counts for no project.
         ...(waiter.project === "" ? {} : { project: waiter.project }),
         ...(workspace === null ? {} : { workspace }),
+        ...(waiter.host === null ? {} : { records: agent.records }),
         stopping: false,
       };
 
@@ -1840,6 +1845,7 @@ export const make = (
               evaluation: taken.evaluation,
               reserves: taken.reserves,
               ...(taken.project === undefined ? {} : { project: taken.project }),
+              ...(taken.records === undefined ? {} : { records: taken.records }),
             }) ?? Effect.void
           ).pipe(
             Effect.andThen(start(waiter, taken)),
@@ -1999,6 +2005,7 @@ export const make = (
                 refusing: agent.refusing ?? null,
                 orders,
                 socket,
+                records: agent.system?.pending !== undefined,
               };
 
               connections.set(auth.name, connection);

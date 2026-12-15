@@ -34,13 +34,7 @@ import * as StepLog from "#/controller/StepLog.ts";
 import type { Telemetry } from "#/controller/Telemetry.ts";
 import { agentHandlers } from "#/controller/Remote.ts";
 import { agentToken } from "#/Keys.ts";
-import {
-  AgentRpcs,
-  type ApplyJob,
-  type HostSystem,
-  type JobResult,
-  realiseWithin,
-} from "#/Protocol.ts";
+import { AgentRpcs, type ApplyJob, type JobResult, realiseWithin } from "#/Protocol.ts";
 import * as Deploy from "#/worker/Deploy.ts";
 import { config } from "./config.ts";
 import { clientOf } from "./sqlite.ts";
@@ -333,6 +327,8 @@ const failed: JobResult = {
 interface Asked {
   readonly spec: ApplyJob;
   readonly place: Effect.Effect<void>;
+  /** Places it on an agent from before the host's record of switches, whose worker writes none. */
+  readonly placeOnOlder: Effect.Effect<void>;
   readonly end: (result: JobResult) => Effect.Effect<void>;
   /** Fails the controller's own work for the job, as a journal that can't be written does. */
   readonly fail: Effect.Effect<void>;
@@ -373,7 +369,10 @@ const reconcilers = (wait: (died: number) => number = Hosts.backoff) =>
           yield* Queue.offer(asked, {
             spec,
             place: options
-              .onPlacing(id)
+              .onPlacing(id, true)
+              .pipe(Effect.andThen(Effect.sync(() => void (placed = true)))),
+            placeOnOlder: options
+              .onPlacing(id, false)
               .pipe(Effect.andThen(Effect.sync(() => void (placed = true)))),
             end: (result) => Deferred.succeed(done, result).pipe(Effect.asVoid),
             fail: Deferred.succeed(broken, undefined).pipe(Effect.asVoid),
@@ -569,34 +568,24 @@ describe("host promotions", () => {
     }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
-  it.live(
-    "record whether the agent that takes a switch keeps the host's record, by its last reading",
-    () =>
-      Effect.gen(function* () {
-        const { sql, asked, generation, waitFor } = yield* reconcilers();
+  it.live("record whether the agent that took a switch writes the host's record", () =>
+    Effect.gen(function* () {
+      const { sql, asked, generation, waitFor } = yield* reconcilers();
 
-        const reported = (system: HostSystem) =>
-          Hosts.report({ host: "tower", agent: "tower", system, reportedAt: Date.now() }).pipe(
-            Effect.provideService(SqlClient.SqlClient, sql),
-          );
+      const first = yield* generation(1);
+      const waiting = yield* waitFor(first);
+      const apply = yield* Queue.take(asked);
+      yield* apply.placeOnOlder;
+      yield* apply.end(passed(sys(1)));
+      yield* Fiber.join(waiting);
 
-        // An agent from before records no switch, so it sends no record.
-        yield* reported({ running: sys(0), profile: sys(0) });
-        const first = yield* generation(1);
-        const waiting = yield* waitFor(first);
-        const apply = yield* Queue.take(asked);
-        yield* apply.place;
-        yield* apply.end(passed(sys(1)));
-        yield* Fiber.join(waiting);
-
-        yield* reported({ running: sys(1), profile: sys(1), pending: false, settled: null });
-        yield* generation(2);
-        yield* (yield* Queue.take(asked)).place;
-        expect(yield* sql`select records from host_applies order by id`).toEqual([
-          { records: 0 },
-          { records: 1 },
-        ]);
-      }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+      yield* generation(2);
+      yield* (yield* Queue.take(asked)).place;
+      expect(yield* sql`select records from host_applies order by id`).toEqual([
+        { records: 0 },
+        { records: 1 },
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
   it.live(

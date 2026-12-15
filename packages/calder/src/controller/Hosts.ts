@@ -1,5 +1,4 @@
 import type { Domain } from "@calder-ci/api";
-import { Deploy } from "@calder-ci/core";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -9,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -207,19 +207,25 @@ const appliesOf = (host: string, generation: number) =>
     return rows.map(switchOf);
   });
 
+// By their fields: in a process that never made a Deployed, as the controller, Effect decodes one into a
+// plain object, which no `instanceof` matches.
+const isDeployed = Schema.is(Schema.TaggedStruct("Deployed", { current: Schema.String }));
+
+const isDeployFailed = Schema.is(
+  Schema.TaggedStruct("DeployFailed", { current: Schema.String, rolledBack: Schema.Boolean }),
+);
+
 const leftOn = (result: JobResult | null) => {
   if (result?._tag === "Passed") {
     const value = Values.decode(result.value);
 
-    return value instanceof Deploy.Deployed
-      ? { running: value.current, profile: value.current }
-      : null;
+    return isDeployed(value) ? { running: value.current, profile: value.current } : null;
   }
 
   if (result?._tag !== "Failed") return null;
   const error = Values.decode(result.error);
 
-  return error instanceof Deploy.DeployFailed
+  return isDeployFailed(error)
     ? { running: error.current, profile: error.rolledBack ? error.current : null }
     : null;
 };
@@ -481,8 +487,11 @@ export interface World {
     spec: ApplyJob,
     options: {
       readonly onEvent: (event: JobEvent) => Effect.Effect<void>;
-      /** Runs once the agent took the job, before it hears of it. */
-      readonly onPlacing: (job: string) => Effect.Effect<void>;
+      /**
+       * Runs once the agent took the job, before it hears of it, with whether its worker writes the host's
+       * record of switches (Agents Placement `records`).
+       */
+      readonly onPlacing: (job: string, records: boolean) => Effect.Effect<void>;
       readonly onWaiting: (reason: string) => Effect.Effect<void>;
       /** Completes once the job is no longer wanted: one no agent took yet ends without a worker. */
       readonly withdraw: Effect.Effect<void>;
@@ -693,21 +702,19 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
         Effect.ignoreCause,
       );
 
-    /**
-     * Whether the host's agent reports its record of switches, and so its workers write it, by its last
-     * reading: one that never reported is taken to.
-     */
-    const keepsRecord = (host: string) =>
-      sql`coalesce((select pending is not null from host_states where host = ${host}), 1)`;
-
-    const opened = (spec: ApplyJob, job: string, step: { run: string; step: string } | null) =>
+    const opened = (
+      spec: ApplyJob,
+      job: string,
+      step: { run: string; step: string } | null,
+      records: boolean,
+    ) =>
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
         const owner = spec.trial ?? step;
         yield* db(sql`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at,
             records)
           values (${spec.host}, ${spec.trial === null ? "apply" : "trial"}, ${spec.fence}, ${spec.system}, ${job},
-            ${owner?.run ?? null}, ${owner?.step ?? null}, 'applying', ${now}, ${keepsRecord(spec.host)})
+            ${owner?.run ?? null}, ${owner?.step ?? null}, 'applying', ${now}, ${records ? 1 : 0})
           on conflict (job) do nothing`);
         yield* pruned(spec.host);
       });
@@ -717,7 +724,12 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
      * promoted meanwhile, in one statement, so a promotion's wait never gives way to a switch that starts
      * after it: the agent then never hears of the job.
      */
-    const placedUnlessNewer = (spec: ApplyJob, job: string, step: { run: string; step: string }) =>
+    const placedUnlessNewer = (
+      spec: ApplyJob,
+      job: string,
+      step: { run: string; step: string },
+      records: boolean,
+    ) =>
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
 
@@ -725,7 +737,7 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
           id: number;
         }>`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at, records)
           select ${spec.host}, 'apply', ${spec.fence}, ${spec.system}, ${job}, ${step.run}, ${step.step}, 'applying', ${now},
-            ${keepsRecord(spec.host)}
+            ${records ? 1 : 0}
           where not exists (select 1 from host_generations where host = ${spec.host} and generation > ${spec.fence})
           returning id`);
 
@@ -968,8 +980,8 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
         const ran = Effect.gen(function* () {
           const { result, id } = yield* world.run(spec, {
             onEvent: log,
-            onPlacing: (job) =>
-              placedUnlessNewer(spec, job, { run: want.run, step: want.step }).pipe(
+            onPlacing: (job, records) =>
+              placedUnlessNewer(spec, job, { run: want.run, step: want.step }, records).pipe(
                 Effect.andThen(Effect.sync(() => void (placed = job))),
                 Effect.andThen(changed(want.host)),
               ),
@@ -1136,10 +1148,10 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
           const { result, id } = yield* world.run(spec, {
             onEvent: started.listener.emit,
             // An agent that takes it once it was withdrawn never hears of it (Agents `run`'s `placing`).
-            onPlacing: (job) =>
+            onPlacing: (job, records) =>
               Deferred.isDoneUnsafe(started.withdraw)
                 ? Effect.die(new Error("the trial was withdrawn"))
-                : opened(spec, job, null).pipe(
+                : opened(spec, job, null, records).pipe(
                     Effect.andThen(
                       Effect.sync(() => {
                         started.placed = true;
@@ -1501,7 +1513,7 @@ export const layer = Layer.effect(Hosts)(
           keepsResult: true,
           timeout: applyTimeout(spec),
           onEvent: options.onEvent,
-          onPlacing: options.onPlacing,
+          onPlacing: (id, placement) => options.onPlacing(id, placement.records === true),
           onWaiting: options.onWaiting,
           withdraw: options.withdraw,
         }),

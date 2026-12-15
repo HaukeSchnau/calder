@@ -812,7 +812,7 @@ export const drive = ({
                 const id = `apply-${applied.length + 1}`;
                 applied.push(spec);
                 jobs.push(`apply ${spec.host}`);
-                yield* options.onPlacing(id);
+                yield* options.onPlacing(id, true);
 
                 const result = yield* (
                   applies?.(spec) ??

@@ -9,7 +9,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Agents from "#/controller/Agents.ts";
 import * as HostMemory from "#/HostMemory.ts";
 import { agentToken } from "#/Keys.ts";
-import type { AgentOrder, Pool } from "#/Protocol.ts";
+import type { AgentOrder, HostSystem, Pool } from "#/Protocol.ts";
 
 const auth = (name = "mac-a") => ({ token: agentToken("key", name), name });
 
@@ -38,7 +38,9 @@ const connect = (
     room = null,
     builds,
     refusing = null,
+    system,
   }: {
+    system?: HostSystem | null;
     builds?: number;
     refusing?: string | null;
     memory?: number | null;
@@ -86,6 +88,7 @@ const connect = (
           room,
           ...(builds === undefined ? {} : { builds }),
           refusing,
+          ...(system === undefined ? {} : { system }),
         },
         0,
       )
@@ -3510,6 +3513,38 @@ describe("a job's placement, which the journal keeps for the next controller", (
       yield* Deferred.succeed(journaled, undefined);
       yield* ticks;
       expect(mac.orders.map((o) => o._tag)).toEqual(["Start"]);
+    }),
+  );
+
+  it.effect("says of a host deploy whether its agent's worker writes the host's record", () =>
+    Effect.gen(function* () {
+      const records = (system: HostSystem) =>
+        Effect.gen(function* () {
+          const agents = Agents.make("key", 1, [], null, { tower: "tower" });
+          const placements: Array<Agents.Placement> = [];
+          yield* connect(agents, {
+            name: "tower",
+            platform: "x86_64-linux",
+            deploys: "tower",
+            system,
+          });
+
+          yield* Effect.forkChild(
+            agents.run({ id: "d", token: "td" }, "x86_64-linux", {
+              host: "tower",
+              placing: (p) => Effect.sync(() => void placements.push(p)),
+            }),
+          );
+          yield* ticks;
+
+          return placements.map((p) => p.records);
+        });
+
+      const path = `/nix/store/${"1".repeat(32)}-nixos-system-tower`;
+      expect(yield* records({ running: path, profile: path })).toEqual([false]);
+      expect(
+        yield* records({ running: path, profile: path, pending: false, settled: null }),
+      ).toEqual([true]);
     }),
   );
 

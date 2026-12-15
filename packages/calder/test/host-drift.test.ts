@@ -1,10 +1,8 @@
-import { Deploy } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import * as Cli from "#/Cli.ts";
 import * as Hosts from "#/controller/Hosts.ts";
 import type { HostSystem, JobResult } from "#/Protocol.ts";
-import * as Values from "#/Values.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -21,33 +19,42 @@ const want: Hosts.Desired = {
   at: 1_000,
 };
 
+// As JSON, the way the controller reads a worker's result back: this file never makes a Deployed first.
 const passed = (current: string): JobResult => ({
   _tag: "Passed",
-  value: Values.encode(
-    Deploy.Deployed.make({ host: "tower", previous: "", current, healthy: true, failedUnits: [] }),
-  ),
+  value: {
+    $calder: "@calder-ci/core/Deployed",
+    value: {
+      _tag: "Deployed",
+      host: "tower",
+      previous: "",
+      current,
+      healthy: true,
+      failedUnits: [],
+    },
+  },
   outputs: {},
   key: null,
 });
 
-const failed = (current: string, rolledBack: boolean): JobResult => {
-  const failure = Deploy.DeployFailed.make({
-    host: "tower",
-    previous: current,
-    current,
-    reason: "a probe failed",
-    rolledBack,
-  });
-
-  return {
-    _tag: "Failed",
-    error: Values.encode(failure),
-    tag: failure._tag,
-    message: failure.message,
-    key: null,
-    outputs: {},
-  };
-};
+const failed = (current: string, rolledBack: boolean): JobResult => ({
+  _tag: "Failed",
+  error: {
+    $calder: "@calder-ci/core/DeployFailed",
+    value: {
+      _tag: "DeployFailed",
+      host: "tower",
+      previous: current,
+      current,
+      reason: "a probe failed",
+      rolledBack,
+    },
+  },
+  tag: "DeployFailed",
+  message: "a probe failed",
+  key: null,
+  outputs: {},
+});
 
 const switched = (
   id: number,

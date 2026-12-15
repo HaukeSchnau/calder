@@ -130,7 +130,7 @@ const trace = (seed: number, steps: number) =>
       readonly scope: Scope.Closeable;
       readonly waiting: Array<{
         readonly id: string;
-        readonly onPlacing: (job: string) => Effect.Effect<void>;
+        readonly onPlacing: (job: string, records: boolean) => Effect.Effect<void>;
       }>;
       readonly followers: Map<string, Deferred.Deferred<JobResult>>;
       hosts: Hosts.Hosts["Service"] | undefined;
@@ -201,7 +201,7 @@ const trace = (seed: number, steps: number) =>
     const placing = (
       now: Incarnation,
       id: string,
-      onPlacing: (job: string) => Effect.Effect<void>,
+      onPlacing: (job: string, records: boolean) => Effect.Effect<void>,
     ) =>
       Effect.gen(function* () {
         const worker = journal.get(id)!;
@@ -209,7 +209,7 @@ const trace = (seed: number, steps: number) =>
         yield* Effect.yieldNow;
 
         // One whose placing failed never reaches the agent, and comes back lost.
-        if (Exit.isFailure(yield* Effect.exit(onPlacing(id)))) {
+        if (Exit.isFailure(yield* Effect.exit(onPlacing(id, true)))) {
           journal.delete(id);
           const follower = now.followers.get(id);
 
@@ -734,7 +734,7 @@ describe("the host reconciler", () => {
         const first = Deferred.makeUnsafe<void>();
         const ran = yield* trial("fleet-1", first);
         const taken = yield* Deferred.await(asked[0]!);
-        yield* taken.options.onPlacing("job-0");
+        yield* taken.options.onPlacing("job-0", true);
         yield* Deferred.succeed(first, undefined);
         yield* taken.options.withdraw;
         yield* Deferred.succeed(taken.done, passed);
@@ -746,7 +746,9 @@ describe("the host reconciler", () => {
         const late = yield* Deferred.await(asked[1]!);
         yield* Deferred.succeed(second, undefined);
         yield* late.options.withdraw;
-        expect(Exit.isFailure(yield* Effect.exit(late.options.onPlacing("job-1")))).toBe(true);
+        expect(Exit.isFailure(yield* Effect.exit(late.options.onPlacing("job-1", true)))).toBe(
+          true,
+        );
         yield* Deferred.succeed(late.done, { _tag: "Lost", message: "the agent lost the worker" });
         expect(yield* Fiber.join(withdrawn)).toBeNull();
 
