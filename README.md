@@ -941,7 +941,11 @@ derivations, as from the controller's mirror. It then pushes the derivations wit
 `<store>`, the controller's store (`nix copy --derivation --to`), which sends only what the controller
 lacks: 8 s for infra's builds when it lacks nothing, 322 s for their whole closure of 51,000 paths. A worker
 in a unit asks its agent to push them (`POST /push` on its socket), which takes only derivations' paths.
-Pulling them from the controller took longer than 12 minutes, since it asks for each path in turn. The
+Pulling them from the controller took longer than 12 minutes, since it asks for each path in turn. Each
+derivation has a garbage collector root in `<workspaces>/.derivations/<job>` from when its evaluator
+reports it until the push ends: Nix holds it only while the `nix eval` that wrote it runs, and a collection
+before the push deleted fleet's in 4 of 8 runs on 14 Dec. The pool's retention removes the roots of a job
+that died. The
 evaluation counts once every derivation is valid in the controller's store. When the agent's job failed,
 such as when its push did, an agent tries once more, from its cache of what it evaluated, before the
 controller evaluates the builds itself: on 4 Dec srv-2 took 25 to 72 minutes for fleet's, which dev-hauke

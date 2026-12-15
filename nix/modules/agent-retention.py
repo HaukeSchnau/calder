@@ -3,8 +3,9 @@
 It moves into a trash directory the slots no job of the pool opened for --days, by the modification
 time the worker sets whenever a job opens one, each project's slots past its first --keep, the
 projects left without a slot, and the pipelines
-extracted per revision (.revs) more than --days ago. It also moves the dev-shell roots jobs that died left behind (.shells)
-and, every --home-days, everything in the pool's home, which holds only caches. It compacts the git
+extracted per revision (.revs) more than --days ago. It also moves the roots jobs that died left behind, of dev
+shells (.shells) and of evaluations' derivations (.derivations), and, every --home-days, everything in the pool's
+home, which holds only caches. It compacts the git
 of each slot it keeps once that holds more than GIT_LIMIT. Then it deletes the trash and the files of
 the pool's pnpm store that nothing links any more, which slots held.
 
@@ -119,6 +120,8 @@ def unused(workspaces, pool, cutoff, keep, now):
         found += [(p, f"past the {keep} slots a project keeps") for p in slots if p not in stale and int(SLOT.fullmatch(p.name)[1]) >= keep]
         # A job removes its shell's root when it ends; one whose worker died left it.
         found += [(p, "left by a job that died") for p in entries(project / ".shells")]
+    # An evaluation removes its derivations' roots once its push ended; one whose worker died left them.
+    found += [(p, "left by a job that died") for p in entries(workspaces / ".derivations")]
     for project in directories(workspaces / ".revs"):
         revisions = entries(project)
         stale = [p for p in revisions if p.lstat().st_mtime < cutoff]

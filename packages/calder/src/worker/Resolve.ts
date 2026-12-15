@@ -23,6 +23,7 @@ import { randomBytes } from "node:crypto";
 import * as Exec from "#/Exec.ts";
 import { sha256 } from "#/Keys.ts";
 import { nixSettings } from "#/NixSettings.ts";
+import { rootDerivations } from "#/Roots.ts";
 import { malformed, only } from "#/StorePaths.ts";
 import {
   appAttr,
@@ -608,6 +609,10 @@ const derivationsOf = (
               .map((attr) => [attr, known[attr] ?? null]),
           );
 
+          yield* keep(
+            [...hits.values()].flatMap((d) => (d === null ? [] : [d.drv])),
+            log,
+          );
           const missing = attrs.filter((attr) => !hits.has(attr));
 
           if (missing.length === 0)
@@ -1011,6 +1016,30 @@ export const FetchEnv = Context.Reference<Record<string, string>>("calder/worker
   defaultValue: () => ({}),
 });
 
+/**
+ * On an agent, the job's directory that roots each derivation its evaluation gets until the push to the
+ * controller's store ends (Steps `evaluate`). The daemon holds a derivation only while the `nix eval` that
+ * wrote it runs, and fleet's pushes failed on derivations a collection deleted in between. Null where
+ * nothing pushes.
+ */
+export const DerivationRoots = Context.Reference<string | null>("calder/worker/DerivationRoots", {
+  defaultValue: () => null,
+});
+
+/** Roots `drvs` in the job's `DerivationRoots`. A root that fails is only logged: the push may still find them. */
+const keep = (drvs: ReadonlyArray<string>, log: Log) =>
+  Effect.gen(function* () {
+    const dir = yield* DerivationRoots;
+
+    if (dir === null || drvs.length === 0) return;
+
+    yield* rootDerivations(dir, drvs).pipe(
+      Effect.catch((e) =>
+        log(`could not keep derivations from the garbage collector: ${e.message}`),
+      ),
+    );
+  });
+
 /** `text` as a Nix string literal: JSON's quoting leaves `${` to Nix's interpolation. */
 export const nixString = (text: string) =>
   `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$\{/g, "\\${")}"`;
@@ -1148,6 +1177,8 @@ const evaluator = (
         const bad = derivation === null ? null : malformed(derivation);
 
         if (bad !== null) refused.set(index, bad);
+        // Before it counts, while this `nix eval` still holds it.
+        else if (derivation !== null) yield* keep([derivation.drv], beat.log);
         got.push(bad === null ? derivation : null);
 
         if (got.length < attrs.length && full()) return yield* Stopped.make();

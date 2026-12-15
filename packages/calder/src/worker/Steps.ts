@@ -456,7 +456,29 @@ export const evaluate = (job: StepJob, what: NonNullable<StepJob["evaluate"]>) =
         ? {}
         : { peak: evaluated.peak + process.memoryUsage().rss }),
     } satisfies JobResult;
-  }).pipe(Effect.flatMap((result) => pushed(result)));
+  }).pipe(
+    Effect.flatMap((result) => pushed(result)),
+    withDerivationRoots,
+  );
+
+/**
+ * On an agent, roots the derivations an evaluation gets in a directory of the job's own (Resolve
+ * `DerivationRoots`) until `evaluation`, which pushes them, ends, however it ends. The directory sits in the
+ * workspaces, where the host's Nix daemon sees it (`shellRoots`). The pool's retention removes one that a
+ * worker that died left (agent-retention.py).
+ */
+const withDerivationRoots = <A, E, R>(evaluation: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const { id, remote } = yield* Job;
+
+    if (remote === null) return yield* evaluation;
+    const dir = join(remote.workspaces, ".derivations", id);
+
+    return yield* evaluation.pipe(
+      Effect.provideService(Resolve.DerivationRoots, dir),
+      Effect.ensuring(Effect.sync(() => rmSync(dir, { recursive: true, force: true }))),
+    );
+  });
 
 /**
  * The audit's evaluation (`evaluate.audit`, Resolve.ts `audit`): the records it contradicts and those it
