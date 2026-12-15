@@ -64,27 +64,31 @@ const connect = (
     const orders: Array<AgentOrder> = [];
 
     const fiber = yield* agents
-      .connect(auth(name), {
-        platform,
-        slots,
-        running,
-        build: "b1",
-        compatibility,
-        evaluator,
-        evaluates,
-        portableOnly,
-        reachesHosts,
-        ...(pools === undefined ? {} : { pools }),
-        deploys,
-        memory,
-        each,
-        ...(host === undefined ? {} : { host }),
-        headroom,
-        reach,
-        room,
-        ...(builds === undefined ? {} : { builds }),
-        refusing,
-      })
+      .connect(
+        auth(name),
+        {
+          platform,
+          slots,
+          running,
+          build: "b1",
+          compatibility,
+          evaluator,
+          evaluates,
+          portableOnly,
+          reachesHosts,
+          ...(pools === undefined ? {} : { pools }),
+          deploys,
+          memory,
+          each,
+          ...(host === undefined ? {} : { host }),
+          headroom,
+          reach,
+          room,
+          ...(builds === undefined ? {} : { builds }),
+          refusing,
+        },
+        0,
+      )
       .pipe(
         Stream.runForEach((order) => Effect.sync(() => orders.push(order))),
         Effect.forkChild,
@@ -1135,13 +1139,17 @@ describe("Agents", () => {
   it.effect("without a key no agent may connect", () =>
     Effect.gen(function* () {
       const refused = yield* Agents.make(null)
-        .connect(auth(), {
-          platform: "aarch64-darwin",
-          slots: 1,
-          running: [],
-          build: "b1",
-          compatibility: 1,
-        })
+        .connect(
+          auth(),
+          {
+            platform: "aarch64-darwin",
+            slots: 1,
+            running: [],
+            build: "b1",
+            compatibility: 1,
+          },
+          0,
+        )
         .pipe(Stream.runDrain, Effect.flip);
 
       expect(refused._tag).toBe("Unauthorized");
@@ -1165,14 +1173,14 @@ describe("Agents", () => {
 
         for (const token of [agentToken("key", "m1"), agentToken("other", "tower")]) {
           const refused = yield* agents
-            .connect({ token, name: "tower" }, tower)
+            .connect({ token, name: "tower" }, tower, 0)
             .pipe(Stream.runDrain, Effect.flip);
 
           expect(refused._tag).toBe("Unauthorized");
         }
 
         yield* agents
-          .connect({ token: agentToken("key", "tower"), name: "tower" }, tower)
+          .connect({ token: agentToken("key", "tower"), name: "tower" }, tower, 0)
           .pipe(Stream.runDrain, Effect.forkChild);
         yield* ticks;
         expect(agents.usage().map((a) => [a.name, a.connected])).toEqual([["tower", true]]);

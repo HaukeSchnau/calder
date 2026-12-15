@@ -21,9 +21,11 @@ export const agentHandlers = AgentRpcs.toLayer(
     const agents = yield* Agents;
 
     return {
-      work: ({ token, name, ...agent }) => agents.connect({ token, name }, agent),
+      work: ({ token, name, ...agent }, { client }) =>
+        agents.connect({ token, name }, agent, client.id),
       exited: ({ token, name, job, code }) => agents.exited({ token, name }, job, code),
-      system: ({ token, name, system }) => agents.system({ token, name }, system),
+      system: ({ token, name, system }, { client }) =>
+        agents.system({ token, name }, system, client.id),
       offer: ({ token, name, slots, room, refusing }) =>
         agents.offer({ token, name }, slots, room, refusing),
     };

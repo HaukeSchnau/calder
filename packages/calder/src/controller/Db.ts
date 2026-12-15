@@ -495,6 +495,16 @@ export const migrations = {
     yield* sql`delete from lease_steps where project glob 'host:*'`;
     yield* sql`delete from lease_holders where project glob 'host:*'`;
   }),
+  "0044_host_drift": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // The host's record of its switches as its agent read it with the system (Deploy `reading`): 1 while
+    // one hadn't settled, and the job of the last that did. Null from an older agent.
+    yield* sql`alter table host_states add column pending integer`;
+    yield* sql`alter table host_states add column settled text`;
+    // Since when the agent has said the host runs and boots what it says now, by the controller's clock
+    // (Hosts `driftSince`). Null in rows from before.
+    yield* sql`alter table host_states add column seen_at integer`;
+  }),
 };
 
 /**

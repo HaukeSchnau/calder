@@ -28,7 +28,7 @@ import * as Rows from "./Rows.ts";
 import * as StepLog from "./StepLog.ts";
 import { Telemetry } from "./Telemetry.ts";
 
-/** What a host's deploying agent last reported: null `system` when it sent none. */
+/** What a host's deploying agent reported: null `system` when it sent none. */
 export interface Report {
   readonly host: string;
   readonly agent: string;
@@ -36,16 +36,30 @@ export interface Report {
   readonly reportedAt: number;
 }
 
-/** Records what `agent`, the one that deploys `host`, reported on connecting. */
+/** A host's last report as `host_states` keeps it. */
+export interface Kept extends Report {
+  /** Since when its agent has said it runs and boots what it says now, by the controller's clock, or null. */
+  readonly seenAt: number | null;
+}
+
+/**
+ * Records what `agent`, the one that deploys `host`, reported (Agents orders its reports). `seen_at` stays
+ * while the host runs and boots the same.
+ */
 export const report = (state: Report) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const { host, agent, system, reportedAt } = state;
+    const pending = system?.pending === undefined ? null : system.pending ? 1 : 0;
 
-    yield* sql`insert into host_states (host, running, profile, agent, reported_at)
-      values (${host}, ${system?.running ?? null}, ${system?.profile ?? null}, ${agent}, ${reportedAt})
+    yield* sql`insert into host_states (host, running, profile, pending, settled, agent, reported_at, seen_at)
+      values (${host}, ${system?.running ?? null}, ${system?.profile ?? null}, ${pending},
+        ${system?.settled ?? null}, ${agent}, ${reportedAt}, ${reportedAt})
       on conflict (host) do update set running = excluded.running, profile = excluded.profile,
-        agent = excluded.agent, reported_at = excluded.reported_at`;
+        pending = excluded.pending, settled = excluded.settled, agent = excluded.agent,
+        reported_at = excluded.reported_at,
+        seen_at = case when excluded.agent = host_states.agent and excluded.running is host_states.running
+          and excluded.profile is host_states.profile then host_states.seen_at else excluded.seen_at end`;
   });
 
 /** A host's newest promotion: what it should run. */
@@ -254,16 +268,27 @@ export const list = Effect.gen(function* () {
     host: string;
     running: string | null;
     profile: string | null;
+    pending: number | null;
+    settled: string | null;
     agent: string;
     reported_at: number;
-  }>`select host, running, profile, agent, reported_at from host_states order by host`;
+    seen_at: number | null;
+  }>`select host, running, profile, pending, settled, agent, reported_at, seen_at from host_states
+    order by host`;
 
-  return rows.map((r): Report => ({
+  return rows.map((r): Kept => ({
     host: r.host,
     agent: r.agent,
     system:
-      r.running === null || r.profile === null ? null : { running: r.running, profile: r.profile },
+      r.running === null || r.profile === null
+        ? null
+        : {
+            running: r.running,
+            profile: r.profile,
+            ...(r.pending === null ? {} : { pending: r.pending === 1, settled: r.settled }),
+          },
     reportedAt: r.reported_at,
+    seenAt: r.seen_at,
   }));
 });
 

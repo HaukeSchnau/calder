@@ -131,7 +131,13 @@ describe("host states", () => {
         const tower = yield* connect(sent({ name: "tower", deploys: "tower", system: system(1) }));
         yield* written;
         expect(yield* states).toEqual([
-          { host: "tower", agent: "tower", system: system(1), reportedAt: expect.any(Number) },
+          {
+            host: "tower",
+            agent: "tower",
+            system: system(1),
+            reportedAt: expect.any(Number),
+            seenAt: expect.any(Number),
+          },
         ]);
 
         // Its token proves only its name, and the config gives tower to the agent named tower: the next
@@ -170,28 +176,6 @@ describe("host states", () => {
           ["tower", "tower", "connected", "unknown", "", "reported 0s ago", "", ""],
         ]);
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
-  );
-
-  it.live("say what the agent said last, as it reaches the controller, until it says more", () =>
-    Effect.gen(function* () {
-      const { client, written, states, connect, as } = yield* agentRoutes;
-      const kept = Effect.map(states, (all) => all[0]!.system);
-
-      // A report the agent's first process sent arrives after it restarted and connected again: it shows
-      // until the agent's next report, as nothing orders them but their arrival.
-      const first = yield* connect(sent({ name: "tower", deploys: "tower", system: system(1) }));
-      yield* written;
-      yield* Fiber.interrupt(first);
-      yield* connect(sent({ name: "tower", deploys: "tower", system: system(2) }));
-      yield* written;
-      expect(yield* kept).toEqual(system(2));
-      yield* client.system({ ...as("tower"), system: system(1) });
-      yield* written;
-      expect(yield* kept).toEqual(system(1));
-      yield* client.system({ ...as("tower"), system: system(2) });
-      yield* written;
-      expect(yield* kept).toEqual(system(2));
-    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
   it("show what a host runs and boots, and no report from an agent the config no longer names", () => {
