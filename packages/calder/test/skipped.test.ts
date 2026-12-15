@@ -37,7 +37,7 @@ const task = (
 describe("skipped steps", () => {
   it.live("a deploy that didn't deploy is skipped, not passed, and so is what comes after it", () =>
     Effect.gen(function* () {
-      const { status, jobs, statuses, steps } = yield* drive({
+      const { status, jobs, statuses, steps, history } = yield* drive({
         steps: [task("deploy-mbp"), task("smoke-mbp", ["deploy-mbp"]), task("deploy-m1")],
         result: (name) =>
           name === "deploy-mbp"
@@ -59,6 +59,8 @@ describe("skipped steps", () => {
       expect(statuses.get("calder/deploy-mbp")).toBe(
         "warning: skipped: mbp is offline; a later run deploys it",
       );
+      expect(history.filter((h) => h.startsWith("calder: failure"))).toEqual([]);
+      expect(statuses.get("calder")).toMatch(/^success/);
     }),
   );
 

@@ -11,7 +11,14 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -19,6 +26,7 @@ import { join } from "node:path";
 import { sha256 } from "#/Keys.ts";
 import { nixSettings } from "#/NixSettings.ts";
 import type { Job as JobSpec, JobResult } from "#/Protocol.ts";
+import * as Roots from "#/Roots.ts";
 import * as Remote from "#/controller/Remote.ts";
 import * as Client from "#/worker/Client.ts";
 import { Job } from "#/worker/Client.ts";
@@ -568,6 +576,7 @@ describe("an evaluation on an agent", () => {
       Effect.gen(function* () {
         const { dir, sha } = repository(1);
         const workspaces = mkdtempSync(join(tmpdir(), "calder-evaluator-ws-"));
+        const registered = mkdtempSync(join(tmpdir(), "calder-evaluator-registered-"));
         const drv = "/nix/store/00000000000000000000000000000000-srv-1.drv";
 
         const calls: Array<{
@@ -632,6 +641,13 @@ describe("an evaluation on an agent", () => {
             );
           }
 
+          // `nix build --out-link` of the derivation roots it, as the agent's evaluation asks.
+          if (argv.includes("--out-link")) {
+            const link = argv[argv.indexOf("--out-link") + 1]!;
+            symlinkSync(argv.at(-1)!, link);
+            symlinkSync(link, join(registered, Roots.registration(link)));
+          }
+
           return answer([]);
         });
 
@@ -651,6 +667,7 @@ describe("an evaluation on an agent", () => {
 
         const result = yield* Main.step(spec).pipe(
           Effect.provideService(Job, self(remote)),
+          Effect.provideService(Roots.Registered, registered),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         );
 
