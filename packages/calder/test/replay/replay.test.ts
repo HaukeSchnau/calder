@@ -1,0 +1,217 @@
+// The replay of recorded traffic through the controller's pools and agents (Replay.ts). The live run
+// replays a trace cut.ts cut from the controller's dump, named by CALDER_TRACE, and prints the simulated
+// waits against the recorded ones:
+//   CALDER_TRACE=/srv/agent-share/calder-redesign/traces/dec12-14.json vp test run packages/calder/test/replay
+import { describe, expect, it } from "@effect/vitest";
+import type { Fleet } from "./Fleet.ts";
+import { december } from "./Fleet.ts";
+import { agentsFirst } from "./Placement.ts";
+import { replay } from "./Replay.ts";
+import { error, format, perHour, summarize } from "./Report.ts";
+import { load, type Run, type Step, type Trace } from "./Trace.ts";
+
+const minute = 60_000;
+
+const small: Fleet = {
+  system: "aarch64-linux",
+  host: "controller",
+  slots: { plans: 1, builds: 1, tasks: 1, actions: 1 },
+  jobMemory: null,
+  builders: {},
+  agents: [
+    {
+      name: "agent",
+      platform: "x86_64-linux",
+      slots: 1,
+      builds: 0,
+      memory: null,
+      each: null,
+      headroom: null,
+      evaluates: true,
+      portableOnly: false,
+      pools: ["trusted", "default-branch", "pr", "fork"],
+      host: "agent",
+    },
+  ],
+};
+
+const step = (name: string, queued: number, runs: number, rest: Partial<Step> = {}): Step => ({
+  name,
+  kind: "task",
+  status: "passed",
+  queuedAt: queued * minute,
+  startedAt: queued * minute,
+  finishedAt: (queued + runs) * minute,
+  expected: runs * minute,
+  memory: null,
+  peak: null,
+  system: null,
+  portable: false,
+  critical: false,
+  deps: [],
+  ...rest,
+});
+
+const run = (id: string, steps: ReadonlyArray<Step>, rest: Partial<Run> = {}): Run => ({
+  id,
+  project: id.split("-")[0]!,
+  event: "Push",
+  pool: "default-branch",
+  background: false,
+  createdAt: 0,
+  plannedAt: 0,
+  status: "passed",
+  steps,
+  evaluation: null,
+  ...rest,
+});
+
+const trace = (...runs: ReadonlyArray<Run>): Trace => ({ from: 0, to: 60 * minute, runs });
+
+const waits = (t: Trace, fleet: Fleet = small) =>
+  Object.fromEntries(
+    replay(t, fleet).outcomes.map((o) => [
+      `${o.run.id} ${o.step.name}`,
+      (o.startedAt - o.queuedAt) / minute,
+    ]),
+  );
+
+describe("replay", () => {
+  it("queues a build behind the one that holds the controller's only build slot", () => {
+    const t = trace(
+      run("a-1", [step("build", 0, 10, { kind: "build" })]),
+      run("b-1", [step("build", 1, 5, { kind: "build" })]),
+    );
+
+    expect(waits(t)).toEqual({ "a-1 build": 0, "b-1 build": 9 });
+  });
+
+  it("queues a step as long after its dependency ended as it did, and only once it ended", () => {
+    // The setup waits 4 minutes behind a-1's check for the one task slot. The test queued as the setup
+    // ended, so it queues that much later here; the build queued before then and waits for the setup to end.
+    const t = trace(
+      run("a-1", [step("check", 0, 4)]),
+      run("b-1", [
+        step("install", 0, 2, { kind: "setup" }),
+        step("test", 2, 1, { deps: ["install"] }),
+        step("late", 1, 1, { kind: "build", deps: ["install"] }),
+      ]),
+    );
+
+    const replayed = replay(t, small).outcomes;
+    const test = replayed.find((o) => o.step.name === "test")!;
+
+    expect(waits(t)).toEqual({ "a-1 check": 0, "b-1 install": 4, "b-1 test": 0, "b-1 late": 5 });
+    expect(test.queuedAt).toBe(6 * minute);
+  });
+
+  it("sends a portable task to a free agent, and one that finds it busy to the agent once it frees up", () => {
+    // b-1's task finds the agent busy, so it waits for the controller's slot, which an agent elsewhere
+    // keeps it from for `agentsFirst`; the agent's free slot reaches it within a round of the spill loop.
+    const t = trace(
+      run("a-1", [step("test", 0, 10, { portable: true })]),
+      run("b-1", [step("test", 1, 3, { portable: true })]),
+    );
+
+    const replayed = replay(t, small).outcomes;
+    const b = replayed.find((o) => o.run.id === "b-1")!;
+
+    expect(replayed.map((o) => o.on)).toEqual(["agent", "agent"]);
+    expect(b.startedAt - b.queuedAt - 9 * minute).toBeGreaterThanOrEqual(0);
+    expect(b.startedAt - b.queuedAt - 9 * minute).toBeLessThanOrEqual(5_000);
+  });
+
+  it("gives a portable task the controller's slot once it waited for agents for agentsFirst", () => {
+    const t = trace(
+      run("a-1", [step("test", 0, 60, { portable: true })]),
+      run("b-1", [step("test", 1, 3, { portable: true })]),
+    );
+
+    const b = replay(t, small).outcomes.find((o) => o.run.id === "b-1")!;
+
+    expect(b.on).toBe("tasks");
+    expect(b.startedAt - b.queuedAt).toBeCloseTo(agentsFirst, -4);
+  });
+
+  it("runs a run's evaluation on the agent before its builds, and counts it as the evaluating build's start", () => {
+    // closure evaluates the run for 3 minutes, then builds for 1 once bundle, which it turned out to use,
+    // ended; bundle waits for the evaluation and then for nothing.
+    const t = trace(
+      run(
+        "a-1",
+        [
+          step("closure", 0, 6, { kind: "build", deps: ["bundle"] }),
+          step("bundle", 0, 2, { kind: "build", startedAt: 3 * minute, finishedAt: 5 * minute }),
+        ],
+        {
+          evaluation: {
+            step: "closure",
+            queuedAt: 0,
+            startedAt: 0,
+            finishedAt: 3 * minute,
+            memory: null,
+            peak: null,
+            critical: false,
+            build: 5 * minute,
+          },
+        },
+      ),
+    );
+
+    const replayed = replay(t, small).outcomes;
+    const closure = replayed.find((o) => o.step.name === "closure")!;
+    const bundle = replayed.find((o) => o.step.name === "bundle")!;
+
+    expect(closure).toMatchObject({
+      startedAt: 0,
+      finishedAt: 6 * minute,
+      on: "agent, then builds",
+    });
+    expect(bundle).toMatchObject({ startedAt: 3 * minute, finishedAt: 5 * minute, on: "builds" });
+  });
+
+  it("reports waits per hour of running and fleet's pull requests from plan to their last build", () => {
+    const t = trace(
+      run(
+        "fleet-1",
+        [
+          step("a", 0, 30, { kind: "build", startedAt: 30 * minute, finishedAt: 60 * minute }),
+          step("b", 0, 30, { kind: "build", startedAt: 30 * minute, finishedAt: 60 * minute }),
+        ],
+        { event: "PullRequest", pool: "pr" },
+      ),
+    );
+
+    const summary = summarize(t, replay(t, small).outcomes);
+    const builds = summary.kinds.get("build")!;
+
+    // Recorded, both waited 30 minutes for 30 of running; here b waits for a's slot.
+    expect(perHour(builds, "recorded")).toBe(1);
+    expect(perHour(builds, "simulated")).toBe(0.5);
+    expect(summary.fleetPlanToLastBuild).toEqual({ runs: 1, recorded: 30, simulated: 30 });
+  });
+});
+
+const path = process.env.CALDER_TRACE;
+
+describe.skipIf(path === undefined)("12 to 14 Dec", () => {
+  it("replays the window in under a minute", () => {
+    const recorded = load(path!);
+    const started = performance.now();
+    const { outcomes, ticks } = replay(recorded, december);
+    const seconds = (performance.now() - started) / 1000;
+    const summary = summarize(recorded, outcomes);
+    const f = summary.fleetPlanToLastBuild;
+
+    console.log(
+      [
+        format(summary),
+        `replayed ${outcomes.length} steps on ${ticks} timers in ${seconds.toFixed(1)} s`,
+        `against the baselines: build ${perHour(summary.kinds.get("build")!, "simulated").toFixed(2)} h/h (2.5), task ${perHour(summary.kinds.get("task")!, "simulated").toFixed(2)} h/h (0.5), fleet ${f.simulated.toFixed(1)} min (13.2), ${Math.round(error(f.recorded, f.simulated) * 100)}% off its own recorded median`,
+      ].join("\n"),
+    );
+
+    expect(summary.unfinished).toBe(0);
+    expect(seconds).toBeLessThan(60);
+  });
+});
