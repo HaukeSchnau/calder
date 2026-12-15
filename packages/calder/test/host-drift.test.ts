@@ -10,7 +10,6 @@ vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
 const sys = (n: number) => `/nix/store/${String(n).repeat(32)}-nixos-system-tower`;
 
-/** Generation 7 of tower, promoted at 1 s, which should run sys(1). */
 const want: Hosts.Desired = {
   host: "tower",
   generation: 7,
@@ -50,7 +49,6 @@ const failed = (current: string, rolledBack: boolean): JobResult => {
   };
 };
 
-/** A switch of tower, as `host_applies` keeps it: job-<id>, from `startedAt` to `endedAt` by the controller's clock. */
 const switched = (
   id: number,
   fields: Partial<Hosts.Switch> & Pick<Hosts.Switch, "status" | "result">,
@@ -68,43 +66,35 @@ const switched = (
   ...fields,
 });
 
-/** The apply of generation 7 that left tower on sys(1), from 20 s to 25 s. */
 const applied = switched(2, { status: "applied", result: passed(sys(1)) });
 
-/** What tower's agent last said: it runs and boots `running`, with its record of switches. */
 const kept = (
   running: string,
   record: { readonly pending?: boolean; readonly settled?: string | null } = {},
-  seenAt: number | null = null,
+  unchangedSince: number | null = null,
 ): Hosts.Kept => {
   const system: HostSystem = { running, profile: running, ...record };
 
-  return { host: "tower", agent: "tower", system, reportedAt: 90_000, seenAt };
+  return { host: "tower", agent: "tower", system, reportedAt: 90_000, unchangedSince };
 };
 
 describe("a host's drift", () => {
   it("is none while a reading from before the newest switch ended, however late, shows another system", () => {
-    // Taken before the apply started: the host's record names the switch before it.
     expect(
       Hosts.driftSince(want, [applied], kept(sys(2), { pending: false, settled: "job-1" })),
     ).toBeNull();
-    // Taken while it switched.
     expect(
       Hosts.driftSince(want, [applied], kept(sys(2), { pending: true, settled: "job-1" })),
     ).toBeNull();
-    // Taken after it switched, before it settled: going back would have left the pending record too.
     expect(
       Hosts.driftSince(want, [applied], kept(sys(2), { pending: true, settled: "job-2" })),
     ).toBeNull();
   });
 
   it("shows a system changed after the newest switch ended, by no clock of the host's or the controller's", () => {
-    // The agent's reading arrived while the controller's clock stood an hour behind the apply's end: only
-    // the host's record says the reading came after the apply.
     const after = kept(sys(2), { pending: false, settled: "job-2" }, applied.endedAt! - 3_600_000);
     expect(Hosts.driftSince(want, [applied], after)).toBe(applied.endedAt);
 
-    // With since when the agent has said so, as on a switch by hand days after the apply.
     expect(
       Hosts.driftSince(want, [applied], kept(sys(2), { pending: false, settled: "job-2" }, 80_000)),
     ).toBe(80_000);
@@ -139,7 +129,6 @@ describe("a host's drift", () => {
       result: passed(sys(9)),
     });
 
-    // A drill left the host on its system: since the drill started, not since the apply days before.
     expect(
       Hosts.driftSince(want, [trial, applied], kept(sys(1), { pending: false, settled: "job-2" })),
     ).toBe(trial.startedAt);
@@ -149,13 +138,11 @@ describe("a host's drift", () => {
   });
 
   it("counts a host whose newest switch says nothing as drifting until a reading after it", () => {
-    // Its worker was lost mid-switch: what the host runs is unknown until the reconciler's next attempt.
     const lost = switched(3, { status: "died", reason: "the agent lost its worker", result: null });
     expect(
       Hosts.driftSince(want, [lost, applied], kept(sys(1), { pending: true, settled: "job-2" })),
     ).toBe(lost.startedAt);
 
-    // One that died before it switched, as one whose system the cache lacked, says so in the host's record.
     expect(
       Hosts.driftSince(want, [lost, applied], kept(sys(1), { pending: false, settled: "job-3" })),
     ).toBeNull();
@@ -175,7 +162,6 @@ describe("a host's drift", () => {
       Hosts.driftSince(newer, [back, applied], kept(sys(1), { pending: false, settled: "job-4" })),
     ).toBe(50_000);
     expect(Hosts.driftSince(newer, [back, applied], undefined)).toBe(50_000);
-    // Promoted while the host was away: nothing ran since.
     expect(
       Hosts.driftSince(newer, [applied], kept(sys(1), { pending: false, settled: "job-2" })),
     ).toBe(50_000);

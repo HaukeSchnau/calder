@@ -393,7 +393,7 @@ describe("hostGauges", () => {
       agent,
       system: { running: sys(9), profile: sys(9), pending: false, settled: "job-2" },
       reportedAt: 190_000,
-      seenAt: 150_000,
+      unchangedSince: 150_000,
     });
 
     const drift = (agent: string) =>

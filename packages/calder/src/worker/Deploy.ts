@@ -126,21 +126,27 @@ export const linksAt = (
  * (`pending`), and the job of the last whose worker ended (`settled`), which a reading of the host must name
  * to say more than the switch's own outcome (Hosts `driftSince`). Null where the host has no system.
  */
-export const reading = (on: Pick<Host, "running" | "profile" | "state">): HostSystem | null => {
-  // The record before the links: a switch that settles between the two reads then leaves the record of
-  // before, which names an older job than the controller's newest switch, never the record of after
-  // beside the links of before.
-  const pending = existsSync(join(on.state, "pending"));
-  let settled: string | null = null;
+export const reading = (on: Pick<Host, "running" | "profile" | "state">): HostSystem | null =>
+  linksAfter(recordOf(on.state), on);
+
+const recordOf = (state: string) => {
+  const pending = existsSync(join(state, "pending"));
 
   try {
-    settled = readFileSync(join(on.state, "settled"), "utf8").trim() || null;
-  } catch {}
+    return { pending, settled: readFileSync(join(state, "settled"), "utf8").trim() || null };
+  } catch {
+    return { pending, settled: null };
+  }
+};
 
+const linksAfter = (
+  record: { readonly pending: boolean; readonly settled: string | null },
+  on: Pick<Host, "running" | "profile">,
+): HostSystem | null => {
   const running = on.running();
   const profile = on.profile();
 
-  return running === "" || profile === "" ? null : { running, profile, pending, settled };
+  return running === "" || profile === "" ? null : { running, profile, ...record };
 };
 
 /** Units a switch says it left failed: switch-to-configuration's `warning: the following units failed: a, b`. */
@@ -421,8 +427,6 @@ export const apply = (spec: ApplyJob, on: Host | string = thisHost()) =>
 
     return passed(switched.units.filter((unit) => !spec.probes.units.includes(unit)));
   }).pipe(
-    // Whatever came of it: a reading of the host taken since names this job (`reading`), which tells the
-    // controller it was taken after this switch ended, by no clock.
     Effect.tap(() =>
       Effect.gen(function* () {
         if (typeof on === "string" || on.name !== spec.host) return;

@@ -65,7 +65,6 @@ const work = (reading: HostSystem | null) =>
     system: reading,
   });
 
-/** Generation 7 of tower, promoted at 1 s. */
 const want: Hosts.Desired = {
   host: "tower",
   generation: 7,
@@ -77,7 +76,6 @@ const want: Hosts.Desired = {
   at: 1_000,
 };
 
-/** Generation 7's apply, which left tower on system 1 at `endedAt`. */
 const appliedAt = (endedAt: number): Hosts.Switch => ({
   id: 2,
   job: "job-2",
@@ -106,7 +104,6 @@ const appliedAt = (endedAt: number): Hosts.Switch => ({
   endedAt,
 });
 
-/** A migrated in-memory database that says each time a host's state is written, or a write of it was tried. */
 const database = Effect.gen(function* () {
   const db = new DatabaseSync(":memory:");
   yield* Effect.addFinalizer(() => Effect.sync(() => db.close()));
@@ -131,11 +128,8 @@ const database = Effect.gen(function* () {
   return {
     db,
     sql,
-    /** Waits for the next write of a host's state. */
     written: Queue.take(written),
-    /** Waits for the next write of a host's state that was tried, whether it landed or not. */
     tried: Queue.take(tried),
-    /** What tower's row says it runs. */
     runs: Effect.map(
       Hosts.list.pipe(Effect.provideService(SqlClient.SqlClient, sql)),
       (all) => all.find((s) => s.host === "tower")?.system?.running,
@@ -193,11 +187,6 @@ const hold = (procedure: Hold["procedure"]): Hold => ({
   release: Deferred.makeUnsafe(),
 });
 
-/**
- * An agent's connection of its own to the controller at `path`, open once this returns, so connections
- * made after it are newer. With `held`, its first call of that procedure waits in the agent before it
- * goes out, as a frame buffered on its way does.
- */
 const agent = (path: string, scope: Scope.Scope, held?: Hold) =>
   Effect.gen(function* () {
     const transport = yield* Layer.buildWithScope(
@@ -249,7 +238,6 @@ describe("an agent's reports over its sockets", () => {
       const first = yield* connect(older, system(1));
       yield* c.written;
 
-      // A periodic report on its way from the first process when the agent restarted.
       const buffered = yield* Effect.forkScoped(older.system({ ...auth, system: system(2) }));
       yield* Deferred.await(late.held);
       const newer = yield* agent(c.path, yield* Effect.scope);
@@ -281,7 +269,6 @@ describe("an agent's reports over its sockets", () => {
             Hosts.driftSince({ ...want, system: system(1).running }, [appliedAt(25_000)], row),
         );
 
-        // Read mid-switch by the agent's first process, and held on its way while the agent restarted.
         const late = hold("system");
         const older = yield* agent(c.path, yield* Effect.scope, late);
         yield* connect(older, { ...system(1), settled: "job-1" });
@@ -364,11 +351,9 @@ describe("an agent's reports over its sockets", () => {
 });
 
 describe("an agent's reports, as Agents takes them", () => {
-  /** Agents that record what tower's reports say it runs, through `write`. */
   const recording = (write: (state: Hosts.Report) => Effect.Effect<void>) =>
     Agents.make("key", compatibility, [], null, { tower: "tower" }, write);
 
-  /** Agents that keep what tower's reports say it runs in `records`, each also in `recorded` as it lands. */
   const kept = Effect.gen(function* () {
     const recorded = yield* Queue.unbounded<void>();
     const records: Array<string | undefined> = [];
@@ -411,7 +396,6 @@ describe("an agent's reports, as Agents takes them", () => {
         yield* recorded;
         yield* Fiber.interrupt(newer);
 
-        // Its connect may carry what it read before the newer one did; its next report says what runs now.
         const connected = yield* Queue.unbounded<void>();
 
         yield* working(agents, system(1), 1).pipe(
@@ -474,27 +458,25 @@ describe("a host's kept report", () => {
       yield* write({ ...system(1), pending: true, settled: "job-1" }, 1_000);
       expect(yield* kept).toMatchObject({
         system: { ...system(1), pending: true, settled: "job-1" },
-        seenAt: 1_000,
+        unchangedSince: 1_000,
       });
 
-      // The same system once its switch settled: since when it runs it stays.
       yield* write({ ...system(1), settled: "job-2" }, 2_000);
       expect(yield* kept).toMatchObject({
         system: { ...system(1), settled: "job-2" },
         reportedAt: 2_000,
-        seenAt: 1_000,
+        unchangedSince: 1_000,
       });
 
       yield* write({ ...system(1), profile: system(2).profile }, 3_000);
-      expect((yield* kept)!.seenAt).toBe(3_000);
+      expect((yield* kept)!.unchangedSince).toBe(3_000);
       yield* write(system(2), 4_000);
-      expect((yield* kept)!.seenAt).toBe(4_000);
+      expect((yield* kept)!.unchangedSince).toBe(4_000);
 
-      // Another agent's word is new, whatever it says; an older agent says nothing of switches.
       yield* write({ running: system(2).running, profile: system(2).profile }, 5_000, "mbp");
       expect(yield* kept).toMatchObject({
         system: { running: system(2).running, profile: system(2).profile },
-        seenAt: 5_000,
+        unchangedSince: 5_000,
       });
       expect((yield* kept)!.system).not.toHaveProperty("pending");
     }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),

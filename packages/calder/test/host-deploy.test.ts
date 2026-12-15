@@ -175,9 +175,7 @@ exit "$code"
     state: dir,
     pendingLeft: () => pendingLeft,
     fence: () => fenceLeft,
-    /** The job the host's record names as its last switch that ended, or null. */
     settled: () => settledLeft,
-    /** Runs `spec` as the worker would. */
     apply: (spec: ApplyJob, on: Deploy.Host = host) => ran(Deploy.apply(spec, on)),
   };
 };

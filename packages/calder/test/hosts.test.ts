@@ -136,7 +136,7 @@ describe("host states", () => {
             agent: "tower",
             system: system(1),
             reportedAt: expect.any(Number),
-            seenAt: expect.any(Number),
+            unchangedSince: expect.any(Number),
           },
         ]);
 
@@ -180,7 +180,14 @@ describe("host states", () => {
 
   it("show what a host runs and boots, and no report from an agent the config no longer names", () => {
     const now = 10 * 60_000;
-    const report = { host: "tower", agent: "tower", reportedAt: now - 60_000, seenAt: null };
+
+    const report = {
+      host: "tower",
+      agent: "tower",
+      reportedAt: now - 60_000,
+      unchangedSince: null,
+    };
+
     const at = { name: "tower", connected: false, leftAt: now - 120_000 };
 
     expect(
@@ -268,8 +275,6 @@ describe("host states", () => {
       Deploy.reading({ ...Deploy.linksAt(join(dir, "missing"), join(dir, "profile")), state }),
     ).toBeNull();
 
-    // A switch that ends while the links are read: the reading keeps the record from before it, which
-    // doesn't name the switch, and never the record of after beside the links of before.
     const ending = () => {
       rmSync(join(state, "pending"));
       writeFileSync(join(state, "settled"), "job-2");

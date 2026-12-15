@@ -760,7 +760,6 @@ export const run = (options: Options) =>
       );
     }
 
-    /** What the host it deploys runs and boots, with its record of their switches. */
     const hostSystem = () =>
       Deploy.reading({ ...Deploy.linksAt(), state: Deploy.stateOf(options.workspaces) });
 

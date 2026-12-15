@@ -72,6 +72,12 @@ interface Connection {
   readonly socket: number;
 }
 
+/** A call that carries a host's system: the socket it came on, and when it arrived among all such calls. */
+interface Arrival {
+  readonly socket: number;
+  readonly at: number;
+}
+
 /** Where a job's worker runs and what of its agent it takes, which a restarted controller takes over (`adopt`). */
 export interface Placement {
   readonly agent: string;
@@ -597,36 +603,26 @@ export const make = (
   const graced = new Set<string>();
   // Bumped on every connect, so a grace timer knows whether its agent came back.
   const generations = new Map<string, number>();
-  /** Each agent's newest socket it worked on in this controller run. */
-  const newest = new Map<string, number>();
-  /** Counts the calls that carry a host's system as they arrive, on every socket (`connect`, `system`). */
+  const newestSocket = new Map<string, number>();
   let arrivals = 0;
-  /** The socket and arrival of the last report recorded of each agent's host. */
-  const recorded = new Map<string, { readonly socket: number; readonly at: number }>();
+  const lastRecorded = new Map<string, Arrival>();
   const recording = Semaphore.makeUnsafe(1);
 
-  /**
-   * Records a report of the host an agent deploys, unless it no longer says what the host runs: it came on a
-   * socket other than the one the agent works on now, such as one an older process of it left, or a call
-   * that arrived later on that socket was recorded already. No clock decides it, and after a restart the
-   * first report recorded replaces what the last controller kept. One at a time, so the check holds for
-   * the write; a write that fails stops none after it.
-   */
-  const recordIf = (
-    name: string,
-    arrival: { readonly socket: number; readonly at: number },
-    state: Hosts.Report,
-  ) =>
+  const fromAnotherSocket = (name: string, arrival: Arrival) =>
+    connections.get(name)?.socket !== arrival.socket;
+
+  const arrivedBeforeLastRecorded = (name: string, arrival: Arrival) => {
+    const last = lastRecorded.get(name);
+
+    return last?.socket === arrival.socket && last.at > arrival.at;
+  };
+
+  const recordUnlessSuperseded = (name: string, arrival: Arrival, state: Hosts.Report) =>
     recording.withPermits(1)(
       Effect.suspend(() => {
-        const last = recorded.get(name);
-
-        if (
-          connections.get(name)?.socket !== arrival.socket ||
-          (last?.socket === arrival.socket && last.at > arrival.at)
-        )
+        if (fromAnotherSocket(name, arrival) || arrivedBeforeLastRecorded(name, arrival))
           return Effect.void;
-        recorded.set(name, arrival);
+        lastRecorded.set(name, arrival);
 
         return report(state);
       }),
@@ -1926,8 +1922,7 @@ export const make = (
             Effect.gen(function* () {
               const previous = connections.get(auth.name);
 
-              // Only a process that started before the one on the newer socket, or a call it sent before,
-              // comes on an older one. The stream ends by its queue: this effect's own failure ends nothing.
+              // The stream ends by its queue: this effect's own failure ends nothing.
               if (previous !== undefined && previous.socket > socket) {
                 yield* Queue.fail(
                   orders,
@@ -1997,11 +1992,9 @@ export const make = (
               };
 
               connections.set(auth.name, connection);
-              // One that comes back on an older socket after the newer one left may carry what it read before
-              // the newer one did: its periodic reports tell what its host runs.
-              const latest = socket >= (newest.get(auth.name) ?? socket);
+              const onNewestSocket = socket >= (newestSocket.get(auth.name) ?? socket);
 
-              if (latest) newest.set(auth.name, socket);
+              if (onNewestSocket) newestSocket.set(auth.name, socket);
               const compatible = agent.compatibility === version;
               graced.delete(auth.name);
 
@@ -2108,8 +2101,8 @@ export const make = (
               );
 
               // After the finalizer, so an agent that drops while this writes still leaves.
-              if (deploys !== null && latest)
-                yield* recordIf(auth.name, arrival, {
+              if (deploys !== null && onNewestSocket)
+                yield* recordUnlessSuperseded(auth.name, arrival, {
                   host: deploys,
                   agent: auth.name,
                   system: agent.system ?? null,
@@ -2138,7 +2131,7 @@ export const make = (
             const deploys = connections.get(auth.name)?.deploys ?? null;
 
             if (deploys !== null)
-              yield* recordIf(auth.name, arrival, {
+              yield* recordUnlessSuperseded(auth.name, arrival, {
                 host: deploys,
                 agent: auth.name,
                 system,

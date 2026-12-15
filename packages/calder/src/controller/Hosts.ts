@@ -1,4 +1,5 @@
 import type { Domain } from "@calder-ci/api";
+import { Deploy } from "@calder-ci/core";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -8,7 +9,6 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
-import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -28,6 +28,7 @@ import { Live } from "./Live.ts";
 import * as Rows from "./Rows.ts";
 import * as StepLog from "./StepLog.ts";
 import { Telemetry } from "./Telemetry.ts";
+import * as Values from "#/Values.ts";
 
 /** What a host's deploying agent reported: null `system` when it sent none. */
 export interface Report {
@@ -40,12 +41,12 @@ export interface Report {
 /** A host's last report as `host_states` keeps it. */
 export interface Kept extends Report {
   /** Since when its agent has said it runs and boots what it says now, by the controller's clock, or null. */
-  readonly seenAt: number | null;
+  readonly unchangedSince: number | null;
 }
 
 /**
- * Records what `agent`, the one that deploys `host`, reported (Agents orders its reports). `seen_at` stays
- * while the host runs and boots the same.
+ * Records what `agent`, the one that deploys `host`, reported (Agents orders its reports). `unchanged_since`
+ * stays while the same agent says the host runs and boots the same.
  */
 export const report = (state: Report) =>
   Effect.gen(function* () {
@@ -53,14 +54,14 @@ export const report = (state: Report) =>
     const { host, agent, system, reportedAt } = state;
     const pending = system?.pending === undefined ? null : system.pending ? 1 : 0;
 
-    yield* sql`insert into host_states (host, running, profile, pending, settled, agent, reported_at, seen_at)
+    yield* sql`insert into host_states (host, running, profile, pending, settled, agent, reported_at, unchanged_since)
       values (${host}, ${system?.running ?? null}, ${system?.profile ?? null}, ${pending},
         ${system?.settled ?? null}, ${agent}, ${reportedAt}, ${reportedAt})
       on conflict (host) do update set running = excluded.running, profile = excluded.profile,
         pending = excluded.pending, settled = excluded.settled, agent = excluded.agent,
         reported_at = excluded.reported_at,
-        seen_at = case when excluded.agent = host_states.agent and excluded.running is host_states.running
-          and excluded.profile is host_states.profile then host_states.seen_at else excluded.seen_at end`;
+        unchanged_since = case when excluded.agent = host_states.agent and excluded.running is host_states.running
+          and excluded.profile is host_states.profile then host_states.unchanged_since else excluded.unchanged_since end`;
   });
 
 /** A host's newest promotion: what it should run. */
@@ -202,26 +203,22 @@ const appliesOf = (host: string, generation: number) =>
     return rows.map(switchOf);
   });
 
-const isDeployed = Schema.is(Schema.Struct({ value: Schema.Struct({ current: Schema.String }) }));
+const leftOn = (result: JobResult | null) => {
+  if (result?._tag === "Passed") {
+    const value = Values.decode(result.value);
 
-const isDeployFailed = Schema.is(
-  Schema.Struct({ value: Schema.Struct({ current: Schema.String, rolledBack: Schema.Boolean }) }),
-);
-
-/**
- * What a switch's outcome says its host runs and boots once it ended, as Values encodes it. A deploy stands
- * only once both name its system, and going back checks both; a failure that didn't go back leaves the
- * profile unknown (null), and a worker that died or was lost says nothing.
- */
-const leftOn = (result: JobResult | null) =>
-  result?._tag === "Passed" && isDeployed(result.value)
-    ? { running: result.value.value.current, profile: result.value.value.current }
-    : result?._tag === "Failed" && isDeployFailed(result.error)
-      ? {
-          running: result.error.value.current,
-          profile: result.error.value.rolledBack ? result.error.value.current : null,
-        }
+    return value instanceof Deploy.Deployed
+      ? { running: value.current, profile: value.current }
       : null;
+  }
+
+  if (result?._tag !== "Failed") return null;
+  const error = Values.decode(result.error);
+
+  return error instanceof Deploy.DeployFailed
+    ? { running: error.current, profile: error.rolledBack ? error.current : null }
+    : null;
+};
 
 /**
  * Since when a host hasn't run what it should, or null while it does or should run nothing. What it runs is
@@ -260,7 +257,7 @@ export const driftSince = (
     want.at,
     newest[applied]?.endedAt ?? 0,
     applied > 0 ? newest[applied - 1]!.startedAt : 0,
-    counts ? (kept?.seenAt ?? 0) : 0,
+    counts ? (kept?.unchangedSince ?? 0) : 0,
   );
 };
 
@@ -340,8 +337,8 @@ export const list = Effect.gen(function* () {
     settled: string | null;
     agent: string;
     reported_at: number;
-    seen_at: number | null;
-  }>`select host, running, profile, pending, settled, agent, reported_at, seen_at from host_states
+    unchanged_since: number | null;
+  }>`select host, running, profile, pending, settled, agent, reported_at, unchanged_since from host_states
     order by host`;
 
   return rows.map((r): Kept => ({
@@ -356,7 +353,7 @@ export const list = Effect.gen(function* () {
             ...(r.pending === null ? {} : { pending: r.pending === 1, settled: r.settled }),
           },
     reportedAt: r.reported_at,
-    seenAt: r.seen_at,
+    unchangedSince: r.unchanged_since,
   }));
 });
 
