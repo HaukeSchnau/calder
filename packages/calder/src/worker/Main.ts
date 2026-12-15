@@ -367,10 +367,6 @@ export const step = (spec: Extract<JobSpec, { readonly _tag: "Step" }>) =>
       return yield* evaluated.pipe(Effect.provideService(FetchEnv, fetching), withOwnNix);
     }
 
-    // A host deploy runs Calder's own code as the agent's user, which may switch the host, so it never
-    // loads the pipeline: everything it needs comes with the job.
-    if (spec.deploy !== undefined) return yield* Deploy.host(spec, spec.deploy);
-
     const project = yield* Load.project(yield* pipelineDir(spec, sdkPath).pipe(Effect.orDie));
     const step = yield* Load.step(project, spec.step);
     const def = step.def;

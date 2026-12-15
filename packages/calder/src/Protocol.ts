@@ -5,6 +5,7 @@
  * for their platform, and those call the same RPCs over a WebSocket.
  */
 import { Domain } from "@calder-ci/api";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Rpc from "effect/rpc/Rpc";
@@ -28,6 +29,8 @@ export const DeploySpec = Schema.Struct({
   probes: Probes,
   /** A trial (`Deploy.trial`), which the host's reconciler runs. Older plans lack it. */
   trial: Schema.optional(Schema.Boolean),
+  /** A promotion that passes without waiting for its apply (`Deploy.promote`). Older plans lack it. */
+  promote: Schema.optional(Schema.Boolean),
 });
 
 export const PlannedStep = Schema.Struct({
@@ -348,8 +351,9 @@ export const StepJob = Schema.TaggedStruct("Step", {
   /** For a task with `each`: the files this job checks. */
   files: Schema.NullOr(Schema.Array(Schema.String)),
   /**
-   * For a host deploy: the host, the system's store path and the probes. Only the agent that deploys the
-   * host gets the job, and its worker runs it without the pipeline.
+   * A host deploy's host, system and probes, as controllers before promotions placed it on the agent that
+   * deploys the host. Read only from the jobs such a controller journaled, which switch their host until
+   * they end (Hosts `deploying`).
    */
   deploy: Schema.optional(
     Schema.Struct({ host: Schema.String, system: Schema.String, probes: Probes }),
@@ -410,6 +414,9 @@ export const ApplyJob = Schema.TaggedStruct("Apply", {
 });
 
 export type ApplyJob = typeof ApplyJob.Type;
+
+/** How long an Apply job's worker may take to realise its system from the binary cache (worker/Deploy.ts). */
+export const realiseWithin = Duration.hours(1);
 
 export const Job = Schema.Union([PlanJob, StepJob, GenerateJob, RegenerateJob, ApplyJob]);
 

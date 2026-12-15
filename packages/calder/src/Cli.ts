@@ -159,10 +159,14 @@ export const lastSwitch = (a: Domain.HostApply | null | undefined, now: number) 
         a.endedAt === null ? `for ${span(now - a.startedAt)}` : ago(now - a.endedAt)
       }`;
 
+/** What a host should run, as the run that promoted its newest generation: `wants fleet-12`. Empty before any. */
+export const wanted = (h: Domain.HostState) =>
+  h.desired === null || h.desired === undefined ? "" : `wants ${h.desired.run}`;
+
 /**
- * A host's row for people: its agent's connection, what it runs and boots, when its agent said so, and its
- * last switch its reconciler started. `unknown` when its agent sent no system, as one from before agents
- * reported it.
+ * A host's row for people: its agent's connection, what it runs and boots, when its agent said so, where
+ * it stands against its newest promotion, and the last switch its reconciler started. `unknown` when its
+ * agent sent no system, as one from before agents reported it.
  */
 export const hostRow = (h: Domain.HostState, now: number) => [
   h.host,
@@ -177,6 +181,7 @@ export const hostRow = (h: Domain.HostState, now: number) => [
           h.profile === h.running ? "boots it" : `boots ${h.profile}`,
           `reported ${ago(now - h.reportedAt)}`,
         ]),
+  wanted(h),
   lastSwitch(h.apply, now),
 ];
 

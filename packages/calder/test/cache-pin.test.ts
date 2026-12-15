@@ -35,8 +35,14 @@ const gone = `/nix/store/${"a".repeat(32)}-gone`;
  */
 const fake = (
   served: ReadonlyArray<string>,
-  options: { readonly fails?: boolean; readonly slow?: string; readonly sleep?: number } = {},
+  options: {
+    readonly fails?: boolean;
+    readonly slow?: string;
+    readonly sleep?: number;
+    readonly unanswered?: number;
+  } = {},
 ) => {
+  let unanswered = options.unanswered ?? 0;
   const dir = mkdtempSync(join(tmpdir(), "calder-pin-"));
   const asked = join(dir, "asked");
   const command = join(dir, "nix-cache-publish");
@@ -65,9 +71,12 @@ const fake = (
               HttpClientResponse.fromWeb(
                 request,
                 new Response(null, {
-                  status: served.some((p) => request.url.endsWith(`/${hashOf(p)}.narinfo`))
-                    ? 200
-                    : 404,
+                  status:
+                    unanswered-- > 0
+                      ? 502
+                      : served.some((p) => request.url.endsWith(`/${hashOf(p)}.narinfo`))
+                        ? 200
+                        : 404,
                 }),
               ),
             ),
@@ -114,6 +123,34 @@ describe("a pin in the binary cache", () => {
       expect(cache.asked()).toEqual([]);
     }).pipe(Effect.provide(cache.layer));
   });
+
+  it.live("asks again when the cache doesn't answer whether it serves a path", () => {
+    const cache = fake([here!], { unanswered: 2 });
+
+    return Effect.gen(function* () {
+      expect(yield* (yield* Cache).pin("host-mbp", here!)).toBe(true);
+      expect(cache.asked()).toEqual([`--pin-only host-mbp ${here}`]);
+    }).pipe(Effect.provide(cache.layer));
+  });
+
+  it.live(
+    "counts a path the cache never said it lacks as one a host may fetch, so its deploy goes on",
+    () => {
+      const cache = fake([], { unanswered: 3 });
+
+      return Effect.gen(function* () {
+        const exit = yield* Effect.exit((yield* Cache).pin("host-mbp", gone));
+
+        expect(exit).toEqual(
+          Exit.fail({
+            reason: `the binary cache didn't say whether it serves ${gone}, and this host's store doesn't have it`,
+            served: true,
+          }),
+        );
+        expect(cache.asked()).toEqual([]);
+      }).pipe(Effect.provide(cache.layer));
+    },
+  );
 
   it.live("fails with what the cache said, and whether it serves the path, when a pin fails", () =>
     Effect.gen(function* () {

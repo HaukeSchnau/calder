@@ -470,16 +470,16 @@ export const Project = Schema.Struct({
 
 export type Project = typeof Project.Type;
 
-/** A switch a host's reconciler started: a trial (`Deploy.trial`) for now. */
+/** A switch a host's reconciler started: an apply of a promoted generation, or a trial (`Deploy.trial`). */
 export const HostApply = Schema.Struct({
   kind: Schema.Literals(["apply", "trial"]),
   system: Schema.String,
-  /** The fence it ran under. */
+  /** The generation it applied, or the fence a trial ran under. */
   generation: Schema.Number,
   status: Schema.Literals(["applying", "applied", "failed", "died"]),
   /** Why it failed or died, or "". */
   reason: Schema.String,
-  /** A trial's run and step. */
+  /** The run and step whose log it writes: a trial's, or the promotion's of the generation it applied. */
   run: Schema.NullOr(Schema.String),
   step: Schema.NullOr(Schema.String),
   startedAt: Schema.Number,
@@ -504,6 +504,18 @@ export const HostState = Schema.Struct({
   reportedAt: Schema.NullOr(Schema.Number),
   /** The last switch its reconciler started, or null. Older controllers send none. */
   apply: Schema.optional(Schema.NullOr(HostApply)),
+  /** What it should run: its newest promotion, or null before any. Older controllers send none. */
+  desired: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        generation: Schema.Number,
+        system: Schema.String,
+        run: Schema.String,
+        step: Schema.String,
+        at: Schema.Number,
+      }),
+    ),
+  ),
 });
 
 export type HostState = typeof HostState.Type;

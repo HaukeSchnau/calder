@@ -431,7 +431,12 @@ export const handlers = UiRpcs.toLayer(
               config.agents?.deploys ?? {},
               yield* db(Hosts.list),
               usage,
-              yield* db(Hosts.lastApplies),
+              new Map(
+                yield* Effect.forEach(Object.keys(config.agents?.deploys ?? {}), (host) =>
+                  Effect.map(db(Hosts.switches(host)), (newest) => [host, newest] as const),
+                ),
+              ),
+              yield* db(Hosts.desired),
             ),
           } satisfies Domain.Overview;
         }),

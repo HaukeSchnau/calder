@@ -68,8 +68,8 @@ export const backoff = (attempt: number) =>
  * head is ahead, and whether the head's push run ended without deploying it. While it failed on its deploy's critical path, it
  * reruns that run once its backoff passed, unless the project opts out; a failed check isn't retried, and
  * a step that exited with its `noRetryCode` starts no rerun, though one another step starts repeats it. Nor
- * does a host deploy whose switch or probes failed (`DeployFailed`), since a rerun would switch the host to
- * the same system and back again, or that the controller refused (`DeployRefused`). Nor does a step whose
+ * does a host deploy whose switch or probes failed (`DeployFailed`), since a rerun would promote the same
+ * system and switch the host to it and back again, or that the controller refused (`DeployRefused`). Nor does a step whose
  * worker died for a secret its project lacks, which only the controller's config can give it: hummel reran
  * its TestFlight upload 108 times in 9 days for want of one.
  */

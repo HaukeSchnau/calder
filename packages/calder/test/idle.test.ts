@@ -207,7 +207,7 @@ describe("what a restart of the controller cuts off", () => {
           })
           .pipe(Effect.forkScoped);
         yield* Deferred.await(placed);
-        service.active()[0]!.lease = { project: "host:mbp", app: "infra", targets: null };
+        service.active()[0]!.lease = { project: "infra#testflight", app: "infra", targets: null };
 
         const agent = (state: Pick<AgentUsage, "connected" | "graced">) =>
           away({
@@ -215,7 +215,7 @@ describe("what a restart of the controller cuts off", () => {
             agentOf: () => "m1",
           });
 
-        const held = ["infra-912 deploy-mbp holds the deploy lease host:mbp"];
+        const held = ["infra-912 deploy-mbp holds the deploy lease infra#testflight"];
         expect(busy(service.active(), agent({ connected: true, graced: false }))).toEqual(held);
         // Agents drop out for seconds many times an hour; the job runs on meanwhile.
         expect(busy(service.active(), agent({ connected: false, graced: true }))).toEqual(held);

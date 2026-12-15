@@ -2,6 +2,7 @@ import type { Domain } from "@calder-ci/api";
 import { useAtomValue } from "@effect/atom-react";
 import { agentWaitsAtom } from "./data.ts";
 import { ago, article, storeName } from "./format.ts";
+import { href } from "./route.ts";
 import { useNow } from "./ui.tsx";
 
 const Meter = ({ used, max }: { readonly used: number; readonly max: number }) => (
@@ -115,8 +116,8 @@ export function HostSlots({
 
 /**
  * The hosts agents deploy: whether each one's agent is connected, the system it runs, the one it boots
- * when that differs, when its agent reported them, and the last switch its reconciler started. Absent from
- * older controllers.
+ * when that differs, when its agent reported them, the run whose generation it should run, and the last
+ * switch its reconciler started, linked to its log. Absent from older controllers.
  */
 export function Hosts({ hosts }: { readonly hosts: ReadonlyArray<Domain.HostState> }) {
   const now = useNow();
@@ -159,18 +160,35 @@ export function Hosts({ hosts }: { readonly hosts: ReadonlyArray<Domain.HostStat
           <span className="h-at dim tnum">
             {h.reportedAt === null ? "" : ago(h.reportedAt, now)}
           </span>
-          <span
-            className={h.apply?.status === "died" ? "h-apply heat" : "h-apply dim"}
-            data-tip={
-              h.apply === null || h.apply === undefined || h.apply.reason === ""
-                ? undefined
-                : h.apply.reason
-            }
-          >
-            {h.apply === null || h.apply === undefined
-              ? ""
-              : `${h.apply.kind}${h.apply.step === null ? "" : ` ${h.apply.step}`} ${h.apply.status} ${ago(h.apply.endedAt ?? h.apply.startedAt, now)}`}
-          </span>
+          {h.desired === null || h.desired === undefined ? (
+            <span className="h-want" />
+          ) : (
+            <span
+              className="h-want dim"
+              data-tip={`generation ${h.desired.generation} of ${h.desired.run} ${h.desired.step}: ${h.desired.system}`}
+            >
+              wants {h.desired.run}
+            </span>
+          )}
+          {h.apply === null || h.apply === undefined ? (
+            <span className="h-apply" />
+          ) : (
+            <a
+              className={
+                h.apply.status === "died" || h.apply.status === "failed"
+                  ? "h-apply heat"
+                  : "h-apply dim"
+              }
+              href={
+                h.apply.run === null
+                  ? undefined
+                  : href({ page: "run", id: h.apply.run, step: h.apply.step })
+              }
+              data-tip={h.apply.reason === "" ? undefined : h.apply.reason}
+            >
+              {`${h.apply.kind}${h.apply.step === null ? "" : ` ${h.apply.step}`} ${h.apply.status} ${ago(h.apply.endedAt ?? h.apply.startedAt, now)}`}
+            </a>
+          )}
         </div>
       ))}
     </section>

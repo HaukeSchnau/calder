@@ -1,6 +1,7 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 import * as HttpClient from "effect/http/HttpClient";
 import { existsSync } from "node:fs";
@@ -22,7 +23,10 @@ export const pinName = (text: string) =>
 export const leavesHost = (targets: ReadonlyArray<string>, host: string) =>
   targets.some((t) => hostOf(t) !== host);
 
-/** Why a pin failed, and whether the cache serves the path anyway, so that only the pin's retention is missing. */
+/**
+ * Why a pin failed, and whether the cache serves the path anyway, so that only the pin's retention is missing:
+ * also when the cache didn't say, so a host away from a slow cache still gets the deploy it may fetch.
+ */
 export interface PinFailed {
   readonly reason: string;
   readonly served: boolean;
@@ -79,6 +83,23 @@ export const layer = Layer.effect(Cache)(
       );
     };
 
+    const lookup = (path: string) => {
+      const hash = hashOf(path);
+
+      if (hash === undefined) return Effect.succeed(false);
+
+      return http.head(`${url}/${hash}.narinfo`).pipe(
+        Effect.timeout("20 seconds"),
+        Effect.flatMap((r) =>
+          r.status === 200 || r.status === 404
+            ? Effect.succeed(r.status === 200)
+            : Effect.fail(new Error(`the binary cache answered ${r.status}`)),
+        ),
+        Effect.retry({ times: 2, schedule: Schedule.spaced("2 seconds") }),
+        Effect.orElseSucceed(() => undefined),
+      );
+    };
+
     const send = (argv: ReadonlyArray<string>, urgent: boolean) => {
       const queue = urgent
         ? <A, E, R>(effect: Effect.Effect<A, E, R>) => effect
@@ -121,18 +142,25 @@ export const layer = Layer.effect(Cache)(
         return once
           .withPermits(1)(
             Effect.gen(function* () {
-              const served = yield* has(path);
-              const failed = (e: Exec.ExecError) => ({ reason: e.message, served });
+              const served = yield* lookup(path);
 
-              if (served)
+              const failed = (e: Exec.ExecError) => ({
+                reason: e.message,
+                served: served !== false,
+              });
+
+              if (served === true)
                 return yield* send([...command, "--pin-only", name, path], true).pipe(
                   Effect.mapError(failed),
                 );
 
               if (!existsSync(path))
                 return yield* Effect.fail({
-                  reason: `the binary cache doesn't serve ${path}, and this host's store doesn't have it`,
-                  served,
+                  reason:
+                    served === undefined
+                      ? `the binary cache didn't say whether it serves ${path}, and this host's store doesn't have it`
+                      : `the binary cache doesn't serve ${path}, and this host's store doesn't have it`,
+                  served: served !== false,
                 });
               yield* send([...command, "--pin", name, path], true).pipe(Effect.mapError(failed));
             }),

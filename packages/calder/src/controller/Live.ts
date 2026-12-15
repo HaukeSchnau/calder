@@ -55,6 +55,8 @@ export class Live extends Context.Service<
     readonly changes: Stream.Stream<Domain.Change>;
     readonly append: (runId: string, line: Domain.LogLine) => void;
     readonly finish: (runId: string, step: string) => void;
+    /** Whether `finish` ended the step's lines, and none came since. */
+    readonly finished: (runId: string, step: string) => boolean;
     readonly lines: (runId: string, step?: string) => ReadonlyArray<Domain.LogLine>;
     /**
      * Lines of a step, or of every step of the run including those that start later, as they arrive,
@@ -132,6 +134,7 @@ export const layer = Layer.effect(Live)(
           if (buffers.get(id(runId, step)) === b && b.done) buffers.delete(id(runId, step));
         }, 15 * 60_000);
       },
+      finished: (runId, step) => buffers.get(id(runId, step))?.done === true,
       lines: (runId, step) =>
         matching(runId, step)
           .flatMap((b) => b.lines)

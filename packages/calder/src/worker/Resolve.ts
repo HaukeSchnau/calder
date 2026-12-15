@@ -2540,6 +2540,7 @@ export const resolve = (
                     withinMs: Duration.toMillis(def.probes.within),
                   },
                   ...(def.trial === true ? { trial: true } : {}),
+                  ...(def.promote === true ? { promote: true } : {}),
                 },
               };
             case "Action":

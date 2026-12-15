@@ -14,19 +14,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as Exec from "#/Exec.ts";
-import type { Job as JobSpec, JobResult } from "#/Protocol.ts";
+import type { JobResult } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
 import { Job } from "#/worker/Client.ts";
 import * as Deploy from "#/worker/Deploy.ts";
 
 const old = `/nix/store/${"a".repeat(32)}-nixos-system-tower-old`;
 const next = `/nix/store/${"b".repeat(32)}-nixos-system-tower-new`;
-const revision = "c".repeat(40);
-
-type Lease =
-  | { _tag: "Held"; fence: number }
-  | { _tag: "Replaced"; by: number }
-  | { _tag: "Stale"; reason: string };
 
 /**
  * The tower with a real switch command, a script that points the host's link at the system it gets, says
@@ -37,7 +31,6 @@ const tower = (options: {
   readonly codes?: Record<string, number>;
   readonly active?: ReadonlyArray<string>;
   readonly answering?: (calls: ReadonlyArray<string>) => ReadonlyArray<string>;
-  readonly lease?: Lease;
   readonly fence?: number;
   readonly runs?: string;
   readonly realise?: Effect.Effect<void, string>;
@@ -105,38 +98,17 @@ exit "$code"
     reaches: Effect.sync(() => options.reaches === undefined || options.reaches(switched())),
   };
 
-  const rpc: Array<string> = [];
   const log: Array<string> = [];
-
-  const client = {
-    fleetAcquire: () =>
-      Effect.sync(() => rpc.push("acquire")).pipe(
-        Effect.as({
-          ...(options.lease ?? { _tag: "Held", fence: 9 }),
-          targets: [],
-          unreachable: [],
-        }),
-      ),
-    fleetRelease: () => Effect.sync(() => void rpc.push("release")),
-    gitHead: () => Effect.succeed(revision),
-    cachePublish: ({ path }: { readonly path: string }) =>
-      Effect.sync(() => void rpc.push(`publish ${path}`)),
-  };
 
   const self = {
     id: "job",
     token: "token",
     remote: { url: "http://controller", workspaces: dir },
-    client,
+    client: {},
     emit: () => Effect.void,
     log: (_stream: string, text: string) => Effect.sync(() => void log.push(text)),
     flush: Effect.void,
   } as unknown as Job["Service"];
-
-  const job = {
-    step: "deploy-tower",
-    run: { project: "infra", revision, branch: "main", event: { _tag: "Push", branch: "main" } },
-  } as unknown as Extract<JobSpec, { _tag: "Step" }>;
 
   let fenceLeft = "";
 
@@ -156,14 +128,19 @@ exit "$code"
       ),
     );
 
-  const deploy = (probes: { units?: ReadonlyArray<string>; urls?: ReadonlyArray<string> } = {}) =>
+  const deploy = (
+    probes: { units?: ReadonlyArray<string>; urls?: ReadonlyArray<string> } = {},
+    generation = 9,
+  ) =>
     ran(
-      Deploy.host(
-        job,
+      Deploy.apply(
         {
+          _tag: "Apply",
           host: "tower",
+          fence: generation,
           system: next,
           probes: { units: probes.units ?? [], urls: probes.urls ?? [], withinMs: 300 },
+          trial: null,
         },
         host,
       ),
@@ -189,8 +166,9 @@ exit "$code"
     deploy,
     trial,
     calls,
-    rpc,
     log,
+    /** The host's state directory, where its record of fences is. */
+    state: dir,
     pendingLeft: () => pendingLeft,
     fence: () => fenceLeft,
   };
@@ -225,7 +203,7 @@ describe("a host deploy on the host's agent", () => {
         failedUnits: [],
       });
       expect(t.calls()).toEqual([next]);
-      expect(t.rpc).toEqual(["acquire", `publish ${next}`, "release"]);
+      expect(t.fence()).toBe("9");
       expect(t.log).toContain(`activating ${next}`);
     }),
   );
@@ -330,24 +308,65 @@ describe("a host deploy on the host's agent", () => {
       }),
   );
 
-  it.live("doesn't deploy once a newer run took the host's lease", () =>
-    Effect.gen(function* () {
-      const t = tower({ lease: { _tag: "Replaced", by: 12 } });
-      const result = yield* t.deploy();
+  it.live(
+    "doesn't go back over a newer deploy that took the host since, as after it outlived its apply",
+    () =>
+      Effect.gen(function* () {
+        let state = "";
 
-      expect(result).toEqual({
-        _tag: "Skipped",
-        reason: "#12 took deploy-tower's deploy lease, so this older run doesn't deploy",
+        // The probe after the switch fails, and meanwhile a newer generation's worker recorded its fence.
+        const t = tower({
+          answering: () => {
+            writeFileSync(join(state, "fence"), "12");
+
+            return [];
+          },
+        });
+
+        state = t.state;
+
+        const result = yield* t.deploy({ urls: ["https://ci.test/health"] });
+
+        expect(value(result)).toMatchObject({
+          reason:
+            "https://ci.test/health doesn't answer 2xx; a newer deploy of tower (fence 12) took it since, so it doesn't go back",
+          rolledBack: false,
+        });
+        expect(t.calls()).toEqual([next]);
+      }),
+  );
+
+  it.live("doesn't switch once a newer deploy took the host while it realised the system", () =>
+    Effect.gen(function* () {
+      let state = "";
+      const t = tower({ realise: Effect.sync(() => writeFileSync(join(state, "fence"), "12")) });
+      state = t.state;
+
+      expect(yield* t.deploy()).toEqual({
+        _tag: "Died",
+        message: "a newer deploy of tower (fence 12) took it since, so it doesn't switch",
       });
       expect(t.calls()).toEqual([]);
-      expect(t.rpc).toEqual(["acquire", "release"]);
     }),
   );
 
-  it.live("refuses a lease older than the newest the host deployed with", () =>
+  it.live("switches over a record that holds no fence a deploy could have written", () =>
     Effect.gen(function* () {
-      const t = tower({ fence: 10, lease: { _tag: "Held", fence: 9 } });
-      const result = yield* t.deploy();
+      for (const record of ["Infinity", "not a fence"]) {
+        const t = tower({});
+        writeFileSync(join(t.state, "fence"), record);
+
+        expect((yield* t.deploy())._tag).toBe("Passed");
+        expect(t.calls()).toEqual([next]);
+        expect(t.fence()).toBe("9");
+      }
+    }),
+  );
+
+  it.live("refuses a generation older than the newest the host deployed with", () =>
+    Effect.gen(function* () {
+      const t = tower({ fence: 10 });
+      const result = yield* t.deploy({}, 9);
 
       expect(result).toEqual({
         _tag: "Died",
@@ -367,9 +386,28 @@ describe("a host deploy on the host's agent", () => {
         expect(result._tag).toBe("Passed");
         expect(t.calls()).toEqual([next]);
         expect(t.fence()).toBe("10");
-        expect(t.rpc).toEqual([]);
         expect(t.log).toContain(`a trial of ${next} under tower's fence 10`);
       }),
+  );
+
+  it.live(
+    "never writes its fence for a trial, so the host refuses none of its later generations",
+    () =>
+      Effect.gen(function* () {
+        const t = tower({ fence: 10 });
+
+        expect((yield* t.trial(12))._tag).toBe("Passed");
+        expect(t.fence()).toBe("10");
+      }),
+  );
+
+  it.live("takes the same generation again, as when its apply runs again after it died", () =>
+    Effect.gen(function* () {
+      const t = tower({ fence: 9 });
+
+      expect((yield* t.deploy({}, 9))._tag).toBe("Passed");
+      expect(t.calls()).toEqual([next]);
+    }),
   );
 
   it.live("refuses a trial under a fence older than the host's", () =>

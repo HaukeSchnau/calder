@@ -1,8 +1,7 @@
 // Random traces against the host reconciler (Hosts.ts), the real service on a real database, in a world that
 // outlives the controller: a host with its fence file and at most one switch, its agent that comes and goes,
-// the jobs journal, and `Deploy.host`'s lease deploys, which take turns with the reconciler's switches. A
-// restart drops everything the controller held in memory and starts a new one over the same database.
-// Ported from the P3 prototype's check.mjs (bookmark prototype/p3-host-reconciler).
+// and the jobs journal. A restart drops everything the controller held in memory and starts a new one over
+// the same database. Ported from the P3 prototype's check.mjs (bookmark prototype/p3-host-reconciler).
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -15,7 +14,6 @@ import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 import { DatabaseSync } from "node:sqlite";
 import { vi } from "vite-plus/test";
-import * as Counters from "#/controller/Counters.ts";
 import { migrations } from "#/controller/Db.ts";
 import * as Hosts from "#/controller/Hosts.ts";
 import type { ApplyJob, JobResult } from "#/Protocol.ts";
@@ -38,8 +36,8 @@ interface Worker {
 interface Switch {
   readonly job: string;
   readonly system: string;
-  /** The trial it runs, or null for a lease deploy. */
   readonly trial: string | null;
+  readonly generation: number;
 }
 
 const passed: JobResult = { _tag: "Passed", value: null, outputs: {}, key: null };
@@ -53,6 +51,15 @@ const failed: JobResult = {
   outputs: {},
 };
 
+const probes = { units: [], urls: [], withinMs: 1000 };
+
+const quiet = {
+  deploying: () => [],
+  log: () => () => Effect.void,
+  abandon: () => Effect.void,
+  pin: () => Effect.void,
+} satisfies Partial<Hosts.World>;
+
 const events = [
   "trial",
   "cancel",
@@ -62,9 +69,12 @@ const events = [
   "switch fail",
   "switch lost",
   "restart",
-  "lease deploy",
+  "promote",
+  "deploy",
   "retry",
   "hasty cancel",
+  "promote crash",
+  "placed unheard",
 ] as const;
 
 type Event = (typeof events)[number];
@@ -85,7 +95,7 @@ const trace = (seed: number, steps: number) =>
     const random = (n: number) => {
       state = (state * 1103515245 + 12345) & 0x7fffffff;
 
-      return state % n;
+      return Math.floor((state / 0x80000000) * n);
     };
 
     // ------------------------------------------------------------------------ the world
@@ -96,12 +106,14 @@ const trace = (seed: number, steps: number) =>
     const starts = new Map<string, number>();
     const ended = new Map<string, How>();
     const trialFences: Array<number> = [];
-    let drawn = 0;
     let jobs = 0;
-    let leases = 0;
-    let lease: { holder: string; switching: boolean } | null = null;
-    let leaseFree = Deferred.makeUnsafe<void>();
-    Deferred.doneUnsafe(leaseFree, Exit.void);
+    let promotions = 0;
+    /** The system the binary cache keeps as the host's pin. */
+    let pinned: string | undefined;
+
+    const generations = new Map<number, { readonly system: string; readonly ends: Array<How> }>();
+    const applied: Array<number> = [];
+    const waits = new Map<string, { readonly generation: number; outcome?: JobResult | null }>();
 
     // The steps that asked for trials: what each got, and how each is cancelled.
     const asked: Array<string> = [];
@@ -123,6 +135,18 @@ const trace = (seed: number, steps: number) =>
       readonly followers: Map<string, Deferred.Deferred<JobResult>>;
       hosts: Hosts.Hosts["Service"] | undefined;
     }
+
+    const newest = () => Math.max(0, ...generations.keys());
+
+    const synced = Effect.gen(function* () {
+      const rows = yield* sql<{
+        generation: number;
+        system: string;
+      }>`select generation, system from host_generations order by generation`.pipe(Effect.orDie);
+
+      for (const { generation, system } of rows)
+        if (!generations.has(generation)) generations.set(generation, { system, ends: [] });
+    });
 
     /** Hands each worker's result, or its loss, to the controller that follows it, while the agent is connected. */
     const deliver = (now: Incarnation) =>
@@ -159,11 +183,18 @@ const trace = (seed: number, steps: number) =>
       // Each trial is its own run's, and leaves the host's fence as it was.
       const trial = worker.spec.trial?.run ?? null;
 
-      if (trial === null) host.fence = worker.spec.fence;
-      else trialFences.push(worker.spec.fence);
+      if (trial === null) {
+        host.fence = worker.spec.fence;
+        applied.push(worker.spec.fence);
+      } else trialFences.push(worker.spec.fence);
 
       if (trial !== null) starts.set(trial, (starts.get(trial) ?? 0) + 1);
-      host.switching = { job: id, system: worker.spec.system, trial };
+      host.switching = {
+        job: id,
+        system: worker.spec.system,
+        trial,
+        generation: worker.spec.fence,
+      };
     };
 
     /** Agents journals the placement, then tells the reconciler, then the agent: a withdrawal may come between. */
@@ -222,6 +253,9 @@ const trace = (seed: number, steps: number) =>
       };
 
       const world: Hosts.World = {
+        ...quiet,
+        abandon: (id) => Effect.sync(() => void journal.delete(id)),
+        pin: (_host, system) => Effect.sync(() => void (pinned = system)),
         run: (spec, options) =>
           Effect.gen(function* () {
             // Jobs journals the job before an agent may take it.
@@ -269,11 +303,9 @@ const trace = (seed: number, steps: number) =>
             return yield* Deferred.await(done);
           }),
         forget: (id) => Effect.sync(() => void journal.delete(id)),
-        leased: () => lease !== null,
-        unleased: () => Effect.suspend(() => Deferred.await(leaseFree)),
       };
 
-      now.hosts = yield* Hosts.make(world).pipe(
+      now.hosts = yield* Hosts.make(world, () => 0).pipe(
         Effect.provideService(Scope.Scope, scope),
         Effect.provideService(SqlClient.SqlClient, sql),
       );
@@ -295,7 +327,7 @@ const trace = (seed: number, steps: number) =>
         .hosts!.trial({
           host: "tower",
           system: `sys-${key}`,
-          probes: { units: [], urls: [], withinMs: 1000 },
+          probes,
           run: key,
           step: "drill",
           publish: Effect.undefined,
@@ -309,30 +341,49 @@ const trace = (seed: number, steps: number) =>
           Effect.forkIn(now.scope),
         );
 
-    /** `Deploy.host`'s worker once it holds the host's lease: waits for the reconciler, then switches under a new fence. */
-    const deployWhenIdle = Effect.suspend(() =>
-      now.hosts!.idle("tower", Effect.void).pipe(
-        Effect.andThen(
-          Effect.gen(function* () {
-            if (lease === null || lease.switching) return;
+    /** With `cut`, the promotion's second branch check, after its pin, completes `cut` and never answers. */
+    const promote = (
+      key: string,
+      number: number,
+      waiting: boolean,
+      cut?: Deferred.Deferred<void>,
+    ) =>
+      Effect.gen(function* () {
+        let checks = 0;
 
-            const fence = yield* Counters.nextAtLeast("fence:host:tower", 0).pipe(
-              Effect.provideService(SqlClient.SqlClient, sql),
-              Effect.orDie,
-            );
+        const promoted = yield* now.hosts!.promote({
+          host: "tower",
+          system: `sys-${key}`,
+          probes,
+          project: "fleet",
+          run: { id: key, number, revision: "r" },
+          step: "deploy-tower",
+          stale: Effect.suspend(() =>
+            cut === undefined || checks++ === 0
+              ? Effect.undefined
+              : Deferred.succeed(cut, undefined).pipe(Effect.andThen(Effect.never)),
+          ),
+          pin: (system) => Effect.sync(() => void (pinned = system)).pipe(Effect.as(undefined)),
+          stop: Effect.never,
+        });
 
-            drawn = Math.max(drawn, fence);
+        if (promoted._tag !== "Promoted")
+          return void broken.push(`${key} wasn't promoted: ${promoted._tag}`);
 
-            if (host.switching !== null)
-              broken.push(`${lease.holder} started while ${host.switching.job} switches`);
-            host.fence = fence;
-            lease.switching = true;
-            host.switching = { job: lease.holder, system: `sys-${lease.holder}`, trial: null };
-          }),
-        ),
-        Effect.forkIn(now.scope),
-      ),
-    );
+        if (!waiting) return;
+        const wait = waits.get(key) ?? { generation: promoted.generation };
+        waits.set(key, wait);
+
+        const outcome = yield* now.hosts!.applied({
+          host: "tower",
+          generation: promoted.generation,
+          onStart: Effect.void,
+          onWaiting: () => Effect.void,
+          stop: Effect.never,
+        });
+
+        wait.outcome = outcome;
+      }).pipe(Effect.forkIn(now.scope));
 
     const endSwitch = (how: How) =>
       Effect.gen(function* () {
@@ -344,13 +395,9 @@ const trace = (seed: number, steps: number) =>
         if (how === "ok") host.running = sw.system;
 
         if (sw.trial === null) {
-          lease = null;
-          yield* Deferred.succeed(leaseFree, undefined);
-
-          return;
-        }
-
-        ended.set(sw.trial, how);
+          yield* synced;
+          generations.get(sw.generation)?.ends.push(how);
+        } else ended.set(sw.trial, how);
         const worker = journal.get(sw.job);
 
         if (worker === undefined) return;
@@ -398,6 +445,34 @@ const trace = (seed: number, steps: number) =>
             return yield* cancel(asked.at(-1)!);
           }
 
+          case "promote":
+          case "deploy": {
+            promotions++;
+            yield* promote(`fleet-${promotions}`, promotions, event === "deploy");
+
+            return;
+          }
+
+          case "promote crash": {
+            // Its pin lands, and the controller stops before the promotion is recorded.
+            promotions++;
+            const cut = Deferred.makeUnsafe<void>();
+            yield* promote(`fleet-${promotions}`, promotions, false, cut);
+            yield* Deferred.await(cut);
+
+            return yield* act("restart");
+          }
+
+          case "placed unheard": {
+            // Agents journaled the placement, and the controller stopped before its row and its agent heard.
+            const first = now.waiting.shift();
+
+            if (first === undefined) return;
+            journal.get(first.id)!.placed = true;
+
+            return yield* act("restart");
+          }
+
           case "connect":
             if (connected) return;
             connected = true;
@@ -421,7 +496,8 @@ const trace = (seed: number, steps: number) =>
 
             for (const key of asked.filter((k) => !outcomes.has(k))) yield* ask(key);
 
-            if (lease !== null && !lease.switching) yield* deployWhenIdle;
+            for (const [key, wait] of waits)
+              if (wait.outcome === undefined) yield* promote(key, Number(key.slice(6)), true);
 
             return;
           }
@@ -445,13 +521,6 @@ const trace = (seed: number, steps: number) =>
 
             return yield* ask(key);
           }
-
-          case "lease deploy":
-            if (lease !== null) return;
-            lease = { holder: `lease-${++leases}`, switching: false };
-            leaseFree = Deferred.makeUnsafe<void>();
-
-            return yield* deployWhenIdle;
         }
       });
 
@@ -460,12 +529,23 @@ const trace = (seed: number, steps: number) =>
 
       if (host.fence < before) found.push(`the host's fence went from ${before} to ${host.fence}`);
 
-      if (host.fence > drawn)
-        found.push(`the host's fence ${host.fence} is newer than any deploy drew (${drawn})`);
+      if (host.fence > newest())
+        found.push(`the host's fence ${host.fence} is newer than any promotion drew (${newest()})`);
 
       for (const fence of trialFences)
-        if (fence > drawn)
-          found.push(`a trial ran under fence ${fence}, which no deploy drew (${drawn})`);
+        if (fence > newest())
+          found.push(`a trial ran under fence ${fence}, which no promotion drew (${newest()})`);
+
+      for (let i = 1; i < applied.length; i++)
+        if (applied[i]! < applied[i - 1]!)
+          found.push(`generation ${applied[i]} started after ${applied[i - 1]}`);
+
+      for (const [generation, { ends }] of generations) {
+        const fail = ends.indexOf("fail");
+
+        if (fail >= 0 && applied.filter((g) => g === generation).length > fail + 1)
+          found.push(`generation ${generation} switched again after it failed`);
+      }
 
       // At most once per attempt of its step: since its last retry, or ever.
       for (const [key, count] of starts)
@@ -487,6 +567,25 @@ const trace = (seed: number, steps: number) =>
           found.push(`${key}'s retry got an outcome without a new trial`);
       }
 
+      for (const [key, { generation, outcome }] of waits) {
+        const ends = generations.get(generation)?.ends ?? [];
+
+        if (outcome?._tag === "Passed" && !ends.includes("ok"))
+          found.push(
+            `${key} passed, but generation ${generation}'s switches ended ${ends.join(", ") || "never"}`,
+          );
+
+        if (outcome?._tag === "Failed" && !ends.includes("fail"))
+          found.push(
+            `${key} failed, but generation ${generation}'s switches ended ${ends.join(", ") || "never"}`,
+          );
+
+        if (outcome?._tag === "Skipped" && (ends.includes("ok") || ends.includes("fail")))
+          found.push(
+            `${key} gave way, though generation ${generation}'s switch ended ${ends.join(", ")}`,
+          );
+      }
+
       return found.length === 0 ? [] : [`${found.join("; ")} after ${history.join(" > ")}`];
     };
 
@@ -498,6 +597,7 @@ const trace = (seed: number, steps: number) =>
       history.push(event);
       yield* act(event);
       yield* settle;
+      yield* synced;
       const found = check(before, history);
 
       if (found.length > 0) return found;
@@ -506,20 +606,44 @@ const trace = (seed: number, steps: number) =>
     // The host comes back and stays, and every switch passes.
     yield* act("connect");
 
-    for (
-      let i = 0;
-      i < 20 && (host.switching !== null || asked.some((k) => !outcomes.has(k)));
-      i++
-    ) {
+    const quiet_ = () =>
+      host.switching === null &&
+      asked.every((k) => outcomes.has(k)) &&
+      [...waits.values()].every((w) => w.outcome !== undefined);
+
+    for (let i = 0; i < 40 && !quiet_(); i++) {
       yield* settle;
       yield* endSwitch("ok");
       yield* settle;
     }
 
+    for (let i = 0; i < 4; i++) {
+      yield* settle;
+      yield* endSwitch("ok");
+    }
+
+    yield* settle;
+    yield* synced;
     const found = check(host.fence, history);
     const open = asked.filter((key) => !outcomes.has(key));
 
     if (open.length > 0) found.push(`${open.join(", ")} never ended after ${history.join(" > ")}`);
+    const waiting = [...waits].filter(([, w]) => w.outcome === undefined).map(([key]) => key);
+
+    if (waiting.length > 0)
+      found.push(`${waiting.join(", ")} still wait after ${history.join(" > ")}`);
+
+    const want = generations.get(newest());
+
+    if (want !== undefined && pinned !== want.system)
+      found.push(
+        `the host's pin names ${pinned}, not generation ${newest()}'s ${want.system}, after ${history.join(" > ")}`,
+      );
+
+    if (want !== undefined && !want.ends.includes("fail") && host.running !== want.system)
+      found.push(
+        `tower runs ${host.running}, not generation ${newest()}'s ${want.system}, after ${history.join(" > ")}`,
+      );
 
     const [applying] = yield* sql<{
       n: number;
@@ -584,8 +708,7 @@ describe("the host reconciler", () => {
           adopted: () => [],
           reattach: () => Effect.die(new Error("nothing to adopt")),
           forget: () => Effect.void,
-          leased: () => false,
-          unleased: () => Effect.void,
+          ...quiet,
         }).pipe(
           Effect.provideService(Scope.Scope, yield* Scope.Scope),
           Effect.provideService(SqlClient.SqlClient, sql),
@@ -661,7 +784,15 @@ describe("the host reconciler", () => {
         yield* sql`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at)
           values ('tower', 'trial', 0, ${apply("fleet-3").system}, 'job-forgotten', 'fleet-3', 'drill-tower', 'applying', 0)`;
 
-        // Two workers the last controller placed, which asked for their jobs only after the restart.
+        // Two workers the last controller placed, whose agents heard of them, and which asked for their jobs
+        // only after the restart.
+        for (const [job, run] of [
+          ["job-old", "fleet-1"],
+          ["job-cancelled", "fleet-2"],
+        ])
+          yield* sql`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at)
+            values ('tower', 'trial', 0, ${apply(run!).system}, ${job!}, ${run!}, 'drill-tower', 'applying', 0)`;
+
         const neverStarted = Deferred.makeUnsafe<null>();
         const asked: Array<Deferred.Deferred<JobResult>> = [];
         const started = yield* Queue.unbounded<string>();
@@ -681,8 +812,7 @@ describe("the host reconciler", () => {
           ],
           reattach: () => Deferred.await(neverStarted),
           forget: () => Effect.void,
-          leased: () => false,
-          unleased: () => Effect.void,
+          ...quiet,
         }).pipe(
           Effect.provideService(Scope.Scope, yield* Scope.Scope),
           Effect.provideService(SqlClient.SqlClient, sql),
@@ -760,14 +890,17 @@ describe("the host reconciler", () => {
           trial: { run: "fleet-2", step: "drill-tower" },
         };
 
+        // Its agent took the adopted one, whose row the last controller wrote.
+        yield* sql`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at)
+          values ('tower', 'trial', 0, ${apply.system}, 'job-adopted', 'fleet-2', 'drill-tower', 'applying', 0)`;
+
         // Jobs fails writing a new job, and following one a restart left.
         const hosts = yield* Hosts.make({
           run: () => Effect.die(full),
           adopted: () => [{ id: "job-adopted", spec: apply }],
           reattach: () => Effect.die(full),
           forget: () => Effect.void,
-          leased: () => false,
-          unleased: () => Effect.void,
+          ...quiet,
         }).pipe(
           Effect.provideService(Scope.Scope, yield* Scope.Scope),
           Effect.provideService(SqlClient.SqlClient, sql),

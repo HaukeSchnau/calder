@@ -167,11 +167,11 @@ const holding = (dir: string) =>
 
 /**
  * Keeps the builds a deploy read in the store after its run ends, until the same step of this run or a newer one
- * deploys (`releaseDeploy`). A run's own roots go when it ends, but what it built may deploy in a later run: infra's
- * hourly run deploys a host that was asleep, and a promotion that failed runs again hours later. Without a root,
- * srv-2's nightly collection deletes it in between, and the later run fetches it from the binary cache, if that still
- * has it, or builds it again. A step keeps one run's builds, the newest's, since no later run deploys an older one's.
- * Paths this store doesn't hold are left out.
+ * deploys (`releaseDeploy`). A run's own roots go when it ends, but what it built may deploy in a later run: a
+ * promotion that failed runs again hours later. Without a root, srv-2's nightly collection deletes it in between,
+ * and the later run fetches it from the binary cache, if that still has it, or builds it again. A step keeps one
+ * run's builds, the newest's, since no later run deploys an older one's. Host deploys keep none: the binary cache
+ * keeps their system as the host's pin. Paths this store doesn't hold are left out.
  */
 export const holdDeploy = (
   stateDir: string,
@@ -224,8 +224,8 @@ export const releaseDeploy = (stateDir: string, project: string, step: string, r
   });
 
 /**
- * Drops what steps kept (`holdDeploy`) that no run reached for `days`, such as the deploy of a host that left the
- * fleet. A step that still deploys keeps its builds afresh in every run that reaches it, such as infra's hourly one.
+ * Drops what steps kept (`holdDeploy`) that no run reached for `days`, such as a project's that stopped deploying.
+ * A step that still deploys keeps its builds afresh in every run that reaches it.
  */
 export const sweepDeploys = (stateDir: string, days: number) =>
   Effect.try(() => {
