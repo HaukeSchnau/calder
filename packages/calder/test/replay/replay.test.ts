@@ -2,6 +2,7 @@
 // replays a trace cut.ts cut from the controller's dump, named by CALDER_TRACE, and prints the simulated
 // waits against the recorded ones, and fails where one of the three it was built to match is more than 25% off:
 //   CALDER_TRACE=/srv/agent-share/calder-redesign/traces/dec12-14.json vp test run packages/calder/test/replay --silent=false
+// Without CALDER_TRACE the two live tests skip; `--reporter=verbose` prints why.
 import { describe, expect, it } from "@effect/vitest";
 import type { Fleet } from "./Fleet.ts";
 import { december } from "./Fleet.ts";
@@ -128,6 +129,12 @@ describe("replay", () => {
     expect(replayed.map((o) => o.on)).toEqual(["agent", "agent"]);
     expect(b.startedAt - b.queuedAt - 9 * minute).toBeGreaterThanOrEqual(0);
     expect(b.startedAt - b.queuedAt - 9 * minute).toBeLessThanOrEqual(5_000);
+  });
+
+  it("sends a task for another system to an agent of that system, never to the controller's slots", () => {
+    const t = trace(run("a-1", [step("test", 0, 3, { system: "x86_64-linux" })]));
+
+    expect(replay(t, small).outcomes.map((o) => o.on)).toEqual(["agent"]);
   });
 
   it("leaves an agent that admits by its host's memory less room while its jobs hold memory", () => {

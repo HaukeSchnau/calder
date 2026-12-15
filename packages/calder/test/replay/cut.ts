@@ -251,7 +251,13 @@ for (const { run, steps } of details.values()) {
     deps: [...new Set(depsOf(s))],
   }));
 
-  if (traced.length === 0) continue;
+  if (traced.length === 0) {
+    const e = logged.get(run.id);
+
+    if (e !== undefined) dropped.push(`${run.id} ${e.step}: its run has no step the trace replays`);
+    continue;
+  }
+
   const evaluation = evaluationOf(run, steps, traced);
 
   runs.push({
