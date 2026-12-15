@@ -24,12 +24,13 @@ interface Follower {
 }
 
 /**
- * A run's or a step's lines: `live`'s, and those of `stored` that aren't live's stored copies. Live keeps a
- * step's output only for a while after it ends, so a run's later steps can still be there when its earlier
- * ones are only in storage. And it has a step only from the first line this controller saw, so a step a
- * restart adopted has its earlier lines only in storage, as do a sharded step's lines that another shard's
- * worker sent across the restart. Each stored line matches at most one live line, as storage keeps a batch
- * that a worker sent again to the next controller twice.
+ * A run's or a step's lines: `stored`'s in storage's order, and those of `live` storage doesn't have yet.
+ * Live keeps a step's output only for a while after it ends, so a run's later steps can still be there when
+ * its earlier ones are only in storage. And it has a step only from the first line this controller saw, so
+ * a step a restart adopted has its earlier lines only in storage, as do a sharded step's lines that another
+ * shard's worker sent across the restart. Each live line matches at most one stored line, as storage keeps
+ * a batch that a worker sent again to the next controller twice. A live line storage doesn't have yet
+ * arrived after the stored lines of its millisecond.
  */
 export const combine = (
   live: ReadonlyArray<Domain.LogLine>,
@@ -40,17 +41,16 @@ export const combine = (
 
   const copies = new Map<string, number>();
 
-  for (const l of live) copies.set(key(l), (copies.get(key(l)) ?? 0) + 1);
+  for (const l of stored) copies.set(key(l), (copies.get(key(l)) ?? 0) + 1);
 
-  const only = stored.filter((l) => {
+  const pending = live.filter((l) => {
     const n = copies.get(key(l)) ?? 0;
     copies.set(key(l), n - 1);
 
     return n <= 0;
   });
 
-  // Lines only storage has came first: before the restart, or from a batch Live never saw.
-  return [...only, ...live].toSorted((a, b) => a.timestamp - b.timestamp);
+  return [...stored, ...pending].toSorted((a, b) => a.timestamp - b.timestamp);
 };
 
 /**

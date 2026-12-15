@@ -24,7 +24,7 @@ import * as Ui from "#/controller/Ui.ts";
 import { Runs } from "#/controller/Workflow.ts";
 import { config } from "./config.ts";
 import { insertRun, insertStep } from "./sqlite.ts";
-import { layer as sqlite } from "./sqlite.ts";
+import { layer as sqlite, layerWith } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -136,5 +136,78 @@ describe("a step a restart of the controller adopted", () => {
 
       expect(yield* read(live, unreachable, "deploy")).toEqual(all);
     }).pipe(Effect.provide(sqlite)),
+  );
+});
+
+describe("a step's log", () => {
+  it.live(
+    "keeps storage's order for a host's late output in the millisecond of the step's last line",
+    () =>
+      Effect.gen(function* () {
+        const telemetry = hub();
+        yield* insertRun("app-1", { at: Date.now(), status: "running" });
+        yield* insertStep("app-1", "deploy", { status: "running", started: Date.now() });
+        const run = (yield* Rows.loadRun("app-1"))!;
+        const event = { _tag: "Log", stream: "stdout" } as const;
+
+        yield* StepLog.logTo(yield* start, telemetry)(run, "deploy", "s", null)({
+          ...event,
+          text: "before restart",
+          timestamp: Date.now(),
+        });
+        yield* Effect.sleep("2 millis");
+        const live = yield* start;
+        const at = Date.now();
+
+        const write = (runs: boolean, text: string) =>
+          StepLog.logTo(live, telemetry)(run, "deploy", "s", null, Effect.succeed(runs))({
+            ...event,
+            text,
+            timestamp: at,
+          });
+
+        yield* write(true, "last line while running");
+        live.finish(run.id, "deploy");
+        // A host's apply goes on after its step ended; its lines reach only storage (StepLog `runs`).
+        yield* write(false, "late host output");
+
+        const expected = ["before restart", "last line while running", "late host output"];
+        expect(yield* read(live, telemetry, "deploy")).toEqual(expected);
+        expect(yield* read(live, telemetry)).toEqual(expected);
+      }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.live(
+    "reads from storage when Live lets go of the step while the read looks up its start",
+    () => {
+      let expire: (() => void) | undefined;
+
+      // Live's 15-minute retention ends during the step's query.
+      const db = layerWith({
+        around: (query, statement) =>
+          query.startsWith("select * from steps where run_id =")
+            ? Effect.sync(() => expire?.()).pipe(Effect.andThen(statement))
+            : statement,
+      });
+
+      return Effect.gen(function* () {
+        const telemetry = hub();
+        const live = yield* start;
+        yield* Effect.sleep("2 millis");
+        yield* insertRun("app-1", { at: Date.now(), status: "running" });
+        yield* insertStep("app-1", "deploy", { status: "passed", started: Date.now() });
+        yield* print(live, telemetry, 1, 2);
+
+        const timers = vi.spyOn(globalThis, "setTimeout").mockImplementationOnce((f) => {
+          expire = () => f();
+
+          return 0 as never;
+        });
+
+        live.finish("app-1", "deploy");
+        timers.mockRestore();
+        expect(yield* read(live, telemetry, "deploy")).toEqual(["line 1", "line 2"]);
+      }).pipe(Effect.provide(db));
+    },
   );
 });

@@ -89,6 +89,13 @@ describe("a run's lines", () => {
       "realising mbp",
       "building mbp",
     ]);
+
+    // Storage has the first of two lines of one millisecond so far.
+    const pending = [line("qa", "ingested", 5), line("qa", "not yet", 5)];
+    expect(Live.combine(pending, [pending[0]!]).map((l) => l.text)).toEqual([
+      "ingested",
+      "not yet",
+    ]);
   });
 
   it("keep stored lines of a step that live's start doesn't cover", () => {
@@ -114,10 +121,28 @@ describe("a run's lines", () => {
     ]);
   });
 
+  it.effect("keep a stored line Live dropped at its cap, beside one of the same millisecond", () =>
+    Effect.gen(function* () {
+      const live = yield* Live.Live;
+
+      const lines = [
+        line("mbp", "first of its millisecond", 1),
+        line("mbp", "second of its millisecond", 1),
+        ...Array.from({ length: 19_999 }, (_, i) => line("mbp", `line ${i}`, 2 + i)),
+      ];
+
+      for (const l of lines) live.append("calder-7", l);
+      expect(live.lines("calder-7", "mbp")[0]!.text).toBe("second of its millisecond");
+      expect(Live.combine(live.lines("calder-7", "mbp"), lines)).toEqual(lines);
+    }).pipe(Effect.provide(Live.layer)),
+  );
+
   it("match each stored line to one live line", () => {
     // A step printed the same line twice in one millisecond, once on each side of the restart.
     const live = [line("mbp", ".", 4)];
     const stored = [line("mbp", ".", 4), line("mbp", ".", 4)];
     expect(Live.combine(live, stored).map((l) => l.text)).toEqual([".", "."]);
+    // Storage has the first only so far.
+    expect(Live.combine([...live, ...live], [live[0]!]).map((l) => l.text)).toEqual([".", "."]);
   });
 });

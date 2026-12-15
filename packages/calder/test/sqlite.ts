@@ -110,18 +110,24 @@ export const clientOf = (
     });
   });
 
-/** A fresh in-memory database with the controller's schema. */
-export const layer = Layer.effect(SqlClient.SqlClient)(
-  Effect.gen(function* () {
-    const sql = yield* client;
-    yield* Migrator.make({})({
-      loader: Migrator.fromRecord(migrations),
-      table: "calder_migrations",
-    }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
+/** A fresh in-memory database with the controller's schema, whose statements run through `options`. */
+export const layerWith = (options: Parameters<typeof clientOf>[1]) =>
+  Layer.effect(SqlClient.SqlClient)(
+    Effect.gen(function* () {
+      const db = new DatabaseSync(":memory:");
+      yield* Effect.addFinalizer(() => Effect.sync(() => db.close()));
+      const sql = yield* clientOf(db, options);
+      yield* Migrator.make({})({
+        loader: Migrator.fromRecord(migrations),
+        table: "calder_migrations",
+      }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
 
-    return sql;
-  }),
-).pipe(Layer.provide(Reactivity.layer));
+      return sql;
+    }),
+  ).pipe(Layer.provide(Reactivity.layer));
+
+/** A fresh in-memory database with the controller's schema. */
+export const layer = layerWith({});
 
 /** A finished run `<project>-<number>` of a push to main, created and finished `at`. */
 export const insertRun = (
