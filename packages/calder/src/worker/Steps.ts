@@ -458,6 +458,9 @@ export const evaluate = (job: StepJob, what: NonNullable<StepJob["evaluate"]>) =
     } satisfies JobResult;
   }).pipe(
     Effect.flatMap((result) => pushed(result)),
+    Effect.catchTags({
+      Unrooted: (e) => Effect.succeed({ _tag: "Died", message: e.message } satisfies JobResult),
+    }),
     withDerivationRoots,
   );
 

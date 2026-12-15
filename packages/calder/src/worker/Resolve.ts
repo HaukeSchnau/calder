@@ -23,7 +23,7 @@ import { randomBytes } from "node:crypto";
 import * as Exec from "#/Exec.ts";
 import { sha256 } from "#/Keys.ts";
 import { nixSettings } from "#/NixSettings.ts";
-import { rootDerivations } from "#/Roots.ts";
+import { held, rootDerivations } from "#/Roots.ts";
 import { malformed, only } from "#/StorePaths.ts";
 import {
   appAttr,
@@ -569,8 +569,10 @@ export const derivations = (
   });
 
 /**
- * On an agent, evaluates once more the attributes whose derivation a collection took before it had a root:
- * `nix eval` can exit, and stop holding what it wrote, before the worker has rooted its last reports.
+ * On an agent, evaluates once more the attributes whose derivation has no root, as a collection took it or
+ * its root failed: `nix eval` can exit, and stop holding what it wrote, before the worker has rooted its last
+ * reports. The retry may evaluate one to another derivation, so its footprints replace theirs. Fails when one
+ * still has no root.
  */
 const evaluatedAgain = (
   result: Evaluated,
@@ -578,46 +580,69 @@ const evaluatedAgain = (
   log: Log,
 ) =>
   Effect.gen(function* () {
-    if ((yield* DerivationRoots) === null) return result;
+    const dir = yield* DerivationRoots;
 
-    const invalid = yield* invalidAmong(
-      [...result.derivations.values()].flatMap((d) => (d === null ? [] : [d.drv])),
-    );
+    if (dir === null) return result;
 
-    const lost = [...result.derivations].flatMap(([attr, d]) =>
-      d !== null && invalid.has(d.drv) ? [attr] : [],
-    );
+    const unrooted = (evaluated: Evaluated) =>
+      Effect.map(held(dir), (roots) =>
+        [...evaluated.derivations].flatMap(([attr, d]) =>
+          d !== null && !roots.has(d.drv) ? [attr] : [],
+        ),
+      );
 
-    if (lost.length === 0) return result;
+    const lost = new Set(yield* unrooted(result));
+
+    if (lost.size === 0) return result;
     yield* log(
-      `a collection took the derivations of ${lost.length} attributes before they had a root, so they are evaluated again`,
+      `the derivations of ${lost.size} attributes have no root, as a collection took them or their root failed, so they are evaluated again`,
     );
-    const again = yield* of(lost);
+    const again = yield* of([...lost]);
+    const peak = Math.max(result.peak ?? 0, again.peak ?? 0);
 
-    return {
-      ...result,
+    const recorded = merge(
+      result.recorded && {
+        ...result.recorded,
+        evaluations: result.recorded.evaluations.filter((e) => !lost.has(e.attr)),
+      },
+      again.recorded && {
+        footprints: again.recorded.footprints.map((f) => ({ ...f, id: `again-${f.id}` })),
+        evaluations: again.recorded.evaluations.map((e) => ({
+          ...e,
+          footprint: `again-${e.footprint}`,
+        })),
+      },
+    );
+
+    const merged: Evaluated = {
       derivations: new Map([
-        ...[...result.derivations].filter(([attr]) => !lost.includes(attr)),
+        ...[...result.derivations].filter(([attr]) => !lost.has(attr)),
         ...again.derivations,
       ]),
       errors: new Map([...result.errors, ...again.errors]),
       tooLarge: new Map([...result.tooLarge, ...again.tooLarge]),
-    } satisfies Evaluated;
+      ...(recorded === undefined ? {} : { recorded }),
+      ...(peak === 0 ? {} : { peak }),
+    };
+
+    const still = yield* unrooted(merged);
+
+    if (still.length > 0) return yield* Unrooted.make({ attrs: still });
+
+    return merged;
   });
 
-/** Of `drvs`, those this store doesn't hold. */
-const invalidAmong = (drvs: ReadonlyArray<string>) =>
-  drvs.length === 0
-    ? Effect.succeed(new Set<string>())
-    : Exec.exec(["nix-store", "--check-validity", "--print-invalid", ...only(drvs)]).pipe(
-        Effect.map(
-          (checked) =>
-            new Set([
-              ...drvs.filter((d) => only([d]).length === 0),
-              ...checked.stdout.split("\n").filter(Boolean),
-            ]),
-        ),
-      );
+/** Attributes whose derivations have no root even after they were evaluated again (`evaluatedAgain`). */
+class Unrooted extends Schema.TaggedError<Unrooted>("calder/Unrooted")("Unrooted", {
+  attrs: Schema.Array(Schema.String),
+}) {
+  override get message() {
+    return (
+      `The derivations of ${this.attrs.join(", ")} have no root even after they were evaluated again, ` +
+      "so a collection could take them before the push, and nothing is pushed. The log says why each root failed."
+    );
+  }
+}
 
 const derivationsOf = (
   run: RunInfo,
@@ -642,7 +667,25 @@ const derivationsOf = (
 
           const drvs = cachedHere.flatMap((attr) => (known[attr] ? [known[attr].drv] : []));
 
-          const invalid = yield* invalidAmong(drvs);
+          // A check that fails, such as on the daemon's error, leaves them all unknown: they are evaluated.
+          const invalid =
+            drvs.length === 0
+              ? new Set<string>()
+              : yield* Exec.exec([
+                  "nix-store",
+                  "--check-validity",
+                  "--print-invalid",
+                  ...only(drvs),
+                ]).pipe(
+                  Effect.map((checked) =>
+                    checked.exitCode === 0
+                      ? new Set([
+                          ...drvs.filter((d) => only([d]).length === 0),
+                          ...checked.stdout.split("\n").filter(Boolean),
+                        ])
+                      : new Set(drvs),
+                  ),
+                );
 
           const hits = new Map(
             cachedHere
@@ -1067,7 +1110,7 @@ const keep = (drvs: ReadonlyArray<string>, log: Log) =>
 
     if (dir === null) return;
 
-    yield* rootDerivations(dir, drvs).pipe(
+    yield* rootDerivations(dir, drvs, { substitute: false }).pipe(
       Effect.catch((e) =>
         log(`could not keep derivations from the garbage collector: ${e.message}`),
       ),

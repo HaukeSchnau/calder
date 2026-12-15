@@ -1,9 +1,10 @@
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exec from "./Exec.ts";
+import { storeDrv } from "./StorePaths.ts";
 
 /** A derivation's store path. */
-export const drvPath = /^\/nix\/store\/[0-9a-df-np-sv-z]{32}-[A-Za-z0-9+._?=-]+\.drv$/;
+export const drvPath = storeDrv;
 
 /** What a publish of a build's outputs came to, as an agent answers its worker (ControllerProxy `serve`). */
 export interface Published {
