@@ -338,11 +338,17 @@ describe("hostGauges", () => {
     number: 1,
     step: `deploy-${host}`,
     at: 60_000,
+    driftBefore: null,
   });
 
-  const ended = (generation: number, status: "applied" | "failed", current: number) => ({
-    id: generation,
-    job: `job-${generation}`,
+  const ended = (
+    generation: number,
+    status: "applied" | "failed" | "died",
+    current: number,
+    id = generation,
+  ) => ({
+    id,
+    job: `job-${id}`,
     records: true,
     driftBefore: null,
     driftFor: null,
@@ -384,10 +390,29 @@ describe("hostGauges", () => {
         200_000,
       ),
     ).toEqual([
-      { host: "m1", generation: 0, failed: 0, drift: 0 },
-      { host: "srv-1", generation: 2, failed: 0, drift: 0 },
-      { host: "tower", generation: 3, failed: 1, drift: 140 },
+      { host: "m1", generation: 0, failed: 0, died: 0, drift: 0 },
+      { host: "srv-1", generation: 2, failed: 0, died: 0, drift: 0 },
+      { host: "tower", generation: 3, failed: 1, died: 0, drift: 140 },
     ]);
+  });
+
+  it("say how many applies of what a host should run died in a row, as a system the cache couldn't serve", () => {
+    const died = (...switches: ReadonlyArray<ReturnType<typeof ended>>) =>
+      hostGauges(
+        { mbp: { agent: "mbp" } },
+        [want("mbp", 3)],
+        new Map([["mbp", switches]]),
+        [],
+        200_000,
+      )[0]!.died;
+
+    expect(died()).toBe(0);
+    expect(died(ended(3, "died", 1, 12), ended(3, "died", 1, 11), ended(3, "died", 1, 10))).toBe(3);
+    // Only the desired generation's applies count, and one that applied ends the streak.
+    expect(died(ended(3, "died", 1, 12), ended(2, "died", 1, 11), ended(2, "died", 1, 10))).toBe(1);
+    expect(died(ended(3, "died", 1, 12), ended(3, "applied", 3, 11), ended(3, "died", 1, 10))).toBe(
+      1,
+    );
   });
 
   it("say how long each host hasn't run what it should, by the agent the config names for it", () => {

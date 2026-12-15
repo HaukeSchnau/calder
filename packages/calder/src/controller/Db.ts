@@ -508,6 +508,12 @@ export const migrations = {
     yield* sql`alter table host_applies add column drift_before integer`;
     yield* sql`alter table host_applies add column drift_for integer`;
   }),
+  "0045_promotion_drift": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Since when the host hadn't run what it should as a generation was promoted, null when it ran it, which
+    // drift starts from (Hosts `driftSince`). Promotions from before stored none and start drift anew.
+    yield* sql`alter table host_generations add column drift_before integer`;
+  }),
 };
 
 /**

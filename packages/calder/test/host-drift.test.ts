@@ -17,6 +17,7 @@ const want: Hosts.Desired = {
   number: 1,
   step: "deploy-tower",
   at: 1_000,
+  driftBefore: null,
 };
 
 // As JSON, the way the controller reads a worker's result back: this file never makes a Deployed first.
@@ -428,6 +429,33 @@ describe("a host's drift", () => {
     expect(
       Hosts.driftSince(newer, [applied], kept(sys(1), { pending: false, settled: ["job-2"] })),
     ).toBe(50_000);
+  });
+
+  it("keeps the start of a drift that began before a newer promotion the host never ran", () => {
+    // The host fell behind at 20_000 and was still behind as generation 8 was promoted at 50_000.
+    const newer = { ...want, generation: 8, system: sys(3), at: 50_000, driftBefore: 20_000 };
+
+    expect(Hosts.driftSince(newer, [applied], undefined)).toBe(20_000);
+    expect(
+      Hosts.driftSince(newer, [applied], kept(sys(2), { pending: false, settled: ["job-2"] })),
+    ).toBe(20_000);
+
+    // Running what it should ends the drift; leaving it again starts anew from then.
+    const caught = switched(4, {
+      generation: 8,
+      system: sys(3),
+      status: "applied",
+      result: passed(sys(3)),
+    });
+
+    expect(Hosts.driftSince(newer, [caught, applied], undefined)).toBeNull();
+    expect(
+      Hosts.driftSince(
+        newer,
+        [caught, applied],
+        kept(sys(2), { pending: false, settled: ["job-4"] }),
+      ),
+    ).toBe(caught.endedAt);
   });
 
   it("counts a host that boots something else as drifting", () => {

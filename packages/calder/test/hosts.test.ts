@@ -360,6 +360,24 @@ const passed = (system: string): JobResult => ({
   key: null,
 });
 
+/** A Deployed as the controller reads a worker's back, which `driftSince` takes as what the host runs. */
+const deployed = (current: string): JobResult => ({
+  _tag: "Passed",
+  value: {
+    $calder: "@calder-ci/core/Deployed",
+    value: {
+      _tag: "Deployed",
+      host: "tower",
+      previous: "",
+      current,
+      healthy: true,
+      failedUnits: [],
+    },
+  },
+  outputs: {},
+  key: null,
+});
+
 const timedOut: JobResult = {
   _tag: "Failed",
   error: null,
@@ -1315,6 +1333,68 @@ describe("host promotions", () => {
     }).pipe(Effect.provide(Live.layer), Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
+  it.live(
+    "keep a host's drift through daily promotions it never applies, and start it anew at one that found it on what it should run",
+    () =>
+      Effect.gen(function* () {
+        const { sql, asked, generation, waitFor } = yield* reconcilers();
+        const day = 86_400_000;
+        const start = Date.now() - 10 * day;
+
+        const gauges = Effect.gen(function* () {
+          const wants = yield* Hosts.desired.pipe(Effect.provideService(SqlClient.SqlClient, sql));
+
+          const recent = yield* Hosts.switches("tower").pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+          );
+
+          return hostGauges(
+            { tower: { agent: "tower" } },
+            wants,
+            new Map([["tower", recent]]),
+            [],
+            Date.now(),
+          )[0]!;
+        });
+
+        // A push a day for ten days while the host's agent is away, so no apply is ever placed. Each promotion
+        // is moved back to its day once recorded, so the next one finds the host behind since then.
+        for (let run = 1; run <= 10; run++) {
+          yield* generation(run);
+          yield* sql`update host_generations set created_at = ${start + (run - 1) * day}
+            where run_id = ${`fleet-${run}`}`;
+        }
+
+        expect(
+          yield* sql`select run_id, drift_before from host_generations order by generation`,
+        ).toEqual([
+          { run_id: "fleet-1", drift_before: null },
+          ...Array.from({ length: 9 }, (_, i) => ({
+            run_id: `fleet-${i + 2}`,
+            drift_before: start,
+          })),
+        ]);
+        expect((yield* gauges).drift).toBeGreaterThanOrEqual((10 * day) / 1000 - 60);
+
+        // The agent comes back and applies the newest; the next promotion finds the host on what it should run.
+        const newest = yield* generation(10);
+        const waiting = yield* waitFor(newest);
+        let ask = yield* Queue.take(asked);
+
+        while (ask.spec.fence !== newest) ask = yield* Queue.take(asked);
+        yield* ask.place;
+        yield* ask.end(deployed(sys(10)));
+        yield* Fiber.join(waiting);
+        expect((yield* gauges).drift).toBe(0);
+
+        yield* generation(11);
+        expect(
+          yield* sql`select drift_before from host_generations where run_id = 'fleet-11'`,
+        ).toEqual([{ drift_before: null }]);
+        expect((yield* gauges).drift).toBeLessThan(60);
+      }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
   it.live("give a retried step a new generation", () =>
     Effect.gen(function* () {
       const { sql, generation } = yield* reconcilers();
@@ -1339,6 +1419,7 @@ describe("a host's next switch", () => {
     number: 1,
     step: "deploy-tower",
     at: 1_000,
+    driftBefore: null,
   };
 
   const switched = (
