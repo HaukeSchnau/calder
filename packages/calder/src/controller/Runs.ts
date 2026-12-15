@@ -204,6 +204,11 @@ export class RunsCore extends Context.Service<
 /** What a step waits for before it runs: its dependencies, the steps it reads and those it runs after. */
 const upstream = (s: PlannedStep) => [...s.needs, ...s.after, ...s.exits];
 
+const failingSoFar = (rows: ReadonlyArray<Rows.StepRow>) => ({
+  failing: rows.filter((x) => x.status === "failed" || x.status === "died").map((x) => x.name),
+  left: rows.filter((x) => !Rows.terminal(x.status)).length,
+});
+
 /**
  * The steps a rerun runs again in place: every failed or died step, and every step downstream of one that
  * ended without passing, such as one it blocked. Steps that passed or were reused keep their result, and
@@ -1529,6 +1534,19 @@ export const layerCore = Layer.effectContext(
                     yield* status(run, `calder/${row.name}`, state, description);
                   }
 
+                  if (failed) {
+                    const { failing, left } = failingSoFar(yield* Rows.loadSteps(run.id));
+                    const notSuperseded = (yield* Rows.loadRun(run.id))?.status === "running";
+
+                    if (left > 0 && notSuperseded)
+                      yield* status(
+                        run,
+                        "calder",
+                        "failure",
+                        `failed: ${failing.join(", ")}; ${left} steps left`,
+                      );
+                  }
+
                   return true;
                 }),
               ),
@@ -1588,24 +1606,6 @@ export const layerCore = Layer.effectContext(
         );
         live.finish(run.id, row.name);
         yield* publishStep(run.id, row.name);
-
-        // Gitea's combined state fails with the first failed step; the run's own status says it goes on.
-        if (failed) {
-          const steps = (yield* db(Rows.loadSteps(run.id))).filter((x) => x.kind !== "output");
-          const left = steps.filter((x) => !Rows.terminal(x.status)).length;
-
-          const failing = steps
-            .filter((x) => x.status === "failed" || x.status === "died")
-            .map((x) => x.name);
-
-          if (left > 0)
-            yield* status(
-              run,
-              "calder",
-              "pending",
-              `${left} steps left; failed: ${failing.join(", ")}`,
-            );
-        }
 
         if (row.started_at !== null || s.status === "reused") {
           yield* telemetry.exportSpan({
@@ -5962,6 +5962,23 @@ export const layerCore = Layer.effectContext(
               yield* Hosts.retire(runId, picked);
               yield* sql`delete from shards where run_id = ${runId} and ${sql.in("step", picked)} and status != 'passed'`;
 
+              if (options.quiet !== true) {
+                for (const r of rows)
+                  if (r.kind !== "output")
+                    yield* status(run, `calder/${r.name}`, "pending", "runs again");
+
+                const { failing, left } = failingSoFar(yield* Rows.loadSteps(runId));
+
+                yield* failing.length > 0
+                  ? status(
+                      run,
+                      "calder",
+                      "failure",
+                      `failed: ${failing.join(", ")}; ${left} steps left`,
+                    )
+                  : status(run, "calder", "pending", `running again: ${picked.join(", ")}`);
+              }
+
               return rows;
             }),
           ),
@@ -5989,17 +6006,11 @@ export const layerCore = Layer.effectContext(
             text: `runs again: ${gone.get(r.name) ?? reason}`,
             timestamp: Date.now(),
           });
-
-          if (r.kind !== "output") yield* status(run, `calder/${r.name}`, "pending", "runs again");
         }
 
-        const picked = reset.map((r) => r.name);
-
-        if (options.quiet !== true)
-          yield* status(run, "calder", "pending", `running again: ${picked.join(", ")}`);
         yield* publishRun(runId);
 
-        return picked;
+        return reset.map((r) => r.name);
       });
 
     const unblocked = (runId: string) =>

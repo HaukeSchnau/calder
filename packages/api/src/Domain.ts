@@ -516,6 +516,11 @@ export const HostState = Schema.Struct({
       }),
     ),
   ),
+  /**
+   * Since when it hasn't run what it should, or null while it does (Hosts `driftSince`). Older controllers
+   * send none.
+   */
+  driftSince: Schema.optional(Schema.NullOr(Schema.Number)),
 });
 
 export type HostState = typeof HostState.Type;

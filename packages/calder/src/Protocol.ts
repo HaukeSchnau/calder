@@ -753,8 +753,17 @@ const refusing = Schema.NullOr(Schema.String).pipe(
   Schema.withDecodingDefaultKey(Effect.succeed<string | null>(null)),
 );
 
-/** What a host runs (`running`) and boots (`profile`), as store paths. */
-export const HostSystem = Schema.Struct({ running: Schema.String, profile: Schema.String });
+/**
+ * What a host runs (`running`) and boots (`profile`), as store paths, with its record of its deploys'
+ * switches read just before them (Deploy `reading`): whether one is under way, and the jobs whose workers
+ * ended last. Older agents send neither, and older controllers ignore them.
+ */
+export const HostSystem = Schema.Struct({
+  running: Schema.String,
+  profile: Schema.String,
+  pending: Schema.optional(Schema.Boolean),
+  settled: Schema.optional(Schema.Array(Schema.String)),
+});
 
 export type HostSystem = typeof HostSystem.Type;
 
@@ -817,6 +826,8 @@ export class AgentRpcs extends RpcGroup.make(
       system: Schema.NullOr(HostSystem).pipe(
         Schema.withDecodingDefaultKey(Effect.succeed<HostSystem | null>(null)),
       ),
+      /** Its deploy workers write the host's record of switches (Deploy `reading`). Older agents send none. */
+      records: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
       /**
        * Bytes its jobs may hold together (`calder agent --memory`): it takes a job only while the job's
        * expected peak fits beside what its running jobs reserved. Without it, only `slots` count.

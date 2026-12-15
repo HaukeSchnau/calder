@@ -89,10 +89,13 @@ describe("the generated ci.ts", () => {
 
   const names = (plan: Calder.Plan) => plan.steps.map((step) => step.name).toSorted();
 
+  /** Which package manager's `install --frozen-lockfile` the install runs, directly or in its script. */
   const installer = (plan: Calder.Plan) => {
     const def = plan.get("install")?.step.def;
 
-    return def?._tag === "Setup" ? Cmd.render(def.run, {})[0] : undefined;
+    return def?._tag === "Setup"
+      ? /\b(pnpm|bun) install --frozen-lockfile/.exec(Cmd.render(def.run, {}).join(" "))?.[1]
+      : undefined;
   };
 
   // The first import transforms @calder-ci/std, which takes seconds on a busy host.

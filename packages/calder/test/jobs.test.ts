@@ -254,6 +254,7 @@ const controller = (
           .connect(
             { token: agentToken("key", "tower"), name: "tower" },
             { platform: "x86_64-linux", slots, running, build: "b1", compatibility: 1 },
+            0,
           )
           .pipe(
             Stream.runForEach((order) => Effect.sync(() => orders.push(order))),
@@ -599,6 +600,7 @@ describe("a job that waits for an agent that holds it whole", () => {
                   compatibility: 1,
                   ...info,
                 },
+                0,
               )
               .pipe(
                 Stream.runForEach((order) => Effect.sync(() => orders.push(order))),
@@ -662,6 +664,7 @@ describe("a build evaluation on an evaluator agent of another platform", () => {
               compatibility: 1,
               evaluator: true,
             },
+            0,
           )
           .pipe(
             Stream.runForEach((order) => Effect.sync(() => orders.push(order))),

@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -20,6 +21,7 @@ import {
   realiseWithin,
 } from "#/Protocol.ts";
 import { Cache, pinName } from "./Cache.ts";
+import { Config } from "./Config.ts";
 import * as Counters from "./Counters.ts";
 import { Jobs, neverStarted } from "./Jobs.ts";
 import { staleAfter } from "./Leases.ts";
@@ -27,8 +29,9 @@ import { Live } from "./Live.ts";
 import * as Rows from "./Rows.ts";
 import * as StepLog from "./StepLog.ts";
 import { Telemetry } from "./Telemetry.ts";
+import * as Values from "#/Values.ts";
 
-/** What a host's deploying agent last reported: null `system` when it sent none. */
+/** What a host's deploying agent reported: null `system` when it sent none. */
 export interface Report {
   readonly host: string;
   readonly agent: string;
@@ -36,16 +39,46 @@ export interface Report {
   readonly reportedAt: number;
 }
 
-/** Records what `agent`, the one that deploys `host`, reported on connecting. */
+/** A host's last report as `host_states` keeps it. */
+export interface Kept extends Report {
+  /**
+   * When its agent last said it runs and boots its newest generation's system with no switch under way, by
+   * the controller's clock, or null before any such report.
+   */
+  readonly desiredAt: number | null;
+}
+
+/**
+ * Records what `agent`, the one that deploys `host`, reported (Agents orders its reports). `desired_at` moves
+ * only with a reading taken after the host's newest switch (`tookAfter`) of it on its newest generation's
+ * system, whatever it ran in between.
+ */
 export const report = (state: Report) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const { host, agent, system, reportedAt } = state;
+    const pending = system?.pending === undefined ? null : system.pending ? 1 : 0;
+    const settled = system?.settled === undefined ? null : JSON.stringify(system.settled);
 
-    yield* sql`insert into host_states (host, running, profile, agent, reported_at)
-      values (${host}, ${system?.running ?? null}, ${system?.profile ?? null}, ${agent}, ${reportedAt})
+    const [newest] = yield* sql<{ job: string; records: number }>`select job, records
+      from host_applies where host = ${host} order by id desc limit 1`;
+
+    const [wanted] = yield* sql<{ system: string }>`select system from host_generations
+      where host = ${host} order by generation desc limit 1`;
+
+    const desired =
+      tookAfter(system, newest && { job: newest.job, records: newest.records === 1 }) &&
+      system.running === wanted?.system &&
+      system.profile === wanted.system;
+
+    yield* sql`insert into host_states (host, running, profile, pending, settled, agent, reported_at, desired_at)
+      values (${host}, ${system?.running ?? null}, ${system?.profile ?? null}, ${pending}, ${settled}, ${agent},
+        ${reportedAt}, ${desired ? reportedAt : null})
       on conflict (host) do update set running = excluded.running, profile = excluded.profile,
-        agent = excluded.agent, reported_at = excluded.reported_at`;
+        pending = excluded.pending, settled = excluded.settled, agent = excluded.agent,
+        reported_at = excluded.reported_at,
+        desired_at = coalesce(excluded.desired_at,
+          case when excluded.agent = host_states.agent then host_states.desired_at end)`;
   });
 
 /** A host's newest promotion: what it should run. */
@@ -111,6 +144,10 @@ export const promotionOf = (run: string, step: string) =>
 /** A switch a host's reconciler started, as `host_applies` keeps it. */
 export interface Switch {
   readonly id: number;
+  /** The Apply job that ran it, which the host records once it ended (Deploy `reading`). */
+  readonly job: string;
+  /** Whether the agent that took it reported the host's record of switches, so its worker writes it. */
+  readonly records: boolean;
   readonly kind: Domain.HostApply["kind"];
   readonly generation: number;
   readonly system: string;
@@ -121,10 +158,19 @@ export interface Switch {
   readonly result: JobResult | null;
   readonly startedAt: number;
   readonly endedAt: number | null;
+  /** For a trial, since when its host hadn't run what it should as the trial was placed (`driftSince`). */
+  readonly driftBefore: number | null;
+  /**
+   * The generation `driftBefore` describes, the host's newest as the trial was placed, or 0 before any; null
+   * on a row from before 0044 kept it.
+   */
+  readonly driftFor: number | null;
 }
 
 interface SwitchRow {
   id: number;
+  job: string;
+  records: number;
   kind: Domain.HostApply["kind"];
   generation: number;
   system: string;
@@ -135,10 +181,14 @@ interface SwitchRow {
   result: string | null;
   started_at: number;
   ended_at: number | null;
+  drift_before: number | null;
+  drift_for: number | null;
 }
 
 const switchOf = (row: SwitchRow): Switch => ({
   id: row.id,
+  job: row.job,
+  records: row.records === 1,
   kind: row.kind,
   generation: row.generation,
   system: row.system,
@@ -149,6 +199,8 @@ const switchOf = (row: SwitchRow): Switch => ({
   result: row.result === null ? null : (JSON.parse(row.result) as JobResult),
   startedAt: row.started_at,
   endedAt: row.ended_at,
+  driftBefore: row.drift_before,
+  driftFor: row.drift_for,
 });
 
 /**
@@ -160,8 +212,8 @@ export const switches = (host: string) =>
     const sql = yield* SqlClient.SqlClient;
 
     const rows =
-      yield* sql<SwitchRow>`select id, kind, generation, system, status, reason, run_id, step,
-      result, started_at, ended_at from host_applies where host = ${host}
+      yield* sql<SwitchRow>`select id, job, records, kind, generation, system, status, reason, run_id, step,
+      result, started_at, ended_at, drift_before, drift_for from host_applies where host = ${host}
         and (id >= coalesce((select min(id) from (select id from host_applies where host = ${host}
             order by id desc limit 50)), 0)
           or (kind = 'apply' and generation = (select max(generation) from host_generations where host = ${host})))
@@ -176,20 +228,147 @@ const appliesOf = (host: string, generation: number) =>
     const sql = yield* SqlClient.SqlClient;
 
     const rows =
-      yield* sql<SwitchRow>`select id, kind, generation, system, status, reason, run_id, step,
-      result, started_at, ended_at from host_applies where host = ${host} and kind = 'apply'
+      yield* sql<SwitchRow>`select id, job, records, kind, generation, system, status, reason, run_id, step,
+      result, started_at, ended_at, drift_before, drift_for from host_applies where host = ${host} and kind = 'apply'
         and generation = ${generation} order by id desc`;
 
     return rows.map(switchOf);
   });
 
+// By their fields: in a process that never made a Deployed, as the controller, Effect decodes one into a
+// plain object, which no `instanceof` matches.
+const isDeployed = Schema.is(Schema.TaggedStruct("Deployed", { current: Schema.String }));
+
+const isDeployFailed = Schema.is(
+  Schema.TaggedStruct("DeployFailed", { current: Schema.String, rolledBack: Schema.Boolean }),
+);
+
+const leftOn = (result: JobResult | null) => {
+  if (result?._tag === "Passed") {
+    const value = Values.decode(result.value);
+
+    return isDeployed(value) ? { running: value.current, profile: value.current } : null;
+  }
+
+  if (result?._tag !== "Failed") return null;
+  const error = Values.decode(result.error);
+
+  return isDeployFailed(error)
+    ? { running: error.current, profile: error.rolledBack ? error.current : null }
+    : null;
+};
+
+/**
+ * Whether the agent took `reading` after `newest`, the host's newest switch, ended, with none under way: the
+ * host's record names its job among the last that ended, or names none while an agent that keeps no record
+ * took it, as the deploy that installed this one (Deploy `reading`). No clock orders a reading against a
+ * switch: one from before it, however late it arrives, names an older job.
+ */
+const tookAfter = (
+  reading: HostSystem | null,
+  newest: Pick<Switch, "job" | "records"> | undefined,
+): reading is HostSystem => {
+  const settled = reading?.settled ?? [];
+
+  return (
+    reading?.pending === false &&
+    (newest === undefined ||
+      settled.includes(newest.job) ||
+      (settled.length === 0 && !newest.records))
+  );
+};
+
+const leftOnSystem = (s: Switch | undefined, system: string) => {
+  const left = leftOn(s?.result ?? null);
+
+  return left?.running === system && left.profile === system;
+};
+
+/**
+ * How many of the newest switches are a drill's departure still under way: trials that didn't leave the host
+ * on what it should run, and the apply that brings it back after them while it runs. None once its
+ * generation failed there, since its reconciler then brings nothing back (`next`).
+ */
+const excursion = (newest: ReadonlyArray<Switch>, want: Desired) => {
+  if (
+    newest.some(
+      (s) => s.kind === "apply" && s.generation === want.generation && s.status === "failed",
+    )
+  )
+    return 0;
+  const away = (s: Switch | undefined) => s?.kind === "trial" && !leftOnSystem(s, want.system);
+  let i = newest[0]?.kind === "apply" && newest[0].status === "applying" && away(newest[1]) ? 1 : 0;
+
+  while (away(newest[i])) i++;
+
+  return i;
+};
+
+/**
+ * What a trial stored of its host's drift as it was placed, while that describes `want`: undefined once a
+ * newer generation was promoted, which the host never ran, and for a trial from before 0044, which stored none.
+ */
+const storedFor = (s: Switch, want: Desired) =>
+  s.driftFor === want.generation ? s.driftBefore : undefined;
+
+/**
+ * Since when a host hasn't run what it should, or null while it does or should run nothing. What it runs is
+ * its agent's reading if the agent took it after the host's newest switch ended (`tookAfter`). Otherwise the
+ * newest switch that ended says it by its own outcome, and one whose worker died says nothing, so the host
+ * counts as drifting until its reconciler's next attempt.
+ * A drill's trial leaves on purpose and its reconciler brings the host back after it: while that lasts, the
+ * host stands as Calder found it when the drill's first trial was placed (`driftBefore`), since no reading
+ * during the drill says what it ran before, until a newer promotion makes that say nothing of now. Once
+ * bringing it back failed, or its generation failed there so nothing brings it back, it left at that trial,
+ * or earlier if it already drifted then.
+ * Drift starts when the host last ran what it should, as far as Calder knows: the latest of the promotion,
+ * the end of the newest switch that left it there, the start of the switch after that one, and the agent's
+ * last report of it there (`desiredAt`), so moving between two wrong systems keeps the start.
+ */
+export const driftSince = (
+  want: Desired | undefined,
+  newest: ReadonlyArray<Switch>,
+  kept: Kept | undefined,
+): number | null => {
+  if (want === undefined) return null;
+  const away = excursion(newest, want);
+  const drill = newest[away - 1];
+
+  // What this controller would have stored for a trial placed before 0044, with the agents of then, which keep
+  // no record: what the switches before its drill say.
+  const before =
+    drill === undefined
+      ? undefined
+      : drill.driftFor === null
+        ? driftSince(want, newest.slice(away), undefined)
+        : storedFor(drill, want);
+
+  if (before !== undefined) return before;
+  const reading = kept?.system ?? null;
+
+  const left = tookAfter(reading, newest[0])
+    ? reading
+    : leftOn(newest.find((s) => s.status !== "applying")?.result ?? null);
+
+  if (left?.running === want.system && left.profile === want.system) return null;
+  const there = newest.findIndex((s) => s.status !== "applying" && leftOnSystem(s, want.system));
+  const departed = there > 0 ? newest[there - 1]! : undefined;
+
+  return Math.max(
+    want.at,
+    newest[there]?.endedAt ?? 0,
+    departed === undefined ? 0 : (storedFor(departed, want) ?? departed.startedAt),
+    kept?.desiredAt ?? 0,
+  );
+};
+
 /**
  * Every host in `deploys` (Config `agents.deploys`), with its agent's connection as `agents` (Agents `usage`)
- * says, what it should run (`wants`), and the last switch its reconciler started.
+ * says, what it should run (`wants`), since when it doesn't, and the last switch its reconciler started.
  */
 export const view = (
   deploys: Readonly<Record<string, { readonly agent: string }>>,
-  reports: ReadonlyArray<Report>,
+  reports: ReadonlyArray<Kept>,
   agents: ReadonlyArray<{
     readonly name: string;
     readonly connected: boolean;
@@ -242,6 +421,7 @@ export const view = (
                 step: want.step,
                 at: want.at,
               },
+        driftSince: driftSince(want, recent, state),
       };
     });
 };
@@ -254,16 +434,29 @@ export const list = Effect.gen(function* () {
     host: string;
     running: string | null;
     profile: string | null;
+    pending: number | null;
+    settled: string | null;
     agent: string;
     reported_at: number;
-  }>`select host, running, profile, agent, reported_at from host_states order by host`;
+    desired_at: number | null;
+  }>`select host, running, profile, pending, settled, agent, reported_at, desired_at from host_states
+    order by host`;
 
-  return rows.map((r): Report => ({
+  return rows.map((r): Kept => ({
     host: r.host,
     agent: r.agent,
     system:
-      r.running === null || r.profile === null ? null : { running: r.running, profile: r.profile },
+      r.running === null || r.profile === null
+        ? null
+        : {
+            running: r.running,
+            profile: r.profile,
+            ...(r.pending === null
+              ? {}
+              : { pending: r.pending === 1, settled: JSON.parse(r.settled ?? "[]") }),
+          },
     reportedAt: r.reported_at,
+    desiredAt: r.desired_at,
   }));
 });
 
@@ -380,8 +573,11 @@ export interface World {
     spec: ApplyJob,
     options: {
       readonly onEvent: (event: JobEvent) => Effect.Effect<void>;
-      /** Runs once the agent took the job, before it hears of it. */
-      readonly onPlacing: (job: string) => Effect.Effect<void>;
+      /**
+       * Runs once the agent took the job, before it hears of it, with whether its worker writes the host's
+       * record of switches (Agents Placement `records`).
+       */
+      readonly onPlacing: (job: string, records: boolean) => Effect.Effect<void>;
       readonly onWaiting: (reason: string) => Effect.Effect<void>;
       /** Completes once the job is no longer wanted: one no agent took yet ends without a worker. */
       readonly withdraw: Effect.Effect<void>;
@@ -414,6 +610,8 @@ export interface World {
   }>;
   /** Writes into the log of a promotion's step, where the applies of its generation log. */
   readonly log: (run: string, step: string) => (event: JobEvent) => Effect.Effect<void>;
+  /** The agent that deploys `host` (Config `agents.deploys`), whose reports alone say what it runs (`view`). */
+  readonly agentOf: (host: string) => string | undefined;
 }
 
 /** The counter generations come from, which host leases drew their fences from: every fence a host saw is older. */
@@ -592,13 +790,33 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
         Effect.ignoreCause,
       );
 
-    const opened = (spec: ApplyJob, job: string, step: { run: string; step: string } | null) =>
+    const opened = (
+      spec: ApplyJob,
+      job: string,
+      step: { run: string; step: string } | null,
+      records: boolean,
+    ) =>
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
         const owner = spec.trial ?? step;
-        yield* db(sql`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at)
+
+        const want = spec.trial === null ? undefined : yield* wantOf(spec.host);
+        const agent = world.agentOf(spec.host);
+
+        const before =
+          spec.trial === null
+            ? null
+            : driftSince(
+                want,
+                yield* db(switches(spec.host)),
+                (yield* db(list)).find((kept) => kept.host === spec.host && kept.agent === agent),
+              );
+
+        yield* db(sql`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at,
+            records, drift_before, drift_for)
           values (${spec.host}, ${spec.trial === null ? "apply" : "trial"}, ${spec.fence}, ${spec.system}, ${job},
-            ${owner?.run ?? null}, ${owner?.step ?? null}, 'applying', ${now})
+            ${owner?.run ?? null}, ${owner?.step ?? null}, 'applying', ${now}, ${records ? 1 : 0}, ${before},
+            ${spec.trial === null ? null : (want?.generation ?? 0)})
           on conflict (job) do nothing`);
         yield* pruned(spec.host);
       });
@@ -608,14 +826,20 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
      * promoted meanwhile, in one statement, so a promotion's wait never gives way to a switch that starts
      * after it: the agent then never hears of the job.
      */
-    const placedUnlessNewer = (spec: ApplyJob, job: string, step: { run: string; step: string }) =>
+    const placedUnlessNewer = (
+      spec: ApplyJob,
+      job: string,
+      step: { run: string; step: string },
+      records: boolean,
+    ) =>
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
 
         const rows = yield* db(sql<{
           id: number;
-        }>`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at)
-          select ${spec.host}, 'apply', ${spec.fence}, ${spec.system}, ${job}, ${step.run}, ${step.step}, 'applying', ${now}
+        }>`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at, records)
+          select ${spec.host}, 'apply', ${spec.fence}, ${spec.system}, ${job}, ${step.run}, ${step.step}, 'applying', ${now},
+            ${records ? 1 : 0}
           where not exists (select 1 from host_generations where host = ${spec.host} and generation > ${spec.fence})
           returning id`);
 
@@ -858,8 +1082,8 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
         const ran = Effect.gen(function* () {
           const { result, id } = yield* world.run(spec, {
             onEvent: log,
-            onPlacing: (job) =>
-              placedUnlessNewer(spec, job, { run: want.run, step: want.step }).pipe(
+            onPlacing: (job, records) =>
+              placedUnlessNewer(spec, job, { run: want.run, step: want.step }, records).pipe(
                 Effect.andThen(Effect.sync(() => void (placed = job))),
                 Effect.andThen(changed(want.host)),
               ),
@@ -1026,10 +1250,10 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
           const { result, id } = yield* world.run(spec, {
             onEvent: started.listener.emit,
             // An agent that takes it once it was withdrawn never hears of it (Agents `run`'s `placing`).
-            onPlacing: (job) =>
+            onPlacing: (job, records) =>
               Deferred.isDoneUnsafe(started.withdraw)
                 ? Effect.die(new Error("the trial was withdrawn"))
-                : opened(spec, job, null).pipe(
+                : opened(spec, job, null, records).pipe(
                     Effect.andThen(
                       Effect.sync(() => {
                         started.placed = true;
@@ -1381,6 +1605,7 @@ export const layer = Layer.effect(Hosts)(
     const jobs = yield* Jobs;
     const cache = yield* Cache;
     const sql = yield* SqlClient.SqlClient;
+    const config = yield* Config;
 
     return yield* make({
       run: (spec, options) =>
@@ -1391,7 +1616,7 @@ export const layer = Layer.effect(Hosts)(
           keepsResult: true,
           timeout: applyTimeout(spec),
           onEvent: options.onEvent,
-          onPlacing: options.onPlacing,
+          onPlacing: (id, placement) => options.onPlacing(id, placement.records === true),
           onWaiting: options.onWaiting,
           withdraw: options.withdraw,
         }),
@@ -1423,6 +1648,7 @@ export const layer = Layer.effect(Hosts)(
               : [],
           ),
       log: stepLog(sql, StepLog.logTo(yield* Live, yield* Telemetry)),
+      agentOf: (host) => config.agents?.deploys[host]?.agent,
     });
   }),
 );

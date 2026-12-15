@@ -154,12 +154,8 @@ describe("Alchemy.deploy", () => {
       "install",
       "--frozen-lockfile",
     ]);
-    expect(Cmd.render(bunInstall.def.run, {})).toEqual([
-      "bun",
-      "--cwd=site",
-      "install",
-      "--frozen-lockfile",
-    ]);
+    // Its script, which bun.test.ts runs, installs in the directory it is given.
+    expect(Cmd.render(bunInstall.def.run, {}).slice(-2)).toEqual(["calder-bun", "site"]);
     expect(pnpmInstall.def.path).toEqual(["site/node_modules/.bin"]);
     expect(pnpmInstall.def.inputs).toEqual(
       Files.union(

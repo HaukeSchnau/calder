@@ -19,12 +19,19 @@ import type * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
-import { mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { vi } from "vite-plus/test";
-import * as Agent from "#/Agent.ts";
 import * as Cli from "#/Cli.ts";
 import * as Agents from "#/controller/Agents.ts";
 import { migrations } from "#/controller/Db.ts";
@@ -36,6 +43,7 @@ import type { Telemetry } from "#/controller/Telemetry.ts";
 import { agentHandlers } from "#/controller/Remote.ts";
 import { agentToken } from "#/Keys.ts";
 import { AgentRpcs, type ApplyJob, type JobResult, realiseWithin } from "#/Protocol.ts";
+import * as Deploy from "#/worker/Deploy.ts";
 import { config } from "./config.ts";
 import { clientOf } from "./sqlite.ts";
 
@@ -131,7 +139,13 @@ describe("host states", () => {
         const tower = yield* connect(sent({ name: "tower", deploys: "tower", system: system(1) }));
         yield* written;
         expect(yield* states).toEqual([
-          { host: "tower", agent: "tower", system: system(1), reportedAt: expect.any(Number) },
+          {
+            host: "tower",
+            agent: "tower",
+            system: system(1),
+            reportedAt: expect.any(Number),
+            desiredAt: null,
+          },
         ]);
 
         // Its token proves only its name, and the config gives tower to the agent named tower: the next
@@ -172,31 +186,16 @@ describe("host states", () => {
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
-  it.live("say what the agent said last, as it reaches the controller, until it says more", () =>
-    Effect.gen(function* () {
-      const { client, written, states, connect, as } = yield* agentRoutes;
-      const kept = Effect.map(states, (all) => all[0]!.system);
-
-      // A report the agent's first process sent arrives after it restarted and connected again: it shows
-      // until the agent's next report, as nothing orders them but their arrival.
-      const first = yield* connect(sent({ name: "tower", deploys: "tower", system: system(1) }));
-      yield* written;
-      yield* Fiber.interrupt(first);
-      yield* connect(sent({ name: "tower", deploys: "tower", system: system(2) }));
-      yield* written;
-      expect(yield* kept).toEqual(system(2));
-      yield* client.system({ ...as("tower"), system: system(1) });
-      yield* written;
-      expect(yield* kept).toEqual(system(1));
-      yield* client.system({ ...as("tower"), system: system(2) });
-      yield* written;
-      expect(yield* kept).toEqual(system(2));
-    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
-  );
-
   it("show what a host runs and boots, and no report from an agent the config no longer names", () => {
     const now = 10 * 60_000;
-    const report = { host: "tower", agent: "tower", reportedAt: now - 60_000 };
+
+    const report = {
+      host: "tower",
+      agent: "tower",
+      reportedAt: now - 60_000,
+      desiredAt: null,
+    };
+
     const at = { name: "tower", connected: false, leftAt: now - 120_000 };
 
     expect(
@@ -234,6 +233,10 @@ describe("host states", () => {
       run: "fleet-12",
       step: "drill-tower",
       startedAt: now - 180_000,
+      job: "job-1",
+      records: true,
+      driftBefore: null,
+      driftFor: null,
     };
 
     const row = (apply: Omit<Hosts.Switch, "id" | "result">) =>
@@ -260,18 +263,90 @@ describe("host states", () => {
     ).toBe("trial fleet-12 drill-tower failed 1m ago");
   });
 
-  it("are read through the host's links, and are none where a link is missing", () => {
+  it("are read through the host's links after its record of switches, and are none where a link is missing", () => {
     const dir = mkdtempSync(join(tmpdir(), "calder-system-"));
+    const state = join(dir, "deploys");
+    mkdirSync(state);
     writeFileSync(join(dir, "system-1"), "");
     writeFileSync(join(dir, "system-2"), "");
     symlinkSync(join(dir, "system-1"), join(dir, "current-system"));
     symlinkSync(join(dir, "system-2"), join(dir, "profile"));
+    const links = Deploy.linksAt(join(dir, "current-system"), join(dir, "profile"));
+    const host = { running: join(dir, "system-1"), profile: join(dir, "system-2") };
 
-    expect(Agent.hostSystem(join(dir, "current-system"), join(dir, "profile"))).toEqual({
-      running: join(dir, "system-1"),
-      profile: join(dir, "system-2"),
+    expect(Deploy.reading({ ...links, state })).toEqual({ ...host, pending: false, settled: [] });
+    writeFileSync(join(state, "settled"), "job-1\n");
+    writeFileSync(join(state, "pending"), `${host.running}\n${host.profile}\njob-0`);
+    expect(Deploy.reading({ ...links, state })).toMatchObject({ pending: true });
+    writeFileSync(join(state, "pending"), `${host.running}\n${host.profile}\njob-1`);
+    expect(Deploy.reading({ ...links, state })).toMatchObject({ pending: false });
+    appendFileSync(join(state, "settled"), "job-2\n");
+    expect(Deploy.reading({ ...links, state })).toMatchObject({
+      pending: false,
+      settled: ["job-1", "job-2"],
     });
-    expect(Agent.hostSystem(join(dir, "missing"), join(dir, "profile"))).toBeNull();
+    writeFileSync(join(state, "pending"), `${host.running}\n${host.profile}\njob-3`);
+    expect(
+      Deploy.reading({ ...Deploy.linksAt(join(dir, "missing"), join(dir, "profile")), state }),
+    ).toBeNull();
+
+    const ending = () => {
+      rmSync(join(state, "pending"));
+      appendFileSync(join(state, "settled"), "job-3\n");
+
+      return links.running();
+    };
+
+    expect(Deploy.reading({ ...links, running: ending, state })).toEqual({
+      ...host,
+      pending: true,
+      settled: ["job-1", "job-2"],
+    });
+  });
+
+  it("name the last jobs that ended, however many did", () => {
+    const dir = mkdtempSync(join(tmpdir(), "calder-system-"));
+    const state = join(dir, "deploys");
+    mkdirSync(state);
+    writeFileSync(join(dir, "system"), "");
+    symlinkSync(join(dir, "system"), join(dir, "current-system"));
+    const links = Deploy.linksAt(join(dir, "current-system"), join(dir, "current-system"));
+    const jobs = Array.from({ length: 300 }, (_, i) => `job-${i}`);
+    writeFileSync(join(state, "settled"), jobs.map((job) => `${job}\n`).join(""));
+
+    expect(Deploy.reading({ ...links, state })?.settled).toEqual(jobs.slice(-16));
+  });
+
+  it("take a record a worker from before named no job in as ended, so a repair by hand shows", () => {
+    // A rollback that failed under a worker from before #253 left its two-line record, and no worker since
+    // ran a switch (V22's legacy_rollback_upgrade): the agent stopped that worker before it reads the host.
+    const dir = mkdtempSync(join(tmpdir(), "calder-system-"));
+    const state = join(dir, "deploys");
+    mkdirSync(state);
+    writeFileSync(join(dir, "system"), "");
+    symlinkSync(join(dir, "system"), join(dir, "current-system"));
+    const links = Deploy.linksAt(join(dir, "current-system"), join(dir, "current-system"));
+
+    for (const record of [`${links.running()}\n${links.profile()}`, `${links.running()}\n`, ""]) {
+      writeFileSync(join(state, "pending"), record);
+      expect(Deploy.reading({ ...links, state })).toMatchObject({ pending: false, settled: [] });
+    }
+  });
+
+  it("know a switch whose record a failed rollback left as ended, however many jobs ended after it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "calder-system-"));
+    const state = join(dir, "deploys");
+    mkdirSync(state);
+    writeFileSync(join(dir, "system"), "");
+    symlinkSync(join(dir, "system"), join(dir, "current-system"));
+    const links = Deploy.linksAt(join(dir, "current-system"), join(dir, "current-system"));
+    writeFileSync(join(state, "pending"), `${links.running()}\n${links.profile()}\njob-0`);
+
+    // Trials whose workers died before they switched, each after the rollback (CodeRabbit 21384).
+    const jobs = Array.from({ length: 17 }, (_, i) => `job-${i}`);
+    writeFileSync(join(state, "settled"), jobs.map((job) => `${job}\n`).join(""));
+
+    expect(Deploy.reading({ ...links, state })?.pending).toBe(false);
   });
 });
 
@@ -306,6 +381,8 @@ const failed: JobResult = {
 interface Asked {
   readonly spec: ApplyJob;
   readonly place: Effect.Effect<void>;
+  /** Places it on an agent from before the host's record of switches, whose worker writes none. */
+  readonly placeOnOlder: Effect.Effect<void>;
   readonly end: (result: JobResult) => Effect.Effect<void>;
   /** Fails the controller's own work for the job, as a journal that can't be written does. */
   readonly fail: Effect.Effect<void>;
@@ -346,7 +423,10 @@ const reconcilers = (wait: (died: number) => number = Hosts.backoff) =>
           yield* Queue.offer(asked, {
             spec,
             place: options
-              .onPlacing(id)
+              .onPlacing(id, true)
+              .pipe(Effect.andThen(Effect.sync(() => void (placed = true)))),
+            placeOnOlder: options
+              .onPlacing(id, false)
               .pipe(Effect.andThen(Effect.sync(() => void (placed = true)))),
             end: (result) => Deferred.succeed(done, result).pipe(Effect.asVoid),
             fail: Deferred.succeed(broken, undefined).pipe(Effect.asVoid),
@@ -382,6 +462,7 @@ const reconcilers = (wait: (died: number) => number = Hosts.backoff) =>
       pin: (_host, system) => Effect.sync(() => void pinned.push(system)),
       deploying: () => [],
       log: (run, step) => log(run, step),
+      agentOf: () => "tower",
     });
 
     let scope = yield* Scope.make();
@@ -539,6 +620,26 @@ describe("host promotions", () => {
       yield* next.place;
       yield* next.end(failed);
       expect(yield* Fiber.join(failing)).toEqual(failed);
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live("record whether the agent that took a switch writes the host's record", () =>
+    Effect.gen(function* () {
+      const { sql, asked, generation, waitFor } = yield* reconcilers();
+
+      const first = yield* generation(1);
+      const waiting = yield* waitFor(first);
+      const apply = yield* Queue.take(asked);
+      yield* apply.placeOnOlder;
+      yield* apply.end(passed(sys(1)));
+      yield* Fiber.join(waiting);
+
+      yield* generation(2);
+      yield* (yield* Queue.take(asked)).place;
+      expect(yield* sql`select records from host_applies order by id`).toEqual([
+        { records: 0 },
+        { records: 1 },
+      ]);
     }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
@@ -866,7 +967,15 @@ describe("host promotions", () => {
 
       const want = (yield* Hosts.desired.pipe(Effect.provideService(SqlClient.SqlClient, sql)))[0]!;
       expect(Hosts.next(want, recent, Date.now())).toEqual({ _tag: "Idle" });
-      expect(hostGauges(["tower"], [want], new Map([["tower", recent]]))[0]!.failed).toBe(1);
+      expect(
+        hostGauges(
+          { tower: { agent: "tower" } },
+          [want],
+          new Map([["tower", recent]]),
+          [],
+          Date.now(),
+        )[0]!.failed,
+      ).toBe(1);
     }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
@@ -1239,6 +1348,8 @@ describe("a host's next switch", () => {
     endedAt: number,
   ): Hosts.Switch => ({
     id,
+    job: `job-${id}`,
+    records: true,
     kind,
     generation: 7,
     system: kind === "apply" ? sys(1) : sys(9),
@@ -1249,6 +1360,8 @@ describe("a host's next switch", () => {
     result: null,
     startedAt: endedAt - 100,
     endedAt,
+    driftBefore: null,
+    driftFor: null,
   });
 
   it("waits out a died apply's backoff, counted across the trials since", () => {

@@ -542,6 +542,7 @@ const m1 = (agents: Agents["Service"], running: ReadonlyArray<string>) =>
       .connect(
         { token: agentToken("key", "m1"), name: "m1" },
         { platform: "aarch64-darwin", slots: 2, running, build: "b", compatibility },
+        0,
       )
       .pipe(
         Stream.runForEach((order) => Effect.sync(() => orders.push(order))),

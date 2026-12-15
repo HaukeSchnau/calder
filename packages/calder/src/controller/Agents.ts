@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import type * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import { readFileSync } from "node:fs";
@@ -66,7 +67,11 @@ interface Connection {
   readonly builds: number;
   /** Why its host admits no job now (`calder agent --admission`), or null: it then takes only deploys. */
   refusing: string | null;
-  readonly orders: Queue.Queue<AgentOrder, Cause.Done>;
+  readonly orders: Queue.Queue<AgentOrder, Unauthorized | Cause.Done>;
+  /** The socket its `work` call came on (Effect RPC's client id, which rises within a controller run). */
+  readonly socket: number;
+  /** Its deploy workers write the host's record of switches (its `work` call's `records`). */
+  readonly records: boolean;
 }
 
 /** Where a job's worker runs and what of its agent it takes, which a restarted controller takes over (`adopt`). */
@@ -86,6 +91,8 @@ export interface Placement {
   readonly reserves: number;
   /** Whose job it is, for the project's share of the agents (`load`). Unknown for one placed before it was recorded. */
   readonly project?: string;
+  /** A host deploy's: whether its agent's worker writes the host's record of switches (Deploy `reading`). */
+  readonly records?: boolean;
   /**
    * The slot it works in within the agent's workspaces, such as `pr/t3code/slot-0` (`run`'s `workspaces`).
    * The journal keeps it in the job's spec, which an adoption reads it from.
@@ -473,6 +480,10 @@ export class Agents extends Context.Service<
       },
     ) => Effect.Effect<void, never, Scope.Scope>;
     readonly stop: (job: string) => Effect.Effect<void>;
+    /**
+     * The agent's orders while it works on `socket`, the client id Effect RPC gave the connection its call
+     * came on: refused while it works on a newer one. Called as the call arrives, as `system` is.
+     */
     readonly connect: (
       auth: { readonly token: string; readonly name: string },
       agent: {
@@ -488,6 +499,7 @@ export class Agents extends Context.Service<
         readonly pools?: ReadonlyArray<Pool>;
         readonly deploys?: string | null;
         readonly system?: HostSystem | null;
+        readonly records?: boolean;
         readonly memory?: number | null;
         readonly each?: number | null;
         readonly host?: string | null;
@@ -497,16 +509,23 @@ export class Agents extends Context.Service<
         readonly builds?: number;
         readonly refusing?: string | null;
       },
+      socket: number,
     ) => Stream.Stream<AgentOrder, Unauthorized>;
     readonly exited: (
       auth: { readonly token: string; readonly name: string },
       job: string,
       code: number,
     ) => Effect.Effect<void, Unauthorized>;
-    /** What the host a connected agent deploys runs and boots now, which `report` records. */
+    /**
+     * What the host a connected agent deploys runs and boots now, which `report` records if it came on the
+     * socket the agent works on, while that registration lasts. Called as the call arrives, before its
+     * effect runs, since the RPC server runs each call's effect beside the socket's others: the arrival
+     * order and the registration then are what its reports count by.
+     */
     readonly system: (
       auth: { readonly token: string; readonly name: string },
       system: HostSystem | null,
+      socket: number,
     ) => Effect.Effect<void, Unauthorized>;
     /** `refusing` says why the agent's host admits no job now; it then takes only deploys. */
     readonly offer: (
@@ -584,6 +603,45 @@ export const make = (
   const graced = new Set<string>();
   // Bumped on every connect, so a grace timer knows whether its agent came back.
   const generations = new Map<string, number>();
+  const newestSocket = new Map<string, number>();
+  let arrivals = 0;
+
+  const lastRecorded = new Map<
+    string,
+    { readonly registration: Connection; readonly at: number }
+  >();
+
+  const recording = Semaphore.makeUnsafe(1);
+
+  const arrivedBeforeLastRecorded = (name: string, registration: Connection, at: number) => {
+    const last = lastRecorded.get(name);
+
+    return last?.registration === registration && last.at > at;
+  };
+
+  const recordUnlessSuperseded = (
+    name: string,
+    registration: Connection,
+    at: number,
+    system: HostSystem | null,
+  ) =>
+    recording.withPermits(1)(
+      Effect.gen(function* () {
+        if (
+          connections.get(name) !== registration ||
+          registration.deploys === null ||
+          arrivedBeforeLastRecorded(name, registration, at)
+        )
+          return;
+        lastRecorded.set(name, { registration, at });
+        yield* report({
+          host: registration.deploys,
+          agent: name,
+          system,
+          reportedAt: yield* Clock.currentTimeMillis,
+        });
+      }),
+    );
 
   // Every agent seen since start, so a missing one stays visible.
   const seen = new Map<
@@ -1361,6 +1419,7 @@ export const make = (
         // An unranked job (Waiter `rank`) counts for no project.
         ...(waiter.project === "" ? {} : { project: waiter.project }),
         ...(workspace === null ? {} : { workspace }),
+        ...(waiter.host === null ? {} : { records: agent.records }),
         stopping: false,
       };
 
@@ -1787,6 +1846,7 @@ export const make = (
               evaluation: taken.evaluation,
               reserves: taken.reserves,
               ...(taken.project === undefined ? {} : { project: taken.project }),
+              ...(taken.records === undefined ? {} : { records: taken.records }),
             }) ?? Effect.void
           ).pipe(
             Effect.andThen(start(waiter, taken)),
@@ -1868,14 +1928,26 @@ export const make = (
 
         if (p !== undefined) stopJob(job, p);
       }),
-    connect: (auth, agent) =>
-      Stream.unwrap(
+    connect: (auth, agent, socket) => {
+      const at = ++arrivals;
+
+      return Stream.unwrap(
         Effect.gen(function* () {
           yield* check(auth);
 
-          return Stream.callback<AgentOrder>((orders) =>
+          return Stream.callback<AgentOrder, Unauthorized>((orders) =>
             Effect.gen(function* () {
               const previous = connections.get(auth.name);
+
+              // The stream ends by its queue: this effect's own failure ends nothing.
+              if (previous !== undefined && previous.socket > socket) {
+                yield* Queue.fail(
+                  orders,
+                  Unauthorized.make({ reason: `agent ${auth.name} works on a newer connection` }),
+                );
+
+                return;
+              }
 
               if (previous !== undefined) Queue.endUnsafe(previous.orders);
               const generation = (generations.get(auth.name) ?? 0) + 1;
@@ -1933,9 +2005,14 @@ export const make = (
                 builds,
                 refusing: agent.refusing ?? null,
                 orders,
+                socket,
+                records: agent.records === true,
               };
 
               connections.set(auth.name, connection);
+              const onNewestSocket = socket >= (newestSocket.get(auth.name) ?? socket);
+
+              if (onNewestSocket) newestSocket.set(auth.name, socket);
               const compatible = agent.compatibility === version;
               graced.delete(auth.name);
 
@@ -2042,17 +2119,13 @@ export const make = (
               );
 
               // After the finalizer, so an agent that drops while this writes still leaves.
-              if (deploys !== null)
-                yield* report({
-                  host: deploys,
-                  agent: auth.name,
-                  system: agent.system ?? null,
-                  reportedAt: yield* Clock.currentTimeMillis,
-                });
+              if (onNewestSocket)
+                yield* recordUnlessSuperseded(auth.name, connection, at, agent.system ?? null);
             }),
           );
         }),
-      ),
+      );
+    },
     // Only from the agent that has the job: another one's token proves another name.
     exited: (auth, job, code) =>
       check(auth).pipe(
@@ -2062,22 +2135,18 @@ export const make = (
           ),
         ),
       ),
-    system: (auth, system) =>
-      check(auth).pipe(
-        Effect.andThen(
-          Effect.gen(function* () {
-            const deploys = connections.get(auth.name)?.deploys ?? null;
+    system: (auth, system, socket) => {
+      const at = ++arrivals;
+      const registration = connections.get(auth.name);
 
-            if (deploys !== null)
-              yield* report({
-                host: deploys,
-                agent: auth.name,
-                system,
-                reportedAt: yield* Clock.currentTimeMillis,
-              });
-          }),
+      return check(auth).pipe(
+        Effect.andThen(
+          registration?.socket === socket
+            ? recordUnlessSuperseded(auth.name, registration, at, system)
+            : Effect.void,
         ),
-      ),
+      );
+    },
     offer: (auth, slots, room, refusing = null) =>
       check(auth).pipe(
         Effect.andThen(

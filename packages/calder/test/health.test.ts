@@ -342,6 +342,10 @@ describe("hostGauges", () => {
 
   const ended = (generation: number, status: "applied" | "failed", current: number) => ({
     id: generation,
+    job: `job-${generation}`,
+    records: true,
+    driftBefore: null,
+    driftFor: null,
     kind: "apply" as const,
     generation,
     system: sys(generation),
@@ -370,17 +374,41 @@ describe("hostGauges", () => {
   it("say what each host should run, and whether that failed there", () => {
     expect(
       hostGauges(
-        ["m1", "srv-1", "tower"],
+        { m1: { agent: "m1" }, "srv-1": { agent: "srv-1" }, tower: { agent: "tower" } },
         [want("srv-1", 2), want("tower", 3)],
         new Map([
           ["srv-1", [ended(2, "applied", 2)]],
           ["tower", [ended(3, "failed", 1)]],
         ]),
+        [],
+        200_000,
       ),
     ).toEqual([
-      { host: "m1", generation: 0, failed: 0 },
-      { host: "srv-1", generation: 2, failed: 0 },
-      { host: "tower", generation: 3, failed: 1 },
+      { host: "m1", generation: 0, failed: 0, drift: 0 },
+      { host: "srv-1", generation: 2, failed: 0, drift: 0 },
+      { host: "tower", generation: 3, failed: 1, drift: 140 },
     ]);
+  });
+
+  it("say how long each host hasn't run what it should, by the agent the config names for it", () => {
+    const changed = (agent: string) => ({
+      host: "srv-1",
+      agent,
+      system: { running: sys(9), profile: sys(9), pending: false, settled: ["job-2"] },
+      reportedAt: 190_000,
+      desiredAt: 150_000,
+    });
+
+    const drift = (agent: string) =>
+      hostGauges(
+        { "srv-1": { agent: "srv-1" } },
+        [want("srv-1", 2)],
+        new Map([["srv-1", [ended(2, "applied", 2)]]]),
+        [changed(agent)],
+        200_000,
+      )[0]!.drift;
+
+    expect(drift("srv-1")).toBe(50);
+    expect(drift("srv-1-before")).toBe(0);
   });
 });
