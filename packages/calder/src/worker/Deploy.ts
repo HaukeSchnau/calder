@@ -162,11 +162,15 @@ const recordOf = (state: string) => {
   return { pending: switchUnderWay(pending, settled), settled: settled.slice(-settledKept) };
 };
 
-/** A pending record whose job ended only says where to go back to; one that names no job counts as under way. */
+/**
+ * A pending record whose job ended only says where to go back to. So does one that names no job, which only a
+ * worker from before this wrote: the agent stopped every worker its earlier runs left before it reads the host
+ * (Agent `stopLeftovers`), so none is still switching.
+ */
 const switchUnderWay = (pending: string | undefined, settled: ReadonlyArray<string>) => {
-  const job = pending?.split("\n")[2];
+  const job = pending?.split("\n")[2] ?? "";
 
-  return pending !== undefined && (job === undefined || !settled.includes(job));
+  return job !== "" && !settled.includes(job);
 };
 
 /** Units a switch says it left failed: switch-to-configuration's `warning: the following units failed: a, b`. */

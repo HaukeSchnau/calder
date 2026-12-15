@@ -275,13 +275,7 @@ describe("host states", () => {
     const host = { running: join(dir, "system-1"), profile: join(dir, "system-2") };
 
     expect(Deploy.reading({ ...links, state })).toEqual({ ...host, pending: false, settled: [] });
-    writeFileSync(join(state, "pending"), "");
     writeFileSync(join(state, "settled"), "job-1\n");
-    expect(Deploy.reading({ ...links, state })).toEqual({
-      ...host,
-      pending: true,
-      settled: ["job-1"],
-    });
     writeFileSync(join(state, "pending"), `${host.running}\n${host.profile}\njob-0`);
     expect(Deploy.reading({ ...links, state })).toMatchObject({ pending: true });
     writeFileSync(join(state, "pending"), `${host.running}\n${host.profile}\njob-1`);
@@ -291,7 +285,7 @@ describe("host states", () => {
       pending: false,
       settled: ["job-1", "job-2"],
     });
-    writeFileSync(join(state, "pending"), "");
+    writeFileSync(join(state, "pending"), `${host.running}\n${host.profile}\njob-3`);
     expect(
       Deploy.reading({ ...Deploy.linksAt(join(dir, "missing"), join(dir, "profile")), state }),
     ).toBeNull();
@@ -321,6 +315,22 @@ describe("host states", () => {
     writeFileSync(join(state, "settled"), jobs.map((job) => `${job}\n`).join(""));
 
     expect(Deploy.reading({ ...links, state })?.settled).toEqual(jobs.slice(-16));
+  });
+
+  it("take a record a worker from before named no job in as ended, so a repair by hand shows", () => {
+    // A rollback that failed under a worker from before #253 left its two-line record, and no worker since
+    // ran a switch (V22's legacy_rollback_upgrade): the agent stopped that worker before it reads the host.
+    const dir = mkdtempSync(join(tmpdir(), "calder-system-"));
+    const state = join(dir, "deploys");
+    mkdirSync(state);
+    writeFileSync(join(dir, "system"), "");
+    symlinkSync(join(dir, "system"), join(dir, "current-system"));
+    const links = Deploy.linksAt(join(dir, "current-system"), join(dir, "current-system"));
+
+    for (const record of [`${links.running()}\n${links.profile()}`, `${links.running()}\n`, ""]) {
+      writeFileSync(join(state, "pending"), record);
+      expect(Deploy.reading({ ...links, state })).toMatchObject({ pending: false, settled: [] });
+    }
   });
 
   it("know a switch whose record a failed rollback left as ended, however many jobs ended after it", () => {
