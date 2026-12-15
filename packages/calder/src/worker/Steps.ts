@@ -486,7 +486,7 @@ const streaming = (what: NonNullable<StepJob["evaluate"]>) =>
   Effect.gen(function* () {
     const self = yield* Job;
     const landed = yield* Queue.unbounded<readonly [string, Resolve.Derivation] | "ended">();
-    /** Derivations it pushed, and the closures of those it found the uses of. */
+    /** Derivations it pushed that the controller holds roots of, and the closures it found uses from. */
     const pushed = new Set<string>();
     const closures = new Map<string, ReadonlySet<string>>();
     const known = [...what.planned];
@@ -510,7 +510,7 @@ const streaming = (what: NonNullable<StepJob["evaluate"]>) =>
         const uses = yield* Resolve.buildEdges(known, closures);
         const used = builds.flatMap((b) => uses.get(b.name) ?? []);
 
-        yield* reconnecting(
+        const held = yield* reconnecting(
           self.client.evaluated({
             job: self.id,
             token: self.token,
@@ -523,8 +523,10 @@ const streaming = (what: NonNullable<StepJob["evaluate"]>) =>
             ),
           }),
         );
-        // Only now: the controller roots what it took, and the push at the end sends again what it didn't.
-        drvs.forEach((d) => pushed.add(d));
+
+        // The push at the end sends again what the controller holds no root of.
+        for (const d of held) pushed.add(d);
+
         yield* self.log(
           "calder",
           `reported the derivations of ${builds.length} builds, such as ${builds[0]?.name}, in ${Math.round((Date.now() - started) / 1000)} s`,
@@ -553,7 +555,7 @@ const streaming = (what: NonNullable<StepJob["evaluate"]>) =>
     return {
       reported: (attr: string, d: Resolve.Derivation) =>
         Queue.offer(landed, [attr, d]).pipe(Effect.asVoid),
-      /** Ends it once it reported what the evaluation got, with the derivations it pushed. */
+      /** Ends it once it reported what the evaluation got, with the derivations the controller holds. */
       drained: Queue.offer(landed, "ended").pipe(
         Effect.andThen(Fiber.join(reporting)),
         Effect.as(pushed as ReadonlySet<string>),
@@ -705,28 +707,43 @@ const push = (drvs: ReadonlyArray<string>) =>
     if (remote === null || drvs.length === 0) return { ok: true, said: null } as const;
 
     if (remote.store === undefined && remote.bridged === true) {
-      const asked = yield* Effect.tryPromise(() =>
-        fetch(`${remote.url}/push`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ drvs }),
-        }).then(async (response) => {
-          const answer = (await response.json().catch(() => null)) as {
+      const answer = fetch(`${remote.url}/push`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ drvs }),
+        // Bun gives up on a request idle for 5 minutes, and the agent answers once the copy ended.
+        timeout: false,
+      })
+        .then(async (response) => {
+          const body = (await response.json().catch(() => null)) as {
             readonly ok?: unknown;
             readonly message?: unknown;
           } | null;
 
           return {
-            ok: response.ok && answer?.ok === true,
+            ok: response.ok && body?.ok === true,
             message:
-              typeof answer?.message === "string"
-                ? answer.message
+              typeof body?.message === "string"
+                ? body.message
                 : `the agent answered ${response.status}`,
           };
-        }),
-      ).pipe(
-        Effect.catch((error) =>
-          Effect.succeed({ ok: false, message: `the agent couldn't be asked: ${error.message}` }),
+        })
+        .catch((error: unknown) => ({
+          ok: false,
+          message: `the agent couldn't be asked: ${error instanceof Error ? error.message : String(error)}`,
+        }));
+
+      // The agent's copy runs on until the job ends (ControllerProxy `serve`), so this host's roots hold
+      // until it answers. A worker that stops asks it to stop too, within its 30 seconds to stop (Agent
+      // `runInUnit`).
+      const asked = yield* Effect.promise(() => answer).pipe(
+        Effect.onInterrupt(() =>
+          Effect.promise(() =>
+            fetch(`${remote.url}/push/stop`, { method: "POST" }).then(
+              () => answer,
+              () => answer,
+            ),
+          ).pipe(Effect.timeoutOption("20 seconds"), Effect.asVoid),
         ),
       );
 

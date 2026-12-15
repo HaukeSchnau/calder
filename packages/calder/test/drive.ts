@@ -13,6 +13,9 @@ import type * as Duration from "effect/Duration";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
+import { mkdtempSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { type AgentUsage, Agents, make as makeAgents } from "#/controller/Agents.ts";
 import { Cache } from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
@@ -43,6 +46,7 @@ import { Reported } from "#/controller/WorkerServer.ts";
 import * as Workflow from "#/controller/Workflow.ts";
 import type * as HostMemory from "#/HostMemory.ts";
 import { taskKey } from "#/Keys.ts";
+import * as Roots from "#/Roots.ts";
 import * as Values from "#/Values.ts";
 import {
   type ApplyJob,
@@ -66,7 +70,7 @@ export const noEstimates: Layer.Layer<Estimates> = Layer.succeed(Estimates)({
 
 /** A controller whose runs take no builds an evaluation reports before it ends. */
 export const noReports: Layer.Layer<Reported> = Layer.succeed(Reported)({
-  reported: () => Effect.void,
+  reported: () => Effect.succeed([]),
 });
 
 /** Hosts nothing promotes or tries. */
@@ -271,6 +275,13 @@ export interface Drive {
    * what `nix-store --realise` can make valid; without it, the store answers nothing.
    */
   readonly valid?: (path: string) => boolean;
+  /** What each `nix-store --check-validity` waits for before it answers, nothing by default. */
+  readonly beforeValidity?: Effect.Effect<void>;
+  /**
+   * Of the derivations `valid` finds, those `nix build --out-link` roots and Nix registers a root of (Roots
+   * `rootDerivations`) once `stateDir` exists: all of them by default.
+   */
+  readonly roots?: (drv: string) => boolean;
   /**
    * Makes `app-2` a rerun of `app-1`, whose steps ended like this: `secrets` is the step's secrets
    * digest, `lease` the newest run number whose step held the project's lease.
@@ -340,6 +351,8 @@ export const drive = ({
   adoptedSteps = [],
   adoptedPlan = false,
   valid,
+  beforeValidity = Effect.void,
+  roots = () => true,
 }: Drive) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -404,6 +417,8 @@ export const drive = ({
     const logs: Array<string> = [];
     /** Every command Calder ran, with its arguments. */
     const commands: Array<ReadonlyArray<string>> = [];
+    // Where this host's Nix registers roots (Roots `Registered`).
+    const registry = mkdtempSync(join(tmpdir(), "calder-drive-roots-"));
     /** The plan job the controller ran, with the earlier plan it handed the worker. */
     let planJob: Extract<Job, { _tag: "Plan" }> | undefined;
 
@@ -614,6 +629,7 @@ export const drive = ({
               },
             }),
       }),
+      Layer.succeed(Roots.Registered)(registry),
       Layer.succeed(InfrastructureRetries)(["5 millis", "5 millis"]),
       Layer.succeed(CacheLooks)(["0 millis", "5 millis"]),
       Layer.succeed(SpillEvery)("10 millis"),
@@ -687,7 +703,8 @@ export const drive = ({
               (a) => a.startsWith("/nix/store/") && !valid!(a),
             );
 
-            return Effect.succeed(
+            return Effect.as(
+              beforeValidity,
               ChildProcessSpawner.makeHandle({
                 pid: ChildProcessSpawner.ProcessId(1),
                 exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
@@ -711,6 +728,27 @@ export const drive = ({
 
           if (collected) nix.push(command.args);
 
+          // Nix links each derivation `nix build --out-link` names and registers each link as a root.
+          const rooted =
+            ChildProcess.isStandardCommand(command) &&
+            command.command === "nix" &&
+            command.args.includes("--out-link") &&
+            valid !== undefined &&
+            command.args
+              .slice(command.args.indexOf("--") + 1)
+              .every((drv) => valid(drv) && roots(drv));
+
+          if (rooted) {
+            const { args } = command as ChildProcess.StandardCommand;
+            const link = args[args.indexOf("--out-link") + 1]!;
+
+            args.slice(args.indexOf("--") + 1).forEach((drv, i) => {
+              const at = i === 0 ? link : `${link}-${i}`;
+              symlinkSync(drv, at);
+              symlinkSync(at, join(registry, Roots.registration(at)));
+            });
+          }
+
           const realises =
             ChildProcess.isStandardCommand(command) &&
             valid !== undefined &&
@@ -718,12 +756,14 @@ export const drive = ({
             command.args.slice(command.args.indexOf("--realise") + 1).every((a) => valid(a));
 
           return ChildProcess.isStandardCommand(command) &&
-            (command.command === "nix-store" || collected)
+            (command.command === "nix-store" || collected || rooted)
             ? Effect.succeed(
                 ChildProcessSpawner.makeHandle({
                   pid: ChildProcessSpawner.ProcessId(1),
                   exitCode: Effect.succeed(
-                    ChildProcessSpawner.ExitCode(answers || collected || realises ? 0 : 1),
+                    ChildProcessSpawner.ExitCode(
+                      answers || collected || realises || rooted ? 0 : 1,
+                    ),
                   ),
                   isRunning: Effect.succeed(false),
                   kill: () => Effect.void,

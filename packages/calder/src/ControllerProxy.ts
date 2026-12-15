@@ -78,7 +78,8 @@ const pushBytes = 2 * 1024 ** 2;
  * URL of it, and WebSockets to `/worker` are relayed both ways. With `push`, for an evaluation's worker,
  * `POST /push` with `{ "drvs": [...] }` has the agent push those derivations to the controller's store and
  * answers with `Pushed`, so the store's key never enters the worker's sandbox: one push at a time, which
- * `push` ends once its `signal` aborts, when the scope closes. With `publish`, for a build's worker, `POST
+ * `push` ends once its `signal` aborts, when the scope closes or the worker asks with `POST /push/stop`,
+ * which answers once the push ended. With `publish`, for a build's worker, `POST
  * /publish` has the agent publish the outputs of the derivation the job builds to the binary cache and
  * answers with `Published`, one publish at a time, which also ends with the scope. Closes with the scope.
  */
@@ -96,7 +97,10 @@ export const serve = (
       const base = controller.replace(/\/$/, "");
       // The job's push, which runs as the agent and outside the job's limits, ends with the job.
       const ended = new AbortController();
-      let pushing = false;
+
+      let pushing: { readonly stop: AbortController; readonly answered: Promise<unknown> } | null =
+        null;
+
       // The publish that runs, which the scope waits for once it aborted it: its command still holds the
       // agent's build slot until it exited.
       let publishing: Promise<unknown> | null = null;
@@ -121,12 +125,12 @@ export const serve = (
             if (request.headers.get("content-length") === null)
               return refuse(411, "a push says its length");
 
-            if (pushing) return refuse(409, "a push of this job's runs already");
-            pushing = true;
+            if (pushing !== null) return refuse(409, "a push of this job's runs already");
+            const stop = new AbortController();
             // It answers once the derivations are in the store, minutes later for a large closure.
             server.timeout(request, 0);
 
-            return request
+            const answered = request
               .json()
               .then((body: unknown) => {
                 const drvs =
@@ -135,13 +139,27 @@ export const serve = (
                 return Array.isArray(drvs) &&
                   drvs.length <= pushLimit &&
                   drvs.every((d) => typeof d === "string")
-                  ? push(drvs as ReadonlyArray<string>, ended.signal).then((pushed) =>
-                      Response.json(pushed, { status: pushed.ok ? 200 : 502 }),
-                    )
+                  ? push(
+                      drvs as ReadonlyArray<string>,
+                      AbortSignal.any([ended.signal, stop.signal]),
+                    ).then((pushed) => Response.json(pushed, { status: pushed.ok ? 200 : 502 }))
                   : refuse(400, `expected { "drvs": [...] } of at most ${pushLimit}`);
               })
-              .catch((error: unknown) => refuse(400, String(error)))
-              .finally(() => (pushing = false));
+              .catch((error: unknown) => refuse(400, String(error)));
+
+            pushing = { stop, answered };
+
+            return answered.finally(() => (pushing = null));
+          }
+
+          // A worker that stops holds its roots of the derivations until the push it asked for ended.
+          if (url.pathname === "/push/stop" && push !== null && request.method === "POST") {
+            pushing?.stop.abort();
+            server.timeout(request, 0);
+
+            return (pushing?.answered ?? Promise.resolve()).then(() =>
+              Response.json({ ok: true, message: "the push ended" } satisfies Pushed),
+            );
           }
 
           if (url.pathname === "/publish" && publish !== null && request.method === "POST") {

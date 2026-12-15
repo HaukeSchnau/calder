@@ -102,11 +102,18 @@ type StepJob = ActiveJob & { spec: Extract<ActiveJob["spec"], { readonly _tag: "
 
 const isStep = (active: ActiveJob): active is StepJob => active.spec._tag === "Step";
 
-/** Takes the builds a run's evaluation reports before it ends (`evaluated`, Runs `layerCore`). */
+/**
+ * Takes the builds a run's evaluation reports before it ends (`evaluated`, Runs `layerCore`), and returns
+ * the reported derivations it holds roots of.
+ */
 export class Reported extends Context.Service<
   Reported,
   {
-    readonly reported: (runId: string, builds: EvaluatedBuilds, pool: Pool) => Effect.Effect<void>;
+    readonly reported: (
+      runId: string,
+      builds: EvaluatedBuilds,
+      pool: Pool,
+    ) => Effect.Effect<ReadonlyArray<string>>;
   }
 >()("calder/controller/WorkerServer/Reported") {}
 
@@ -293,14 +300,18 @@ export const handlers = WorkerRpcs.toLayer(
         Effect.gen(function* () {
           const { spec, pool } = yield* jobs.authorize(job, token);
 
-          if (spec._tag !== "Step") return;
+          if (spec._tag !== "Step") return [];
           // A worker reports only its own evaluation's builds, which an audit's and other jobs' have none of.
           const own = new Set((spec.evaluate?.builds ?? []).map((b) => b.name));
 
           const of = <A>(byName: Readonly<Record<string, A>>) =>
             Object.fromEntries(Object.entries(byName).filter(([name]) => own.has(name)));
 
-          yield* reported(spec.run.id, { derivations: of(derivations), uses: of(uses) }, pool);
+          return yield* reported(
+            spec.run.id,
+            { derivations: of(derivations), uses: of(uses) },
+            pool,
+          );
         }),
       gitHead: ({ job, token, branch }) =>
         Effect.gen(function* () {

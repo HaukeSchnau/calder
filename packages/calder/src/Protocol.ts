@@ -523,7 +523,10 @@ export const JobResult = Schema.Union([
 
 export type JobResult = typeof JobResult.Type;
 
-/** Builds a step job's `evaluate` got before it ended: their derivations and the builds each uses, by step. */
+/**
+ * Builds a step job's `evaluate` got before it ended: their derivations, and, once it got every build's,
+ * the builds each uses, by step.
+ */
 export const EvaluatedBuilds = Schema.Struct({
   derivations: Schema.Record(Schema.String, Derivation),
   uses: Schema.Record(Schema.String, Schema.Array(Schema.String)),
@@ -622,10 +625,15 @@ export class WorkerRpcs extends RpcGroup.make(
   Rpc.make("cacheDerivation", { payload: auth, error: Unauthorized }),
   /**
    * For a build evaluation: builds whose derivations it got and pushed to the controller's store, before
-   * it ends, so their steps go on. Its result still names every build. Older controllers don't know it,
+   * it ends, so their steps go on. Its result still names every build. Answers with the derivations the
+   * controller holds roots of now, which the push at the end leaves out. Older controllers don't know it,
    * and their builds wait for the result.
    */
-  Rpc.make("evaluated", { payload: { ...auth, ...EvaluatedBuilds.fields }, error: Unauthorized }),
+  Rpc.make("evaluated", {
+    payload: { ...auth, ...EvaluatedBuilds.fields },
+    success: Schema.Array(Schema.String),
+    error: Unauthorized,
+  }),
   Rpc.make("pullRequestComment", {
     payload: { ...auth, markdown: Schema.String },
     error: Unauthorized,

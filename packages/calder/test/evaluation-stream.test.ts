@@ -5,9 +5,10 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import { mkdtempSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { vi } from "vite-plus/test";
 import type { EvaluatedBuilds, Job as JobSpec, JobResult } from "#/Protocol.ts";
 import * as Roots from "#/Roots.ts";
 import { Job } from "#/worker/Client.ts";
@@ -25,18 +26,27 @@ const what = {
 
 /**
  * An agent's Nix whose `nix eval` reports each attribute `apart` after the one before, noting in `seen`
- * when it reports each and when it ends, and each push with what it sent. `fails` pushes fail first.
+ * when it reports each and when it ends, and each push with what it sent. `fails` pushes fail first,
+ * `closure` is each derivation's, and Nix never roots the derivation `unrooted`.
  */
 const nix = (
   apart: Duration.Input,
-  fails = 0,
-  closure: (drv: string) => ReadonlyArray<string> = (drv) => [drv],
+  {
+    fails = 0,
+    closure = (drv) => [drv],
+    unrooted,
+  }: {
+    readonly fails?: number;
+    readonly closure?: (drv: string) => ReadonlyArray<string>;
+    readonly unrooted?: string;
+  } = {},
 ) => {
   const seen: Array<string> = [];
   const copied: Array<ReadonlyArray<string>> = [];
   const registry = mkdtempSync(join(tmpdir(), "calder-evaluation-stream-registry-"));
   const line = (text: string) => new TextEncoder().encode(`${text}\n`);
   let pid = 1;
+  let failing = fails;
 
   const spawner = ChildProcessSpawner.make((command) =>
     Effect.sync(() => {
@@ -70,7 +80,8 @@ const nix = (
       }
 
       // A root for each derivation, as `nix build --out-link` of a bare derivation makes and registers.
-      if (argv.includes("build")) {
+      if (argv.includes("build") && unrooted !== undefined && drvs.includes(unrooted)) exit = 1;
+      else if (argv.includes("build")) {
         const link = argv[argv.indexOf("--out-link") + 1]!;
 
         drvs.forEach((drv, i) => {
@@ -86,8 +97,8 @@ const nix = (
         copied.push(drvs);
         seen.push(`pushed ${drvs.join(" ")}`);
 
-        if (fails > 0) {
-          fails--;
+        if (failing > 0) {
+          failing--;
           exit = 1;
         }
       }
@@ -111,10 +122,18 @@ const nix = (
   return { seen, copied, spawner, registry };
 };
 
-/** An agent's evaluation of `what`, whose controller answers `evaluated` with `answer`. */
+/** A controller that holds a root of every derivation a report names. */
+const holdsAll = (builds: EvaluatedBuilds) =>
+  Effect.succeed(Object.values(builds.derivations).map((d) => d.drv));
+
+/**
+ * An agent's evaluation of `what`, whose controller answers `evaluated` with `answer`, and which pushes
+ * through the agent (ControllerProxy `serve`) when `bridged`. `roots` is where it roots its derivations.
+ */
 const onAgent = (
   fake: ReturnType<typeof nix>,
-  answer: (builds: EvaluatedBuilds) => Effect.Effect<void>,
+  answer: (builds: EvaluatedBuilds) => Effect.Effect<ReadonlyArray<string>>,
+  { bridged = false }: { readonly bridged?: boolean } = {},
 ) => {
   const workspaces = mkdtempSync(join(tmpdir(), "calder-evaluation-stream-"));
   const logged: Array<string> = [];
@@ -136,7 +155,11 @@ const onAgent = (
   const self = {
     id: "job-1",
     token: "token",
-    remote: { url: "http://controller", workspaces, store: "ssh-ng://controller" },
+    remote: {
+      url: "http://controller",
+      workspaces,
+      ...(bridged ? { bridged: true } : { store: "ssh-ng://controller" }),
+    },
     client: {
       evaluated: ({ derivations, uses }: EvaluatedBuilds) => answer({ derivations, uses }),
     },
@@ -151,7 +174,7 @@ const onAgent = (
     Effect.provideService(Roots.Registered, fake.registry),
   );
 
-  return { evaluate, logged };
+  return { evaluate, logged, roots: join(workspaces, ".derivations", "job-1") };
 };
 
 /** Every derivation the pushes sent, as often as they sent it. */
@@ -169,7 +192,7 @@ describe("an agent's evaluation of a run's builds", () => {
           Effect.sync(() => {
             reported.push(builds);
             fake.seen.push(`reported ${Object.keys(builds.derivations).join(" ")}`);
-          }),
+          }).pipe(Effect.andThen(holdsAll(builds))),
         );
 
         const result: JobResult = yield* evaluate;
@@ -214,11 +237,13 @@ describe("an agent's evaluation of a run's builds", () => {
 
   it.live("pushes again at the end what a failed push as it went didn't get there", () =>
     Effect.gen(function* () {
-      const fake = nix("100 millis", 1);
+      const fake = nix("100 millis", { fails: 1 });
       const reported: Array<string> = [];
 
       const { evaluate } = onAgent(fake, (builds) =>
-        Effect.sync(() => void reported.push(...Object.keys(builds.derivations))),
+        Effect.sync(() => void reported.push(...Object.keys(builds.derivations))).pipe(
+          Effect.andThen(holdsAll(builds)),
+        ),
       );
 
       const result: JobResult = yield* evaluate;
@@ -230,15 +255,35 @@ describe("an agent's evaluation of a run's builds", () => {
     }),
   );
 
+  it.live("pushes again at the end what the controller took no root of", () =>
+    Effect.gen(function* () {
+      const fake = nix("300 millis");
+      const [a] = attrs.map(drvOf);
+
+      // The controller's root of b and c failed: their builds wait for the result, whose push sends them.
+      const { evaluate } = onAgent(fake, (builds) =>
+        Effect.map(holdsAll(builds), (held) => held.filter((d) => d === a)),
+      );
+
+      const result: JobResult = yield* evaluate;
+
+      expect(result._tag).toBe("Evaluated");
+      expect(fake.copied.at(-1)?.toSorted()).toEqual(attrs.slice(1).map(drvOf).toSorted());
+    }),
+  );
+
   it.live("names the derivation of each build a reported build uses, as it knows it", () =>
     Effect.gen(function* () {
       // c's closure holds a's derivation: c uses a.
-      const fake = nix("100 millis", 0, (drv) =>
-        drv === drvOf(attrs[2]!) ? [drv, drvOf(attrs[0]!)] : [drv],
-      );
+      const fake = nix("100 millis", {
+        closure: (drv) => (drv === drvOf(attrs[2]!) ? [drv, drvOf(attrs[0]!)] : [drv]),
+      });
 
       const reported: Array<EvaluatedBuilds> = [];
-      const { evaluate } = onAgent(fake, (builds) => Effect.sync(() => void reported.push(builds)));
+
+      const { evaluate } = onAgent(fake, (builds) =>
+        Effect.sync(() => void reported.push(builds)).pipe(Effect.andThen(holdsAll(builds))),
+      );
 
       yield* evaluate;
 
@@ -247,5 +292,51 @@ describe("an agent's evaluation of a run's builds", () => {
       // So the controller can tell whether the a it keeps is the one c uses.
       expect(withC.derivations.a?.drv).toBe(drvOf(attrs[0]!));
     }),
+  );
+
+  it.live(
+    "asks the agent to stop its copy when the evaluation dies, and keeps its roots until it has",
+    () => {
+      const fake = nix("300 millis", { unrooted: drvOf(attrs[1]!) });
+      const { evaluate, roots } = onAgent(fake, holdsAll, { bridged: true });
+      const copied = Promise.withResolvers<Response>();
+      const asked: Array<string> = [];
+      let rootedWhenStopped: boolean | undefined;
+
+      // The agent copies a until its job ends, or until the worker asks it to stop, which takes a moment.
+      const agent = (url: string) => {
+        asked.push(new URL(url).pathname);
+
+        if (!url.endsWith("/push/stop")) return copied.promise;
+
+        return new Promise<Response>((resolve) =>
+          setTimeout(() => {
+            rootedWhenStopped = existsSync(roots);
+            copied.resolve(Response.json({ ok: false, message: "stopped" }, { status: 502 }));
+            resolve(Response.json({ ok: true, message: "the push ended" }));
+          }, 300),
+        );
+      };
+
+      return Effect.gen(function* () {
+        vi.stubGlobal("fetch", agent);
+
+        // b never gets a root, so the evaluation dies while the agent copies a.
+        const result: JobResult = yield* evaluate;
+
+        expect(result).toMatchObject({ _tag: "Died" });
+        expect(asked).toEqual(["/push", "/push/stop"]);
+        expect(rootedWhenStopped).toBe(true);
+        expect(existsSync(roots)).toBe(false);
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            copied.resolve(Response.json({ ok: true, message: "copied" }));
+            vi.unstubAllGlobals();
+          }),
+        ),
+      );
+    },
+    15_000,
   );
 });

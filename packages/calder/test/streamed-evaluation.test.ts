@@ -2,11 +2,17 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as SqlClient from "effect/sql/SqlClient";
+import { existsSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { vi } from "vite-plus/test";
 import type { Job, JobResult, PlannedStep } from "#/Protocol.ts";
 import { Live } from "#/controller/Live.ts";
+import { RunsCore } from "#/controller/Runs.ts";
 import { Reported } from "#/controller/WorkerServer.ts";
 import { drive, step } from "./drive.ts";
 
@@ -39,6 +45,30 @@ const evaluated = (names: ReadonlyArray<string>): JobResult => ({
   tooLarge: {},
   uses: {},
 });
+
+/** A task with nothing to run, which drive's `work` stands in for. */
+const task = (name: string): PlannedStep => ({
+  ...step,
+  name,
+  kind: "task",
+  needs: [],
+  detail: name,
+  task: {
+    shell: null,
+    keyBase: name,
+    inputs: [],
+    interpolates: [],
+    shards: null,
+    each: null,
+    deps: "deps",
+    outputs: [],
+    secrets: [],
+    platform: null,
+  },
+});
+
+/** The controller's state directory, where it roots each run's derivations. */
+const state = () => mkdtempSync(join(tmpdir(), "calder-streamed-evaluation-"));
 
 /** A push to main runs in the default branch's pool. */
 const pool = "default-branch";
@@ -88,6 +118,7 @@ describe("a run's builds, evaluated together", () => {
         const { status, jobs } = yield* drive({
           steps: [build("a"), build("b"), build("c")],
           evaluator: true,
+          stateDir: state(),
           valid: (path) => path.endsWith(".drv"),
           work: (name, _emit, _gate, job) =>
             Effect.gen(function* () {
@@ -137,6 +168,7 @@ describe("a run's builds, evaluated together", () => {
       const { status, steps } = yield* drive({
         steps: [build("a"), build("b"), build("c")],
         evaluator: true,
+        stateDir: state(),
         valid: (path) => path.endsWith(".drv"),
         work: (name, _emit, _gate, job) =>
           Effect.gen(function* () {
@@ -205,6 +237,7 @@ describe("a run's builds, evaluated together", () => {
           // The controller before the restart gave a its derivation, which its evaluation's worker reported.
           steps: [build("a", derivation("a")), build("b"), build("c")],
           evaluator: true,
+          stateDir: state(),
           adoptedEvaluations: ["a", "b", "c"],
           adoptedOn: "dev-hauke",
           valid: (path) => path.endsWith(".drv"),
@@ -285,6 +318,7 @@ describe("a run's builds, evaluated together", () => {
       const { status, jobs } = yield* drive({
         steps: [build("a"), build("b"), build("c")],
         evaluator: true,
+        stateDir: state(),
         valid: (path) => path.endsWith(".drv"),
         work: (name, _emit, _gate, job) =>
           Effect.gen(function* () {
@@ -316,6 +350,7 @@ describe("a run's builds, evaluated together", () => {
         const { status, steps } = yield* drive({
           steps: [build("a"), build("b")],
           evaluator: true,
+          stateDir: state(),
           valid: (path) => path.endsWith(".drv"),
           cache: {
             has: (path) => Effect.succeed(path === derivation("b").out),
@@ -369,6 +404,7 @@ describe("a run's builds, evaluated together", () => {
         // a starts the evaluation, its output exists, and b's derivation is the plan's.
         steps: [build("a"), build("b", derivation("b"))],
         evaluator: true,
+        stateDir: state(),
         valid: (path) => path.endsWith(".drv"),
         cache: {
           has: (path) => Effect.succeed(path === derivation("a").out),
@@ -450,6 +486,7 @@ describe("a run's builds, evaluated together", () => {
         // b waits for x in the plan; a, which waits for nothing, starts the evaluation.
         steps: [build("a"), build("x", derivation("x")), { ...build("b"), needs: ["x"] }],
         evaluator: true,
+        stateDir: state(),
         valid: (path) => path.endsWith(".drv"),
         cache: {
           has: (path) => Effect.succeed(path === derivation("b").out),
@@ -510,6 +547,7 @@ describe("a run's builds, evaluated together", () => {
           // The controller before the restart gave both builds their derivations as the worker reported them.
           steps: [build("a", derivation("a")), build("b", derivation("b"))],
           evaluator: true,
+          stateDir: state(),
           adoptedEvaluations: ["a", "b"],
           adoptedOn: "dev-hauke",
           valid: (path) => path.endsWith(".drv"),
@@ -541,6 +579,271 @@ describe("a run's builds, evaluated together", () => {
           "checks.x86_64-linux.a",
           "checks.x86_64-linux.b",
         ]);
+      }),
+  );
+
+  it.live("build once its result puts a reused build between it and a use that died", () =>
+    Effect.gen(function* () {
+      const evaluating = yield* Deferred.make<void>();
+      const reported = yield* Deferred.make<void>();
+
+      const { steps, history } = yield* drive({
+        steps: [build("c"), build("a"), build("b")],
+        evaluator: true,
+        stateDir: state(),
+        valid: (path) => path.endsWith(".drv"),
+        cache: {
+          has: (path) => Effect.succeed(path === derivation("b").out),
+          publish: () => Effect.void,
+          pin: () => Effect.succeed(true),
+        },
+        work: (_name, _emit, _gate, job) =>
+          job.evaluate === undefined
+            ? Effect.void
+            : Deferred.succeed(evaluating, undefined).pipe(
+                Effect.andThen(Deferred.await(reported)),
+              ),
+        // a uses b, which uses c: b's output exists, and c's builder dies.
+        result: (name, job) =>
+          job.evaluate !== undefined
+            ? { ...evaluated(["a", "b", "c"]), uses: { a: ["b"], b: ["c"] } }
+            : name === "c"
+              ? { _tag: "Died", message: "builder lost" }
+              : undefined,
+        meanwhile: Effect.gen(function* () {
+          yield* Deferred.await(evaluating);
+          const { reported: report } = yield* Reported;
+          // The worker got c and a before b, so it found that a uses c.
+          yield* report("app-2", { derivations: { c: derivation("c") }, uses: {} }, pool);
+
+          yield* report(
+            "app-2",
+            { derivations: { a: derivation("a"), c: derivation("c") }, uses: { a: ["c"] } },
+            pool,
+          );
+
+          yield* Deferred.succeed(reported, undefined);
+        }),
+      });
+
+      expect(steps.get("c")?.status).toBe("died");
+      expect(steps.get("b")?.status).toBe("reused");
+      expect(steps.get("a")?.status).toBe("passed");
+      // Without a failure on its commit status on the way, which the driver would then run again.
+      expect(history.filter((h) => h.startsWith("calder/a: failure"))).toEqual([]);
+    }),
+  );
+
+  it.live("wait for the evaluation's result for a derivation this host can't root", () =>
+    Effect.gen(function* () {
+      const evaluating = yield* Deferred.make<void>();
+      const built = yield* Deferred.make<void>();
+      const done = yield* Deferred.make<void>();
+      let answer: { held: ReadonlyArray<string>; early: boolean } | undefined;
+
+      const { status } = yield* drive({
+        steps: [build("a")],
+        evaluator: true,
+        stateDir: state(),
+        valid: (path) => path === derivation("a").drv,
+        roots: () => false,
+        work: (_name, _emit, _gate, job) =>
+          job.evaluate === undefined
+            ? Deferred.succeed(built, undefined)
+            : Deferred.succeed(evaluating, undefined).pipe(Effect.andThen(Deferred.await(done))),
+        result: (_name, job) => (job.evaluate === undefined ? undefined : evaluated(["a"])),
+        meanwhile: Effect.gen(function* () {
+          yield* Deferred.await(evaluating);
+
+          const held = yield* (yield* Reported).reported(
+            "app-2",
+            { derivations: { a: derivation("a") }, uses: {} },
+            pool,
+          );
+
+          const early = yield* Deferred.await(built).pipe(Effect.timeoutOption("2 seconds"));
+          answer = { held, early: Option.isSome(early) };
+          yield* Deferred.succeed(done, undefined);
+        }),
+      });
+
+      // Its worker pushes a again at the end, and a builds once the result is in.
+      expect(answer).toEqual({ held: [], early: false });
+      expect(status).toBe("passed");
+    }),
+  );
+
+  it.live.each(["cancel", "supersede"] as const)(
+    "take nothing from a report under way when a %s ends the run",
+    (end) =>
+      Effect.gen(function* () {
+        const stateDir = state();
+        const evaluating = yield* Deferred.make<void>();
+        const checking = yield* Deferred.make<void>();
+        const checked = yield* Deferred.make<void>();
+
+        const { plan } = yield* drive({
+          steps: [build("a")],
+          evaluator: true,
+          stateDir,
+          valid: (path) => path === derivation("a").drv,
+          beforeValidity: Deferred.succeed(checking, undefined).pipe(
+            Effect.andThen(Deferred.await(checked)),
+          ),
+          work: (_name, _emit, _gate, job) =>
+            job.evaluate === undefined
+              ? Effect.void
+              : Deferred.succeed(evaluating, undefined).pipe(Effect.andThen(Effect.never)),
+          meanwhile: Effect.gen(function* () {
+            yield* Deferred.await(evaluating);
+
+            const report = yield* Effect.forkChild(
+              (yield* Reported).reported(
+                "app-2",
+                { derivations: { a: derivation("a") }, uses: {} },
+                pool,
+              ),
+            );
+
+            yield* Deferred.await(checking);
+            yield* (yield* RunsCore)[end]("app-2", "a newer push");
+            const sql = yield* SqlClient.SqlClient;
+
+            yield* sql<{
+              finished_at: number | null;
+            }>`select finished_at from runs where id = 'app-2'`.pipe(
+              Effect.repeat({
+                until: (rows) => (rows[0]?.finished_at ?? null) !== null,
+                schedule: Schedule.spaced("10 millis"),
+              }),
+              Effect.timeout("5 seconds"),
+              Effect.orDie,
+            );
+
+            yield* Deferred.succeed(checked, undefined);
+            yield* Fiber.join(report);
+          }),
+        });
+
+        // Neither a later plan of the tree nor the store's roots keep what the ended run took.
+        expect(plan.steps.find((s) => s.name === "a")?.build?.drv).toBeNull();
+        expect(existsSync(join(stateDir, "derivations", "app-2"))).toBe(false);
+      }),
+  );
+
+  it.live("wait for no build a use names that was found from a derivation it refused", () =>
+    Effect.gen(function* () {
+      const evaluating = yield* Deferred.make<void>();
+      const done = yield* Deferred.make<void>();
+
+      const { steps } = yield* drive({
+        // The plan gave a its derivation, and a waits for x, which ends only once b passed. The worker
+        // reports another derivation of a, which this store lacks, and found that b uses that one.
+        steps: [
+          { ...task("x"), needs: [] },
+          { ...build("a", derivation("a")), needs: ["x"] },
+          build("b"),
+        ],
+        evaluator: true,
+        stateDir: state(),
+        valid: (path) => [derivation("a").drv, derivation("b").drv].includes(path),
+        work: (_name, _emit, _gate, job) =>
+          job.evaluate === undefined
+            ? Effect.void
+            : Deferred.succeed(evaluating, undefined).pipe(Effect.andThen(Deferred.await(done))),
+        before: (name) =>
+          name !== "x"
+            ? Effect.void
+            : Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                sql<{
+                  status: string;
+                }>`select status from steps where run_id = 'app-2' and name = 'b'`.pipe(
+                  Effect.repeat({
+                    until: (rows) => rows[0]?.status === "passed",
+                    schedule: Schedule.spaced("10 millis"),
+                  }),
+                  Effect.timeout("3 seconds"),
+                ),
+              ),
+        result: (_name, job) => (job.evaluate === undefined ? undefined : evaluated(["b"])),
+        meanwhile: Effect.gen(function* () {
+          yield* Deferred.await(evaluating);
+
+          yield* (yield* Reported).reported(
+            "app-2",
+            { derivations: { a: derivation("a", "1"), b: derivation("b") }, uses: { b: ["a"] } },
+            pool,
+          );
+
+          yield* Deferred.succeed(done, undefined);
+        }),
+      });
+
+      // b, waiting for a, would have waited for x, which waits for b.
+      expect([steps.get("b")?.status, steps.get("x")?.status, steps.get("a")?.status]).toEqual([
+        "passed",
+        "passed",
+        "passed",
+      ]);
+    }),
+  );
+
+  it.live(
+    "build a step its plan held back without the uses the worker found before it had all",
+    () =>
+      Effect.gen(function* () {
+        const evaluating = yield* Deferred.make<void>();
+        const reported = yield* Deferred.make<void>();
+
+        const { steps } = yield* drive({
+          // a waits for x in the plan, which ends only once the worker reported a.
+          steps: [
+            build("x", derivation("x")),
+            build("c"),
+            { ...build("a"), needs: ["x"] },
+            build("b"),
+          ],
+          evaluator: true,
+          stateDir: state(),
+          valid: (path) => path.endsWith(".drv"),
+          cache: {
+            has: (path) => Effect.succeed(path === derivation("b").out),
+            publish: () => Effect.void,
+            pin: () => Effect.succeed(true),
+          },
+          work: (name, _emit, _gate, job) =>
+            job.evaluate !== undefined
+              ? Deferred.succeed(evaluating, undefined).pipe(
+                  Effect.andThen(Deferred.await(reported)),
+                )
+              : name === "x"
+                ? Deferred.await(reported)
+                : Effect.void,
+          // a uses b, which uses c: b's output exists, and c's builder dies.
+          result: (name, job) =>
+            job.evaluate !== undefined
+              ? { ...evaluated(["a", "b", "c"]), uses: { a: ["b"], b: ["c"] } }
+              : name === "c"
+                ? { _tag: "Died", message: "builder lost" }
+                : undefined,
+          meanwhile: Effect.gen(function* () {
+            yield* Deferred.await(evaluating);
+            const { reported: report } = yield* Reported;
+            // The worker got c and a before b, so it found that a uses c.
+            yield* report("app-2", { derivations: { c: derivation("c") }, uses: {} }, pool);
+
+            yield* report(
+              "app-2",
+              { derivations: { a: derivation("a"), c: derivation("c") }, uses: { a: ["c"] } },
+              pool,
+            );
+
+            yield* Deferred.succeed(reported, undefined);
+          }),
+        });
+
+        expect(steps.get("c")?.status).toBe("died");
+        expect(steps.get("a")?.status).toBe("passed");
       }),
   );
 });

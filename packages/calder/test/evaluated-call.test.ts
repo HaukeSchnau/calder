@@ -52,7 +52,11 @@ const call = (spec: Partial<Extract<Job, { _tag: "Step" }>>, builds: EvaluatedBu
       noEstimates,
       Layer.succeed(Reported)({
         reported: (runId, reported, pool) =>
-          Effect.sync(() => void taken.push({ runId, builds: reported, pool })),
+          Effect.sync(() => {
+            taken.push({ runId, builds: reported, pool });
+
+            return Object.values(reported.derivations).map((d) => d.drv);
+          }),
       }),
       Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(
         {} as unknown as ChildProcessSpawner.ChildProcessSpawner["Service"],
@@ -89,7 +93,8 @@ describe("a worker's report of builds its evaluation got", () => {
         },
       );
 
-      expect(Exit.isSuccess(exit)).toBe(true);
+      // It answers with what the run's controller holds roots of, which the worker then pushes no more.
+      expect(exit).toEqual(Exit.succeed([derivation("a").drv]));
       expect(taken).toEqual([
         {
           runId: "app-2",
@@ -117,7 +122,7 @@ describe("a worker's report of builds its evaluation got", () => {
       );
 
       for (const { exit, taken } of [build, audit]) {
-        expect(Exit.isSuccess(exit)).toBe(true);
+        expect(exit).toEqual(Exit.succeed([]));
         expect(taken.flatMap((t) => Object.keys(t.builds.derivations))).toEqual([]);
       }
     }),

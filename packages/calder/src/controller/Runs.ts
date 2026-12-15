@@ -306,6 +306,7 @@ export const layerCore = Layer.effectContext(
     const telemetry = yield* Telemetry.Telemetry;
     const projects = yield* Projects;
     const spawner = yield* Exec.SpawnerTag;
+    const registered = yield* Roots.Registered;
     const cache = yield* Cache;
     const hosts = yield* Hosts.Hosts;
     const comments = yield* Comments;
@@ -3080,13 +3081,16 @@ export const layerCore = Layer.effectContext(
      * and the critical path those make, in the steps and the run's plan, and keeps what they recorded. A
      * step keeps the first derivation it got, from the evaluation's worker as it went or from its result,
      * so applying the same builds again changes nothing; edges only add. Returns the builds of `result`
-     * whose steps hold a derivation now.
+     * whose steps hold a derivation now, and the uses it found for each. Builds a worker `reported` as it
+     * went apply only while the run hasn't ended, and their uses stay out of the plan: the worker found them
+     * before it had every build, so one may skip a build between them that turns out reused.
      */
     const applyEvaluated = (
       run: Rows.RunRow,
       result: Pick<Evaluated, "derivations" | "uses">,
       records: Kept,
       pools: ReadonlyArray<Pool>,
+      { reported = false }: { readonly reported?: boolean } = {},
     ) =>
       Effect.gen(function* () {
         const { derivations, uses } = result;
@@ -3101,8 +3105,14 @@ export const layerCore = Layer.effectContext(
           sql.withTransaction(
             Effect.gen(function* () {
               const plan = yield* Rows.loadPlan(run.id);
+              const now = reported ? yield* Rows.loadRun(run.id) : run;
 
-              if (plan === undefined) return { changed: [], holding: [] };
+              if (
+                plan === undefined ||
+                now === undefined ||
+                (reported && !(activeStatuses as ReadonlyArray<string>).includes(now.status))
+              )
+                return { changed: [], holding: [], found: {} };
 
               const [stored] = yield* sql<{
                 provenance: Pool | null;
@@ -3145,6 +3155,8 @@ export const layerCore = Layer.effectContext(
                 return [...(deps.get(from) ?? [])].some((d) => waitsFor(d, to, seen));
               };
 
+              const found: Record<string, ReadonlyArray<string>> = {};
+
               const steps = Rows.criticalPath(
                 plan.steps.map((s): PlannedStep => {
                   const derivation =
@@ -3165,10 +3177,11 @@ export const layerCore = Layer.effectContext(
                   );
 
                   for (const n of more) deps.get(s.name)!.add(n);
+                  found[s.name] = more;
 
                   return {
                     ...s,
-                    needs: [...s.needs, ...more],
+                    needs: reported ? s.needs : [...s.needs, ...more],
                     build:
                       derivation === undefined || s.build === null
                         ? s.build
@@ -3215,6 +3228,7 @@ export const layerCore = Layer.effectContext(
                 holding: steps.flatMap((s) =>
                   s.name in derivations && s.build !== null && s.build.drv !== null ? [s.name] : [],
                 ),
+                found,
               };
             }),
           ),
@@ -3222,34 +3236,61 @@ export const layerCore = Layer.effectContext(
 
         yield* Effect.forEach(applied.changed, (n) => publishStep(run.id, n), { discard: true });
 
-        return applied.holding;
+        return applied;
       });
 
     /**
      * Per run, once its first build without a derivation runs: when its evaluation ended, with the builds
      * whose attributes were too large, and each waiting build's turn, which comes once its step holds a
-     * derivation, from the evaluation's worker as it goes (`reported`) or from its result.
+     * derivation from the evaluation's worker as it goes (`reported`), with the uses the worker found for it.
      */
     const evaluations = new Map<
       string,
       {
         readonly ended: Deferred.Deferred<ReadonlyMap<string, string>>;
-        readonly applied: Map<string, Deferred.Deferred<void>>;
+        readonly applied: Map<string, Deferred.Deferred<ReadonlyArray<string>>>;
       }
     >();
 
-    const turnOf = (applied: Map<string, Deferred.Deferred<void>>, name: string) => {
-      const turn = applied.get(name) ?? Deferred.makeUnsafe<void>();
+    const turnOf = (
+      applied: Map<string, Deferred.Deferred<ReadonlyArray<string>>>,
+      name: string,
+    ) => {
+      const turn = applied.get(name) ?? Deferred.makeUnsafe<ReadonlyArray<string>>();
       applied.set(name, turn);
 
       return turn;
     };
 
+    /** Per run, the reports under way (`reported`), which `finish` lets end before it drops the run's roots. */
+    const reporting = new Map<string, Set<Deferred.Deferred<void>>>();
+
     /**
      * Gives builds an evaluation's worker got before it ended their derivations, those this host's store
-     * holds, as its result does once it ends (`evaluateBuilds`), and lets their steps go on.
+     * holds and roots, as its result does once it ends (`evaluateBuilds`), and lets their steps go on.
+     * Returns the reported derivations it holds roots of, also those of a run that ended meanwhile, which
+     * took none: the worker pushes the others again at the end, and their builds wait for its result.
      */
     const reported = (runId: string, builds: EvaluatedBuilds, pool: Pool) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => {
+          const done = Deferred.makeUnsafe<void>();
+          reporting.set(runId, (reporting.get(runId) ?? new Set()).add(done));
+
+          return done;
+        }),
+        () => take(runId, builds, pool),
+        (done) =>
+          Effect.sync(() => {
+            const under = reporting.get(runId);
+            under?.delete(done);
+
+            if (under?.size === 0) reporting.delete(runId);
+            Deferred.doneUnsafe(done, Effect.void);
+          }),
+      );
+
+    const take = (runId: string, builds: EvaluatedBuilds, pool: Pool) =>
       Effect.gen(function* () {
         const run = yield* db(Rows.loadRun(runId));
         const named = Object.entries(builds.derivations).filter(([, d]) => malformed(d) === null);
@@ -3260,32 +3301,45 @@ export const layerCore = Layer.effectContext(
           !(activeStatuses as ReadonlyArray<string>).includes(run.status) ||
           named.length === 0
         )
-          return;
+          return [];
         const missing = new Set(yield* invalid(named.map(([, d]) => d.drv)));
-        const derivations = Object.fromEntries(named.filter(([, d]) => !missing.has(d.drv)));
 
-        if (missing.size > 0)
+        const held = yield* rooted(
+          run,
+          named.flatMap(([, d]) => (missing.has(d.drv) ? [] : [d.drv])),
+        );
+
+        const derivations = Object.fromEntries(named.filter(([, d]) => held.has(d.drv)));
+        const refused = new Set(Object.keys(builds.derivations).filter((n) => !(n in derivations)));
+
+        if (refused.size > 0)
           yield* Effect.logWarning(
-            `${runId}: this host's store lacks ${missing.size} derivations its evaluation reported, such as ${[...missing][0]}; their builds wait for its result`,
+            `${runId}: this host's store lacks or can't root the derivations of ${refused.size} builds its evaluation reported, such as ${[...refused][0]}; they wait for its result`,
           );
 
-        const holding = yield* applyEvaluated(
+        const { holding, found } = yield* applyEvaluated(
           run,
           {
             derivations,
+            // A use found from a derivation it refused may not be of the one the step keeps.
             uses: Object.fromEntries(
-              Object.entries(builds.uses).filter(([name]) => name in derivations),
+              Object.entries(builds.uses).flatMap(([name, used]) =>
+                name in derivations ? [[name, used.filter((n) => !refused.has(n))]] : [],
+              ),
             ),
           },
           [],
           [pool],
+          { reported: true },
         );
 
         const applied = evaluations.get(runId)?.applied;
 
-        if (applied === undefined) return;
+        if (applied !== undefined)
+          for (const name of holding)
+            yield* Deferred.succeed(turnOf(applied, name), found[name] ?? []);
 
-        for (const name of holding) yield* Deferred.succeed(turnOf(applied, name), undefined);
+        return named.flatMap(([, d]) => (held.has(d.drv) ? [d.drv] : []));
       });
 
     /**
@@ -3307,14 +3361,26 @@ export const layerCore = Layer.effectContext(
         const pending = evaluations.has(run.id);
         const state = yield* started(run, name, job);
         const turn = turnOf(state.applied, name);
+        const result = state.ended;
         // Its derivation may have landed before it took its turn.
         const row = yield* db(Rows.loadStep(run.id, name));
 
-        if (row !== undefined && (Rows.spec(row).build?.drv ?? null) !== null) return undefined;
+        if (row !== undefined && (Rows.spec(row).build?.drv ?? null) !== null)
+          return {
+            result,
+            tooLarge: undefined,
+            uses: Deferred.isDoneUnsafe(turn) ? yield* Deferred.await(turn) : [],
+          };
 
         const ready = Effect.raceFirst(
-          Deferred.await(turn).pipe(Effect.as(undefined)),
-          Deferred.await(state.ended).pipe(Effect.map((tooLarge) => tooLarge.get(name))),
+          Deferred.await(turn).pipe(Effect.map((uses) => ({ result, tooLarge: undefined, uses }))),
+          Deferred.await(result).pipe(
+            Effect.map((tooLarge) => ({
+              result,
+              tooLarge: tooLarge.get(name),
+              uses: [] as ReadonlyArray<string>,
+            })),
+          ),
         );
 
         // The build that started it shows the evaluation's job instead.
@@ -3337,7 +3403,7 @@ export const layerCore = Layer.effectContext(
 
         const state = {
           ended: Deferred.makeUnsafe<ReadonlyMap<string, string>>(),
-          applied: new Map<string, Deferred.Deferred<void>>(),
+          applied: new Map<string, Deferred.Deferred<ReadonlyArray<string>>>(),
         };
 
         evaluations.set(run.id, state);
@@ -3823,7 +3889,11 @@ export const layerCore = Layer.effectContext(
           let build = spec.build;
 
           if (build.drv === null) {
-            const large = yield* evaluation(run, name, (step, evaluate) =>
+            const {
+              result,
+              tooLarge: large,
+              uses: found,
+            } = yield* evaluation(run, name, (step, evaluate) =>
               stepJob({ step, inputs: {}, evaluate }),
             );
 
@@ -3901,16 +3971,35 @@ export const layerCore = Layer.effectContext(
               });
             }
 
-            // The builds it turned out to use, as a plan that evaluated it would have had it wait for.
-            const uses = evaluated.needs.filter((n) => !spec.needs.includes(n));
-            yield* ended(runId, uses);
+            // Of the builds it turned out to use, as a plan that evaluated it would have had it wait for,
+            // those that didn't pass, once all passed or one didn't.
+            const unpassed = (uses: ReadonlyArray<string>) => {
+              const others = uses.filter((n) => !spec.needs.includes(n));
 
-            const after = new Map(
-              (yield* db(Rows.loadSteps(runId))).map((s) => [s.name, s.status]),
-            );
+              return others.length === 0
+                ? Effect.succeed([])
+                : until(runId, others, (rows) => {
+                    const failed = others.filter((n) => {
+                      const status = rows.find((r) => r.name === n)?.status ?? "blocked";
 
-            if (uses.some((n) => !Rows.succeeded(after.get(n) ?? "blocked")))
-              return yield* settle(run, now, { status: "blocked" });
+                      return Rows.terminal(status) && !Rows.succeeded(status);
+                    });
+
+                    return failed.length > 0 || rows.every((r) => Rows.terminal(r.status))
+                      ? failed
+                      : undefined;
+                  });
+            };
+
+            // The uses its evaluation's worker found as it went stay out of the plan (`applyEvaluated`): it
+            // waits for them, but only the plan's, which its evaluation's result adds to, can block it.
+            if ((yield* unpassed([...evaluated.needs, ...found])).length > 0) {
+              yield* Deferred.await(result);
+              const needs = Rows.spec((yield* db(Rows.loadStep(runId, name))) ?? now).needs;
+
+              if ((yield* unpassed(needs)).length > 0)
+                return yield* settle(run, now, { status: "blocked" });
+            }
           }
 
           const { drv, system } = build;
@@ -5227,9 +5316,18 @@ export const layerCore = Layer.effectContext(
     const rootDerivations = (run: Rows.RunRow, drvs: ReadonlyArray<string>) =>
       Roots.rootDerivations(join(Outputs.derivationRoots(config.stateDir), run.id), drvs).pipe(
         Effect.provideService(Exec.SpawnerTag, spawner),
+        Effect.provideService(Roots.Registered, registered),
         Effect.catch((e) =>
           Effect.logWarning(`could not keep ${run.id}'s derivations from the garbage collector`, e),
         ),
+      );
+
+    /** Roots `drvs` (`rootDerivations`) and returns the run's derivations Nix holds a root of now. */
+    const rooted = (run: Rows.RunRow, drvs: ReadonlyArray<string>) =>
+      rootDerivations(run, drvs).pipe(
+        Effect.andThen(Roots.held(join(Outputs.derivationRoots(config.stateDir), run.id))),
+        Effect.provideService(Roots.Registered, registered),
+        Effect.orElseSucceed(() => new Set<string>()),
       );
 
     /**
@@ -5723,6 +5821,8 @@ export const layerCore = Layer.effectContext(
         // What none of its steps committed, such as a job of a step a cancel ended.
         yield* db(Rows.forgetJobs(runId));
         yield* changed(runId);
+        // A report that started before the run ended may still root what it took.
+        yield* Effect.forEach([...(reporting.get(runId) ?? [])], Deferred.await, { discard: true });
         yield* Outputs.unrootDerivations(config.stateDir, runId).pipe(
           Effect.catch((e) => Effect.logWarning(`could not drop ${runId}'s derivation roots`, e)),
         );
