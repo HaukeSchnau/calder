@@ -1,5 +1,6 @@
 import { BunSocketServer } from "@effect/platform-bun";
 import type { Domain } from "@calder-ci/api";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -12,7 +13,14 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { chmodSync, chownSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
-import { FleetRejected, type Pool, type RunInfo, Unauthorized, WorkerRpcs } from "#/Protocol.ts";
+import {
+  type EvaluatedBuilds,
+  FleetRejected,
+  type Pool,
+  type RunInfo,
+  Unauthorized,
+  WorkerRpcs,
+} from "#/Protocol.ts";
 import * as Cache from "./Cache.ts";
 import { Comments } from "./Comments.ts";
 import { Config } from "./Config.ts";
@@ -94,6 +102,14 @@ type StepJob = ActiveJob & { spec: Extract<ActiveJob["spec"], { readonly _tag: "
 
 const isStep = (active: ActiveJob): active is StepJob => active.spec._tag === "Step";
 
+/** Takes the builds a run's evaluation reports before it ends (`evaluated`, Runs `layerCore`). */
+export class Reported extends Context.Service<
+  Reported,
+  {
+    readonly reported: (runId: string, builds: EvaluatedBuilds, pool: Pool) => Effect.Effect<void>;
+  }
+>()("calder/controller/WorkerServer/Reported") {}
+
 /** Lists each worker call in a stopping controller's report while the call runs. */
 export class Tracked extends RpcMiddleware.Service<Tracked>()(
   "calder/controller/WorkerServer/Tracked",
@@ -118,6 +134,7 @@ export const handlers = WorkerRpcs.toLayer(
     const cache = yield* Cache.Cache;
     const comments = yield* Comments;
     const spawner = yield* Exec.SpawnerTag;
+    const { reported } = yield* Reported;
 
     const db = <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
       effect.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
@@ -271,6 +288,19 @@ export const handlers = WorkerRpcs.toLayer(
           if (active.keepsResult === true)
             yield* db(sql`update jobs set result = ${JSON.stringify(result)} where id = ${job}`);
           yield* Deferred.succeed(active.result, result);
+        }),
+      evaluated: ({ job, token, derivations, uses }) =>
+        Effect.gen(function* () {
+          const { spec, pool } = yield* jobs.authorize(job, token);
+
+          if (spec._tag !== "Step") return;
+          // A worker reports only its own evaluation's builds, which an audit's and other jobs' have none of.
+          const own = new Set((spec.evaluate?.builds ?? []).map((b) => b.name));
+
+          const of = <A>(byName: Readonly<Record<string, A>>) =>
+            Object.fromEntries(Object.entries(byName).filter(([name]) => own.has(name)));
+
+          yield* reported(spec.run.id, { derivations: of(derivations), uses: of(uses) }, pool);
         }),
       gitHead: ({ job, token, branch }) =>
         Effect.gen(function* () {

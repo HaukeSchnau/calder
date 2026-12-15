@@ -129,8 +129,11 @@ export const layer = Layer.effect(Runs)(
     interface Driver {
       readonly started: Set<string>;
       readonly running: Map<string, Deferred.Deferred<void>>;
-      /** Whether a build's output exists, as asked since a retry last reset it: null until it answers. */
-      readonly built: Map<string, { answer: boolean | null }>;
+      /**
+       * Whether a build's output exists, as asked of the output path it had since a retry last reset it:
+       * null until it answers.
+       */
+      readonly built: Map<string, { answer: boolean | null; readonly out: string }>;
     }
 
     /** Lets the driver start the steps a retry reset again, and ask anew whether their outputs exist. */
@@ -200,20 +203,21 @@ export const layer = Layer.effect(Runs)(
         );
 
         // A build whose output exists settles at once, without waiting for the builds it uses. Asked once
-        // per attempt, beside the driver's rounds, which the answer wakes: the store or the cache may take
-        // seconds.
+        // per attempt and output path, beside the driver's rounds, which the answer wakes: the store or the
+        // cache may take seconds. One the run's evaluation leaves to later has its path once it's in.
         const ready = (
           name: string,
           ended: (n: string) => boolean,
+          out: string | null,
           ask: (n: string, probe: { answer: boolean | null }) => void,
         ) => {
           if (deps.get(name)!.every(ended)) return true;
 
-          if (byName.get(name)!.build === null) return false;
+          if (out === null) return false;
           let probe = driver.built.get(name);
 
-          if (probe === undefined) {
-            probe = { answer: null };
+          if (probe?.out !== out) {
+            probe = { answer: null, out };
             driver.built.set(name, probe);
             ask(name, probe);
           }
@@ -221,7 +225,6 @@ export const layer = Layer.effect(Runs)(
           return probe.answer === true;
         };
 
-        const byName = new Map(plan.steps.map((s) => [s.name, s]));
         const fibers = yield* FiberSet.make();
         // Steps the driver ran again because what blocked them passed, so a step blocked for another reason runs once.
         const reconciled = new Set<string>();
@@ -234,14 +237,16 @@ export const layer = Layer.effect(Runs)(
               // A step that returns while the rows are read leaves them behind (`ended`).
               const active = new Set(driver.running.keys());
 
-              const statuses = new Map(
-                (yield* db(
-                  sql<{
-                    name: string;
-                    status: Domain.StepStatus;
-                  }>`select name, status from steps where run_id = ${runId}`,
-                )).map((r) => [r.name, r.status]),
+              const rows = yield* db(
+                sql<{
+                  name: string;
+                  status: Domain.StepStatus;
+                  out: string | null;
+                }>`select name, status, json_extract(spec, '$.build.out') as out from steps where run_id = ${runId}`,
               );
+
+              const statuses = new Map(rows.map((r) => [r.name, r.status]));
+              const outs = new Map(rows.map((r) => [r.name, r.out]));
 
               const ended = (n: string) =>
                 Rows.terminal(statuses.get(n) ?? "blocked") && !driver.running.has(n);
@@ -253,7 +258,9 @@ export const layer = Layer.effect(Runs)(
                 if (
                   driver.started.has(s.name) ||
                   ended(s.name) ||
-                  !ready(s.name, ended, (n, probe) => asks.push([n, probe]))
+                  !ready(s.name, ended, outs.get(s.name) ?? null, (n, probe) =>
+                    asks.push([n, probe]),
+                  )
                 )
                   continue;
 

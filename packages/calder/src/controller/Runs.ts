@@ -23,6 +23,7 @@ import { malformed, only, storeDrv, storePath } from "#/StorePaths.ts";
 import { placementToken, secretsDigest, sha256, taskKey } from "#/Keys.ts";
 import * as Values from "#/Values.ts";
 import type {
+  EvaluatedBuilds,
   Job,
   JobEvent,
   JobResult,
@@ -63,7 +64,7 @@ import * as StepLog from "./StepLog.ts";
 import * as Telemetry from "./Telemetry.ts";
 import * as Tests from "./Tests.ts";
 import * as Trust from "./Trust.ts";
-import { deployRefusal, leaseOf } from "./WorkerServer.ts";
+import { deployRefusal, leaseOf, Reported } from "./WorkerServer.ts";
 
 const activeStatuses = ["queued", "planning", "running"] as const;
 
@@ -290,8 +291,10 @@ export const RefuseAfterStart = Context.Reference<Duration.Input>(
   { defaultValue: () => "3 minutes" },
 );
 
-export const layerCore = Layer.effect(RunsCore)(
+/** RunsCore, and what takes the builds a run's evaluation reports before it ends (WorkerServer `evaluated`). */
+export const layerCore = Layer.effectContext(
   Effect.gen(function* () {
+    const scope = yield* Effect.scope;
     const config = yield* Config;
     const sql = yield* SqlClient.SqlClient;
     const jobs = yield* Jobs;
@@ -1567,12 +1570,17 @@ export const layerCore = Layer.effect(RunsCore)(
         yield* keepForDeploy(run, row, s.status);
 
         // Workers of the step a restart left running that it settled without, such as an `each` task's
-        // whose files all passed elsewhere since, are of no use.
+        // whose files all passed elsewhere since, are of no use. The run's evaluation runs as one build's
+        // job and goes on for the others (`evaluation`); Jobs stops it if none takes it.
         yield* Effect.forEach(
           jobs
             .adopted()
             .filter(
-              (a) => a.spec._tag === "Step" && a.spec.run.id === run.id && a.spec.step === row.name,
+              (a) =>
+                a.spec._tag === "Step" &&
+                a.spec.run.id === run.id &&
+                a.spec.step === row.name &&
+                a.spec.evaluate === undefined,
             ),
           (a) => jobs.abandon(a.id),
           { discard: true },
@@ -2194,6 +2202,17 @@ export const layerCore = Layer.effect(RunsCore)(
      */
     const runningJobs = new Map<string, number>();
 
+    /** Whether a step's row hasn't ended, for work that may outlive it (StepLog `logTo`'s `runs`). */
+    const stepRuns = (runId: string, name: string) =>
+      Effect.map(
+        db(
+          sql<{
+            status: Domain.StepStatus;
+          }>`select status from steps where run_id = ${runId} and name = ${name}`,
+        ),
+        ([row]) => row !== undefined && !Rows.terminal(row.status),
+      );
+
     /** What a step's job reports: its log, and the test results and attempts its outcome reads. */
     const heard =
       (
@@ -2204,10 +2223,11 @@ export const layerCore = Layer.effect(RunsCore)(
           tests: Array<Extract<JobEvent, { _tag: "Tests" }>["results"][number]>;
           attempts: number;
         },
+        runs?: Effect.Effect<boolean>,
       ) =>
       (event: JobEvent) =>
         Effect.gen(function* () {
-          yield* logTo(run, row.name, row.span_id, shard)(event);
+          yield* logTo(run, row.name, row.span_id, shard, runs)(event);
 
           if (event._tag === "Tests") collect.tests.push(...event.results);
 
@@ -2300,7 +2320,11 @@ export const layerCore = Layer.effect(RunsCore)(
       },
     ) =>
       Effect.gen(function* () {
-        const onEvent = heard(run, row, options.shard, collect);
+        // A run's evaluation runs as one build's job, and goes on once that build settled (`reported`): its
+        // lines then leave the build's live log finished.
+        const evaluating = options.evaluates === true || options.evaluation === true;
+        const runs = evaluating ? stepRuns(run.id, row.name) : undefined;
+        const onEvent = heard(run, row, options.shard, collect, runs);
         const deploys = Rows.deploys(Rows.spec(row));
         // The point of no return of a deploy's latest new job. An adopted job has none: its worker may have
         // passed it before the restart, so it finishes.
@@ -2360,7 +2384,8 @@ export const layerCore = Layer.effect(RunsCore)(
               ? undefined
               : Rows.spec(row).timeout;
 
-        // A worker that ran on while the controller restarted already holds its slot and workspace.
+        // A worker that ran on while the controller restarted already holds its slot and workspace. A
+        // build's step may hold its derivation while the run's evaluation still runs as its job (`reported`).
         const adopted = jobs
           .adopted()
           .find(
@@ -2368,7 +2393,8 @@ export const layerCore = Layer.effect(RunsCore)(
               a.spec._tag === "Step" &&
               a.spec.run.id === run.id &&
               a.spec.step === row.name &&
-              (a.spec.shard?.index ?? null) === options.shard,
+              (a.spec.shard?.index ?? null) === options.shard &&
+              (a.spec.evaluate !== undefined) === evaluating,
           );
 
         // An adopted job's reserve is held from the controller's start until the job settles. An action
@@ -2566,6 +2592,7 @@ export const layerCore = Layer.effect(RunsCore)(
                 row.name,
                 row.span_id,
                 options.shard,
+                runs,
               )({
                 _tag: "Log",
                 stream: "calder",
@@ -2899,6 +2926,7 @@ export const layerCore = Layer.effect(RunsCore)(
             row.name,
             row.span_id,
             null,
+            stepRuns(run.id, row.name),
           )({ _tag: "Log", stream: "calder", text, timestamp: Date.now() });
 
         // A worker that evaluated across a restart goes on where it runs, and `execute` reattaches to it: a
@@ -3049,11 +3077,14 @@ export const layerCore = Layer.effect(RunsCore)(
 
     /**
      * Gives the evaluated builds' steps their derivations, the edges between builds a plan would have given
-     * and the critical path those make, in the steps and the run's plan, and keeps what they recorded.
+     * and the critical path those make, in the steps and the run's plan, and keeps what they recorded. A
+     * step keeps the first derivation it got, from the evaluation's worker as it went or from its result,
+     * so applying the same builds again changes nothing; edges only add. Returns the builds of `result`
+     * whose steps hold a derivation now.
      */
     const applyEvaluated = (
       run: Rows.RunRow,
-      result: Extract<JobResult, { _tag: "Evaluated" }>,
+      result: Pick<Evaluated, "derivations" | "uses">,
       records: Kept,
       pools: ReadonlyArray<Pool>,
     ) =>
@@ -3066,12 +3097,12 @@ export const layerCore = Layer.effect(RunsCore)(
 
         for (const { recorded, pool } of records) yield* db(Rows.keepRecords(run, pool, recorded));
 
-        const changed = yield* db(
+        const applied = yield* db(
           sql.withTransaction(
             Effect.gen(function* () {
               const plan = yield* Rows.loadPlan(run.id);
 
-              if (plan === undefined) return [];
+              if (plan === undefined) return { changed: [], holding: [] };
 
               const [stored] = yield* sql<{
                 provenance: Pool | null;
@@ -3095,6 +3126,15 @@ export const layerCore = Layer.effect(RunsCore)(
                 plan.steps.map((s) => [s.name, new Set([...s.needs, ...s.after, ...s.exits])]),
               );
 
+              const before = new Map(plan.steps.map((s) => [s.name, s.build?.drv ?? null]));
+
+              // Whether the step keeps the derivation `result` names for it, if it names one.
+              const kept = (name: string) => {
+                const drv = before.get(name) ?? null;
+
+                return drv === null || (derivations[name]?.drv ?? drv) === drv;
+              };
+
               // Whether `from` waits for `to`, directly or through other steps.
               const waitsFor = (from: string, to: string, seen = new Set<string>()): boolean => {
                 if (from === to) return true;
@@ -3108,12 +3148,20 @@ export const layerCore = Layer.effect(RunsCore)(
               const steps = Rows.criticalPath(
                 plan.steps.map((s): PlannedStep => {
                   const derivation =
-                    s.build === null ? undefined : (derivations[s.name] ?? undefined);
+                    s.build === null || s.build.drv !== null
+                      ? undefined
+                      : (derivations[s.name] ?? undefined);
 
                   // A use that would close a cycle with the plan's own order (a worker's mistake, or a rule that
-                  // put a build after one that uses it) is left out: the run would wait forever.
+                  // put a build after one that uses it) is left out: the run would wait forever. So is one found
+                  // from another derivation than a step keeps, such as a report again after a restart.
                   const more = (uses[s.name] ?? []).filter(
-                    (n) => !s.needs.includes(n) && deps.has(n) && !waitsFor(n, s.name),
+                    (n) =>
+                      !s.needs.includes(n) &&
+                      deps.has(n) &&
+                      !waitsFor(n, s.name) &&
+                      kept(s.name) &&
+                      kept(n),
                   );
 
                   for (const n of more) deps.get(s.name)!.add(n);
@@ -3137,7 +3185,7 @@ export const layerCore = Layer.effect(RunsCore)(
 
               const attrs = Object.fromEntries(
                 plan.steps.flatMap((s) =>
-                  s.build === null || !(s.name in derivations)
+                  s.build === null || s.build.drv !== null || !(s.name in derivations)
                     ? []
                     : [[s.build.attr, derivations[s.name] ?? null]],
                 ),
@@ -3162,24 +3210,93 @@ export const layerCore = Layer.effect(RunsCore)(
               for (const s of updated)
                 yield* sql`update steps set spec = ${JSON.stringify(s)} where run_id = ${run.id} and name = ${s.name}`;
 
-              return updated.map((s) => s.name);
+              return {
+                changed: updated.map((s) => s.name),
+                holding: steps.flatMap((s) =>
+                  s.name in derivations && s.build !== null && s.build.drv !== null ? [s.name] : [],
+                ),
+              };
             }),
           ),
         );
 
-        yield* Effect.forEach(changed, (n) => publishStep(run.id, n), { discard: true });
+        yield* Effect.forEach(applied.changed, (n) => publishStep(run.id, n), { discard: true });
+
+        return applied.holding;
       });
 
-    /** Per run, once its first build without a derivation runs: the builds whose attributes were too large, with why. */
-    const evaluations = new Map<string, Deferred.Deferred<ReadonlyMap<string, string>>>();
+    /**
+     * Per run, once its first build without a derivation runs: when its evaluation ended, with the builds
+     * whose attributes were too large, and each waiting build's turn, which comes once its step holds a
+     * derivation, from the evaluation's worker as it goes (`reported`) or from its result.
+     */
+    const evaluations = new Map<
+      string,
+      {
+        readonly ended: Deferred.Deferred<ReadonlyMap<string, string>>;
+        readonly applied: Map<string, Deferred.Deferred<void>>;
+      }
+    >();
+
+    const turnOf = (applied: Map<string, Deferred.Deferred<void>>, name: string) => {
+      const turn = applied.get(name) ?? Deferred.makeUnsafe<void>();
+      applied.set(name, turn);
+
+      return turn;
+    };
+
+    /**
+     * Gives builds an evaluation's worker got before it ended their derivations, those this host's store
+     * holds, as its result does once it ends (`evaluateBuilds`), and lets their steps go on.
+     */
+    const reported = (runId: string, builds: EvaluatedBuilds, pool: Pool) =>
+      Effect.gen(function* () {
+        const run = yield* db(Rows.loadRun(runId));
+        const named = Object.entries(builds.derivations).filter(([, d]) => malformed(d) === null);
+
+        // One that ended dropped its derivations' roots (`finish`).
+        if (
+          run === undefined ||
+          !(activeStatuses as ReadonlyArray<string>).includes(run.status) ||
+          named.length === 0
+        )
+          return;
+        const missing = new Set(yield* invalid(named.map(([, d]) => d.drv)));
+        const derivations = Object.fromEntries(named.filter(([, d]) => !missing.has(d.drv)));
+
+        if (missing.size > 0)
+          yield* Effect.logWarning(
+            `${runId}: this host's store lacks ${missing.size} derivations its evaluation reported, such as ${[...missing][0]}; their builds wait for its result`,
+          );
+
+        const holding = yield* applyEvaluated(
+          run,
+          {
+            derivations,
+            uses: Object.fromEntries(
+              Object.entries(builds.uses).filter(([name]) => name in derivations),
+            ),
+          },
+          [],
+          [pool],
+        );
+
+        const applied = evaluations.get(runId)?.applied;
+
+        if (applied === undefined) return;
+
+        for (const name of holding) yield* Deferred.succeed(turnOf(applied, name), undefined);
+      });
 
     /**
      * Evaluates the builds the run's plan left unevaluated (Resolve.ts `resolve`) in one job of the first
      * of them that runs, as its plan would have: in one evaluator while they fit, recording their
-     * footprints. The others wait for it, not each evaluating the flake. Their steps then get the
+     * footprints. The others wait for it, not each evaluating the flake, and each goes on once its own
+     * derivation is in: the job's worker reports them as it gets them (`reported`). Their steps then get the
      * derivations and the edges between builds a plan gives, so they build where their system builds and
      * an output that exists is reused; the run's plan gets them for later plans of the same tree. Where the
-     * evaluation fails, each build evaluates its attribute itself.
+     * evaluation fails, each build still without a derivation evaluates its attribute itself. Returns why
+     * the build's attribute was too large to evaluate, if it was.
      */
     const evaluation = (
       run: Rows.RunRow,
@@ -3187,96 +3304,171 @@ export const layerCore = Layer.effect(RunsCore)(
       job: (step: string, evaluate: NonNullable<Extract<Job, { _tag: "Step" }>["evaluate"]>) => Job,
     ) =>
       Effect.gen(function* () {
+        const pending = evaluations.has(run.id);
+        const state = yield* started(run, name, job);
+        const turn = turnOf(state.applied, name);
+        // Its derivation may have landed before it took its turn.
+        const row = yield* db(Rows.loadStep(run.id, name));
+
+        if (row !== undefined && (Rows.spec(row).build?.drv ?? null) !== null) return undefined;
+
+        const ready = Effect.raceFirst(
+          Deferred.await(turn).pipe(Effect.as(undefined)),
+          Deferred.await(state.ended).pipe(Effect.map((tooLarge) => tooLarge.get(name))),
+        );
+
+        // The build that started it shows the evaluation's job instead.
+        if (!pending) return yield* ready;
+        yield* waiting(run.id, name, "the run's builds to be evaluated");
+
+        return yield* ready.pipe(Effect.ensuring(waiting(run.id, name, null)));
+      });
+
+    /** The run's evaluation, started as `name`'s job unless one runs, in the controller's scope (`evaluation`). */
+    const started = (
+      run: Rows.RunRow,
+      name: string,
+      job: (step: string, evaluate: NonNullable<Extract<Job, { _tag: "Step" }>["evaluate"]>) => Job,
+    ) =>
+      Effect.gen(function* () {
         const pending = evaluations.get(run.id);
 
-        if (pending !== undefined) {
-          yield* waiting(run.id, name, "the run's builds to be evaluated");
+        if (pending !== undefined) return pending;
 
-          return yield* Deferred.await(pending).pipe(Effect.ensuring(waiting(run.id, name, null)));
-        }
+        const state = {
+          ended: Deferred.makeUnsafe<ReadonlyMap<string, string>>(),
+          applied: new Map<string, Deferred.Deferred<void>>(),
+        };
 
-        const done = Deferred.makeUnsafe<ReadonlyMap<string, string>>();
-        evaluations.set(run.id, done);
-
-        const evaluate = Effect.gen(function* () {
-          const steps = (yield* db(Rows.loadSteps(run.id))).map(Rows.spec);
-
-          const builds = steps.flatMap((s) =>
-            s.build === null
-              ? []
-              : [{ name: s.name, build: s.build, critical: s.critical === true }],
-          );
-
-          const order = (yield* db(Rows.loadPlan(run.id)))?.deferred ?? [];
-
-          const rank = (attr: string) =>
-            order.includes(attr) ? order.indexOf(attr) : order.length;
-
-          const what = {
-            builds: builds
-              .flatMap((b) => (b.build.drv === null ? [{ name: b.name, attr: b.build.attr }] : []))
-              .toSorted((a, b) => rank(a.attr) - rank(b.attr)),
-            planned: builds.flatMap((b) =>
-              b.build.drv === null ? [] : [{ name: b.name, drv: b.build.drv }],
+        evaluations.set(run.id, state);
+        // The build that starts it may end before the others got theirs.
+        yield* Effect.forkIn(
+          evaluate(run, name, job).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logError(`evaluating ${run.id}'s builds failed`, cause).pipe(
+                Effect.as(new Map<string, string>()),
+              ),
             ),
-          };
+            Effect.tap((tooLarge) => Deferred.succeed(state.ended, tooLarge)),
+            Effect.onInterrupt(() => Deferred.succeed(state.ended, new Map())),
+          ),
+          scope,
+        );
 
-          // A worker that was evaluating when the controller restarted goes on, as its step's job.
-          const by =
-            jobs
-              .adopted()
-              .flatMap((a) =>
-                a.spec._tag === "Step" && a.spec.run.id === run.id && a.spec.evaluate !== undefined
-                  ? [a.spec.step]
-                  : [],
-              )[0] ?? name;
+        return state;
+      });
 
-          const row = (yield* db(Rows.loadStep(run.id, by)))!;
-          const critical = builds.some((b) => b.build.drv === null && b.critical);
+    /**
+     * Takes the run's evaluation a restart left running, as soon as the run is driven again: once every
+     * build had its derivation, no build waits for it, but its result still keeps footprint records, and
+     * Jobs stops an adopted worker no step took after 10 minutes. `finish` waits for it.
+     */
+    const resumed = (run: Rows.RunRow) =>
+      Effect.suspend(() => {
+        const adopted =
+          evaluations.has(run.id) || !(activeStatuses as ReadonlyArray<string>).includes(run.status)
+            ? undefined
+            : adoptedEvaluation(run.id);
 
-          const say = (text: string) =>
-            logTo(
-              run,
-              row.name,
-              row.span_id,
-              null,
-            )({ _tag: "Log", stream: "calder", text, timestamp: Date.now() });
-
-          let r = yield* evaluateBuilds(run, row, job(by, what), critical, false);
-
-          // It fails mostly when the host is short of memory, as when a worker's unit times out starting, or
-          // when the agent's push of its derivations to this host's store fails. While an agent that
-          // evaluates is around, one tries again, from its cache of what it evaluated, before this host does.
-          if (r.result._tag !== "Evaluated" && !stopped(r)) {
-            yield* say(
-              `evaluating the builds together failed, so it tries once more: ${why(r.result)}`,
+        return adopted === undefined
+          ? Effect.void
+          : Effect.asVoid(
+              started(run, adopted.step, (step, evaluate) => ({ ...adopted, step, evaluate })),
             );
-            r = yield* evaluateBuilds(run, row, job(by, what), critical, true);
-          }
+      });
 
-          if (r.result._tag !== "Evaluated") {
-            if (!stopped(r))
-              yield* say(
-                `evaluating the builds together failed again, so each evaluates its own attribute: ${why(r.result)}`,
-              );
+    /** The step job of the run's evaluation that a restart left running, if no step took it yet. */
+    const adoptedEvaluation = (runId: string) =>
+      jobs
+        .adopted()
+        .flatMap((a) =>
+          a.spec._tag === "Step" && a.spec.run.id === runId && a.spec.evaluate !== undefined
+            ? [a.spec]
+            : [],
+        )[0];
 
-            return new Map<string, string>();
-          }
+    /** The run's evaluation (`evaluation`), with the builds whose attributes were too large. */
+    const evaluate = (
+      run: Rows.RunRow,
+      name: string,
+      job: (step: string, evaluate: NonNullable<Extract<Job, { _tag: "Step" }>["evaluate"]>) => Job,
+    ) =>
+      Effect.gen(function* () {
+        const order = (yield* db(Rows.loadPlan(run.id)))?.deferred ?? [];
+        const rank = (attr: string) => (order.includes(attr) ? order.indexOf(attr) : order.length);
 
-          yield* applyEvaluated(run, r.result, r.records, r.pools);
+        /** The builds still without a derivation, and those with one, which they may use. */
+        const left = Effect.map(db(Rows.loadSteps(run.id)), (rows) => {
+          const builds = rows
+            .map(Rows.spec)
+            .flatMap((s) =>
+              s.build === null
+                ? []
+                : [{ name: s.name, build: s.build, critical: s.critical === true }],
+            );
 
-          return new Map(Object.entries(r.result.tooLarge));
+          return {
+            what: {
+              builds: builds
+                .flatMap((b) =>
+                  b.build.drv === null ? [{ name: b.name, attr: b.build.attr }] : [],
+                )
+                .toSorted((a, b) => rank(a.attr) - rank(b.attr)),
+              planned: builds.flatMap((b) =>
+                b.build.drv === null ? [] : [{ name: b.name, drv: b.build.drv }],
+              ),
+            },
+            critical: builds.some((b) => b.build.drv === null && b.critical),
+          };
         });
 
-        return yield* evaluate.pipe(
-          Effect.catchCause((cause) =>
-            Effect.logError(`evaluating ${run.id}'s builds failed`, cause).pipe(
-              Effect.as(new Map<string, string>()),
-            ),
-          ),
-          Effect.tap((tooLarge) => Deferred.succeed(done, tooLarge)),
-          Effect.onInterrupt(() => Deferred.succeed(done, new Map())),
-        );
+        let { what, critical } = yield* left;
+        // A worker that was evaluating when the controller restarted goes on, as its step's job, also once
+        // every build has its derivation: its result still keeps footprint records (`finish`).
+        const adopted = adoptedEvaluation(run.id);
+
+        if (what.builds.length === 0 && adopted === undefined) return new Map<string, string>();
+        const by = adopted?.step ?? name;
+
+        const row = (yield* db(Rows.loadStep(run.id, by)))!;
+
+        const say = (text: string) =>
+          logTo(
+            run,
+            row.name,
+            row.span_id,
+            null,
+            stepRuns(run.id, row.name),
+          )({ _tag: "Log", stream: "calder", text, timestamp: Date.now() });
+
+        let r = yield* evaluateBuilds(run, row, job(by, what), critical, false);
+
+        // It fails mostly when the host is short of memory, as when a worker's unit times out starting, or
+        // when the agent's push of its derivations to this host's store fails. While an agent that
+        // evaluates is around, one tries again, from its cache of what it evaluated, before this host does.
+        // The builds its worker reported as it went keep their derivations.
+        if (r.result._tag !== "Evaluated" && !stopped(r)) {
+          ({ what, critical } = yield* left);
+
+          if (what.builds.length === 0) return new Map<string, string>();
+          yield* say(
+            `evaluating the builds together failed, so it tries once more: ${why(r.result)}`,
+          );
+          r = yield* evaluateBuilds(run, row, job(by, what), critical, true);
+        }
+
+        if (r.result._tag !== "Evaluated") {
+          if (!stopped(r))
+            yield* say(
+              `evaluating the builds together failed again, so each evaluates its own attribute: ${why(r.result)}`,
+            );
+
+          return new Map<string, string>();
+        }
+
+        yield* applyEvaluated(run, r.result, r.records, r.pools);
+
+        return new Map(Object.entries(r.result.tooLarge));
       });
 
     /**
@@ -3491,6 +3683,7 @@ export const layerCore = Layer.effect(RunsCore)(
         const row = yield* db(Rows.loadStep(runId, name));
 
         if (run === undefined || row === undefined) return "died" as const;
+        yield* resumed(run);
 
         if (Rows.terminal(row.status)) return row.status;
 
@@ -3630,7 +3823,7 @@ export const layerCore = Layer.effect(RunsCore)(
           let build = spec.build;
 
           if (build.drv === null) {
-            const tooLarge = yield* evaluation(run, name, (step, evaluate) =>
+            const large = yield* evaluation(run, name, (step, evaluate) =>
               stepJob({ step, inputs: {}, evaluate }),
             );
 
@@ -3638,7 +3831,6 @@ export const layerCore = Layer.effect(RunsCore)(
 
             if ((yield* db(Rows.loadRun(runId)))?.status === "cancelled")
               return yield* settle(run, now, { status: "cancelled" });
-            const large = tooLarge.get(name);
 
             if (large !== undefined)
               return yield* settle(run, now, {
@@ -3697,6 +3889,18 @@ export const layerCore = Layer.effect(RunsCore)(
               }
             }
 
+            // An output that exists settles at once, without waiting for the builds it uses, as a build the
+            // plan evaluated does (Workflow `ready`).
+            if (build.out !== null && (yield* available(build.out))) {
+              yield* share(run, name, build.out);
+
+              return yield* settle(run, now, {
+                status: "reused",
+                value: build.out,
+                key: build.drv,
+              });
+            }
+
             // The builds it turned out to use, as a plan that evaluated it would have had it wait for.
             const uses = evaluated.needs.filter((n) => !spec.needs.includes(n));
             yield* ended(runId, uses);
@@ -3707,16 +3911,6 @@ export const layerCore = Layer.effect(RunsCore)(
 
             if (uses.some((n) => !Rows.succeeded(after.get(n) ?? "blocked")))
               return yield* settle(run, now, { status: "blocked" });
-
-            if (build.drv !== null && build.out !== null && (yield* available(build.out))) {
-              yield* share(run, name, build.out);
-
-              return yield* settle(run, now, {
-                status: "reused",
-                value: build.out,
-                key: build.drv,
-              });
-            }
           }
 
           const { drv, system } = build;
@@ -5426,6 +5620,15 @@ export const layerCore = Layer.effect(RunsCore)(
 
     const finish = (runId: string) =>
       Effect.gen(function* () {
+        // Its builds go on as their derivations come (`reported`), so its evaluation may still keep footprint
+        // records and root derivations: the run ends after it, also one a restart left running (`resumed`).
+        const ofRun = yield* db(Rows.loadRun(runId));
+
+        if (ofRun !== undefined) yield* resumed(ofRun);
+        const evaluating = evaluations.get(runId);
+
+        if (evaluating !== undefined) yield* Deferred.await(evaluating.ended);
+
         // Read, decided and written in one transaction, so a cancel that comes meanwhile isn't overwritten.
         const decided = yield* db(
           sql.withTransaction(
@@ -5668,7 +5871,8 @@ export const layerCore = Layer.effect(RunsCore)(
         // A batch evaluation that ended gave what it could; a build that still lacks its derivation evaluates again.
         const evaluated = evaluations.get(runId);
 
-        if (evaluated !== undefined && Deferred.isDoneUnsafe(evaluated)) evaluations.delete(runId);
+        if (evaluated !== undefined && Deferred.isDoneUnsafe(evaluated.ended))
+          evaluations.delete(runId);
 
         for (const r of reset) {
           yield* publishStep(runId, r.name);
@@ -6080,7 +6284,7 @@ export const layerCore = Layer.effect(RunsCore)(
     const local: RunsCore["Service"]["local"] = (claim, effect) =>
       slots.unslotted.with(claim, effect);
 
-    return {
+    return Context.make(RunsCore, {
       plan,
       step,
       built,
@@ -6094,6 +6298,6 @@ export const layerCore = Layer.effect(RunsCore)(
       changes,
       changed,
       local,
-    };
+    } satisfies RunsCore["Service"]).pipe(Context.add(Reported, { reported }));
   }),
 ).pipe(Layer.provideMerge(Estimates.layer));

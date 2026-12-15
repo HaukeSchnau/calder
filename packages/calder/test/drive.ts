@@ -39,6 +39,7 @@ import {
 } from "#/controller/Runs.ts";
 import * as Statuses from "#/controller/Statuses.ts";
 import { Telemetry } from "#/controller/Telemetry.ts";
+import { Reported } from "#/controller/WorkerServer.ts";
 import * as Workflow from "#/controller/Workflow.ts";
 import type * as HostMemory from "#/HostMemory.ts";
 import { taskKey } from "#/Keys.ts";
@@ -62,6 +63,11 @@ export const unused = () => Effect.die(new Error("not used by these tests"));
 export const noEstimates: Layer.Layer<Estimates> = Layer.succeed(Estimates)({
   steps: () => Effect.succeed(new Map()),
 } as unknown as Estimates["Service"]);
+
+/** A controller whose runs take no builds an evaluation reports before it ends. */
+export const noReports: Layer.Layer<Reported> = Layer.succeed(Reported)({
+  reported: () => Effect.void,
+});
 
 /** Hosts nothing promotes or tries. */
 export const noHosts: Layer.Layer<Hosts> = Layer.succeed(Hosts)({
@@ -103,6 +109,7 @@ export interface Drive {
     step: string,
     emit: (event: JobEvent) => Effect.Effect<void>,
     gate: Gate | undefined,
+    job: Extract<Job, { _tag: "Step" }>,
   ) => Effect.Effect<void>;
   /** How a step's job ends instead of passing with its `value`. */
   readonly result?: (step: string, job: Extract<Job, { _tag: "Step" }>) => JobResult | undefined;
@@ -146,7 +153,15 @@ export interface Drive {
   readonly meanwhile?: Effect.Effect<
     void,
     never,
-    RunsCore | Workflow.Runs | SqlClient.SqlClient | Config | Mirror | Projects | Gitea
+    | RunsCore
+    | Reported
+    | Live.Live
+    | Workflow.Runs
+    | SqlClient.SqlClient
+    | Config
+    | Mirror
+    | Projects
+    | Gitea
   >;
   /**
    * Gitea's head of the default branch, with the commits it descends from as the mirror knows them once it
@@ -944,7 +959,7 @@ export const drive = ({
 
             if (job._tag !== "Step" || placed(job.step, job)) yield* options.onStart ?? Effect.void;
 
-            if (job._tag === "Step") yield* work(job.step, options.onEvent, options.gate);
+            if (job._tag === "Step") yield* work(job.step, options.onEvent, options.gate, job);
 
             return {
               result: (job._tag === "Step" ? result(job.step, job) : undefined) ?? {
@@ -976,7 +991,7 @@ export const drive = ({
             jobs.push(
               `${spec.step}${spec.evaluate === undefined ? "" : " evaluates"} (adopted${job.placement === null ? "" : ` on ${job.placement.agent}`})`,
             );
-            yield* work(spec.step, onEvent, undefined);
+            yield* work(spec.step, onEvent, undefined, spec);
 
             return {
               result: result(spec.step, spec) ?? { _tag: "Died", message: "no result" },

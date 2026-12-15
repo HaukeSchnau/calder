@@ -1,0 +1,546 @@
+import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import type * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
+import * as SqlClient from "effect/sql/SqlClient";
+import { vi } from "vite-plus/test";
+import type { Job, JobResult, PlannedStep } from "#/Protocol.ts";
+import { Live } from "#/controller/Live.ts";
+import { Reported } from "#/controller/WorkerServer.ts";
+import { drive, step } from "./drive.ts";
+
+vi.mock("@effect/sql-sqlite-bun", () => ({}));
+
+const derivation = (name: string, hash = "0") => ({
+  drv: `/nix/store/${hash.repeat(32)}-${name}.drv`,
+  out: `/nix/store/${hash.repeat(32)}-${name}`,
+  system: "x86_64-linux",
+});
+
+const build = (name: string, drv: ReturnType<typeof derivation> | null = null): PlannedStep => ({
+  ...step,
+  name,
+  kind: "build",
+  needs: [],
+  detail: `checks.x86_64-linux.${name}`,
+  build: {
+    attr: `checks.x86_64-linux.${name}`,
+    drv: drv?.drv ?? null,
+    out: drv?.out ?? null,
+    system: drv?.system ?? null,
+  },
+});
+
+/** An evaluation's result that names `names`, as a worker's result names every build it evaluated. */
+const evaluated = (names: ReadonlyArray<string>): JobResult => ({
+  _tag: "Evaluated",
+  derivations: Object.fromEntries(names.map((n) => [n, derivation(n)])),
+  tooLarge: {},
+  uses: {},
+});
+
+/** A push to main runs in the default branch's pool. */
+const pool = "default-branch";
+
+/**
+ * Reports `names` one at a time, `apart` before each, as an evaluation's worker does once it pushed each
+ * derivation (WorkerServer `evaluated`), noting each in `seen`.
+ */
+const reports = (
+  names: ReadonlyArray<string>,
+  seen: Array<string>,
+  apart: Duration.Input,
+  derivations: (name: string) => ReturnType<typeof derivation> = (n) => derivation(n),
+  uses: (name: string) => ReadonlyArray<string> = () => [],
+) =>
+  Effect.forEach(
+    names,
+    (name) =>
+      Effect.gen(function* () {
+        yield* Effect.sleep(apart);
+        seen.push(`reported ${name}`);
+        yield* (yield* Reported).reported(
+          "app-2",
+          { derivations: { [name]: derivations(name) }, uses: { [name]: uses(name) } },
+          pool,
+        );
+      }),
+    { discard: true },
+  );
+
+/** The derivation each build's job built, by step. */
+const built = (jobs: ReadonlyArray<Extract<Job, { _tag: "Step" }>>) =>
+  Object.fromEntries(
+    jobs.filter((j) => j.evaluate === undefined).map((j) => [j.step, j.derivation]),
+  );
+
+describe("a run's builds, evaluated together", () => {
+  it.live(
+    "each start once its own derivation is in, before the evaluation reported the rest",
+    () =>
+      Effect.gen(function* () {
+        const seen: Array<string> = [];
+        const handed: Array<Extract<Job, { _tag: "Step" }>> = [];
+        const evaluating = yield* Deferred.make<void>();
+        const done = yield* Deferred.make<void>();
+
+        const { status, jobs } = yield* drive({
+          steps: [build("a"), build("b"), build("c")],
+          evaluator: true,
+          valid: (path) => path.endsWith(".drv"),
+          work: (name, _emit, _gate, job) =>
+            Effect.gen(function* () {
+              handed.push(job);
+
+              if (job.evaluate === undefined) {
+                seen.push(`started ${name}`);
+
+                return;
+              }
+
+              yield* Deferred.succeed(evaluating, undefined);
+              yield* Deferred.await(done);
+            }),
+          result: (_name, job) =>
+            job.evaluate === undefined ? undefined : evaluated(["a", "b", "c"]),
+          meanwhile: Effect.gen(function* () {
+            yield* Deferred.await(evaluating);
+            yield* reports(["a", "b", "c"], seen, "1 second");
+            yield* Deferred.succeed(done, undefined);
+          }),
+        });
+
+        expect(status).toBe("passed");
+        expect(seen.indexOf("started a")).toBeGreaterThan(seen.indexOf("reported a"));
+        expect(seen.indexOf("started a")).toBeLessThan(seen.indexOf("reported c"));
+        expect(seen.indexOf("started b")).toBeLessThan(seen.indexOf("reported c"));
+        // One evaluation, and each build once, with the derivation it was reported.
+        expect(jobs.filter((j) => j.endsWith(" evaluates"))).toHaveLength(1);
+        expect(jobs.filter((j) => !j.endsWith(" evaluates")).toSorted()).toEqual(["a", "b", "c"]);
+        expect(built(handed)).toEqual({
+          a: derivation("a").drv,
+          b: derivation("b").drv,
+          c: derivation("c").drv,
+        });
+      }),
+    15_000,
+  );
+
+  it.live("keep what the evaluation reported when it fails, and the rest evaluate alone", () =>
+    Effect.gen(function* () {
+      const seen: Array<string> = [];
+      const handed: Array<Extract<Job, { _tag: "Step" }>> = [];
+      const evaluating = yield* Deferred.make<void>();
+      const done = yield* Deferred.make<void>();
+
+      const { status, steps } = yield* drive({
+        steps: [build("a"), build("b"), build("c")],
+        evaluator: true,
+        valid: (path) => path.endsWith(".drv"),
+        work: (name, _emit, _gate, job) =>
+          Effect.gen(function* () {
+            handed.push(job);
+
+            if (job.evaluate === undefined) {
+              seen.push(`started ${name}`);
+
+              return;
+            }
+
+            if (handed.filter((j) => j.evaluate !== undefined).length > 1) return;
+            yield* Deferred.succeed(evaluating, undefined);
+            yield* Deferred.await(done);
+          }),
+        // Every evaluation of all of them dies, on the agent and here; one of a build's own attribute passes.
+        result: (name, job) =>
+          job.evaluate === undefined
+            ? undefined
+            : job.evaluate.builds.length === 1 && job.evaluate.builds[0]!.name === name
+              ? evaluated([name])
+              : { _tag: "Died", message: "the agent's push failed" },
+        meanwhile: Effect.gen(function* () {
+          yield* Deferred.await(evaluating);
+          yield* reports(["a", "b"], seen, "100 millis");
+          yield* Deferred.succeed(done, undefined);
+        }),
+      });
+
+      expect(status).toBe("passed");
+      expect([...steps.values()].map((s) => s.status)).toEqual(["passed", "passed", "passed"]);
+
+      const evaluations = handed.flatMap((j) =>
+        j.evaluate === undefined ? [] : [j.evaluate.builds.map((b) => b.name).join(",")],
+      );
+
+      // The first try evaluates all three; the second and the one here only c, which then evaluates alone.
+      expect(evaluations[0]).toBe("a,b,c");
+      expect(evaluations.slice(1).every((names) => names === "c")).toBe(true);
+      expect(evaluations.length).toBeGreaterThan(1);
+      // a and b build what the evaluation reported, once each.
+      expect(
+        handed
+          .filter((j) => j.evaluate === undefined)
+          .map((j) => j.step)
+          .toSorted(),
+      ).toEqual(["a", "b", "c"]);
+      expect(built(handed)).toEqual({
+        a: derivation("a").drv,
+        b: derivation("b").drv,
+        c: derivation("c").drv,
+      });
+    }),
+  );
+
+  it.live(
+    "take each derivation once across a restart, from the evaluation the restart adopted",
+    () =>
+      Effect.gen(function* () {
+        const seen: Array<string> = [];
+        const handed: Array<Extract<Job, { _tag: "Step" }>> = [];
+        const evaluating = yield* Deferred.make<void>();
+        const done = yield* Deferred.make<void>();
+
+        const { status, jobs, plan } = yield* drive({
+          // The controller before the restart gave a its derivation, which its evaluation's worker reported.
+          steps: [build("a", derivation("a")), build("b"), build("c")],
+          evaluator: true,
+          adoptedEvaluations: ["a", "b", "c"],
+          adoptedOn: "dev-hauke",
+          valid: (path) => path.endsWith(".drv"),
+          work: (name, _emit, _gate, job) =>
+            Effect.gen(function* () {
+              handed.push(job);
+
+              if (job.evaluate === undefined) {
+                seen.push(`started ${name}`);
+
+                return;
+              }
+
+              yield* Deferred.succeed(evaluating, undefined);
+              yield* Deferred.await(done);
+            }),
+          // Its worker reports a again, as one whose call the restart cut off does, and its result names all.
+          result: (_name, job) =>
+            job.evaluate === undefined
+              ? undefined
+              : {
+                  ...evaluated(["b", "c"]),
+                  derivations: {
+                    a: derivation("a", "1"),
+                    b: derivation("b"),
+                    c: derivation("c"),
+                  },
+                },
+          meanwhile: Effect.gen(function* () {
+            yield* Deferred.await(evaluating);
+            // Its edges come from the other derivation, so a keeps none of them.
+            yield* reports(
+              ["a", "b", "c"],
+              seen,
+              "300 millis",
+              (n) => (n === "a" ? derivation("a", "1") : derivation(n)),
+              (n) => (n === "a" ? ["b"] : []),
+            );
+            // Then b → a, found from the derivation of a the controller refused, which the worker names.
+            yield* (yield* Reported).reported(
+              "app-2",
+              { derivations: { b: derivation("b"), a: derivation("a", "1") }, uses: { b: ["a"] } },
+              pool,
+            );
+            yield* Deferred.succeed(done, undefined);
+          }),
+        });
+
+        expect(status).toBe("passed");
+        // a's step builds what it had, never the adopted evaluation's worker; b goes before c is reported.
+        expect(jobs.filter((j) => j.startsWith("a")).toSorted()).toEqual([
+          "a",
+          "a evaluates (adopted on dev-hauke)",
+        ]);
+        expect(seen.indexOf("started b")).toBeLessThan(seen.indexOf("reported c"));
+        expect(
+          handed
+            .filter((j) => j.evaluate === undefined)
+            .map((j) => j.step)
+            .toSorted(),
+        ).toEqual(["a", "b", "c"]);
+        expect(built(handed)).toEqual({
+          a: derivation("a").drv,
+          b: derivation("b").drv,
+          c: derivation("c").drv,
+        });
+        expect(plan.steps.find((s) => s.name === "a")?.build?.drv).toBe(derivation("a").drv);
+        expect(plan.steps.find((s) => s.name === "a")?.needs).not.toContain("b");
+        expect(plan.steps.find((s) => s.name === "b")?.needs).not.toContain("a");
+      }),
+    15_000,
+  );
+
+  it.live("wait for the evaluation's result from a worker that reports nothing as it goes", () =>
+    Effect.gen(function* () {
+      const seen: Array<string> = [];
+
+      const { status, jobs } = yield* drive({
+        steps: [build("a"), build("b"), build("c")],
+        evaluator: true,
+        valid: (path) => path.endsWith(".drv"),
+        work: (name, _emit, _gate, job) =>
+          Effect.gen(function* () {
+            if (job.evaluate === undefined) {
+              seen.push(`started ${name}`);
+
+              return;
+            }
+
+            yield* Effect.sleep("200 millis");
+            seen.push("evaluated");
+          }),
+        result: (_name, job) =>
+          job.evaluate === undefined ? undefined : evaluated(["a", "b", "c"]),
+      });
+
+      expect(status).toBe("passed");
+      expect(seen[0]).toBe("evaluated");
+      expect(jobs.filter((j) => !j.endsWith(" evaluates")).toSorted()).toEqual(["a", "b", "c"]);
+    }),
+  );
+
+  it.live(
+    "reuse an output that exists once its derivation is in, before the builds it uses end",
+    () =>
+      Effect.gen(function* () {
+        const evaluating = yield* Deferred.make<void>();
+
+        const { status, steps } = yield* drive({
+          steps: [build("a"), build("b")],
+          evaluator: true,
+          valid: (path) => path.endsWith(".drv"),
+          cache: {
+            has: (path) => Effect.succeed(path === derivation("b").out),
+            publish: () => Effect.void,
+            pin: () => Effect.succeed(true),
+          },
+          work: (_name, _emit, _gate, job) =>
+            job.evaluate === undefined
+              ? Effect.void
+              : Effect.andThen(Deferred.succeed(evaluating, undefined), Effect.sleep("1 second")),
+          // a builds only once b settled: b, which uses a, would otherwise wait for it forever.
+          before: (name) =>
+            name !== "a"
+              ? Effect.void
+              : Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                  sql<{
+                    status: string;
+                  }>`select status from steps where run_id = 'app-2' and name = 'b'`.pipe(
+                    Effect.repeat({
+                      until: (rows) => rows[0]?.status === "reused",
+                      schedule: Schedule.spaced("10 millis"),
+                    }),
+                    Effect.timeout("3 seconds"),
+                  ),
+                ),
+          result: (_name, job) => (job.evaluate === undefined ? undefined : evaluated(["a", "b"])),
+          meanwhile: Effect.gen(function* () {
+            yield* Deferred.await(evaluating);
+            yield* (yield* Reported).reported(
+              "app-2",
+              { derivations: { a: derivation("a"), b: derivation("b") }, uses: { b: ["a"] } },
+              pool,
+            );
+          }),
+        });
+
+        expect(status).toBe("passed");
+        expect(steps.get("b")?.status).toBe("reused");
+        expect(steps.get("a")?.status).toBe("passed");
+      }),
+  );
+
+  it.live("leave a settled build's live log finished, and end the run after their evaluation", () =>
+    Effect.gen(function* () {
+      const evaluating = yield* Deferred.make<void>();
+      const settled = yield* Deferred.make<void>();
+      let evaluated_ = 0;
+      let live: { running: boolean; late: boolean } | undefined;
+
+      const { status, read } = yield* drive({
+        // a starts the evaluation, its output exists, and b's derivation is the plan's.
+        steps: [build("a"), build("b", derivation("b"))],
+        evaluator: true,
+        valid: (path) => path.endsWith(".drv"),
+        cache: {
+          has: (path) => Effect.succeed(path === derivation("a").out),
+          publish: () => Effect.void,
+          pin: () => Effect.succeed(true),
+        },
+        work: (_name, emit, _gate, job) =>
+          job.evaluate === undefined
+            ? Effect.void
+            : Effect.gen(function* () {
+                yield* Deferred.succeed(evaluating, undefined);
+                yield* Deferred.await(settled);
+                // Its worker goes on after a settled, such as recording footprints, which logs into a's log.
+                yield* emit({
+                  _tag: "Log",
+                  stream: "calder",
+                  text: "recording footprints",
+                  timestamp: Date.now(),
+                });
+                yield* Effect.sleep("300 millis");
+                evaluated_ = Date.now();
+              }),
+        result: (_name, job) => (job.evaluate === undefined ? undefined : evaluated(["a"])),
+        meanwhile: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+
+          const until = (query: string, done: (status: string | undefined) => boolean) =>
+            sql.unsafe<{ status: string }>(query).pipe(
+              Effect.repeat({
+                until: (rows) => done(rows[0]?.status),
+                schedule: Schedule.spaced("10 millis"),
+              }),
+              Effect.timeout("4 seconds"),
+              Effect.orDie,
+            );
+
+          yield* Deferred.await(evaluating);
+          yield* (yield* Reported).reported(
+            "app-2",
+            { derivations: { a: derivation("a") }, uses: {} },
+            pool,
+          );
+          yield* until(
+            "select status from steps where run_id = 'app-2' and name = 'a'",
+            (s) => s === "reused",
+          );
+          yield* Deferred.succeed(settled, undefined);
+          yield* until(
+            "select status from runs where id = 'app-2'",
+            (s) => s !== undefined && !["queued", "planning", "running"].includes(s),
+          );
+          const lines = yield* Live;
+          live = {
+            running: lines.running("app-2", "a"),
+            late: lines.lines("app-2", "a").some((l) => l.text === "recording footprints"),
+          };
+        }),
+        read: Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) => sql<{ finished_at: number }>`select finished_at from runs where id = 'app-2'`,
+        ),
+      });
+
+      expect(status).toBe("passed");
+      expect(live).toEqual({ running: false, late: false });
+      // The evaluation ended before the run did.
+      expect(evaluated_).toBeGreaterThan(0);
+      expect(
+        (read as ReadonlyArray<{ finished_at: number }>)[0]!.finished_at,
+      ).toBeGreaterThanOrEqual(evaluated_);
+    }),
+  );
+
+  it.live("start a build its plan has wait, once its streamed output turns out to exist", () =>
+    Effect.gen(function* () {
+      const evaluating = yield* Deferred.make<void>();
+
+      const { status, steps } = yield* drive({
+        // b waits for x in the plan; a, which waits for nothing, starts the evaluation.
+        steps: [build("a"), build("x", derivation("x")), { ...build("b"), needs: ["x"] }],
+        evaluator: true,
+        valid: (path) => path.endsWith(".drv"),
+        cache: {
+          has: (path) => Effect.succeed(path === derivation("b").out),
+          publish: () => Effect.void,
+          pin: () => Effect.succeed(true),
+        },
+        work: (_name, _emit, _gate, job) =>
+          job.evaluate === undefined
+            ? Effect.void
+            : Effect.andThen(Deferred.succeed(evaluating, undefined), Effect.sleep("1 second")),
+        // x builds only once b settled: b, waiting for x, would otherwise wait for it forever.
+        before: (name) =>
+          name !== "x"
+            ? Effect.void
+            : Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                sql<{
+                  status: string;
+                }>`select status from steps where run_id = 'app-2' and name = 'b'`.pipe(
+                  Effect.repeat({
+                    until: (rows) => rows[0]?.status === "reused",
+                    schedule: Schedule.spaced("10 millis"),
+                  }),
+                  Effect.timeout("3 seconds"),
+                ),
+              ),
+        result: (_name, job) => (job.evaluate === undefined ? undefined : evaluated(["a", "b"])),
+        meanwhile: Effect.gen(function* () {
+          yield* Deferred.await(evaluating);
+          yield* (yield* Reported).reported(
+            "app-2",
+            { derivations: { a: derivation("a"), b: derivation("b") }, uses: {} },
+            pool,
+          );
+        }),
+      });
+
+      expect(status).toBe("passed");
+      expect(steps.get("b")?.status).toBe("reused");
+      expect(steps.get("x")?.status).toBe("passed");
+    }),
+  );
+
+  it.live(
+    "take the records of an evaluation a restart left running after every build had its derivation",
+    () =>
+      Effect.gen(function* () {
+        const recorded = (attr: string) => ({
+          attr: `checks.x86_64-linux.${attr}`,
+          footprint: "1",
+          count: 1,
+          digest: "d",
+          derivation: derivation(attr),
+        });
+
+        const reattached = yield* Deferred.make<void>();
+
+        const { status, jobs, records } = yield* drive({
+          // The controller before the restart gave both builds their derivations as the worker reported them.
+          steps: [build("a", derivation("a")), build("b", derivation("b"))],
+          evaluator: true,
+          adoptedEvaluations: ["a", "b"],
+          adoptedOn: "dev-hauke",
+          valid: (path) => path.endsWith(".drv"),
+          // b builds on, as one may for longer than Jobs keeps an adopted worker no step took: the evaluation's
+          // worker is taken while it does, not once the run ends.
+          work: (name, _emit, _gate, job) =>
+            job.evaluate !== undefined
+              ? Deferred.succeed(reattached, undefined)
+              : name === "b"
+                ? Deferred.await(reattached).pipe(Effect.timeout("2 seconds"), Effect.orDie)
+                : Effect.void,
+          result: (_name, job) =>
+            job.evaluate === undefined
+              ? undefined
+              : ({
+                  ...evaluated(["a", "b"]),
+                  recorded: {
+                    footprints: [
+                      { id: "1", revision: "a".repeat(40), entries: [["flake.nix", "blob"]] },
+                    ],
+                    evaluations: [recorded("a"), recorded("b")],
+                  },
+                } as unknown as JobResult),
+        });
+
+        expect(status).toBe("passed");
+        expect(jobs).toContain("a evaluates (adopted on dev-hauke)");
+        expect(records.map((r) => r.attr).toSorted()).toEqual([
+          "checks.x86_64-linux.a",
+          "checks.x86_64-linux.b",
+        ]);
+      }),
+  );
+});
