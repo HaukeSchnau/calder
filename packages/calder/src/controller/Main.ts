@@ -66,6 +66,7 @@ export const layer = (configPath: string) => {
   const closing = named("Closes", Closes.layer).pipe(Layer.provideMerge(runs));
   const merging = named("Merges", Merges.layer).pipe(Layer.provideMerge(closing));
   const delivery = named("Delivery", Delivery.layer).pipe(Layer.provideMerge(merging));
+  const reported = Runs.layerReported.pipe(Layer.provideMerge(delivery));
 
   return Layer.mergeAll(
     reportWhileStopping,
@@ -76,5 +77,5 @@ export const layer = (configPath: string) => {
     named("Http", Http.layer),
     named("Web", Web.layer),
     named("Health", Health.layer),
-  ).pipe(Layer.provide(delivery));
+  ).pipe(Layer.provide(reported));
 };

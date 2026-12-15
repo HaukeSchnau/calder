@@ -53,6 +53,7 @@ import type { RunsCore } from "#/controller/Runs.ts";
 import {
   InfrastructureRetries,
   layerCore,
+  layerReported,
   RouseAfterStart,
   SpillEvery,
 } from "#/controller/Runs.ts";
@@ -1286,7 +1287,11 @@ export const simulate = (scenario: Scenario) =>
             Effect.succeed(yield* RpcTest.makeClient(WorkerRpcs)),
           );
         }),
-      ).pipe(Layer.provide(handlers), Layer.provide(Layer.succeed(Fleet)({} as Fleet["Service"])));
+      ).pipe(
+        Layer.provide(handlers),
+        Layer.provide(layerReported),
+        Layer.provide(Layer.succeed(Fleet)({} as Fleet["Service"])),
+      );
 
       return Layer.mergeAll(Workflow.layer, workers).pipe(
         Layer.provideMerge(layerCore),

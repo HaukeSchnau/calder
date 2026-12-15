@@ -523,6 +523,14 @@ export const JobResult = Schema.Union([
 
 export type JobResult = typeof JobResult.Type;
 
+/** Builds a step job's `evaluate` got before it ended: their derivations and the builds each uses, by step. */
+export const EvaluatedBuilds = Schema.Struct({
+  derivations: Schema.Record(Schema.String, Derivation),
+  uses: Schema.Record(Schema.String, Schema.Array(Schema.String)),
+});
+
+export type EvaluatedBuilds = typeof EvaluatedBuilds.Type;
+
 export class Unauthorized extends Schema.TaggedError<Unauthorized>("calder/Unauthorized")(
   "Unauthorized",
   {
@@ -612,6 +620,12 @@ export class WorkerRpcs extends RpcGroup.make(
    * with its closure into the binary cache, from which the agent's Nix then substitutes it.
    */
   Rpc.make("cacheDerivation", { payload: auth, error: Unauthorized }),
+  /**
+   * For a build evaluation: builds whose derivations it got and pushed to the controller's store, before
+   * it ends, so their steps go on. Its result still names every build. Older controllers don't know it,
+   * and their builds wait for the result.
+   */
+  Rpc.make("evaluated", { payload: { ...auth, ...EvaluatedBuilds.fields }, error: Unauthorized }),
   Rpc.make("pullRequestComment", {
     payload: { ...auth, markdown: Schema.String },
     error: Unauthorized,
