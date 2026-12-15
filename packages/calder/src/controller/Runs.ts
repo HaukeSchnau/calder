@@ -1524,6 +1524,28 @@ export const layerCore = Layer.effect(RunsCore)(
                     yield* status(run, `calder/${row.name}`, state, description);
                   }
 
+                  // A failed or died step fails its run (`finish`), so the run's status fails now, while the
+                  // rest runs on. A superseded run is cancelled and says nothing more.
+                  if (failed) {
+                    const steps = (yield* Rows.loadSteps(run.id)).filter(
+                      (x) => x.kind !== "output",
+                    );
+
+                    const left = steps.filter((x) => !Rows.terminal(x.status)).length;
+
+                    const failing = steps
+                      .filter((x) => x.status === "failed" || x.status === "died")
+                      .map((x) => x.name);
+
+                    if (left > 0 && (yield* Rows.loadRun(run.id))?.status === "running")
+                      yield* status(
+                        run,
+                        "calder",
+                        "failure",
+                        `failed: ${failing.join(", ")}; ${left} steps left`,
+                      );
+                  }
+
                   return true;
                 }),
               ),
@@ -1578,24 +1600,6 @@ export const layerCore = Layer.effect(RunsCore)(
         );
         live.finish(run.id, row.name);
         yield* publishStep(run.id, row.name);
-
-        // Gitea's combined state fails with the first failed step; the run's own status says it goes on.
-        if (failed) {
-          const steps = (yield* db(Rows.loadSteps(run.id))).filter((x) => x.kind !== "output");
-          const left = steps.filter((x) => !Rows.terminal(x.status)).length;
-
-          const failing = steps
-            .filter((x) => x.status === "failed" || x.status === "died")
-            .map((x) => x.name);
-
-          if (left > 0)
-            yield* status(
-              run,
-              "calder",
-              "pending",
-              `${left} steps left; failed: ${failing.join(", ")}`,
-            );
-        }
 
         if (row.started_at !== null || s.status === "reused") {
           yield* telemetry.exportSpan({
