@@ -4058,7 +4058,9 @@ export const layerCore = Layer.effectContext(
               Deferred.await(result).pipe(Effect.as("evaluated")),
             );
 
-            if (provisional !== "passed") {
+            // A result already in, such as one that landed while this build checked its cache, can add uses
+            // the report lacked, and an empty provisional wait passes at once without looking.
+            if (provisional !== "passed" || (yield* Deferred.isDone(result))) {
               yield* Deferred.await(result);
               const needs = Rows.spec((yield* db(Rows.loadStep(runId, name))) ?? now).needs;
 
