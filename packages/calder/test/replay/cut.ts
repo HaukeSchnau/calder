@@ -144,11 +144,29 @@ for (const e of logged.values()) {
 
 for (const list of evaluationPeaks.values()) list.sort((a, b) => a.at - b.at);
 
-const evaluationOf = (run: Domain.Run, steps: ReadonlyArray<Domain.StepRun>): Evaluation | null => {
+/** The logged evaluations of the window's runs the trace leaves out, and why. */
+const dropped: Array<string> = [];
+
+const evaluationOf = (
+  run: Domain.Run,
+  steps: ReadonlyArray<Domain.StepRun>,
+  traced: ReadonlyArray<Step>,
+): Evaluation | null => {
   const e = logged.get(run.id);
 
-  if (e === undefined || e.queuedAt === null || e.startedAt === null || e.finishedAt === null)
+  if (e === undefined) return null;
+
+  if (e.queuedAt === null || e.startedAt === null || e.finishedAt === null) {
+    dropped.push(`${run.id} ${e.step}: its log has no queue, start or end`);
+
     return null;
+  }
+
+  if (!traced.some((s) => s.name === e.step && s.kind === "build")) {
+    dropped.push(`${run.id} ${e.step}: the trace has no such build`);
+
+    return null;
+  }
 
   return {
     step: e.step,
@@ -234,7 +252,7 @@ for (const { run, steps } of details.values()) {
   }));
 
   if (traced.length === 0) continue;
-  const evaluation = evaluationOf(run, steps);
+  const evaluation = evaluationOf(run, steps, traced);
 
   runs.push({
     id: run.id,
@@ -253,6 +271,17 @@ for (const { run, steps } of details.values()) {
 const trace: Trace = { from, to, runs: runs.toSorted((a, b) => a.createdAt - b.createdAt) };
 
 process.stdout.write(`${JSON.stringify(trace)}\n`);
+
+const undumped = [...logged.keys()].filter((id) => !details.has(id));
+
+// A left-out evaluation stays inside its build's job, so the replay charges it to build slots.
+console.error(
+  [
+    `evaluations left out: ${dropped.length}`,
+    ...dropped,
+    ...(undumped.length === 0 ? [] : [`evaluations of runs no dump holds: ${undumped.join(" ")}`]),
+  ].join("\n"),
+);
 
 console.error(
   `${trace.runs.length} runs, ${trace.runs.reduce((n, r) => n + r.steps.length, 0)} steps from ${new Date(from).toISOString()} to ${new Date(to).toISOString()}`,

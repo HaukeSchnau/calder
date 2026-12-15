@@ -1,7 +1,9 @@
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Stream from "effect/Stream";
 import * as Agents from "#/controller/Agents.ts";
 import { evaluatorWait } from "#/controller/Jobs.ts";
@@ -40,6 +42,25 @@ const spillEvery = "5 seconds";
 const grace = 24 * 3_600_000;
 
 /**
+ * The steps a run's dependencies and evaluation name that the trace lacks: a step that waits for one would
+ * never queue, and its run would end short without saying why.
+ */
+const unlinked = (trace: Trace) =>
+  trace.runs.flatMap((run) => {
+    const kinds = new Map(run.steps.map((s) => [s.name, s.kind]));
+    const evaluates = run.evaluation?.step;
+
+    return [
+      ...run.steps.flatMap((s) =>
+        s.deps.filter((d) => !kinds.has(d)).map((d) => `${run.id}: ${s.name} needs ${d}`),
+      ),
+      ...(evaluates === undefined || kinds.get(evaluates) === "build"
+        ? []
+        : [`${run.id}: its evaluation runs as the job of build ${evaluates}`]),
+    ];
+  });
+
+/**
  * Plays the trace's steps into the controller's pools (Slots) and agents (Agents) of `fleet`, on a clock
  * that jumps from event to event: each step queues when it did, or as long after its dependencies ended
  * as it did, goes where the controller would send it (Placement), and holds its slot as long as its job
@@ -48,6 +69,11 @@ const grace = 24 * 3_600_000;
  * that ran, and the timers it took.
  */
 export const replay = (trace: Trace, fleet: Fleet) => {
+  const missing = unlinked(trace);
+
+  if (missing.length > 0)
+    throw new Error(`the trace lacks steps its runs name:\n${missing.join("\n")}`);
+
   const start = Math.min(...trace.runs.map((r) => r.createdAt));
   const outcomes: Array<Outcome> = [];
 
@@ -430,7 +456,9 @@ export const replay = (trace: Trace, fleet: Fleet) => {
     );
   });
 
-  const { ticks } = Virtual.run(program, start);
+  const { exit, ticks } = Virtual.run(program, start);
+
+  if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
 
   return { outcomes, ticks };
 };
