@@ -5,7 +5,7 @@ import * as Vitest from "./Vitest.ts";
 export interface CheckOptions {
   /** The dev shell with node. */
   readonly shell?: Flake.FlakeRef<"devShells">;
-  /** The setup that installs the repository's `vite-plus`, such as `Pnpm.install`. */
+  /** The setup that installs the repository's `vite-plus`, such as `Pnpm.install` or `Bun.install`. */
   readonly setup: Setup.Setup;
 }
 

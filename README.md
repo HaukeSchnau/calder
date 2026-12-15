@@ -661,8 +661,9 @@ published or staged alone, so it can run on every push and a release is a commit
 needs only a granular token without 2FA bypass, ideally "Read and write (stage only)": npm retires direct publishing
 with bypass tokens around January 2027, and its trusted publishing accepts only GitHub Actions, GitLab and CircleCI. The
 token comes from the project's secret `token` through a user config of its own, never the command line. `pnpm pack`
-packs the package, so `workspace:` versions resolve, and a prerelease (`1.2.0-beta.1`) is tagged `next`. The step
-holds the deploy lease, and its value says where the version stands: `{ name, version, state, stage, staged }`.
+packs the package, or `bun pm pack` in a repository with a `bun.lock`, so `workspace:` and `catalog:` versions
+resolve, and a prerelease (`1.2.0-beta.1`) is tagged `next`. The step holds the deploy lease, and its value says
+where the version stands: `{ name, version, state, stage, staged }`.
 
 ```ts
 const publish = Npm.publish({ shell, setup: install, token: "npm", after: checks });
@@ -675,8 +676,8 @@ export default Calder.project({ rules: [On.pullRequest(checks), On.push("main", 
 that platform, Expo's hash of its native code. `Expo.testflight` and `Expo.playInternal` interpolate it and read no
 other files, so a push that changes only JavaScript reuses the last store builds. They install the app themselves,
 so a lockfile change alone doesn't build again, at the repository root, or in the app's `dir` with `ownLockfile`
-when it has a lockfile of its own. They stamp a build number the app config reads:
-`IOS_BUILD_NUMBER` (the UTC minute as `YYYYMMDDHHMM`) and `ANDROID_VERSION_CODE` (minutes since 1970). Each
+when it has a lockfile of its own, with pnpm, or with Bun given `packageManager: "bun"`. They stamp a build number
+the app config reads: `IOS_BUILD_NUMBER` (the UTC minute as `YYYYMMDDHHMM`) and `ANDROID_VERSION_CODE` (minutes since 1970). Each
 fails before uploading when the build embeds another runtime version than CI computed. `Expo.testflight` runs on
 a Mac agent and is the only step that receives the App Store Connect key; `Expo.playInternal` runs on an
 x86_64 agent by default, whose host provides the Android SDK, a JDK, `unzip` and `gplay`. `Expo.exportUpdate`

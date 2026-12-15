@@ -1,4 +1,4 @@
-import { cmd, Files, type Flake, Setup } from "@calder-ci/core";
+import { cmd, Files, type Flake, Setup, type Step } from "@calder-ci/core";
 import { strict } from "@calder-ci/core/Options";
 
 export interface InstallOptions {
@@ -6,6 +6,8 @@ export interface InstallOptions {
   readonly name?: string;
   /** The dev shell with bun. */
   readonly shell?: Flake.FlakeRef<"devShells">;
+  /** The agents' platform, for tasks that run there: a setup and its tasks share one. The controller's by default. */
+  readonly platform?: Step.Platform;
   /** The directory with its own lockfile, relative to the repository root. The root by default. */
   readonly dir?: string;
   /** Arguments after `bun install --frozen-lockfile`. */
@@ -20,6 +22,7 @@ export interface InstallOptions {
 const check = strict<InstallOptions>("Bun.install", {
   name: true,
   shell: true,
+  platform: true,
   dir: true,
   args: true,
   keep: true,
@@ -38,6 +41,7 @@ export const install = (options: InstallOptions = {}) => {
 
   return Setup.make(options.name ?? "install", {
     ...(options.shell === undefined ? {} : { shell: options.shell }),
+    ...(options.platform === undefined ? {} : { platform: options.platform }),
     inputs: Files.union(
       Files.glob(inDir("**/package.json")),
       Files.optional(
