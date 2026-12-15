@@ -549,7 +549,7 @@ branch) that knows the pull request's number, such as to remove its preview. `ca
 Each step of a run sets its own commit status, `calder/<step>`, and the run sets `calder`. The run's status
 fails as soon as a step fails or dies, since the run can no longer pass, while its other steps run on: it reads
 `failed: lint; 3 steps left` and then `failed: lint` once the run ended. A skipped step doesn't fail it. A rerun
-sets it back to pending, and to success once the run passes. A run a newer one superseded doesn't fail it early.
+sets it back to pending, unless a step it doesn't run again still failed, and to success once the run passes. A run a newer one superseded doesn't fail it early.
 
 Gitea doesn't send a webhook again that the controller missed, such as while a host switch restarted it.
 30 s after it starts and every 5 minutes, the controller catches up. Each default branch head and open

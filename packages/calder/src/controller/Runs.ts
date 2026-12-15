@@ -207,6 +207,15 @@ const upstream = (s: PlannedStep) => [...s.needs, ...s.after, ...s.exits];
  * ended without passing, such as one it blocked. Steps that passed or were reused keep their result, and
  * steps that haven't ended wait for what runs again.
  */
+const failingSoFar = (rows: ReadonlyArray<Rows.StepRow>) => {
+  const steps = rows.filter((x) => x.kind !== "output");
+
+  return {
+    failing: steps.filter((x) => x.status === "failed" || x.status === "died").map((x) => x.name),
+    left: steps.filter((x) => !Rows.terminal(x.status)).length,
+  };
+};
+
 export const retryable = (
   steps: ReadonlyArray<{
     readonly name: string;
@@ -1525,16 +1534,7 @@ export const layerCore = Layer.effect(RunsCore)(
                   }
 
                   if (failed) {
-                    const steps = (yield* Rows.loadSteps(run.id)).filter(
-                      (x) => x.kind !== "output",
-                    );
-
-                    const left = steps.filter((x) => !Rows.terminal(x.status)).length;
-
-                    const failing = steps
-                      .filter((x) => x.status === "failed" || x.status === "died")
-                      .map((x) => x.name);
-
+                    const { failing, left } = failingSoFar(yield* Rows.loadSteps(run.id));
                     const notSuperseded = (yield* Rows.loadRun(run.id))?.status === "running";
 
                     if (left > 0 && notSuperseded)
@@ -5663,6 +5663,19 @@ export const layerCore = Layer.effect(RunsCore)(
               yield* Hosts.retire(runId, picked);
               yield* sql`delete from shards where run_id = ${runId} and ${sql.in("step", picked)} and status != 'passed'`;
 
+              if (options.quiet !== true) {
+                const { failing, left } = failingSoFar(yield* Rows.loadSteps(runId));
+
+                yield* failing.length > 0
+                  ? status(
+                      run,
+                      "calder",
+                      "failure",
+                      `failed: ${failing.join(", ")}; ${left} steps left`,
+                    )
+                  : status(run, "calder", "pending", `running again: ${picked.join(", ")}`);
+              }
+
               return rows;
             }),
           ),
@@ -5693,13 +5706,9 @@ export const layerCore = Layer.effect(RunsCore)(
           if (r.kind !== "output") yield* status(run, `calder/${r.name}`, "pending", "runs again");
         }
 
-        const picked = reset.map((r) => r.name);
-
-        if (options.quiet !== true)
-          yield* status(run, "calder", "pending", `running again: ${picked.join(", ")}`);
         yield* publishRun(runId);
 
-        return picked;
+        return reset.map((r) => r.name);
       });
 
     const unblocked = (runId: string) =>
