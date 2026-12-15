@@ -296,8 +296,10 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   `Promoted { host, generation, system }`, so its run waits for no host. `calder hosts` and the UI's Hosts
   section show what each host's agent last said it runs, whether the host runs its newest generation or
   since when it hasn't, and the last switch its reconciler started; `calder.host.generation`,
-  `calder.host.apply_failed` and `calder.host.drift_seconds` export the generation, whether its apply failed,
-  and how many seconds the host hasn't run it.
+  `calder.host.apply_failed`, `calder.host.apply_died` and `calder.host.drift_seconds` export the generation,
+  whether its apply failed, how many of its applies died on the host in a row while the reconciler goes on
+  retrying, such as for a system the binary cache couldn't serve (not a worker lost because its agent went,
+  as a laptop asleep), and how many seconds the host hasn't run it.
   No clock decides what a host runs. The agent reads the host's record of its deploys' switches just before
   `/run/current-system` and the system profile, and sends both with each reading, on connecting and every
   minute: whether a switch is under way, by a `pending` record whose job isn't among the jobs that ended,
@@ -316,7 +318,10 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   if it drifted already. Drift starts when the host last ran what it should, as far as Calder knows: the
   latest of the promotion, the end of the newest switch that left it there, the start of the switch after
   that one, and the agent's last report of it there, so moving from one wrong system to another keeps the
-  start. The controller takes an agent's readings only from the connection its work stream came on, by Effect
+  start. A promotion counts only if the host ran what it should until then: the controller stores the host's
+  drift as it promotes, and a promotion that found it behind keeps when that began, so pushes that come faster
+  than a sleeping host applies them don't restart its drift. One of the system the host already runs finds it
+  behind nothing. The controller takes an agent's readings only from the connection its work stream came on, by Effect
   RPC's number for it, which rises within a controller run, while that registration lasts, and in the order
   they arrived there: a reading an exited process left on its way, or its work call, never replaces the newer
   process's, and a work call on an older connection than the one the agent works on is refused. A controller

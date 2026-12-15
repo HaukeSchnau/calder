@@ -23,7 +23,7 @@ import {
 import { Cache, pinName } from "./Cache.ts";
 import { Config } from "./Config.ts";
 import * as Counters from "./Counters.ts";
-import { Jobs, neverStarted } from "./Jobs.ts";
+import { agentWent, Jobs, neverStarted } from "./Jobs.ts";
 import { staleAfter } from "./Leases.ts";
 import { Live } from "./Live.ts";
 import * as Rows from "./Rows.ts";
@@ -92,6 +92,11 @@ export interface Desired {
   readonly number: number;
   readonly step: string;
   readonly at: number;
+  /**
+   * Since when the host hadn't run what it should as this generation was promoted (`driftSince` of the one
+   * before), or null when it ran it then, or for a promotion from before 0045, which stored none.
+   */
+  readonly driftBefore: number | null;
 }
 
 interface GenerationRow {
@@ -103,6 +108,7 @@ interface GenerationRow {
   run: number;
   step: string;
   created_at: number;
+  drift_before: number | null;
 }
 
 const desiredOf = (row: GenerationRow): Desired => ({
@@ -114,6 +120,7 @@ const desiredOf = (row: GenerationRow): Desired => ({
   number: row.run,
   step: row.step,
   at: row.created_at,
+  driftBefore: row.drift_before,
 });
 
 /** Each host's newest promotion. */
@@ -121,7 +128,7 @@ export const desired = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
   const rows = yield* sql<GenerationRow>`select host, generation, system, probes, run_id, run, step,
-    created_at from host_generations g
+    created_at, drift_before from host_generations g
     where generation = (select max(generation) from host_generations where host = g.host)`;
 
   return rows.map(desiredOf);
@@ -165,6 +172,8 @@ export interface Switch {
    * on a row from before 0044 kept it.
    */
   readonly driftFor: number | null;
+  /** Whether it died because its agent went (Jobs `agentWent`), rather than on the host. */
+  readonly agentWent: boolean;
 }
 
 interface SwitchRow {
@@ -183,6 +192,7 @@ interface SwitchRow {
   ended_at: number | null;
   drift_before: number | null;
   drift_for: number | null;
+  agent_went: number;
 }
 
 const switchOf = (row: SwitchRow): Switch => ({
@@ -201,6 +211,7 @@ const switchOf = (row: SwitchRow): Switch => ({
   endedAt: row.ended_at,
   driftBefore: row.drift_before,
   driftFor: row.drift_for,
+  agentWent: row.agent_went === 1,
 });
 
 /**
@@ -213,7 +224,7 @@ export const switches = (host: string) =>
 
     const rows =
       yield* sql<SwitchRow>`select id, job, records, kind, generation, system, status, reason, run_id, step,
-      result, started_at, ended_at, drift_before, drift_for from host_applies where host = ${host}
+      result, started_at, ended_at, drift_before, drift_for, agent_went from host_applies where host = ${host}
         and (id >= coalesce((select min(id) from (select id from host_applies where host = ${host}
             order by id desc limit 50)), 0)
           or (kind = 'apply' and generation = (select max(generation) from host_generations where host = ${host})))
@@ -229,7 +240,7 @@ const appliesOf = (host: string, generation: number) =>
 
     const rows =
       yield* sql<SwitchRow>`select id, job, records, kind, generation, system, status, reason, run_id, step,
-      result, started_at, ended_at, drift_before, drift_for from host_applies where host = ${host} and kind = 'apply'
+      result, started_at, ended_at, drift_before, drift_for, agent_went from host_applies where host = ${host} and kind = 'apply'
         and generation = ${generation} order by id desc`;
 
     return rows.map(switchOf);
@@ -323,7 +334,9 @@ const storedFor = (s: Switch, want: Desired) =>
  * or earlier if it already drifted then.
  * Drift starts when the host last ran what it should, as far as Calder knows: the latest of the promotion,
  * the end of the newest switch that left it there, the start of the switch after that one, and the agent's
- * last report of it there (`desiredAt`), so moving between two wrong systems keeps the start.
+ * last report of it there (`desiredAt`), so moving between two wrong systems keeps the start. A promotion
+ * counts only if the host ran what it should until then: one that found it behind keeps when that began
+ * (`driftBefore`), so promotions that come faster than the host applies them don't restart its drift.
  */
 export const driftSince = (
   want: Desired | undefined,
@@ -354,12 +367,15 @@ export const driftSince = (
   const there = newest.findIndex((s) => s.status !== "applying" && leftOnSystem(s, want.system));
   const departed = there > 0 ? newest[there - 1]! : undefined;
 
-  return Math.max(
-    want.at,
+  // What says the host ran this system before it was promoted says nothing of now: until the promotion,
+  // `driftBefore` says how it stood.
+  const ran = [
     newest[there]?.endedAt ?? 0,
     departed === undefined ? 0 : (storedFor(departed, want) ?? departed.startedAt),
     kept?.desiredAt ?? 0,
-  );
+  ].filter((at) => at > want.at);
+
+  return Math.max(want.driftBefore ?? want.at, ...ran);
 };
 
 /**
@@ -636,6 +652,22 @@ const endedAgain = Schedule.min([
   Schedule.spaced("30 seconds"),
 ]);
 
+const appliesOfWant = (want: Desired, newest: ReadonlyArray<Switch>) =>
+  newest.filter((s) => s.kind === "apply" && s.generation === want.generation);
+
+/**
+ * How many of the newest applies of the host's desired generation died in a row, trials between them or not,
+ * whether another attempt runs or not: 0 once one applied or failed, and before any.
+ */
+export const diedInARow = (want: Desired | undefined, newest: ReadonlyArray<Switch>) => {
+  if (want === undefined) return 0;
+  const mine = appliesOfWant(want, newest).filter((s) => s.status !== "applying");
+
+  const alive = mine.findIndex((s) => s.status !== "died");
+
+  return alive === -1 ? mine.length : alive;
+};
+
 /** What a host's reconciler does next. */
 export type Next =
   | { readonly _tag: "Idle" }
@@ -657,15 +689,14 @@ export const next = (
 ): Next => {
   if (want === undefined) return { _tag: "Idle" };
 
-  const mine = newest.filter((s) => s.kind === "apply" && s.generation === want.generation);
+  const mine = appliesOfWant(want, newest);
 
   if (mine.some((s) => s.status === "failed")) return { _tag: "Idle" };
   const last = newest[0];
 
   if (last?.kind === "apply" && last.generation === want.generation && last.status !== "died")
     return { _tag: "Idle" };
-  const alive = mine.findIndex((s) => s.status !== "died");
-  const died = alive === -1 ? mine.length : alive;
+  const died = diedInARow(want, newest);
 
   if (died > 0) {
     const at = (mine[0]!.endedAt ?? now) + wait(died);
@@ -776,8 +807,8 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
 
     const wantOf = (host: string) =>
       Effect.map(
-        db(sql<GenerationRow>`select host, generation, system, probes, run_id, run, step, created_at
-          from host_generations where host = ${host} order by generation desc limit 1`),
+        db(sql<GenerationRow>`select host, generation, system, probes, run_id, run, step, created_at,
+          drift_before from host_generations where host = ${host} order by generation desc limit 1`),
         ([row]) => (row === undefined ? undefined : desiredOf(row)),
       );
 
@@ -872,7 +903,7 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
 
         const now = yield* Clock.currentTimeMillis;
         yield* ended(sql`update host_applies set status = ${status}, reason = ${reason}, result = ${JSON.stringify(outcome)},
-          ended_at = ${now} where job = ${job}`);
+          ended_at = ${now}, agent_went = ${agentWent(result) ? 1 : 0} where job = ${job}`);
         yield* world.forget(job);
 
         return outcome;
@@ -1428,11 +1459,29 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
                   }>`select id from runs where id = ${run.id} and status = 'cancelled'`;
 
                   if (cancelled !== undefined) return undefined;
+                  const agent = world.agentOf(host);
                   const generation = yield* Counters.nextAtLeast(fenceOf(host), now);
+                  const recent = yield* switches(host);
+                  const kept = (yield* list).find((k) => k.host === host && k.agent === agent);
+
+                  const want = yield* wantOf(host);
+
+                  // How long the host has been behind, which this promotion's drift starts from
+                  // (`driftSince`): none if it already runs this system, however far behind the one before.
+                  const before =
+                    want === undefined ||
+                    driftSince(
+                      { ...want, generation, system: promotion.system, at: now, driftBefore: null },
+                      recent,
+                      kept,
+                    ) === null
+                      ? null
+                      : driftSince(want, recent, kept);
+
                   yield* sql`insert into host_generations (host, generation, system, probes, project, run_id,
-                    run, step, revision, created_at) values (${host}, ${generation}, ${promotion.system},
-                    ${JSON.stringify(promotion.probes)}, ${promotion.project}, ${run.id}, ${run.number},
-                    ${step}, ${run.revision}, ${now})`;
+                    run, step, revision, created_at, drift_before) values (${host}, ${generation},
+                    ${promotion.system}, ${JSON.stringify(promotion.probes)}, ${promotion.project}, ${run.id},
+                    ${run.number}, ${step}, ${run.revision}, ${now}, ${before})`;
                   yield* sql`delete from host_generations where host = ${host}
                     and generation < (select min(generation) from (select generation from host_generations
                       where host = ${host} order by generation desc limit ${keptGenerations}))

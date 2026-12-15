@@ -74,6 +74,7 @@ const want: Hosts.Desired = {
   number: 1,
   step: "deploy-tower",
   at: 1_000,
+  driftBefore: null,
 };
 
 const appliedAt = (endedAt: number): Hosts.Switch => ({
@@ -105,6 +106,7 @@ const appliedAt = (endedAt: number): Hosts.Switch => ({
   endedAt,
   driftBefore: null,
   driftFor: null,
+  agentWent: false,
 });
 
 const database = Effect.gen(function* () {
