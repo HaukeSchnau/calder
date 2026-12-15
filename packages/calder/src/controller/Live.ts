@@ -49,7 +49,8 @@ export const combine = (
     return n <= 0;
   });
 
-  return [...live, ...only].toSorted((a, b) => a.timestamp - b.timestamp);
+  // Lines only storage has came first: before the restart, or from a batch Live never saw.
+  return [...only, ...live].toSorted((a, b) => a.timestamp - b.timestamp);
 };
 
 /**

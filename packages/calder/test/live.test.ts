@@ -106,8 +106,8 @@ describe("a run's lines", () => {
         (l) => l.text,
       ),
     ).toEqual([
-      "the next controller's first",
       "the old controller's last line",
+      "the next controller's first",
       "shard 1 held this",
       "shard 2 before",
       "shard 1 after",
