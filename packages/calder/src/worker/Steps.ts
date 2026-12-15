@@ -19,9 +19,11 @@ import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -47,7 +49,7 @@ import { nixSettings } from "#/NixSettings.ts";
 import { link, sdkPath } from "#/Gen.ts";
 import type { Job as JobSpec, JobResult, Outcome, Records, RunInfo } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
-import { fetching, gitEnv, Job, reconnecting } from "./Client.ts";
+import { fetching, gitEnv, Job, reconnecting, unknownCall } from "./Client.ts";
 import * as BuildFailure from "./BuildFailure.ts";
 import * as NixLog from "./NixLog.ts";
 import * as Pass from "./Pass.ts";
@@ -405,13 +407,15 @@ export const evaluate = (job: StepJob, what: NonNullable<StepJob["evaluate"]>) =
         contextNote(yield* nixSettings.pipe(Effect.orElseSucceed(() => null)), what.controller),
       );
 
+    const stream = yield* streaming(what);
+
     const evaluated = yield* Resolve.derivations(
       job.run,
       attrs,
       evaluationCache((yield* Job).remote, job.run.trust),
       say,
       undefined,
-      { recorder },
+      { recorder, reported: stream.reported },
     ).pipe(
       // Loading the flake alone outgrew the memory: so would every build's.
       Effect.catchTags({
@@ -424,16 +428,20 @@ export const evaluate = (job: StepJob, what: NonNullable<StepJob["evaluate"]>) =
       }),
     );
 
+    const early = yield* stream.drained;
     const derivation = (attr: string) => evaluated.derivations.get(attr) ?? null;
 
-    const uses = yield* Resolve.buildEdges([
-      ...what.planned,
-      ...what.builds.flatMap((b) =>
-        derivation(b.attr) === null ? [] : [{ name: b.name, drv: derivation(b.attr)!.drv }],
-      ),
-    ]);
+    const uses = yield* Resolve.buildEdges(
+      [
+        ...what.planned,
+        ...what.builds.flatMap((b) =>
+          derivation(b.attr) === null ? [] : [{ name: b.name, drv: derivation(b.attr)!.drv }],
+        ),
+      ],
+      stream.closures,
+    );
 
-    return {
+    const result = {
       _tag: "Evaluated",
       derivations: Object.fromEntries(what.builds.map((b) => [b.name, derivation(b.attr)])),
       tooLarge: Object.fromEntries(
@@ -456,13 +464,96 @@ export const evaluate = (job: StepJob, what: NonNullable<StepJob["evaluate"]>) =
         ? {}
         : { peak: evaluated.peak + process.memoryUsage().rss }),
     } satisfies JobResult;
+
+    return yield* pushed(result, early);
   }).pipe(
-    Effect.flatMap((result) => pushed(result)),
+    Effect.scoped,
     Effect.catchTags({
       Unrooted: (e) => Effect.succeed({ _tag: "Died", message: e.message } satisfies JobResult),
     }),
     withDerivationRoots,
   );
+
+/**
+ * Hands the controller each build's derivation as the evaluation gets it (WorkerRpcs `evaluated`), so the
+ * build goes on before the evaluation ends, pushed to the controller's store first (`push`). One batch at
+ * a time, the next with what came meanwhile: a push costs seconds whatever it sends. A failed push or
+ * report, or a controller that doesn't know the call, ends it: the result names every build, and the push
+ * at the end sends what this didn't.
+ */
+const streaming = (what: NonNullable<StepJob["evaluate"]>) =>
+  Effect.gen(function* () {
+    const self = yield* Job;
+    const landed = yield* Queue.unbounded<readonly [string, Resolve.Derivation] | "ended">();
+    /** Derivations it pushed, and the closures of those it found the uses of. */
+    const pushed = new Set<string>();
+    const closures = new Map<string, ReadonlySet<string>>();
+    const known = [...what.planned];
+
+    const batch = (some: ReadonlyArray<readonly [string, Resolve.Derivation]>) =>
+      Effect.gen(function* () {
+        const started = Date.now();
+
+        const builds = some.flatMap(([attr, d]) =>
+          what.builds.flatMap((b) => (b.attr === attr ? [{ name: b.name, derivation: d }] : [])),
+        );
+
+        const drvs = [...new Set(builds.map((b) => b.derivation.drv))];
+        const sent = yield* push(drvs);
+
+        if (!sent.ok) return yield* Effect.fail(`pushing them failed: ${sent.message}`);
+        drvs.forEach((d) => pushed.add(d));
+        known.push(...builds.map((b) => ({ name: b.name, drv: b.derivation.drv })));
+        const uses = yield* Resolve.buildEdges(known, closures);
+
+        yield* reconnecting(
+          self.client.evaluated({
+            job: self.id,
+            token: self.token,
+            derivations: Object.fromEntries(builds.map((b) => [b.name, b.derivation])),
+            uses: Object.fromEntries(
+              builds.flatMap((b) => (uses.has(b.name) ? [[b.name, uses.get(b.name)!]] : [])),
+            ),
+          }),
+        );
+        yield* self.log(
+          "calder",
+          `reported the derivations of ${builds.length} builds, such as ${builds[0]?.name}, in ${Math.round((Date.now() - started) / 1000)} s`,
+        );
+      });
+
+    const reporting = yield* Effect.gen(function* () {
+      while (true) {
+        const some = yield* Queue.takeAll(landed);
+        const builds = some.filter((x) => x !== "ended");
+
+        if (builds.length > 0) yield* batch(builds);
+
+        if (builds.length < some.length) return;
+      }
+    }).pipe(
+      Effect.catchCause((cause) =>
+        self.log(
+          "calder",
+          unknownCall(Cause.squash(cause))
+            ? "the controller takes the derivations only once the evaluation ends"
+            : `the derivations go to the controller only once the evaluation ends: ${Cause.pretty(cause).split("\n")[0]}`,
+        ),
+      ),
+      Effect.forkScoped,
+    );
+
+    return {
+      reported: ((attr, d) =>
+        Queue.offer(landed, [attr, d]).pipe(Effect.asVoid)) satisfies Resolve.Reported,
+      /** Ends it once it reported what the evaluation got, with the derivations it pushed. */
+      drained: Queue.offer(landed, "ended").pipe(
+        Effect.andThen(Fiber.join(reporting)),
+        Effect.as(pushed as ReadonlySet<string>),
+      ),
+      closures,
+    };
+  });
 
 const withDerivationRoots = <A, E, R>(evaluation: Effect.Effect<A, E, R>) =>
   Effect.gen(function* () {
@@ -562,22 +653,49 @@ export const evaluationCache = (
 
 /**
  * On an agent: pushes the derivations an evaluation got, with what they depend on, to the controller's
- * store, whose builds realise them. Pushing computes the closure here and sends only what the controller
- * lacks: 8 s for infra's 25 builds when it lacks nothing, 322 s for their whole 51k-path closure. Pulling
- * from the controller asked for each path in turn and copied nothing in 12 minutes. A worker in a unit
- * asks its agent to push them (ControllerProxy `serve`'s `push`), which holds the store's key.
+ * store, whose builds realise them, but those `already` pushed as they came (`streaming`).
  */
-export const pushed = (result: Extract<JobResult, { _tag: "Evaluated" }>) =>
+export const pushed = (
+  result: Extract<JobResult, { _tag: "Evaluated" }>,
+  already: ReadonlySet<string> = new Set(),
+) =>
   Effect.gen(function* () {
-    const { remote, log } = yield* Job;
-
-    if (remote === null) return result as JobResult;
+    const { log } = yield* Job;
 
     const drvs = [
       ...new Set(Object.values(result.derivations).flatMap((d) => (d === null ? [] : [d.drv]))),
-    ];
+    ].filter((d) => !already.has(d));
 
-    if (drvs.length === 0) return result;
+    if (drvs.length === 0) return result as JobResult;
+    const sent = yield* push(drvs);
+
+    if (!sent.ok)
+      return {
+        _tag: "Died",
+        message: `pushing the derivations to the controller's store failed: ${sent.message}`,
+      } satisfies JobResult;
+
+    if (sent.said !== null)
+      yield* log(
+        "calder",
+        `pushed the derivations of ${drvs.length} builds to the controller's store${sent.said}`,
+      );
+
+    return result;
+  });
+
+/**
+ * On an agent: pushes derivations, with what they depend on, to the controller's store. Pushing computes
+ * the closure here and sends only what the controller lacks: 8 s for infra's 25 builds when it lacks
+ * nothing, 322 s for their whole 51k-path closure. Pulling from the controller asked for each path in
+ * turn and copied nothing in 12 minutes. A worker in a unit asks its agent to push them (ControllerProxy
+ * `serve`'s `push`), which holds the store's key. Here the controller's store is this host's.
+ */
+const push = (drvs: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    const { remote } = yield* Job;
+
+    if (remote === null || drvs.length === 0) return { ok: true, said: null } as const;
 
     if (remote.store === undefined && remote.bridged === true) {
       const asked = yield* Effect.tryPromise(() =>
@@ -605,26 +723,16 @@ export const pushed = (result: Extract<JobResult, { _tag: "Evaluated" }>) =>
         ),
       );
 
-      if (!asked.ok)
-        return {
-          _tag: "Died",
-          message: `pushing the derivations to the controller's store failed: ${asked.message}`,
-        } satisfies JobResult;
-
-      yield* log(
-        "calder",
-        `pushed the derivations of ${drvs.length} builds to the controller's store: ${asked.message}`,
-      );
-
-      return result;
+      return asked.ok
+        ? ({ ok: true, said: `: ${asked.message}` } as const)
+        : ({ ok: false, message: asked.message } as const);
     }
 
-    if (remote.store === undefined) {
+    if (remote.store === undefined)
       return {
-        _tag: "Died",
+        ok: false,
         message: "this agent has no store to push derivations to (calder agent --evaluation-store)",
-      } satisfies JobResult;
-    }
+      } as const;
 
     const started = Date.now();
 
@@ -640,21 +748,9 @@ export const pushed = (result: Extract<JobResult, { _tag: "Evaluated" }>) =>
       ...only(drvs),
     ]);
 
-    if (copy.exitCode !== 0) {
-      const why = copy.stderr.trim().split("\n").slice(-3).join(" ");
-
-      return {
-        _tag: "Died",
-        message: `pushing the derivations to the controller's store failed: ${why}`,
-      } satisfies JobResult;
-    }
-
-    yield* log(
-      "calder",
-      `pushed the derivations of ${drvs.length} builds to the controller's store in ${Math.round((Date.now() - started) / 1000)} s`,
-    );
-
-    return result;
+    return copy.exitCode === 0
+      ? ({ ok: true, said: ` in ${Math.round((Date.now() - started) / 1000)} s` } as const)
+      : ({ ok: false, message: copy.stderr.trim().split("\n").slice(-3).join(" ") } as const);
   });
 
 // ----------------------------------------------------------------------------------------------- task

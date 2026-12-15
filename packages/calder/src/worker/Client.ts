@@ -133,6 +133,9 @@ export const fetching = <A, E, R>(remote: Remote | null, transfer: Effect.Effect
     }
   });
 
+/** How Effect's RPC server refuses a call it doesn't know, as a controller older than the call does. */
+export const unknownCall = (defect: unknown) => String(defect).startsWith("Unknown request tag");
+
 /** For workers an agent started on another host: the controller's URL and the agent's workspace directory. */
 export interface Remote {
   readonly url: string;

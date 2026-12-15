@@ -503,6 +503,13 @@ export interface Earlier {
   readonly app?: string | null | undefined;
 }
 
+/**
+ * Hears an attribute's derivation as the evaluation gets it, once this host holds a root of it (`kept`):
+ * from the cache, from each evaluator's report, and from an evaluation again of one whose root failed.
+ * An attribute that isn't reported still ends up in the result.
+ */
+export type Reported = (attr: string, derivation: Derivation) => Effect.Effect<void>;
+
 /** What a plan evaluated: each attribute's derivation, null for one that throws, and Nix's reason for those that failed. */
 export interface Evaluated {
   readonly derivations: ReadonlyMap<string, Derivation | null>;
@@ -537,6 +544,7 @@ export const derivations = (
     readonly recorder?: Recorder | undefined;
     /** How often a running evaluator says what it does. */
     readonly heartbeat?: Heartbeat.Cadence;
+    readonly reported?: Reported;
   } = {},
 ) =>
   Effect.suspend(() => {
@@ -693,10 +701,13 @@ const derivationsOf = (
               .map((attr) => [attr, known[attr] ?? null]),
           );
 
-          yield* keep(
+          const holding = yield* kept(
             [...hits.values()].flatMap((d) => (d === null ? [] : [d.drv])),
             log,
           );
+
+          for (const [attr, d] of hits)
+            if (d !== null && holding.has(d.drv)) yield* options.reported?.(attr, d) ?? Effect.void;
           const missing = attrs.filter((attr) => !hits.has(attr));
 
           if (missing.length === 0)
@@ -714,6 +725,7 @@ const derivationsOf = (
             log,
             cadence,
             options.recorder,
+            options.reported,
           ).pipe(
             Effect.catchTags({
               CommandFailed: (e) =>
@@ -721,7 +733,19 @@ const derivationsOf = (
                   ? Effect.fail(e)
                   : log(
                       `recording what Nix read failed, so this plan records nothing: ${e.stderr.trim().split("\n").slice(-3).join(" ")}`,
-                    ).pipe(Effect.andThen(evaluate(run.flake, missing, memory, log, cadence))),
+                    ).pipe(
+                      Effect.andThen(
+                        evaluate(
+                          run.flake,
+                          missing,
+                          memory,
+                          log,
+                          cadence,
+                          undefined,
+                          options.reported,
+                        ),
+                      ),
+                    ),
             }),
           );
 
@@ -1117,6 +1141,17 @@ const keep = (drvs: ReadonlyArray<string>, log: Log) =>
     );
   });
 
+/** Roots `drvs` (`keep`) and returns those this host holds a root of now: all of them where nothing roots. */
+const kept = (drvs: ReadonlyArray<string>, log: Log) =>
+  Effect.gen(function* () {
+    yield* keep(drvs, log);
+    const dir = yield* DerivationRoots;
+
+    return dir === null
+      ? new Set(drvs)
+      : yield* held(dir).pipe(Effect.orElseSucceed(() => new Set<string>()));
+  });
+
 /** `text` as a Nix string literal: JSON's quoting leaves `${` to Nix's interpolation. */
 export const nixString = (text: string) =>
   `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$\{/g, "\\${")}"`;
@@ -1136,6 +1171,7 @@ const evaluator = (
   memory: Memory,
   beat: Beat,
   recorder?: Recorder,
+  reported?: Reported,
 ) =>
   Effect.gen(function* () {
     const unexpected = (what: string) =>
@@ -1255,7 +1291,11 @@ const evaluator = (
 
         if (bad !== null) refused.set(index, bad);
         // Before it counts, while this `nix eval` still holds it.
-        else if (derivation !== null) yield* keep([derivation.drv], beat.log);
+        else if (
+          derivation !== null &&
+          (yield* kept([derivation.drv], beat.log)).has(derivation.drv)
+        )
+          yield* reported?.(attrs[index]!, derivation) ?? Effect.void;
         got.push(bad === null ? derivation : null);
 
         if (got.length < attrs.length && full()) return yield* Stopped.make();
@@ -1497,6 +1537,7 @@ const evaluate = (
   log: Log,
   cadence: Heartbeat.Cadence,
   recorder?: Recorder,
+  reported?: Reported,
 ) =>
   Effect.gen(function* () {
     const started = Date.now();
@@ -1526,6 +1567,7 @@ const evaluate = (
         memory,
         { log, cadence, before: done, total: attrs.length },
         recorder,
+        reported,
       );
 
       if (recorder !== undefined)
@@ -2255,20 +2297,27 @@ export const directUses = (
   return edges;
 };
 
+/** `directUses` of `builds`, with the closures of their derivations kept in `closures` for the next call. */
 export const buildEdges = (
   builds: ReadonlyArray<{ readonly name: string; readonly drv: string }>,
+  closures: Map<string, ReadonlySet<string>> = new Map(),
 ) =>
   builds.length < 2
     ? Effect.succeed(new Map<string, Array<string>>())
     : Effect.forEach(
-        builds,
-        (b) =>
-          Exec.run(["nix-store", "--query", "--requisites", ...only([b.drv])]).pipe(
-            Effect.map((out) => [b.name, new Set(out.split("\n").filter(Boolean))] as const),
-            Effect.orElseSucceed(() => [b.name, new Set<string>()] as const),
+        [...new Set(builds.map((b) => b.drv))].filter((drv) => !closures.has(drv)),
+        (drv) =>
+          Exec.run(["nix-store", "--query", "--requisites", ...only([drv])]).pipe(
+            Effect.map((out) => new Set(out.split("\n").filter(Boolean))),
+            Effect.orElseSucceed(() => new Set<string>()),
+            Effect.map((closure) => void closures.set(drv, closure)),
           ),
-        { concurrency: 4 },
-      ).pipe(Effect.map((closures) => directUses(builds, new Map(closures))));
+        { concurrency: 4, discard: true },
+      ).pipe(
+        Effect.map(() =>
+          directUses(builds, new Map(builds.map((b) => [b.name, closures.get(b.drv)!]))),
+        ),
+      );
 
 /** The other Linux systems a portable task's dev shells evaluate for beside the run's own. */
 const othersOf = (system: string) =>

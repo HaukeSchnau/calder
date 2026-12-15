@@ -4,7 +4,7 @@ import type * as NetAddress from "effect/net/NetAddress";
 import * as Socket from "effect/socket/Socket";
 import { randomBytes } from "node:crypto";
 import { resolve } from "node:path";
-import { type Job, reconnecting } from "./Client.ts";
+import { type Job, reconnecting, unknownCall } from "./Client.ts";
 
 /**
  * A task's point of no return (Task `pointOfNoReturn`) on the worker's side. As the task starts, its
@@ -15,9 +15,6 @@ import { type Job, reconnecting } from "./Client.ts";
 
 /** The directory of `calder-pass`, which a task with a point of no return gets on its PATH. */
 export const bin = resolve(import.meta.dirname, "../../bin");
-
-/** How Effect's RPC server refuses a call it doesn't know, as a controller from before `stoppable` does. */
-const unknownCall = (defect: unknown) => String(defect).startsWith("Unknown request tag");
 
 /**
  * Tells the controller that the task asks before its point of no return. False when the controller
