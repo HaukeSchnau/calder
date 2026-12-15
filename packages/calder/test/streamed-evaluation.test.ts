@@ -995,6 +995,80 @@ describe("a run's builds, evaluated together", () => {
       }),
   );
 
+  it.live(
+    "wait for a use the result added after a report gave the build its derivation before it began",
+    () =>
+      Effect.gen(function* () {
+        const evaluating = yield* Deferred.make<void>();
+        const finish = yield* Deferred.make<void>();
+        const releaseC = yield* Deferred.make<void>();
+        const asked = yield* Deferred.make<void>();
+        const answer = yield* Deferred.make<void>();
+        const bStarted = yield* Deferred.make<void>();
+        const releaseB = yield* Deferred.make<void>();
+        const aStarted = yield* Deferred.make<void>();
+        let aBeforeB: boolean | undefined;
+
+        const { steps } = yield* drive({
+          // a waits for c in the plan, so its report lands before its step begins.
+          steps: [{ ...build("a"), needs: ["c"] }, build("b"), build("c", derivation("c"))],
+          evaluator: true,
+          buildSlots: 2,
+          stateDir: state(),
+          valid: (path) => path.endsWith(".drv"),
+          cache: {
+            has: (path) =>
+              path === derivation("a").out
+                ? Deferred.succeed(asked, undefined).pipe(
+                    Effect.andThen(Deferred.await(answer)),
+                    Effect.as(false),
+                  )
+                : Effect.succeed(false),
+            publish: () => Effect.void,
+            pin: () => Effect.succeed(false),
+          },
+          work: (name, _emit, _gate, job) =>
+            job.evaluate !== undefined
+              ? Deferred.succeed(evaluating, undefined).pipe(Effect.andThen(Deferred.await(finish)))
+              : name === "c"
+                ? Deferred.await(releaseC)
+                : name === "a"
+                  ? Deferred.succeed(aStarted, undefined)
+                  : Deferred.succeed(bStarted, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseB)),
+                    ),
+          result: (name, job) =>
+            job.evaluate !== undefined
+              ? { ...evaluated(["a", "b"]), uses: { a: ["b"] } }
+              : name === "b"
+                ? { _tag: "Died", message: "builder lost" }
+                : undefined,
+          meanwhile: Effect.gen(function* () {
+            yield* Deferred.await(evaluating);
+            const { reported: report } = yield* Reported;
+            yield* report("app-2", { derivations: { a: derivation("a") }, uses: {} }, pool);
+            yield* Deferred.succeed(releaseC, undefined);
+            yield* Deferred.await(asked);
+            yield* Deferred.succeed(finish, undefined);
+            yield* Deferred.await(bStarted);
+            yield* Deferred.succeed(answer, undefined);
+
+            aBeforeB = Option.isSome(
+              yield* Deferred.await(aStarted).pipe(Effect.timeoutOption("500 millis")),
+            );
+          }).pipe(
+            Effect.ensuring(Deferred.succeed(releaseC, undefined)),
+            Effect.ensuring(Deferred.succeed(answer, undefined)),
+            Effect.ensuring(Deferred.succeed(releaseB, undefined)),
+          ),
+        });
+
+        expect(aBeforeB).toBe(false);
+        expect(steps.get("b")?.status).toBe("died");
+        expect(steps.get("a")?.status).toBe("blocked");
+      }),
+  );
+
   it.live("end the run without the report whose store stopped answering, which it refuses", () =>
     Effect.gen(function* () {
       const stateDir = state();

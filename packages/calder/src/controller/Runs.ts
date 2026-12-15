@@ -3944,6 +3944,26 @@ export const layerCore = Layer.effectContext(
         if (spec.build !== null) {
           let build = spec.build;
 
+          // Of the builds it turned out to use, as a plan that evaluated it would have had it wait for,
+          // those that didn't pass, once all passed or one didn't.
+          const unpassed = (uses: ReadonlyArray<string>) => {
+            const others = uses.filter((n) => !spec.needs.includes(n));
+
+            return others.length === 0
+              ? Effect.succeed([])
+              : until(runId, others, (rows) => {
+                  const failed = others.filter((n) => {
+                    const status = rows.find((r) => r.name === n)?.status ?? "blocked";
+
+                    return Rows.terminal(status) && !Rows.succeeded(status);
+                  });
+
+                  return failed.length > 0 || rows.every((r) => Rows.terminal(r.status))
+                    ? failed
+                    : undefined;
+                });
+          };
+
           if (build.drv === null) {
             const {
               result,
@@ -4027,26 +4047,6 @@ export const layerCore = Layer.effectContext(
               });
             }
 
-            // Of the builds it turned out to use, as a plan that evaluated it would have had it wait for,
-            // those that didn't pass, once all passed or one didn't.
-            const unpassed = (uses: ReadonlyArray<string>) => {
-              const others = uses.filter((n) => !spec.needs.includes(n));
-
-              return others.length === 0
-                ? Effect.succeed([])
-                : until(runId, others, (rows) => {
-                    const failed = others.filter((n) => {
-                      const status = rows.find((r) => r.name === n)?.status ?? "blocked";
-
-                      return Rows.terminal(status) && !Rows.succeeded(status);
-                    });
-
-                    return failed.length > 0 || rows.every((r) => Rows.terminal(r.status))
-                      ? failed
-                      : undefined;
-                  });
-            };
-
             // The uses its evaluation's worker found as it went stay out of the plan (`applyEvaluated`): it
             // waits for them until one didn't pass or the evaluation ended, whose result may drop one, such as
             // a use the worker found before it got the build between them. Only the plan's, which that result
@@ -4058,16 +4058,15 @@ export const layerCore = Layer.effectContext(
               Deferred.await(result).pipe(Effect.as("evaluated")),
             );
 
-            // A result already in, such as one that landed while this build checked its cache, can add uses
-            // the report lacked, and an empty provisional wait passes at once without looking.
-            if (provisional !== "passed" || (yield* Deferred.isDone(result))) {
-              yield* Deferred.await(result);
-              const needs = Rows.spec((yield* db(Rows.loadStep(runId, name))) ?? now).needs;
-
-              if ((yield* unpassed(needs)).length > 0)
-                return yield* settle(run, now, { status: "blocked" });
-            }
+            if (provisional !== "passed") yield* Deferred.await(result);
           }
+
+          // The plan's uses as they are now, which a result adds to after this step began: one that landed
+          // while it checked its cache, or after a report gave it its derivation before it started.
+          const latest = (yield* db(Rows.loadStep(runId, name))) ?? row;
+
+          if ((yield* unpassed(Rows.spec(latest).needs)).length > 0)
+            return yield* settle(run, latest, { status: "blocked" });
 
           const { drv, system } = build;
 
