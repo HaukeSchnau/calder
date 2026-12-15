@@ -121,7 +121,8 @@ export const replay = (trace: Trace, fleet: Fleet) => {
 
     const jobs = new Map<string, { readonly ms: number; readonly peak: number }>();
 
-    for (const agent of fleet.agents) {
+    // Each agent connects once, so its index serves as the socket its RPC client would get.
+    for (const [socket, agent] of fleet.agents.entries()) {
       const auth = { token: agentToken(key, agent.name), name: agent.name };
       // What CI may reach of its host's memory, less what its running jobs hold.
       let held = 0;
@@ -137,14 +138,18 @@ export const replay = (trace: Trace, fleet: Fleet) => {
         });
 
       yield* agents
-        .connect(auth, {
-          ...agent,
-          running: [],
-          build: "replay",
-          compatibility,
-          reachesHosts: true,
-          ...(agent.headroom === null ? {} : { reach: agent.memory, room: room() }),
-        })
+        .connect(
+          auth,
+          {
+            ...agent,
+            running: [],
+            build: "replay",
+            compatibility,
+            reachesHosts: true,
+            ...(agent.headroom === null ? {} : { reach: agent.memory, room: room() }),
+          },
+          socket,
+        )
         .pipe(
           Stream.runForEach((order) =>
             order._tag === "Start" ? Effect.forkChild(work(order.job)) : Effect.void,
