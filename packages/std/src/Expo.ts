@@ -131,6 +131,17 @@ const sameRuntimeFunction = `same_runtime() {
   fi
 }`;
 
+/**
+ * A store build's native build computes the runtime version it embeds from node_modules, which the build
+ * may rewrite: masked-view's build.gradle drops `package=` from its own AndroidManifest.xml, which moved
+ * hopwatch's from 0962154d to d21bfc55 (15 Dec). So the store build checks this host's before it builds,
+ * and the build embeds that value through expo-updates' `EXPO_UPDATES_FINGERPRINT_OVERRIDE`.
+ * `$expected` is the runtime version CI computed.
+ */
+const embedRuntime = (platform: "ios" | "android", what: string) => `host=$(runtime ${platform})
+same_runtime "${what} on this host" "$host" "$expected"
+export EXPO_UPDATES_FINGERPRINT_OVERRIDE=$expected`;
+
 // ----------------------------------------------------------------------------------- runtime version
 
 const runtimeFile = ".calder-expo-runtime.json";
@@ -417,6 +428,7 @@ expected=$2
 app=$3
 ${install}
 ${enter}
+${runtimeFunction}
 ${fieldFunction}
 ${sameRuntimeFunction}
 version=$(field version)
@@ -444,6 +456,7 @@ echo "build $IOS_BUILD_NUMBER of $version, runtime $expected"
 
 expo prebuild --platform ios --no-install --clean
 (cd ios && pod install)
+${embedRuntime("ios", "iOS")}
 workspaces=(ios/*.xcworkspace)
 if [ "\${#workspaces[@]}" != 1 ] || [ ! -d "\${workspaces[0]}" ]; then
   echo "expected one workspace in ios/, found \${workspaces[*]}" >&2
@@ -460,7 +473,8 @@ auth=(
 xcodebuild archive -quiet -jobs ${width} -workspace "\${workspaces[0]}" -scheme "$scheme" -configuration Release \\
   -destination generic/platform=iOS -archivePath "$archive" DEVELOPMENT_TEAM="$team" CODE_SIGN_STYLE=Automatic "\${auth[@]}"
 
-# Updates for this commit go to the runtime version CI computed, so the build must report the same one.
+# Updates for this commit go to the runtime version CI computed, so the build must report the same one,
+# as it does unless its expo-updates ignored the override.
 apps=("$archive"/Products/Applications/*.app)
 fingerprint=\${apps[0]}/EXUpdates.bundle/fingerprint
 if [ ! -f "$fingerprint" ]; then
@@ -497,6 +511,7 @@ asc builds wait --app "$app" --version "$version" --build-number "$IOS_BUILD_NUM
  * runs on a Mac agent in the logged-in GUI session, where the keychain can sign, and the Calder agent
  * there already holds the builder's admission for the job. Only this step receives the App Store
  * Connect key, as `ASC_PRIVATE_KEY_PATH` with `ASC_KEY_ID` and `ASC_ISSUER_ID`, which `asc` reads too.
+ * It builds only when the host's install has the runtime version CI computed, which the build embeds.
  */
 export const testflight = (options: TestflightOptions) => {
   checkTestflight(options, options.name);
@@ -572,6 +587,7 @@ const playScript = (
 expected=$2
 ${install}
 ${enter}
+${runtimeFunction}
 ${fieldFunction}
 ${sameRuntimeFunction}
 package=$(field android.package)
@@ -582,6 +598,7 @@ export ANDROID_VERSION_CODE
 echo "build $ANDROID_VERSION_CODE of $package, runtime $expected"
 
 expo prebuild --platform android --no-install --clean
+${embedRuntime("android", "Android")}
 umask 077
 key=$(mktemp -d)
 trap 'rm -rf "$key" android/gradle.properties' EXIT
@@ -622,7 +639,8 @@ gradle :app:bundleRelease
 aab=android/app/build/outputs/bundle/release/app-release.aab
 "\${JAVA_HOME:+$JAVA_HOME/bin/}keytool" -printcert -jarfile "$aab" | grep -E 'Owner|SHA256:'
 
-# Updates for this commit go to the runtime version CI computed, so the build must report the same one.
+# Updates for this commit go to the runtime version CI computed, so the build must report the same one,
+# as it does unless its expo-updates ignored the override.
 embedded=$(unzip -p "$aab" base/assets/fingerprint)
 same_runtime "the build" "$embedded" "$expected"
 ${asks ? "calder-pass\n" : ""}gplay release --package "$package" --track internal --bundle "$aab" ${changesNotSentForReview ? "--changes-not-sent-for-review" : "--wait"}`;
@@ -652,7 +670,8 @@ const checkPlay = strict<PlayOptions>("Expo.playInternal", {
  * an agent whose host has them, never on the controller's (`offload: "always"`); the step brings the upload
  * key and the service account, as `UPLOAD_KEYSTORE`, `UPLOAD_KEYSTORE_PASSWORD` and
  * `GPLAY_SERVICE_ACCOUNT_JSON`. When Play refuses the commit because `changesNotSentForReview` doesn't
- * fit the app's state in the Console, the step fails saying so, and Calder doesn't retry it.
+ * fit the app's state in the Console, the step fails saying so, and Calder doesn't retry it. It builds
+ * only when the host's install has the runtime version CI computed, which the build embeds.
  */
 export const playInternal = (options: PlayOptions) => {
   checkPlay(options, options.name);
