@@ -4061,13 +4061,6 @@ export const layerCore = Layer.effectContext(
             if (provisional !== "passed") yield* Deferred.await(result);
           }
 
-          // The plan's uses as they are now, which a result adds to after this step began: one that landed
-          // while it checked its cache, or after a report gave it its derivation before it started.
-          const latest = (yield* db(Rows.loadStep(runId, name))) ?? row;
-
-          if ((yield* unpassed(Rows.spec(latest).needs)).length > 0)
-            return yield* settle(run, latest, { status: "blocked" });
-
           const { drv, system } = build;
 
           // Another run builds the same derivation right now, such as the run this one replaced: this build
@@ -4093,6 +4086,15 @@ export const layerCore = Layer.effectContext(
               return yield* settle(run, row, { status: "reused", value: build.out, key: drv });
             }
           }
+
+          // The plan's uses as they are now, which a result adds to after this step began: one that landed
+          // while it checked its cache or waited for another run's build, or after a report gave it its
+          // derivation before it started. One that lands while it waits for a slot below goes unseen, and
+          // Nix builds that use inside it.
+          const latest = (yield* db(Rows.loadStep(runId, name))) ?? row;
+
+          if ((yield* unpassed(Rows.spec(latest).needs)).length > 0)
+            return yield* settle(run, latest, { status: "blocked" });
 
           // A rerun of a run that ended has no roots left; one the plan made holds already.
           if (drv !== null) yield* rootDerivations(run, [drv]);
