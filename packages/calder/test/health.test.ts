@@ -367,7 +367,7 @@ describe("hostGauges", () => {
     endedAt: 120_000,
   });
 
-  it("say what each host should run, whether that failed there, and how long it hasn't run it", () => {
+  it("say what each host should run, and whether that failed there", () => {
     expect(
       hostGauges(
         ["m1", "srv-1", "tower"],
@@ -376,21 +376,11 @@ describe("hostGauges", () => {
           ["srv-1", [ended(2, "applied", 2)]],
           ["tower", [ended(3, "failed", 1)]],
         ]),
-        [
-          {
-            host: "srv-1",
-            agent: "srv-1",
-            system: { running: sys(1), profile: sys(1) },
-            reportedAt: 0,
-            sampledAt: null,
-          },
-        ],
-        600_000,
       ),
     ).toEqual([
-      { host: "m1", generation: 0, failed: 0, drift: 0 },
-      { host: "srv-1", generation: 2, failed: 0, drift: 0 },
-      { host: "tower", generation: 3, failed: 1, drift: 540 },
+      { host: "m1", generation: 0, failed: 0 },
+      { host: "srv-1", generation: 2, failed: 0 },
+      { host: "tower", generation: 3, failed: 1 },
     ]);
   });
 });

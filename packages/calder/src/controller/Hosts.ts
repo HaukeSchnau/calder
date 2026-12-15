@@ -8,7 +8,6 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
-import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -34,42 +33,19 @@ export interface Report {
   readonly host: string;
   readonly agent: string;
   readonly system: HostSystem | null;
-  /** When the agent read it, by the controller's clock as far as it knows: never ahead of it. */
   readonly reportedAt: number;
-  /** When the agent began to read it, by its own clock, or null when it didn't say, as an older one. */
-  readonly sampledAt: number | null;
 }
 
-/** A report as `report` orders it among its agent's others. */
-export interface Reading extends Report {
-  /** Which of the host's agent connections sent it, counting up (Agents `connected`). */
-  readonly connection: number;
-  /** The agent's own count of its readings since it started, or null from an older agent. */
-  readonly seq: number | null;
-}
-
-/**
- * Records what `agent`, the one that deploys `host`, reported, unless it already said something newer: a
- * reading from a newer connection, or one it took later on the same connection, by its own count, or by its
- * clock from an older agent that keeps no count, or as they arrive from one that says neither. No clock
- * orders connections, so an agent whose clock was set back is heard once it connects again.
- */
-export const report = (reading: Reading) =>
+/** Records what `agent`, the one that deploys `host`, reported on connecting. */
+export const report = (state: Report) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const { host, agent, system, reportedAt, sampledAt, connection, seq } = reading;
+    const { host, agent, system, reportedAt } = state;
 
-    yield* sql`insert into host_states (host, running, profile, agent, reported_at, sampled_at, connection, seq)
-      values (${host}, ${system?.running ?? null}, ${system?.profile ?? null}, ${agent}, ${reportedAt},
-        ${sampledAt}, ${connection}, ${seq})
+    yield* sql`insert into host_states (host, running, profile, agent, reported_at)
+      values (${host}, ${system?.running ?? null}, ${system?.profile ?? null}, ${agent}, ${reportedAt})
       on conflict (host) do update set running = excluded.running, profile = excluded.profile,
-        agent = excluded.agent, reported_at = excluded.reported_at, sampled_at = excluded.sampled_at,
-        connection = excluded.connection, seq = excluded.seq
-      where excluded.agent != host_states.agent or host_states.connection is null
-        or excluded.connection > host_states.connection
-        or (excluded.connection = host_states.connection and case
-          when excluded.seq is not null and host_states.seq is not null then excluded.seq > host_states.seq
-          else coalesce(excluded.sampled_at >= host_states.sampled_at, 1) end)`;
+        agent = excluded.agent, reported_at = excluded.reported_at`;
   });
 
 /** A host's newest promotion: what it should run. */
@@ -207,78 +183,9 @@ const appliesOf = (host: string, generation: number) =>
     return rows.map(switchOf);
   });
 
-const isDeployed = Schema.is(Schema.Struct({ value: Schema.Struct({ current: Schema.String }) }));
-
-const isDeployFailed = Schema.is(
-  Schema.Struct({ value: Schema.Struct({ current: Schema.String, rolledBack: Schema.Boolean }) }),
-);
-
-/**
- * What a switch's outcome says its host runs and boots once it ended, as Values encodes it. A deploy stands
- * only once both name its system, and going back checks both; a failure that didn't go back leaves the
- * profile unknown (null).
- */
-const leftOn = (result: JobResult | null) =>
-  result?._tag === "Passed" && isDeployed(result.value)
-    ? { running: result.value.value.current, profile: result.value.value.current }
-    : result?._tag === "Failed" && isDeployFailed(result.error)
-      ? {
-          running: result.error.value.current,
-          profile: result.error.value.rolledBack ? result.error.value.current : null,
-        }
-      : null;
-
-/**
- * Whether the agent read its host after the host's last switch ended. Both clocks are the host's where its
- * worker said when the switch ended; a switch whose worker never said, as a lost one, goes by the
- * controller's.
- */
-const readSince = (reported: Report, last: Switch | undefined) => {
-  const ended =
-    last?.result?._tag === "Passed" || last?.result?._tag === "Failed"
-      ? last.result.endedAt
-      : undefined;
-
-  return ended !== undefined && reported.sampledAt !== null
-    ? reported.sampledAt > ended
-    : reported.reportedAt > (last?.endedAt ?? 0);
-};
-
-/**
- * Since when a host hasn't run what it should, or null while it does or should run nothing: since its newest
- * promotion, or since that generation's switch last applied. What the host runs is its last switch's own
- * outcome, or its agent's report when the agent read the host after that: a report taken while a switch
- * ran, or before the last one ended, can name a system the host ran only for seconds, such as a drill's
- * before it went back. An agent that reports only on connecting, as an older one does, so never makes a
- * host look drifted.
- */
-export const driftSince = (
-  want: Desired | undefined,
-  newest: ReadonlyArray<Switch>,
-  reported: Report | undefined,
-): number | null => {
-  if (want === undefined) return null;
-  const last = newest.find((s) => s.status !== "applying");
-  const switching = newest[0]?.status === "applying";
-
-  const told = reported?.system ?? null;
-  const fresh = reported !== undefined && told !== null && !switching && readSince(reported, last);
-  const left = leftOn(last?.result ?? null);
-  const runs = fresh ? told.running : (left?.running ?? null);
-  const boots = fresh ? told.profile : (left?.profile ?? null);
-
-  if (runs === want.system && boots === runs) return null;
-
-  const applied = newest.find(
-    (s) => s.kind === "apply" && s.generation === want.generation && s.status === "applied",
-  );
-
-  return Math.max(want.at, applied?.endedAt ?? 0);
-};
-
 /**
  * Every host in `deploys` (Config `agents.deploys`), with its agent's connection as `agents` (Agents `usage`)
- * says, what it should run (`wants`), since when it doesn't, and the last switch its reconciler started.
+ * says, what it should run (`wants`), and the last switch its reconciler started.
  */
 export const view = (
   deploys: Readonly<Record<string, { readonly agent: string }>>,
@@ -335,7 +242,6 @@ export const view = (
                 step: want.step,
                 at: want.at,
               },
-        driftSince: driftSince(want, recent, state),
       };
     });
 };
@@ -350,8 +256,7 @@ export const list = Effect.gen(function* () {
     profile: string | null;
     agent: string;
     reported_at: number;
-    sampled_at: number | null;
-  }>`select host, running, profile, agent, reported_at, sampled_at from host_states order by host`;
+  }>`select host, running, profile, agent, reported_at from host_states order by host`;
 
   return rows.map((r): Report => ({
     host: r.host,
@@ -359,7 +264,6 @@ export const list = Effect.gen(function* () {
     system:
       r.running === null || r.profile === null ? null : { running: r.running, profile: r.profile },
     reportedAt: r.reported_at,
-    sampledAt: r.sampled_at,
   }));
 });
 

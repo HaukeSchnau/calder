@@ -184,15 +184,9 @@ const value = (result: JobResult) =>
 describe("a host deploy on the host's agent", () => {
   it.live("switches through the host's command and reports what it ran before and runs now", () =>
     Effect.gen(function* () {
-      let probed = 0;
-
       const t = tower({
         active: ["calder-agent.service"],
-        answering: () => {
-          probed = Date.now();
-
-          return ["https://ci.test/health"];
-        },
+        answering: () => ["https://ci.test/health"],
       });
 
       const result = yield* t.deploy({
@@ -201,9 +195,6 @@ describe("a host deploy on the host's agent", () => {
       });
 
       expect(result._tag).toBe("Passed");
-      // By the host's clock, once its probes passed: its agent's reports of the host are ordered against it.
-      expect(result._tag === "Passed" && result.endedAt).toBeGreaterThanOrEqual(probed);
-      expect(probed).toBeGreaterThan(0);
       expect(value(result)).toMatchObject({
         host: "tower",
         previous: old,
@@ -238,7 +229,6 @@ describe("a host deploy on the host's agent", () => {
         answering: (calls) => (calls.at(-1) === next ? [] : ["https://ci.test/health"]),
       });
 
-      const before = Date.now();
       const result = yield* t.deploy({ urls: ["https://ci.test/health"] });
 
       expect(result._tag).toBe("Failed");
@@ -249,7 +239,6 @@ describe("a host deploy on the host's agent", () => {
         rolledBack: true,
       });
       expect(t.calls()).toEqual([next, old]);
-      expect(result._tag === "Failed" && result.endedAt).toBeGreaterThanOrEqual(before);
     }),
   );
 

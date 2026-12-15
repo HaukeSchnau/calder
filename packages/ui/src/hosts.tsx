@@ -116,8 +116,8 @@ export function HostSlots({
 
 /**
  * The hosts agents deploy: whether each one's agent is connected, the system it runs, the one it boots
- * when that differs, when its agent reported them, whether it runs its newest promotion or since when it
- * hasn't, and the last switch its reconciler started, linked to its log. Absent from older controllers.
+ * when that differs, when its agent reported them, the run whose generation it should run, and the last
+ * switch its reconciler started, linked to its log. Absent from older controllers.
  */
 export function Hosts({ hosts }: { readonly hosts: ReadonlyArray<Domain.HostState> }) {
   const now = useNow();
@@ -164,14 +164,10 @@ export function Hosts({ hosts }: { readonly hosts: ReadonlyArray<Domain.HostStat
             <span className="h-want" />
           ) : (
             <span
-              className={
-                h.driftSince === null || h.driftSince === undefined ? "h-want dim" : "h-want heat"
-              }
+              className="h-want dim"
               data-tip={`generation ${h.desired.generation} of ${h.desired.run} ${h.desired.step}: ${h.desired.system}`}
             >
-              {h.driftSince === null || h.driftSince === undefined
-                ? "runs its newest"
-                : `behind ${ago(h.driftSince, now)}`}
+              wants {h.desired.run}
             </span>
           )}
           {h.apply === null || h.apply === undefined ? (

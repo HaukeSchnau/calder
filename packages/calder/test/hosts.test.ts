@@ -1,4 +1,3 @@
-import { Deploy } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -27,7 +26,6 @@ import { DatabaseSync } from "node:sqlite";
 import { vi } from "vite-plus/test";
 import * as Agent from "#/Agent.ts";
 import * as Cli from "#/Cli.ts";
-import * as Values from "#/Values.ts";
 import * as Agents from "#/controller/Agents.ts";
 import { migrations } from "#/controller/Db.ts";
 import { hostGauges } from "#/controller/Health.ts";
@@ -133,13 +131,7 @@ describe("host states", () => {
         const tower = yield* connect(sent({ name: "tower", deploys: "tower", system: system(1) }));
         yield* written;
         expect(yield* states).toEqual([
-          {
-            host: "tower",
-            agent: "tower",
-            system: system(1),
-            reportedAt: expect.any(Number),
-            sampledAt: null,
-          },
+          { host: "tower", agent: "tower", system: system(1), reportedAt: expect.any(Number) },
         ]);
 
         // Its token proves only its name, and the config gives tower to the agent named tower: the next
@@ -156,26 +148,6 @@ describe("host states", () => {
         yield* client.system({ ...as("tower"), system: system(3) });
         yield* written;
         expect((yield* states).map((s) => s.system)).toEqual([system(3)]);
-
-        // A reading keeps the time the agent took it, as one taken mid-switch that arrives once the switch
-        // ended does, and never a time ahead of the controller's clock. One older than the reading kept, as
-        // one sent before a reconnect that arrives after it, changes nothing.
-        const taken = Date.now();
-        yield* client.system({ ...as("tower"), system: system(4), at: taken });
-        yield* written;
-        expect(yield* states).toEqual([
-          { host: "tower", agent: "tower", system: system(4), reportedAt: taken, sampledAt: taken },
-        ]);
-        yield* client.system({ ...as("tower"), system: system(5), at: taken - 10_000 });
-        yield* written;
-        expect((yield* states).map((s) => s.system)).toEqual([system(4)]);
-        const sending = Date.now();
-        yield* client.system({ ...as("tower"), system: system(6), at: taken + 3_600_000 });
-        yield* written;
-        const ahead = (yield* states)[0]!;
-        expect(ahead.system).toEqual(system(6));
-        expect(ahead.reportedAt).toBeGreaterThanOrEqual(sending);
-        expect(ahead.reportedAt).toBeLessThanOrEqual(Date.now());
 
         // An agent from before this change sends no system: it still connects, and its host's row says unknown.
         yield* Fiber.interrupt(again);
@@ -200,160 +172,31 @@ describe("host states", () => {
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
-  it.live(
-    "are ordered against the host's last switch by the host's own clock, however far it is off",
-    () =>
-      Effect.gen(function* () {
-        const { client, written, states, connect, as } = yield* agentRoutes;
-        // The switch ended a second ago by the controller's clock; its worker said when by the host's.
-        const ended = Date.now() - 1_000;
-
-        const stateOf = (host: string) =>
-          Effect.map(states, (all) => all.find((s) => s.host === host));
-
-        const want = (host: string): Hosts.Desired => ({
-          host,
-          generation: 1,
-          system: system(1).running,
-          probes,
-          run: "fleet-1",
-          number: 1,
-          step: `deploy-${host}`,
-          at: ended - 5_000,
-        });
-
-        const applied = (byHost: number): ReadonlyArray<Hosts.Switch> => [
-          {
-            id: 1,
-            kind: "apply",
-            generation: 1,
-            system: system(1).running,
-            status: "applied",
-            reason: "",
-            run: "fleet-1",
-            step: "deploy-tower",
-            startedAt: ended - 5_000,
-            endedAt: ended,
-            result: {
-              _tag: "Passed",
-              value: { value: { host: "tower", current: system(1).running } },
-              outputs: {},
-              key: null,
-              endedAt: byHost,
-            },
-          },
-        ];
-
-        // tower's clock is 2 s ahead. A reading it began 500 ms before its switch ended, held up until the
-        // controller had recorded the end, says nothing of the host now: it runs what the switch left.
-        const ahead = 2_000;
-        yield* connect(sent({ name: "tower", deploys: "tower" }));
-        yield* written;
-        yield* client.system({ ...as("tower"), system: system(2), at: ended + ahead - 500 });
-        yield* written;
-        expect(
-          Hosts.driftSince(want("tower"), applied(ended + ahead), yield* stateOf("tower")),
-        ).toBeNull();
-
-        // One it began a second after the end says the host runs something else since. The held-up one,
-        // arriving again after it on the same connection, changes nothing.
-        yield* client.system({ ...as("tower"), system: system(3), at: ended + ahead + 1_000 });
-        yield* written;
-        yield* client.system({ ...as("tower"), system: system(2), at: ended + ahead - 500 });
-        yield* written;
-        expect((yield* stateOf("tower"))!.system).toEqual(system(3));
-        expect(
-          Hosts.driftSince(want("tower"), applied(ended + ahead), yield* stateOf("tower")),
-        ).toBe(ended);
-
-        // mbp's clock is 2 s behind. A reading from 500 ms after its switch ended says it runs something else
-        // since; one from 500 ms before ended still says nothing.
-        const behind = -2_000;
-        yield* connect(
-          sent({ name: "mbp", deploys: "mbp", system: system(2), systemAt: ended + behind - 500 }),
-        );
-        yield* written;
-        expect(
-          Hosts.driftSince(want("mbp"), applied(ended + behind), yield* stateOf("mbp")),
-        ).toBeNull();
-        yield* client.system({ ...as("mbp"), system: system(2), at: ended + behind + 500 });
-        yield* written;
-        expect(Hosts.driftSince(want("mbp"), applied(ended + behind), yield* stateOf("mbp"))).toBe(
-          ended,
-        );
-      }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
-  );
-
-  it.live("take an agent's readings once its clock, an hour ahead, was set back", () =>
+  it.live("say what the agent said last, as it reaches the controller, until it says more", () =>
     Effect.gen(function* () {
       const { client, written, states, connect, as } = yield* agentRoutes;
-
-      // As after a wake with a wrong clock: the agent connects an hour ahead, then again once it was set right.
-      const ahead = yield* connect(
-        sent({
-          name: "tower",
-          deploys: "tower",
-          system: system(1),
-          systemAt: Date.now() + 3_600_000,
-        }),
-      );
-
-      yield* written;
-      yield* Fiber.interrupt(ahead);
-      const set = Date.now();
-      yield* connect(sent({ name: "tower", deploys: "tower", system: system(2), systemAt: set }));
-      yield* written;
-      expect((yield* states)[0]!.system).toEqual(system(2));
-
-      yield* client.system({ ...as("tower"), system: system(3), at: set + 1 });
-      yield* written;
-      expect((yield* states)[0]!.system).toEqual(system(3));
-    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
-  );
-
-  it.live("are ordered by the agent's own count on one connection, whatever its clock says", () =>
-    Effect.gen(function* () {
-      const { client, written, states, connect, as } = yield* agentRoutes;
-      const now = Date.now();
       const kept = Effect.map(states, (all) => all[0]!.system);
 
-      // Its clock is an hour ahead as it connects, and set back while it stays connected.
-      const first = yield* connect(
-        sent({
-          name: "tower",
-          deploys: "tower",
-          system: system(1),
-          systemAt: now + 3_600_000,
-          systemSeq: 1,
-        }),
-      );
-
+      // A report the agent's first process sent arrives after it restarted and connected again: it shows
+      // until the agent's next report, as nothing orders them but their arrival.
+      const first = yield* connect(sent({ name: "tower", deploys: "tower", system: system(1) }));
       yield* written;
-      yield* client.system({ ...as("tower"), system: system(2), at: now, seq: 2 });
-      yield* written;
-      expect(yield* kept).toEqual(system(2));
-
-      // One it took before, sent again after, changes nothing, whatever its clock said then.
-      yield* client.system({ ...as("tower"), system: system(9), at: now + 7_200_000, seq: 1 });
-      yield* written;
-      expect(yield* kept).toEqual(system(2));
-
-      // Once it restarted, its count starts again, and its new connection goes before what it said before.
       yield* Fiber.interrupt(first);
-      yield* connect(
-        sent({ name: "tower", deploys: "tower", system: system(4), systemAt: now, systemSeq: 1 }),
-      );
+      yield* connect(sent({ name: "tower", deploys: "tower", system: system(2) }));
       yield* written;
-      expect(yield* kept).toEqual(system(4));
-      yield* client.system({ ...as("tower"), system: system(5), at: now - 60_000, seq: 2 });
+      expect(yield* kept).toEqual(system(2));
+      yield* client.system({ ...as("tower"), system: system(1) });
       yield* written;
-      expect(yield* kept).toEqual(system(5));
+      expect(yield* kept).toEqual(system(1));
+      yield* client.system({ ...as("tower"), system: system(2) });
+      yield* written;
+      expect(yield* kept).toEqual(system(2));
     }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
   it("show what a host runs and boots, and no report from an agent the config no longer names", () => {
     const now = 10 * 60_000;
-    const report = { host: "tower", agent: "tower", reportedAt: now - 60_000, sampledAt: null };
+    const report = { host: "tower", agent: "tower", reportedAt: now - 60_000 };
     const at = { name: "tower", connected: false, leftAt: now - 120_000 };
 
     expect(
@@ -1023,9 +866,7 @@ describe("host promotions", () => {
 
       const want = (yield* Hosts.desired.pipe(Effect.provideService(SqlClient.SqlClient, sql)))[0]!;
       expect(Hosts.next(want, recent, Date.now())).toEqual({ _tag: "Idle" });
-      expect(
-        hostGauges(["tower"], [want], new Map([["tower", recent]]), [], Date.now())[0]!.failed,
-      ).toBe(1);
+      expect(hostGauges(["tower"], [want], new Map([["tower", recent]]))[0]!.failed).toBe(1);
     }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
@@ -1435,106 +1276,5 @@ describe("a host's next switch", () => {
         9_000,
       ),
     ).toEqual({ _tag: "Apply", attempt: 2 });
-  });
-});
-
-describe("a host's drift", () => {
-  const want: Hosts.Desired = {
-    host: "tower",
-    generation: 7,
-    system: sys(1),
-    probes,
-    run: "fleet-1",
-    number: 1,
-    step: "deploy-tower",
-    at: 1_000,
-  };
-
-  const apply = (status: Hosts.Switch["status"], current: string | null, endedAt: number) => ({
-    id: 1,
-    kind: "apply" as const,
-    generation: 7,
-    system: sys(1),
-    status,
-    reason: "",
-    run: "fleet-1",
-    step: "deploy-tower",
-    result:
-      current === null
-        ? null
-        : ({
-            _tag: "Passed",
-            value: Values.encode(
-              Deploy.Deployed.make({
-                host: "tower",
-                previous: "",
-                current,
-                healthy: true,
-                failedUnits: [],
-              }),
-            ),
-            outputs: {},
-            key: null,
-          } as const),
-    startedAt: endedAt - 100,
-    endedAt,
-  });
-
-  const report = (running: string, reportedAt: number): Hosts.Report => ({
-    host: "tower",
-    agent: "tower",
-    system: { running, profile: running },
-    reportedAt,
-    sampledAt: null,
-  });
-
-  it("is none once the generation applied, whatever an older report said", () => {
-    // An agent that reports only on connecting, as one older than its controller does.
-    expect(Hosts.driftSince(want, [apply("applied", sys(1), 5_000)], report(sys(0), 2_000))).toBe(
-      null,
-    );
-  });
-
-  it("ignores a report taken while a switch ran, as a drill's", () => {
-    const trial = { ...apply("applying", null, 0), id: 2, kind: "trial" as const, endedAt: null };
-
-    expect(
-      Hosts.driftSince(want, [trial, apply("applied", sys(1), 5_000)], report(sys(9), 6_000)),
-    ).toBe(null);
-  });
-
-  it("doesn't take a failure that didn't go back for the system the host boots", () => {
-    // The host runs the desired system, but going back failed, and its profile may still name the old one.
-    const stuck = {
-      ...apply("failed", null, 5_000),
-      result: {
-        _tag: "Failed",
-        error: Values.encode(
-          Deploy.DeployFailed.make({
-            host: "tower",
-            previous: sys(0),
-            current: sys(1),
-            reason: "sshd.service isn't active; going back exited with 1",
-            rolledBack: false,
-          }),
-        ),
-        tag: "DeployFailed",
-        message: "",
-        key: null,
-        outputs: {},
-      } as const,
-    };
-
-    expect(Hosts.driftSince(want, [stuck], report(sys(0), 2_000))).toBe(1_000);
-  });
-
-  it("starts at the promotion while the host hasn't applied it", () => {
-    expect(Hosts.driftSince(want, [], report(sys(0), 2_000))).toBe(1_000);
-  });
-
-  it("starts at the apply when a newer report says the host runs something else since", () => {
-    expect(Hosts.driftSince(want, [apply("applied", sys(1), 5_000)], report(sys(0), 9_000))).toBe(
-      5_000,
-    );
   });
 });

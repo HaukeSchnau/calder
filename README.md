@@ -293,11 +293,10 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   only waits. A newer promotion of the host, by any run, ends the wait as skipped while its generation's
   switch hasn't started; one that started is waited for. A cancelled run's promotion stays the host's newest until
   another, and its step stops waiting unless its switch started. `Deploy.promote` passes at once with
-  `Promoted { host, generation, system }`, so its run waits for no host; `calder hosts` and the UI's Hosts
-  section say whether each host runs its newest generation and since when it hasn't, from its last
-  switch's own outcome or a report its agent read after that switch ended, by the host's clock where the
-  switch's worker said when it ended, which `calder.host.drift_seconds` exports beside
-  `calder.host.generation` and `calder.host.apply_failed`.
+  `Promoted { host, generation, system }`, so its run waits for no host. `calder hosts` and the UI's Hosts
+  section show what each host's agent last said it runs, the run whose generation the host should run, and
+  the last switch its reconciler started; `calder.host.generation` and `calder.host.apply_failed` export
+  the generation and whether its apply failed.
   While a waiting `Deploy.host`, and the steps after it, are all a run waits for, `calder runs`, `calder
   status` and the UI say so: `running: waits for mbp (offline since 21:30); nothing else failed`. Such a run
   holds nothing else: a newer push supersedes it, schedules run beside it, and merge trains don't wait for
@@ -816,9 +815,9 @@ calder projects                        # the projects, the latest run of each de
                                      # deploying one's deploy is behind it
 calder hosts                           # the hosts agents deploy, whether each one's agent is connected, the
                                      # system it runs and boots as that agent last reported, "unknown"
-                                     # from an agent too old to say, or "never reported", whether it runs
-                                     # its newest generation ("behind generation 12 for 3m" until it
-                                     # does), and the last switch its reconciler started, and how it ended
+                                     # from an agent too old to say, or "never reported", the run whose
+                                     # generation it should run ("wants fleet-12"), and the last switch its
+                                     # reconciler started, and how it ended
 calder status <run>                    # a run's steps, how long each waited for a slot and ran, what waiting
                                      # ones wait for, why failed ones failed, and links to outputs
 calder logs <run> [step] [-f] [--all]  # a step's output, or every step's with its name in front; of a failed

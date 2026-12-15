@@ -244,7 +244,6 @@ export const apply = (spec: ApplyJob, on: Host | string = thisHost()) =>
         ),
         outputs: {},
         key: null,
-        endedAt: Date.now(),
       }) satisfies JobResult;
 
     const failed = (reason: string, rolledBack: boolean) => {
@@ -263,7 +262,6 @@ export const apply = (spec: ApplyJob, on: Host | string = thisHost()) =>
         message: failure.message,
         key: null,
         outputs: {},
-        endedAt: Date.now(),
       } satisfies JobResult;
     };
 

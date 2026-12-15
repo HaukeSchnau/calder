@@ -494,13 +494,6 @@ export const migrations = {
     // GLOB, not LIKE: LIKE ignores case, and a project may be named `Host:…`.
     yield* sql`delete from lease_steps where project glob 'host:*'`;
     yield* sql`delete from lease_holders where project glob 'host:*'`;
-    // When the agent began to read what its host runs, by its own clock, as its host's worker says when a
-    // switch ended: a reading is ordered against the switch by one clock. Null from an older agent.
-    yield* sql`alter table host_states add column sampled_at integer`;
-    // Which of the host's agent connections sent the reading, and the agent's own count of its readings:
-    // what orders one agent's readings (Hosts `report`). Null in rows from before.
-    yield* sql`alter table host_states add column connection integer`;
-    yield* sql`alter table host_states add column seq integer`;
   }),
 };
 

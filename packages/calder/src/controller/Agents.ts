@@ -23,7 +23,6 @@ import {
   Unauthorized,
 } from "#/Protocol.ts";
 import { Config } from "./Config.ts";
-import * as Counters from "./Counters.ts";
 import * as Hosts from "./Hosts.ts";
 import * as Slots from "./Slots.ts";
 
@@ -68,8 +67,6 @@ interface Connection {
   /** Why its host admits no job now (`calder agent --admission`), or null: it then takes only deploys. */
   refusing: string | null;
   readonly orders: Queue.Queue<AgentOrder, Cause.Done>;
-  /** For an agent that deploys a host: which of the host's connections this is, counting up (Hosts `report`). */
-  readonly reading: number;
 }
 
 /** Where a job's worker runs and what of its agent it takes, which a restarted controller takes over (`adopt`). */
@@ -491,10 +488,6 @@ export class Agents extends Context.Service<
         readonly pools?: ReadonlyArray<Pool>;
         readonly deploys?: string | null;
         readonly system?: HostSystem | null;
-        /** When the agent read `system`, by its clock. */
-        readonly systemAt?: number | null;
-        /** The agent's count of its readings of `system`. */
-        readonly systemSeq?: number | null;
         readonly memory?: number | null;
         readonly each?: number | null;
         readonly host?: string | null;
@@ -510,16 +503,10 @@ export class Agents extends Context.Service<
       job: string,
       code: number,
     ) => Effect.Effect<void, Unauthorized>;
-    /**
-     * What the host a connected agent deploys runs and boots, which `report` records as of when the agent read
-     * it (`at`), never later than now: as of now without it, as from an older agent. `seq` is the agent's
-     * count of its readings.
-     */
+    /** What the host a connected agent deploys runs and boots now, which `report` records. */
     readonly system: (
       auth: { readonly token: string; readonly name: string },
       system: HostSystem | null,
-      at?: number,
-      seq?: number,
     ) => Effect.Effect<void, Unauthorized>;
     /** `refusing` says why the agent's host admits no job now; it then takes only deploys. */
     readonly offer: (
@@ -571,9 +558,7 @@ export const make = (
   /** The agent that deploys each host (Config `agents.deploys`): only it gets the host's deploys. */
   deployers: Readonly<Record<string, string>> = {},
   /** Records what the agent that deploys a host reported of its system on connecting (Hosts `report`). */
-  report: (reading: Hosts.Reading) => Effect.Effect<void> = () => Effect.void,
-  /** Counts the connections of the agents that deploy a host, which order their readings (Hosts `report`). */
-  connected: (host: string) => Effect.Effect<number> = () => Effect.succeed(0),
+  report: (state: Hosts.Report) => Effect.Effect<void> = () => Effect.void,
 ): Agents["Service"] & {
   /**
    * The controller started: evaluations wait for agents that evaluate for `evaluatorAbsence`, as after the
@@ -1930,8 +1915,6 @@ export const make = (
                   ? null
                   : { sample: liveOf(agent.room), at: yield* Clock.currentTimeMillis };
 
-              const reading = deploys === null ? 0 : yield* connected(deploys);
-
               const connection: Connection = {
                 name: auth.name,
                 platform: agent.platform,
@@ -1950,7 +1933,6 @@ export const make = (
                 builds,
                 refusing: agent.refusing ?? null,
                 orders,
-                reading,
               };
 
               connections.set(auth.name, connection);
@@ -2060,17 +2042,12 @@ export const make = (
               );
 
               // After the finalizer, so an agent that drops while this writes still leaves.
-              const now = yield* Clock.currentTimeMillis;
-
               if (deploys !== null)
                 yield* report({
                   host: deploys,
                   agent: auth.name,
                   system: agent.system ?? null,
-                  reportedAt: Math.min(agent.systemAt ?? now, now),
-                  sampledAt: agent.systemAt ?? null,
-                  connection: reading,
-                  seq: agent.systemSeq ?? null,
+                  reportedAt: yield* Clock.currentTimeMillis,
                 });
             }),
           );
@@ -2085,22 +2062,18 @@ export const make = (
           ),
         ),
       ),
-    system: (auth, system, at, seq) =>
+    system: (auth, system) =>
       check(auth).pipe(
         Effect.andThen(
           Effect.gen(function* () {
-            const connection = connections.get(auth.name);
-            const now = yield* Clock.currentTimeMillis;
+            const deploys = connections.get(auth.name)?.deploys ?? null;
 
-            if (connection !== undefined && connection.deploys !== null)
+            if (deploys !== null)
               yield* report({
-                host: connection.deploys,
+                host: deploys,
                 agent: auth.name,
                 system,
-                reportedAt: Math.min(at ?? now, now),
-                sampledAt: at ?? null,
-                connection: connection.reading,
-                seq: seq ?? null,
+                reportedAt: yield* Clock.currentTimeMillis,
               });
           }),
         ),
@@ -2233,20 +2206,11 @@ export const layer = Layer.effect(Agents)(
       sleepers,
       config.egress,
       Object.fromEntries(Object.entries(config.agents.deploys).map(([host, d]) => [host, d.agent])),
-      (reading) =>
-        Hosts.report(reading).pipe(
+      (state) =>
+        Hosts.report(state).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),
           Effect.catchCause((cause) =>
-            Effect.logWarning(`couldn't record what ${reading.host} runs`, cause),
-          ),
-        ),
-      (host) =>
-        Counters.next(`host-readings:${host}`).pipe(
-          Effect.provideService(SqlClient.SqlClient, sql),
-          Effect.catchCause((cause) =>
-            Effect.logWarning(`couldn't count a connection of ${host}'s agent`, cause).pipe(
-              Effect.as(0),
-            ),
+            Effect.logWarning(`couldn't record what ${state.host} runs`, cause),
           ),
         ),
     );
