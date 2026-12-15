@@ -396,6 +396,11 @@ export const hostGauges = (
       )
         ? 1
         : 0,
+      // A laptop asleep loses its apply's worker; only deaths on the host say its system can't apply.
+      died: Hosts.diedInARow(
+        want,
+        recent.filter((s) => !s.agentWent),
+      ),
       drift: since === null ? 0 : Math.max(0, Math.floor((now - since) / 1000)),
     };
   });
@@ -412,8 +417,8 @@ const when = new Intl.DateTimeFormat("en-GB", {
  * Exports `calder_failing_runs` per step of each default branch: how many of its trusted runs in a row the
  * step failed in, 0 once it passed again. Infra's alert on it messages Hauke once per streak and once more
  * when it ends. Its labels name when and where the streak started, so they hold still while it lasts. Each
- * host agents deploy gets `calder.host.generation`, `calder.host.apply_failed` and `calder.host.drift_seconds`
- * (`hostGauges`).
+ * host agents deploy gets `calder.host.generation`, `calder.host.apply_failed`, `calder.host.apply_died` and
+ * `calder.host.drift_seconds` (`hostGauges`).
  */
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -498,6 +503,11 @@ export const layer = Layer.effectDiscard(
         "calder.host.apply_failed",
         "1 while the host's newest generation failed to apply there and only a newer promotion goes on, else 0",
         hosts.map((h) => ({ attributes: { host: h.host }, value: h.failed })),
+      );
+      yield* telemetry.gauge(
+        "calder.host.apply_died",
+        "How many applies of the host's newest generation died on the host in a row, such as for a system the binary cache couldn't serve, while its reconciler goes on retrying; workers lost because the agent went don't count; 0 once one applied or failed",
+        hosts.map((h) => ({ attributes: { host: h.host }, value: h.died })),
       );
       yield* telemetry.gauge(
         "calder.host.drift_seconds",

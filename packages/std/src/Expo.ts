@@ -131,6 +131,14 @@ const sameRuntimeFunction = `same_runtime() {
   fi
 }`;
 
+/**
+ * `$expected` is the runtime version CI computed. A store build checks this host's against it before the
+ * native build, which takes minutes, and checks the build's own after it, because the native build
+ * computes the value it embeds from node_modules after build scripts ran.
+ */
+const checkHostRuntime = (platform: "ios" | "android", what: string) => `host=$(runtime ${platform})
+same_runtime "${what} on this host" "$host" "$expected"`;
+
 // ----------------------------------------------------------------------------------- runtime version
 
 const runtimeFile = ".calder-expo-runtime.json";
@@ -417,6 +425,7 @@ expected=$2
 app=$3
 ${install}
 ${enter}
+${runtimeFunction}
 ${fieldFunction}
 ${sameRuntimeFunction}
 version=$(field version)
@@ -444,6 +453,7 @@ echo "build $IOS_BUILD_NUMBER of $version, runtime $expected"
 
 expo prebuild --platform ios --no-install --clean
 (cd ios && pod install)
+${checkHostRuntime("ios", "iOS")}
 workspaces=(ios/*.xcworkspace)
 if [ "\${#workspaces[@]}" != 1 ] || [ ! -d "\${workspaces[0]}" ]; then
   echo "expected one workspace in ios/, found \${workspaces[*]}" >&2
@@ -497,6 +507,7 @@ asc builds wait --app "$app" --version "$version" --build-number "$IOS_BUILD_NUM
  * runs on a Mac agent in the logged-in GUI session, where the keychain can sign, and the Calder agent
  * there already holds the builder's admission for the job. Only this step receives the App Store
  * Connect key, as `ASC_PRIVATE_KEY_PATH` with `ASC_KEY_ID` and `ASC_ISSUER_ID`, which `asc` reads too.
+ * It builds only when the host's install has the runtime version CI computed.
  */
 export const testflight = (options: TestflightOptions) => {
   checkTestflight(options, options.name);
@@ -572,6 +583,7 @@ const playScript = (
 expected=$2
 ${install}
 ${enter}
+${runtimeFunction}
 ${fieldFunction}
 ${sameRuntimeFunction}
 package=$(field android.package)
@@ -582,6 +594,7 @@ export ANDROID_VERSION_CODE
 echo "build $ANDROID_VERSION_CODE of $package, runtime $expected"
 
 expo prebuild --platform android --no-install --clean
+${checkHostRuntime("android", "Android")}
 umask 077
 key=$(mktemp -d)
 trap 'rm -rf "$key" android/gradle.properties' EXIT
@@ -652,7 +665,8 @@ const checkPlay = strict<PlayOptions>("Expo.playInternal", {
  * an agent whose host has them, never on the controller's (`offload: "always"`); the step brings the upload
  * key and the service account, as `UPLOAD_KEYSTORE`, `UPLOAD_KEYSTORE_PASSWORD` and
  * `GPLAY_SERVICE_ACCOUNT_JSON`. When Play refuses the commit because `changesNotSentForReview` doesn't
- * fit the app's state in the Console, the step fails saying so, and Calder doesn't retry it.
+ * fit the app's state in the Console, the step fails saying so, and Calder doesn't retry it. It builds
+ * only when the host's install has the runtime version CI computed.
  */
 export const playInternal = (options: PlayOptions) => {
   checkPlay(options, options.name);
