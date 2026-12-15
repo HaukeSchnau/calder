@@ -226,6 +226,8 @@ const run = (
     cwd: repo,
     env: {
       ...process.env,
+      // Only a step may set it; one from the developer's shell would reach the build stand-ins.
+      EXPO_UPDATES_FINGERPRINT_OVERRIDE: "",
       ...def.env,
       ...Object.fromEntries(
         Object.entries(def.secrets).map(([env, ref]) => [env, secrets[ref.name]!]),
