@@ -243,12 +243,14 @@ describe("a host's drift", () => {
 
   it("starts at the trial that began the current departure, not one the host came back from before", () => {
     // A applied; trial B; applying A again failed and went back to B, so the reconciler brings nothing back
-    // any more; a trial of A put the host back on A; then a trial of C (CodeRabbit 21355).
+    // any more; a trial of A put the host back on A; then a trial of C (CodeRabbit 21355). Each trial holds
+    // the drift the controller stored as its agent took it.
     const b = switched(3, {
       kind: "trial",
       system: sys(5),
       status: "applied",
       result: passed(sys(5)),
+      driftBefore: Hosts.driftSince(want, [applied], undefined),
     });
 
     const again = switched(4, { status: "failed", result: failed(sys(5), true) });
@@ -258,6 +260,7 @@ describe("a host's drift", () => {
       system: sys(1),
       status: "applied",
       result: passed(sys(1)),
+      driftBefore: Hosts.driftSince(want, [again, b, applied], undefined),
     });
 
     const c = switched(6, {
@@ -265,8 +268,10 @@ describe("a host's drift", () => {
       system: sys(6),
       status: "applied",
       result: passed(sys(6)),
+      driftBefore: Hosts.driftSince(want, [a, again, b, applied], undefined),
     });
 
+    expect([a.driftBefore, c.driftBefore]).toEqual([b.startedAt, null]);
     expect(Hosts.driftSince(want, [c, a, again, b, applied], undefined)).toBe(c.startedAt);
     expect(
       Hosts.driftSince(
@@ -285,6 +290,7 @@ describe("a host's drift", () => {
       system: sys(5),
       status: "applied",
       result: passed(sys(5)),
+      driftBefore: Hosts.driftSince(want, [applied], undefined),
     });
 
     const died = switched(4, { status: "died", reason: "the agent lost its worker", result: null });
@@ -294,6 +300,7 @@ describe("a host's drift", () => {
       system: sys(1),
       status: "applied",
       result: passed(sys(1)),
+      driftBefore: Hosts.driftSince(want, [died, b, applied], undefined),
     });
 
     const c = switched(6, {
@@ -301,8 +308,11 @@ describe("a host's drift", () => {
       system: sys(6),
       status: "applied",
       result: passed(sys(6)),
+      driftBefore: Hosts.driftSince(want, [a, died, b, applied], undefined),
     });
 
+    // The trial of A was placed while the host drifted since B, and found it back on A once it ended.
+    expect([a.driftBefore, c.driftBefore]).toEqual([b.startedAt, null]);
     expect(Hosts.driftSince(want, [c, a, died, b, applied], undefined)).toBeNull();
   });
 
