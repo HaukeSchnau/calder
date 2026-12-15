@@ -129,6 +129,8 @@ export interface Switch {
   readonly id: number;
   /** The Apply job that ran it, which the host records once it ended (Deploy `reading`). */
   readonly job: string;
+  /** Whether the agent that took it reported the host's record of switches, so its worker writes it. */
+  readonly records: boolean;
   readonly kind: Domain.HostApply["kind"];
   readonly generation: number;
   readonly system: string;
@@ -144,6 +146,7 @@ export interface Switch {
 interface SwitchRow {
   id: number;
   job: string;
+  records: number;
   kind: Domain.HostApply["kind"];
   generation: number;
   system: string;
@@ -159,6 +162,7 @@ interface SwitchRow {
 const switchOf = (row: SwitchRow): Switch => ({
   id: row.id,
   job: row.job,
+  records: row.records === 1,
   kind: row.kind,
   generation: row.generation,
   system: row.system,
@@ -180,7 +184,7 @@ export const switches = (host: string) =>
     const sql = yield* SqlClient.SqlClient;
 
     const rows =
-      yield* sql<SwitchRow>`select id, job, kind, generation, system, status, reason, run_id, step,
+      yield* sql<SwitchRow>`select id, job, records, kind, generation, system, status, reason, run_id, step,
       result, started_at, ended_at from host_applies where host = ${host}
         and (id >= coalesce((select min(id) from (select id from host_applies where host = ${host}
             order by id desc limit 50)), 0)
@@ -196,7 +200,7 @@ const appliesOf = (host: string, generation: number) =>
     const sql = yield* SqlClient.SqlClient;
 
     const rows =
-      yield* sql<SwitchRow>`select id, job, kind, generation, system, status, reason, run_id, step,
+      yield* sql<SwitchRow>`select id, job, records, kind, generation, system, status, reason, run_id, step,
       result, started_at, ended_at from host_applies where host = ${host} and kind = 'apply'
         and generation = ${generation} order by id desc`;
 
@@ -224,7 +228,7 @@ const leftOn = (result: JobResult | null) => {
  * Since when a host hasn't run what it should, or null while it does or should run nothing. What it runs is
  * its agent's reading if the agent took it after the host's newest switch ended: no switch was under way,
  * and the host's record names that switch's job as the last that ended (Deploy `reading`), or names none
- * because no worker of this Calder ended one there yet, as on the host's first deploy after it. Otherwise
+ * while that switch was taken by an agent that keeps no record, as the deploy that installed this one. Otherwise
  * the newest switch that ended says it by its own outcome, and one whose worker died says nothing, so the
  * host counts as drifting until its reconciler's next attempt. No clock orders a reading against a switch: a
  * reading from before the switch, however late it arrives, names an older job. Drift starts at the latest of
@@ -242,7 +246,9 @@ export const driftSince = (
   const counts =
     reading !== null &&
     reading.pending === false &&
-    (newest[0] === undefined || reading.settled === null || reading.settled === newest[0].job);
+    (newest[0] === undefined ||
+      reading.settled === newest[0].job ||
+      (reading.settled === null && !newest[0].records));
 
   const switched = leftOn(newest.find((s) => s.status !== "applying")?.result ?? null);
   const left = counts ? reading : switched;
@@ -254,7 +260,9 @@ export const driftSince = (
   );
 
   const byHand =
-    counts && (reading.running !== switched?.running || reading.profile !== switched.profile);
+    counts &&
+    (reading.running !== switched?.running ||
+      (switched.profile !== null && reading.profile !== switched.profile));
 
   return Math.max(
     want.at,
@@ -685,13 +693,21 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
         Effect.ignoreCause,
       );
 
+    /**
+     * Whether the host's agent reports its record of switches, and so its workers write it, by its last
+     * reading: one that never reported is taken to.
+     */
+    const keepsRecord = (host: string) =>
+      sql`coalesce((select pending is not null from host_states where host = ${host}), 1)`;
+
     const opened = (spec: ApplyJob, job: string, step: { run: string; step: string } | null) =>
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
         const owner = spec.trial ?? step;
-        yield* db(sql`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at)
+        yield* db(sql`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at,
+            records)
           values (${spec.host}, ${spec.trial === null ? "apply" : "trial"}, ${spec.fence}, ${spec.system}, ${job},
-            ${owner?.run ?? null}, ${owner?.step ?? null}, 'applying', ${now})
+            ${owner?.run ?? null}, ${owner?.step ?? null}, 'applying', ${now}, ${keepsRecord(spec.host)})
           on conflict (job) do nothing`);
         yield* pruned(spec.host);
       });
@@ -707,8 +723,9 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
 
         const rows = yield* db(sql<{
           id: number;
-        }>`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at)
-          select ${spec.host}, 'apply', ${spec.fence}, ${spec.system}, ${job}, ${step.run}, ${step.step}, 'applying', ${now}
+        }>`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at, records)
+          select ${spec.host}, 'apply', ${spec.fence}, ${spec.system}, ${job}, ${step.run}, ${step.step}, 'applying', ${now},
+            ${keepsRecord(spec.host)}
           where not exists (select 1 from host_generations where host = ${spec.host} and generation > ${spec.fence})
           returning id`);
 

@@ -55,6 +55,7 @@ const switched = (
 ): Hosts.Switch => ({
   id,
   job: `job-${id}`,
+  records: true,
   kind: "apply",
   generation: 7,
   system: sys(1),
@@ -195,13 +196,37 @@ describe("a host's drift", () => {
     );
   });
 
-  it("takes a reading of a host whose switches ran before this Calder's workers, which record none", () => {
+  it("takes a reading that names no switch only while the newest was taken by an agent that keeps no record", () => {
+    // The deploy that installed this Calder ran on the worker before it, which records nothing.
+    const installed = { ...applied, records: false };
     expect(
-      Hosts.driftSince(want, [applied], kept(sys(1), { pending: false, settled: null })),
+      Hosts.driftSince(want, [installed], kept(sys(1), { pending: false, settled: null })),
     ).toBeNull();
     expect(
-      Hosts.driftSince(want, [applied], kept(sys(2), { pending: false, settled: null }, 80_000)),
+      Hosts.driftSince(want, [installed], kept(sys(2), { pending: false, settled: null }, 80_000)),
     ).toBe(80_000);
+
+    // Once this Calder's worker took a switch, a reading from before it, however late, says nothing.
+    expect(
+      Hosts.driftSince(want, [applied, installed], kept(sys(2), { pending: false, settled: null })),
+    ).toBeNull();
+  });
+
+  it("keeps the start of a drift a trial left when going back failed too, once a reading confirms it", () => {
+    const stuck = switched(3, {
+      kind: "trial",
+      system: sys(9),
+      status: "failed",
+      result: failed(sys(9), false),
+    });
+
+    expect(
+      Hosts.driftSince(
+        want,
+        [stuck, applied],
+        kept(sys(9), { pending: false, settled: "job-3" }, 80_000),
+      ),
+    ).toBe(stuck.startedAt);
   });
 
   it("keeps the start of a drift a switch made once a reading confirms what it left", () => {

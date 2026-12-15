@@ -34,7 +34,13 @@ import * as StepLog from "#/controller/StepLog.ts";
 import type { Telemetry } from "#/controller/Telemetry.ts";
 import { agentHandlers } from "#/controller/Remote.ts";
 import { agentToken } from "#/Keys.ts";
-import { AgentRpcs, type ApplyJob, type JobResult, realiseWithin } from "#/Protocol.ts";
+import {
+  AgentRpcs,
+  type ApplyJob,
+  type HostSystem,
+  type JobResult,
+  realiseWithin,
+} from "#/Protocol.ts";
 import * as Deploy from "#/worker/Deploy.ts";
 import { config } from "./config.ts";
 import { clientOf } from "./sqlite.ts";
@@ -226,6 +232,7 @@ describe("host states", () => {
       step: "drill-tower",
       startedAt: now - 180_000,
       job: "job-1",
+      records: true,
     };
 
     const row = (apply: Omit<Hosts.Switch, "id" | "result">) =>
@@ -560,6 +567,36 @@ describe("host promotions", () => {
       yield* next.end(failed);
       expect(yield* Fiber.join(failing)).toEqual(failed);
     }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live(
+    "record whether the agent that takes a switch keeps the host's record, by its last reading",
+    () =>
+      Effect.gen(function* () {
+        const { sql, asked, generation, waitFor } = yield* reconcilers();
+
+        const reported = (system: HostSystem) =>
+          Hosts.report({ host: "tower", agent: "tower", system, reportedAt: Date.now() }).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+          );
+
+        // An agent from before records no switch, so it sends no record.
+        yield* reported({ running: sys(0), profile: sys(0) });
+        const first = yield* generation(1);
+        const waiting = yield* waitFor(first);
+        const apply = yield* Queue.take(asked);
+        yield* apply.place;
+        yield* apply.end(passed(sys(1)));
+        yield* Fiber.join(waiting);
+
+        yield* reported({ running: sys(1), profile: sys(1), pending: false, settled: null });
+        yield* generation(2);
+        yield* (yield* Queue.take(asked)).place;
+        expect(yield* sql`select records from host_applies order by id`).toEqual([
+          { records: 0 },
+          { records: 1 },
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
   it.live(
@@ -1268,6 +1305,7 @@ describe("a host's next switch", () => {
   ): Hosts.Switch => ({
     id,
     job: `job-${id}`,
+    records: true,
     kind,
     generation: 7,
     system: kind === "apply" ? sys(1) : sys(9),

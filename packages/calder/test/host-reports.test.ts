@@ -79,6 +79,7 @@ const want: Hosts.Desired = {
 const appliedAt = (endedAt: number): Hosts.Switch => ({
   id: 2,
   job: "job-2",
+  records: true,
   kind: "apply",
   generation: 7,
   system: system(1).running,

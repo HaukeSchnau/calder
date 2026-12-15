@@ -343,6 +343,7 @@ describe("hostGauges", () => {
   const ended = (generation: number, status: "applied" | "failed", current: number) => ({
     id: generation,
     job: `job-${generation}`,
+    records: true,
     kind: "apply" as const,
     generation,
     system: sys(generation),

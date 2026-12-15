@@ -303,8 +303,8 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   every minute: whether a switch is under way, by a `pending` record whose job hasn't ended, and `settled`,
   the job of the last switch whose worker ended, which the worker writes to `<workspaces>/.deploys/settled`
   whatever came of it. A reading says what the host runs only with no switch under way and `settled`
-  naming the host's newest switch, or naming none because no worker of this Calder ended one there yet, as
-  until the host's first deploy after it, so one taken before or during that switch, however late it
+  naming the host's newest switch, or naming none while that switch was taken by an agent that keeps no
+  record, as the deploy that installs this Calder, so one taken before or during that switch, however late it
   arrives, says nothing; otherwise the newest switch that ended says it by its own outcome, and one whose
   worker died or was lost says nothing, so the host counts as drifting until the reconciler's next attempt.
   Drift starts at the latest of the promotion, the end of the generation's last apply, and the start of the
