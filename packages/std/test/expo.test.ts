@@ -74,6 +74,8 @@ esac`,
   xcodebuild: `if [ "$1" = archive ]; then
   app=$(echo "$@" | sed 's/.*-archivePath \\([^ ]*\\).*/\\1/')/Products/Applications/Hop.app
   mkdir -p "$app/EXUpdates.bundle"
+  # As Expo's build phase does, an override replaces the fingerprint the build computes.
+  if [ -n "\${EXPO_UPDATES_FINGERPRINT_OVERRIDE:-}" ]; then printf %s "$EXPO_UPDATES_FINGERPRINT_OVERRIDE" > "$FAKE/embedded-ios"; fi
   cp "$FAKE/embedded-ios" "$app/EXUpdates.bundle/fingerprint"
 else
   cp "$(echo "$@" | sed 's/.*-exportOptionsPlist \\([^ ]*\\).*/\\1/')" "$FAKE/export.plist"
@@ -109,6 +111,7 @@ esac`,
 const gradlew = `#!/usr/bin/env bash
 echo "gradlew \${PWD#$REPO} $*" >> "$FAKE/calls"
 cp gradle.properties "$FAKE/gradle.properties"
+if [ -n "\${EXPO_UPDATES_FINGERPRINT_OVERRIDE:-}" ]; then printf %s "$EXPO_UPDATES_FINGERPRINT_OVERRIDE" > "$FAKE/embedded-android"; fi
 cp "\${@: -2:1}" "$FAKE/init.gradle"
 cmake=$(sed -n 's/^cmake\\.dir=//p' local.properties 2>/dev/null)
 "\${cmake:-$ANDROID_HOME/cmake/3.22.1}/bin/ninja" -C app/.cxx
@@ -223,6 +226,8 @@ const run = (
     cwd: repo,
     env: {
       ...process.env,
+      // Only a step may set it; one from the developer's shell would reach the build stand-ins.
+      EXPO_UPDATES_FINGERPRINT_OVERRIDE: "",
       ...def.env,
       ...Object.fromEntries(
         Object.entries(def.secrets).map(([env, ref]) => [env, secrets[ref.name]!]),
@@ -524,6 +529,15 @@ describe("Expo.testflight", scripts, () => {
     expect(waiting.status).toBe(0);
   }, 60_000);
 
+  it("builds nothing when this host's install has another runtime version than CI computed", () => {
+    const ran = run(step, { values, world: { runtimes: { ios: "rv-host" } } });
+    expect(ran.status).toBe(1);
+    expect(ran.stderr).toContain(
+      "iOS on this host has the runtime version rv-host, but CI computed rv-ios",
+    );
+    expect(ran.calls.some((call) => call.startsWith("xcodebuild"))).toBe(false);
+  });
+
   it("uploads nothing when the build embeds another runtime version", () => {
     const ran = run(step, { values, world: { embedded: { ios: "rv-stale" } } });
     expect(ran.status).not.toBe(0);
@@ -667,6 +681,16 @@ describe("Expo.playInternal", scripts, () => {
     const code = Number(/build (\d+) of dev\.example\.hop/.exec(ran.stdout)?.[1]);
     expect(code).toBeGreaterThanOrEqual(before);
     expect(code).toBeLessThanOrEqual(before + 1);
+  });
+
+  it("builds nothing when this host's install has another runtime version than CI computed", () => {
+    const ran = run(step, { values, world: { runtimes: { android: "rv-host" } } });
+    expect(ran.status).toBe(1);
+    expect(ran.stderr).toContain(
+      "Android on this host has the runtime version rv-host, but CI computed rv-android",
+    );
+    expect(ran.calls.some((call) => call.startsWith("gradlew"))).toBe(false);
+    expect(ran.calls.some((call) => call.startsWith("gplay"))).toBe(false);
   });
 
   it("releases nothing when the bundle embeds another runtime version", () => {
