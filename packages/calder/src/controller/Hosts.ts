@@ -306,10 +306,10 @@ const excursion = (newest: ReadonlyArray<Switch>, want: Desired) => {
 
 /**
  * What a trial stored of its host's drift as it was placed, while that describes `want`: undefined once a
- * newer generation was promoted, which the host never ran. A row from before 0044 stored none.
+ * newer generation was promoted, which the host never ran, and for a trial from before 0044, which stored none.
  */
 const storedFor = (s: Switch, want: Desired) =>
-  s.driftFor === null || s.driftFor === want.generation ? s.driftBefore : undefined;
+  s.driftFor === want.generation ? s.driftBefore : undefined;
 
 /**
  * Since when a host hasn't run what it should, or null while it does or should run nothing. What it runs is
@@ -331,8 +331,17 @@ export const driftSince = (
   kept: Kept | undefined,
 ): number | null => {
   if (want === undefined) return null;
-  const drill = newest[excursion(newest, want) - 1];
-  const before = drill === undefined ? undefined : storedFor(drill, want);
+  const away = excursion(newest, want);
+  const drill = newest[away - 1];
+
+  // What this controller would have stored for a trial placed before 0044, with the agents of then, which keep
+  // no record: what the switches before its drill say.
+  const before =
+    drill === undefined
+      ? undefined
+      : drill.driftFor === null
+        ? driftSince(want, newest.slice(away), undefined)
+        : storedFor(drill, want);
 
   if (before !== undefined) return before;
   const reading = kept?.system ?? null;

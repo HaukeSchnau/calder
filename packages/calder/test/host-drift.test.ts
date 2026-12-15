@@ -255,11 +255,43 @@ describe("a host's drift", () => {
     expect(Hosts.driftSince(newer, [trial(), applied], after)).toBe(50_000);
   });
 
-  it("takes a trial placed before 0044 kept its drift as having found its host running what it should", () => {
-    // Its controller stored nothing as it was placed, and no reading during the drill says it (21419).
-    const legacy = trial({ driftFor: null });
+  it("takes a trial placed before 0044 as having found what the switches before its drill say", () => {
+    // Its controller stored nothing, and the agents of then kept no record (V23 F1, CodeRabbit 21419).
+    const legacy = (fields: Partial<Hosts.Switch> = {}) => trial({ driftFor: null, ...fields });
     const after = kept(sys(9), { pending: false, settled: ["job-2", "job-3"] });
-    expect(Hosts.driftSince(want, [legacy, applied], after)).toBeNull();
+    expect(Hosts.driftSince(want, [legacy(), applied], after)).toBeNull();
+
+    // An apply of the generation died before the drill: the host counted as drifting from its start.
+    const died = switched(3, { status: "died", reason: "the agent lost its worker", result: null });
+
+    const drilled = legacy({
+      id: 4,
+      job: "job-4",
+      startedAt: 40_000,
+      status: "applying",
+      endedAt: null,
+    });
+
+    expect(Hosts.driftSince(want, [died, applied], undefined)).toBe(died.startedAt);
+    expect(Hosts.driftSince(want, [drilled, died, applied], undefined)).toBe(died.startedAt);
+
+    // A newer generation was promoted before or during the drill.
+    const newer = { ...want, generation: 8, system: sys(3), at: 35_000 };
+    expect(Hosts.driftSince(newer, [legacy(), applied], after)).toBe(35_000);
+  });
+
+  it("keeps the drill rule on a host where only an older generation's apply failed", () => {
+    // Generation 6 failed there; generation 7 applied, so its reconciler brings the host back after the drill
+    // (V23 F2).
+    const older = switched(1, {
+      generation: 6,
+      system: sys(2),
+      status: "failed",
+      result: failed(sys(1), true),
+    });
+
+    const after = kept(sys(9), { pending: false, settled: ["job-2", "job-3"] });
+    expect(Hosts.driftSince(want, [trial(), applied, older], after)).toBeNull();
   });
 
   it("starts at the trial that began the current departure, not one the host came back from before", () => {
