@@ -23,6 +23,7 @@ import { randomBytes } from "node:crypto";
 import * as Exec from "#/Exec.ts";
 import { sha256 } from "#/Keys.ts";
 import { nixSettings } from "#/NixSettings.ts";
+import { rootDerivations } from "#/Roots.ts";
 import { malformed, only } from "#/StorePaths.ts";
 import {
   appAttr,
@@ -543,8 +544,11 @@ export const derivations = (
     const refused = attrs.filter((attr) => Flake.components(attr) === null);
     const valid = attrs.filter((attr) => !refused.includes(attr));
 
+    const of = (some: ReadonlyArray<string>) =>
+      derivationsOf(run, some, cacheDir, log, memory, options);
+
     return Effect.map(
-      derivationsOf(run, valid, cacheDir, log, memory, options),
+      of(valid).pipe(Effect.flatMap((result) => evaluatedAgain(result, of, log))),
       (result): Evaluated =>
         refused.length === 0
           ? result
@@ -563,6 +567,57 @@ export const derivations = (
             },
     );
   });
+
+/**
+ * On an agent, evaluates once more the attributes whose derivation a collection took before it had a root:
+ * `nix eval` can exit, and stop holding what it wrote, before the worker has rooted its last reports.
+ */
+const evaluatedAgain = (
+  result: Evaluated,
+  of: (attrs: ReadonlyArray<string>) => ReturnType<typeof derivationsOf>,
+  log: Log,
+) =>
+  Effect.gen(function* () {
+    if ((yield* DerivationRoots) === null) return result;
+
+    const invalid = yield* invalidAmong(
+      [...result.derivations.values()].flatMap((d) => (d === null ? [] : [d.drv])),
+    );
+
+    const lost = [...result.derivations].flatMap(([attr, d]) =>
+      d !== null && invalid.has(d.drv) ? [attr] : [],
+    );
+
+    if (lost.length === 0) return result;
+    yield* log(
+      `a collection took the derivations of ${lost.length} attributes before they had a root, so they are evaluated again`,
+    );
+    const again = yield* of(lost);
+
+    return {
+      ...result,
+      derivations: new Map([
+        ...[...result.derivations].filter(([attr]) => !lost.includes(attr)),
+        ...again.derivations,
+      ]),
+      errors: new Map([...result.errors, ...again.errors]),
+      tooLarge: new Map([...result.tooLarge, ...again.tooLarge]),
+    } satisfies Evaluated;
+  });
+
+/** Of `drvs`, those this store doesn't hold. */
+const invalidAmong = (drvs: ReadonlyArray<string>) =>
+  drvs.length === 0
+    ? Effect.succeed(new Set<string>())
+    : Exec.exec(["nix-store", "--check-validity", "--print-invalid", ...only(drvs)]).pipe(
+        Effect.map(
+          (checked) =>
+            new Set([
+              ...drvs.filter((d) => only([d]).length === 0),
+              ...checked.stdout.split("\n").filter(Boolean),
+            ]),
+        ),
+      );
 
 const derivationsOf = (
   run: RunInfo,
@@ -587,20 +642,7 @@ const derivationsOf = (
 
           const drvs = cachedHere.flatMap((attr) => (known[attr] ? [known[attr].drv] : []));
 
-          const invalid =
-            drvs.length === 0
-              ? new Set<string>()
-              : new Set([
-                  ...drvs.filter((d) => only([d]).length === 0),
-                  ...(yield* Exec.exec([
-                    "nix-store",
-                    "--check-validity",
-                    "--print-invalid",
-                    ...only(drvs),
-                  ])).stdout
-                    .split("\n")
-                    .filter(Boolean),
-                ]);
+          const invalid = yield* invalidAmong(drvs);
 
           const hits = new Map(
             cachedHere
@@ -608,6 +650,10 @@ const derivationsOf = (
               .map((attr) => [attr, known[attr] ?? null]),
           );
 
+          yield* keep(
+            [...hits.values()].flatMap((d) => (d === null ? [] : [d.drv])),
+            log,
+          );
           const missing = attrs.filter((attr) => !hits.has(attr));
 
           if (missing.length === 0)
@@ -1011,6 +1057,23 @@ export const FetchEnv = Context.Reference<Record<string, string>>("calder/worker
   defaultValue: () => ({}),
 });
 
+export const DerivationRoots = Context.Reference<string | null>("calder/worker/DerivationRoots", {
+  defaultValue: () => null,
+});
+
+const keep = (drvs: ReadonlyArray<string>, log: Log) =>
+  Effect.gen(function* () {
+    const dir = yield* DerivationRoots;
+
+    if (dir === null) return;
+
+    yield* rootDerivations(dir, drvs).pipe(
+      Effect.catch((e) =>
+        log(`could not keep derivations from the garbage collector: ${e.message}`),
+      ),
+    );
+  });
+
 /** `text` as a Nix string literal: JSON's quoting leaves `${` to Nix's interpolation. */
 export const nixString = (text: string) =>
   `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$\{/g, "\\${")}"`;
@@ -1148,6 +1211,8 @@ const evaluator = (
         const bad = derivation === null ? null : malformed(derivation);
 
         if (bad !== null) refused.set(index, bad);
+        // Before it counts, while this `nix eval` still holds it.
+        else if (derivation !== null) yield* keep([derivation.drv], beat.log);
         got.push(bad === null ? derivation : null);
 
         if (got.length < attrs.length && full()) return yield* Stopped.make();

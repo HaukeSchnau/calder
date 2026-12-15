@@ -18,6 +18,7 @@ import { basename, join } from "node:path";
 import * as Exec from "#/Exec.ts";
 import * as HostMemory from "#/HostMemory.ts";
 import { nixSettings } from "#/NixSettings.ts";
+import * as Roots from "#/Roots.ts";
 import { malformed, only, storeDrv, storePath } from "#/StorePaths.ts";
 import { placementToken, secretsDigest, sha256, taskKey } from "#/Keys.ts";
 import * as Values from "#/Values.ts";
@@ -5029,9 +5030,8 @@ export const layerCore = Layer.effect(RunsCore)(
         return sized(estimate, count, counts[Math.floor(counts.length / 2)]);
       });
 
-    /** Roots the run's derivations until it ends (Outputs `rootDerivations`); a build whose derivation is gone evaluates it again. */
     const rootDerivations = (run: Rows.RunRow, drvs: ReadonlyArray<string>) =>
-      Outputs.rootDerivations(config.stateDir, run.id, drvs).pipe(
+      Roots.rootDerivations(join(Outputs.derivationRoots(config.stateDir), run.id), drvs).pipe(
         Effect.provideService(Exec.SpawnerTag, spawner),
         Effect.catch((e) =>
           Effect.logWarning(`could not keep ${run.id}'s derivations from the garbage collector`, e),
