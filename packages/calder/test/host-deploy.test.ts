@@ -14,7 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as Exec from "#/Exec.ts";
-import type { JobResult } from "#/Protocol.ts";
+import type { ApplyJob, JobResult } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
 import { Job } from "#/worker/Client.ts";
 import * as Deploy from "#/worker/Deploy.ts";
@@ -111,6 +111,7 @@ exit "$code"
   } as unknown as Job["Service"];
 
   let fenceLeft = "";
+  let settledLeft: string | null = null;
 
   const ran = (effect: Effect.Effect<JobResult, never, Job | Exec.Spawner>) =>
     effect.pipe(
@@ -123,6 +124,9 @@ exit "$code"
           fenceLeft = existsSync(join(dir, "fence"))
             ? readFileSync(join(dir, "fence"), "utf8")
             : "";
+          settledLeft = existsSync(join(dir, "settled"))
+            ? readFileSync(join(dir, "settled"), "utf8")
+            : null;
           rmSync(dir, { recursive: true, force: true });
         }),
       ),
@@ -171,6 +175,10 @@ exit "$code"
     state: dir,
     pendingLeft: () => pendingLeft,
     fence: () => fenceLeft,
+    /** The job the host's record names as its last switch that ended, or null. */
+    settled: () => settledLeft,
+    /** Runs `spec` as the worker would. */
+    apply: (spec: ApplyJob, on: Deploy.Host = host) => ran(Deploy.apply(spec, on)),
   };
 };
 
@@ -493,6 +501,55 @@ describe("a host deploy that loses the controller or an earlier attempt", () => 
       const passing = tower({});
       expect((yield* passing.deploy())._tag).toBe("Passed");
       expect(passing.pendingLeft()).toBe(false);
+    }),
+  );
+});
+
+describe("a host's record of the switches that ended", () => {
+  it.live("names the job of each that ended, whatever came of it", () =>
+    Effect.gen(function* () {
+      const passed = tower({});
+      expect((yield* passed.deploy())._tag).toBe("Passed");
+      expect(passed.settled()).toBe("job");
+
+      const back = tower({
+        answering: (calls) => (calls.at(-1) === next ? [] : ["https://ci.test/up"]),
+      });
+
+      expect((yield* back.deploy({ urls: ["https://ci.test/up"] }))._tag).toBe("Failed");
+      expect(back.calls()).toEqual([next, old]);
+      expect(back.settled()).toBe("job");
+
+      const already = tower({ runs: next });
+      expect((yield* already.deploy())._tag).toBe("Passed");
+      expect(already.calls()).toEqual([]);
+      expect(already.settled()).toBe("job");
+
+      const unrealised = tower({ realise: Effect.fail("not in the cache") });
+      expect((yield* unrealised.deploy())._tag).toBe("Died");
+      expect(unrealised.settled()).toBe("job");
+
+      const drill = tower({});
+      expect((yield* drill.trial(9))._tag).toBe("Passed");
+      expect(drill.settled()).toBe("job");
+    }),
+  );
+
+  it.live("keeps the record of the host its agent deploys, not a job's for another", () =>
+    Effect.gen(function* () {
+      const t = tower({});
+
+      const result = yield* t.apply({
+        _tag: "Apply",
+        host: "mbp",
+        fence: 9,
+        system: next,
+        probes: { units: [], urls: [], withinMs: 300 },
+        trial: null,
+      });
+
+      expect(result._tag).toBe("Died");
+      expect(t.settled()).toBeNull();
     }),
   );
 });

@@ -4,10 +4,16 @@ import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
-import { type ApplyJob, type JobResult, type Probes, realiseWithin } from "#/Protocol.ts";
+import {
+  type ApplyJob,
+  type HostSystem,
+  type JobResult,
+  type Probes,
+  realiseWithin,
+} from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
 import { Job } from "./Client.ts";
 
@@ -65,9 +71,8 @@ export const thisHost = (env: NodeJS.ProcessEnv = process.env): Host | string =>
   return {
     name,
     switch: command,
-    running: () => resolved("/run/current-system"),
-    profile: () => resolved("/nix/var/nix/profiles/system"),
-    state: join(workspaces, ".deploys"),
+    ...linksAt(),
+    state: stateOf(workspaces),
     realise: (system, root) =>
       Exec.exec(["nix-store", "--realise", system, "--add-root", root]).pipe(
         Effect.mapError((e) => e.message),
@@ -105,6 +110,37 @@ const resolved = (link: string) => {
   } catch {
     return "";
   }
+};
+
+/** Where the agent with `workspaces` keeps its host's record of deploys (`Host.state`). */
+export const stateOf = (workspaces: string) => join(workspaces, ".deploys");
+
+/** The system a host runs and the one it boots, which NixOS and nix-darwin both link at these paths. */
+export const linksAt = (
+  running = "/run/current-system",
+  profile = "/nix/var/nix/profiles/system",
+) => ({ running: () => resolved(running), profile: () => resolved(profile) });
+
+/**
+ * What the host runs and boots, with its record of its deploys' switches: whether one hasn't settled
+ * (`pending`), and the job of the last whose worker ended (`settled`), which a reading of the host must name
+ * to say more than the switch's own outcome (Hosts `driftSince`). Null where the host has no system.
+ */
+export const reading = (on: Pick<Host, "running" | "profile" | "state">): HostSystem | null => {
+  // The record before the links: a switch that settles between the two reads then leaves the record of
+  // before, which names an older job than the controller's newest switch, never the record of after
+  // beside the links of before.
+  const pending = existsSync(join(on.state, "pending"));
+  let settled: string | null = null;
+
+  try {
+    settled = readFileSync(join(on.state, "settled"), "utf8").trim() || null;
+  } catch {}
+
+  const running = on.running();
+  const profile = on.profile();
+
+  return running === "" || profile === "" ? null : { running, profile, pending, settled };
 };
 
 /** Units a switch says it left failed: switch-to-configuration's `warning: the following units failed: a, b`. */
@@ -162,7 +198,8 @@ export const probe = (
  * the probes. When the switch exits with anything but 0 or 4, or a probe still fails at its deadline, the
  * host goes back to the system it ran. The host refuses a fence older than the newest it deployed with and
  * takes the same one again, so an apply of the same generation runs again; a trial leaves that record as
- * it was. The controller pinned the system in the binary cache before it promoted it.
+ * it was. Once it ended, whatever came of it, it records its job as the host's last that did. The
+ * controller pinned the system in the binary cache before it promoted it.
  */
 export const apply = (spec: ApplyJob, on: Host | string = thisHost()) =>
   Effect.gen(function* () {
@@ -383,4 +420,23 @@ export const apply = (spec: ApplyJob, on: Host | string = thisHost()) =>
     yield* log(`${spec.host} runs ${spec.system}`);
 
     return passed(switched.units.filter((unit) => !spec.probes.units.includes(unit)));
-  });
+  }).pipe(
+    // Whatever came of it: a reading of the host taken since names this job (`reading`), which tells the
+    // controller it was taken after this switch ended, by no clock.
+    Effect.tap(() =>
+      Effect.gen(function* () {
+        if (typeof on === "string" || on.name !== spec.host) return;
+        const self = yield* Job;
+
+        try {
+          mkdirSync(on.state, { recursive: true });
+          writeFileSync(join(on.state, "settled"), self.id);
+        } catch (error) {
+          yield* self.log(
+            "calder",
+            `couldn't record that this switch ended (${String(error)}); the controller goes by its outcome`,
+          );
+        }
+      }),
+    ),
+  );

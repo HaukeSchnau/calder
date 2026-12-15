@@ -19,12 +19,11 @@ import type * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
-import { mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { vi } from "vite-plus/test";
-import * as Agent from "#/Agent.ts";
 import * as Cli from "#/Cli.ts";
 import * as Agents from "#/controller/Agents.ts";
 import { migrations } from "#/controller/Db.ts";
@@ -36,6 +35,7 @@ import type { Telemetry } from "#/controller/Telemetry.ts";
 import { agentHandlers } from "#/controller/Remote.ts";
 import { agentToken } from "#/Keys.ts";
 import { AgentRpcs, type ApplyJob, type JobResult, realiseWithin } from "#/Protocol.ts";
+import * as Deploy from "#/worker/Deploy.ts";
 import { config } from "./config.ts";
 import { clientOf } from "./sqlite.ts";
 
@@ -260,18 +260,43 @@ describe("host states", () => {
     ).toBe("trial fleet-12 drill-tower failed 1m ago");
   });
 
-  it("are read through the host's links, and are none where a link is missing", () => {
+  it("are read through the host's links after its record of switches, and are none where a link is missing", () => {
     const dir = mkdtempSync(join(tmpdir(), "calder-system-"));
+    const state = join(dir, "deploys");
+    mkdirSync(state);
     writeFileSync(join(dir, "system-1"), "");
     writeFileSync(join(dir, "system-2"), "");
     symlinkSync(join(dir, "system-1"), join(dir, "current-system"));
     symlinkSync(join(dir, "system-2"), join(dir, "profile"));
+    const links = Deploy.linksAt(join(dir, "current-system"), join(dir, "profile"));
+    const host = { running: join(dir, "system-1"), profile: join(dir, "system-2") };
 
-    expect(Agent.hostSystem(join(dir, "current-system"), join(dir, "profile"))).toEqual({
-      running: join(dir, "system-1"),
-      profile: join(dir, "system-2"),
+    expect(Deploy.reading({ ...links, state })).toEqual({ ...host, pending: false, settled: null });
+    writeFileSync(join(state, "pending"), "");
+    writeFileSync(join(state, "settled"), "job-1");
+    expect(Deploy.reading({ ...links, state })).toEqual({
+      ...host,
+      pending: true,
+      settled: "job-1",
     });
-    expect(Agent.hostSystem(join(dir, "missing"), join(dir, "profile"))).toBeNull();
+    expect(
+      Deploy.reading({ ...Deploy.linksAt(join(dir, "missing"), join(dir, "profile")), state }),
+    ).toBeNull();
+
+    // A switch that ends while the links are read: the reading keeps the record from before it, which
+    // doesn't name the switch, and never the record of after beside the links of before.
+    const ending = () => {
+      rmSync(join(state, "pending"));
+      writeFileSync(join(state, "settled"), "job-2");
+
+      return links.running();
+    };
+
+    expect(Deploy.reading({ ...links, running: ending, state })).toEqual({
+      ...host,
+      pending: true,
+      settled: "job-1",
+    });
   });
 });
 
