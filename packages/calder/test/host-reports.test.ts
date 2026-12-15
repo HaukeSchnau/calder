@@ -106,6 +106,7 @@ const appliedAt = (endedAt: number): Hosts.Switch => ({
   endedAt,
   driftBefore: null,
   driftFor: null,
+  agentWent: false,
 });
 
 const database = Effect.gen(function* () {

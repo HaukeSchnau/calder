@@ -74,6 +74,7 @@ const switched = (
   endedAt: fields.status === "applying" ? null : id * 10_000 + 5_000,
   driftBefore: null,
   driftFor: fields.kind === "trial" ? 7 : null,
+  agentWent: false,
   ...fields,
 });
 

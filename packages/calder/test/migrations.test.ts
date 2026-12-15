@@ -211,19 +211,23 @@ describe("migrations", () => {
     ),
   );
 
-  it.effect("0044 counts switches from before it as taken by an agent that keeps no record", () =>
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      yield* migrate("0043_host_generations");
-      yield* sql`insert into host_applies (host, kind, generation, system, job, status, started_at)
+  it.effect(
+    "0044 and 0045 count switches from before them as taken by an agent that keeps no record, on the host",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* migrate("0043_host_generations");
+        yield* sql`insert into host_applies (host, kind, generation, system, job, status, started_at)
         values ('tower', 'apply', 1, ${`/nix/store/${"1".repeat(32)}-nixos-system-tower`}, 'job-1', 'applied', 1)`;
-      yield* migrate("0044_host_drift");
+        yield* migrate("0045_promotion_drift");
 
-      expect((yield* Hosts.switches("tower")).map((s) => s.records)).toEqual([false]);
-    }).pipe(
-      Effect.provide(
-        Layer.effect(SqlClient.SqlClient)(client).pipe(Layer.provide(Reactivity.layer)),
+        expect((yield* Hosts.switches("tower")).map((s) => [s.records, s.agentWent])).toEqual([
+          [false, false],
+        ]);
+      }).pipe(
+        Effect.provide(
+          Layer.effect(SqlClient.SqlClient)(client).pipe(Layer.provide(Reactivity.layer)),
+        ),
       ),
-    ),
   );
 });

@@ -353,6 +353,7 @@ describe("hostGauges", () => {
     records: true,
     driftBefore: null,
     driftFor: null,
+    agentWent: false,
     kind: "apply" as const,
     generation,
     system: sys(generation),
@@ -414,6 +415,10 @@ describe("hostGauges", () => {
     expect(died(ended(3, "died", 1, 12), ended(3, "applied", 3, 11), ended(3, "died", 1, 10))).toBe(
       1,
     );
+    // A worker its agent lost, as a laptop asleep, neither counts nor ends the streak.
+    const went = (id: number) => ({ ...ended(3, "died", 1, id), agentWent: true });
+    expect(died(went(14), ended(3, "died", 1, 13), went(12), ended(3, "died", 1, 11))).toBe(2);
+    expect(died(went(12), went(11), went(10))).toBe(0);
     // A retry under way doesn't end the streak, or the gauge would drop to 0 at every attempt.
     const retrying = { ...ended(3, "died", 1, 13), status: "applying" as const, endedAt: null };
     expect(

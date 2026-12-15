@@ -151,12 +151,23 @@ export const notStarted: JobResult = {
 export const neverStarted = (result: JobResult) =>
   result._tag === notStarted._tag && result.message === notStarted.message;
 
+/**
+ * A worker its agent no longer has, as when the agent stayed away past its grace, such as a laptop asleep, or
+ * restarted: the agent went, not the work.
+ */
+export const agentLost: JobResult = { _tag: "Lost", message: "the agent lost the worker" };
+
+/** Whether a job ended because its agent went or never fetched it (`agentLost`, `notStarted`), as its host didn't. */
+export const agentWent = (result: JobResult) =>
+  result._tag === "Lost" &&
+  (result.message === agentLost.message || result.message === notStarted.message);
+
 /** Why an agent's worker ended without a result, by the code its agent reported (Agents `run`). */
 const lostWith = (code: number, evaluation: boolean): JobResult => ({
   _tag: "Lost",
   message:
     code === -1
-      ? "the agent lost the worker"
+      ? agentLost.message
       : code === -2
         ? evaluation
           ? "no agent could evaluate it"

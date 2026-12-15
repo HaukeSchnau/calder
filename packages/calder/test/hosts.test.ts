@@ -37,6 +37,7 @@ import * as Agents from "#/controller/Agents.ts";
 import { migrations } from "#/controller/Db.ts";
 import { hostGauges } from "#/controller/Health.ts";
 import * as Hosts from "#/controller/Hosts.ts";
+import { agentLost } from "#/controller/Jobs.ts";
 import * as Live from "#/controller/Live.ts";
 import * as StepLog from "#/controller/StepLog.ts";
 import type { Telemetry } from "#/controller/Telemetry.ts";
@@ -237,6 +238,7 @@ describe("host states", () => {
       records: true,
       driftBefore: null,
       driftFor: null,
+      agentWent: false,
     };
 
     const row = (apply: Omit<Hosts.Switch, "id" | "result">) =>
@@ -1395,6 +1397,89 @@ describe("host promotions", () => {
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
+  it.live(
+    "start no drift from before a promotion of the system the host runs, though a stale apply then moves it",
+    () =>
+      Effect.gen(function* () {
+        const { sql, asked, generation, waitFor } = yield* reconcilers();
+
+        const gauges = Effect.gen(function* () {
+          const read = <A>(e: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
+            Effect.provideService(e, SqlClient.SqlClient, sql);
+
+          return hostGauges(
+            { tower: { agent: "tower" } },
+            yield* read(Hosts.desired),
+            new Map([["tower", yield* read(Hosts.switches("tower"))]]),
+            [],
+            Date.now(),
+          )[0]!;
+        });
+
+        // The host runs A, then B is promoted four days ago and its apply starts.
+        const a = yield* generation(1);
+        let ask = yield* Queue.take(asked);
+        yield* ask.place;
+        yield* ask.end(deployed(sys(1)));
+        yield* Fiber.join(yield* waitFor(a));
+        const b = yield* generation(2);
+        yield* sql`update host_generations set created_at = ${Date.now() - 4 * 86_400_000}
+          where generation = ${b}`;
+        ask = yield* Queue.take(asked);
+        expect(ask.spec.system).toBe(sys(2));
+        yield* ask.place;
+        const stale = yield* waitFor(b);
+
+        // A rollback promotes A again while the host still runs it: none behind.
+        yield* generation(11);
+        expect(
+          yield* sql`select drift_before from host_generations where run_id = 'fleet-11'`,
+        ).toEqual([{ drift_before: null }]);
+        expect((yield* gauges).drift).toBe(0);
+
+        // B's apply ends after the rollback and leaves the host on B: behind since the rollback, not B's day.
+        yield* ask.end(deployed(sys(2)));
+        yield* Fiber.join(stale);
+        expect((yield* gauges).drift).toBeLessThan(60);
+      }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
+  it.live("count an apply whose agent went apart from one that died on the host", () =>
+    Effect.gen(function* () {
+      const { sql, asked, generation } = yield* reconcilers(() => 0);
+
+      const died = Effect.gen(function* () {
+        const read = <A>(e: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
+          Effect.provideService(e, SqlClient.SqlClient, sql);
+
+        return hostGauges(
+          { tower: { agent: "tower" } },
+          yield* read(Hosts.desired),
+          new Map([["tower", yield* read(Hosts.switches("tower"))]]),
+          [],
+          Date.now(),
+        )[0]!.died;
+      });
+
+      yield* generation(1);
+      // A laptop asleep past its agent's grace: the agent lost the worker.
+      let ask = yield* Queue.take(asked);
+      yield* ask.place;
+      yield* ask.end(agentLost);
+      // Then the cache can't serve the system.
+      ask = yield* Queue.take(asked);
+      yield* ask.place;
+      yield* ask.end({ _tag: "Died", message: "couldn't be realised from the binary cache" });
+      yield* Queue.take(asked);
+
+      expect(yield* sql`select status, agent_went from host_applies order by id`).toEqual([
+        { status: "died", agent_went: 1 },
+        { status: "died", agent_went: 0 },
+      ]);
+      expect(yield* died).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
   it.live("give a retried step a new generation", () =>
     Effect.gen(function* () {
       const { sql, generation } = yield* reconcilers();
@@ -1443,6 +1528,7 @@ describe("a host's next switch", () => {
     endedAt,
     driftBefore: null,
     driftFor: null,
+    agentWent: false,
   });
 
   it("waits out a died apply's backoff, counted across the trials since", () => {

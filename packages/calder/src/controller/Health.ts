@@ -396,7 +396,8 @@ export const hostGauges = (
       )
         ? 1
         : 0,
-      died: Hosts.diedInARow(want, recent),
+      // A laptop asleep loses its apply's worker; only deaths on the host say its system can't apply.
+      died: Hosts.diedInARow(want, recent, (s) => !s.agentWent),
       drift: since === null ? 0 : Math.max(0, Math.floor((now - since) / 1000)),
     };
   });
@@ -502,7 +503,7 @@ export const layer = Layer.effectDiscard(
       );
       yield* telemetry.gauge(
         "calder.host.apply_died",
-        "How many applies of the host's newest generation died in a row, such as a system the binary cache couldn't serve, while its reconciler goes on retrying; 0 once one applied or failed",
+        "How many applies of the host's newest generation died on the host in a row, such as for a system the binary cache couldn't serve, while its reconciler goes on retrying; workers lost because the agent went don't count; 0 once one applied or failed",
         hosts.map((h) => ({ attributes: { host: h.host }, value: h.died })),
       );
       yield* telemetry.gauge(
