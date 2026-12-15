@@ -761,6 +761,85 @@ describe("the host reconciler", () => {
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
+  it.live("stores since when its host hadn't run what it should as a trial is placed", () =>
+    Effect.gen(function* () {
+      const db = new DatabaseSync(":memory:");
+      yield* Effect.addFinalizer(() => Effect.sync(() => db.close()));
+      const sql = yield* clientOf(db);
+      yield* Migrator.make({})({
+        loader: Migrator.fromRecord(migrations),
+        table: "calder_migrations",
+      }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
+
+      const system = (name: string) => `/nix/store/${name.repeat(32)}-nixos-system-tower`;
+
+      const deployed = JSON.stringify({
+        _tag: "Passed",
+        value: {
+          $calder: "@calder-ci/core/Deployed",
+          value: {
+            _tag: "Deployed",
+            host: "tower",
+            previous: "",
+            current: system("a"),
+            healthy: true,
+            failedUnits: [],
+          },
+        },
+        outputs: {},
+        key: null,
+      });
+
+      // The host applied a, then its agent read it switched to b by hand after its last report on a at 30_000.
+      yield* sql`insert into host_generations (host, generation, system, probes, project, run_id, run, step,
+          revision, created_at)
+        values ('tower', 1, ${system("a")}, ${JSON.stringify(probes)}, 'fleet', 'fleet-1', 1, 'deploy-tower',
+          'r', 1000)`;
+      yield* sql`insert into host_applies (host, kind, generation, system, job, run_id, step, status, result,
+          started_at, ended_at, records)
+        values ('tower', 'apply', 1, ${system("a")}, 'job-a', 'fleet-1', 'deploy-tower', 'applied', ${deployed},
+          10000, 15000, 1)`;
+      yield* sql`insert into host_states (host, running, profile, pending, settled, agent, reported_at,
+          desired_at)
+        values ('tower', ${system("b")}, ${system("b")}, 0, '["job-a"]', 'tower', 40000, 30000)`;
+
+      const asked = Deferred.makeUnsafe<Parameters<Hosts.World["run"]>[1]>();
+
+      const hosts = yield* Hosts.make({
+        run: (_spec, options) => Effect.andThen(Deferred.succeed(asked, options), Effect.never),
+        adopted: () => [],
+        reattach: () => Effect.die(new Error("nothing to adopt")),
+        forget: () => Effect.void,
+        ...quiet,
+      }).pipe(
+        Effect.provideService(Scope.Scope, yield* Scope.Scope),
+        Effect.provideService(SqlClient.SqlClient, sql),
+      );
+
+      yield* hosts
+        .trial({
+          host: "tower",
+          system: system("c"),
+          probes,
+          run: "fleet-2",
+          step: "drill-tower",
+          publish: Effect.undefined,
+          onEvent: () => Effect.void,
+          onStart: Effect.void,
+          onWaiting: () => Effect.void,
+          stop: Effect.never,
+        })
+        .pipe(Effect.forkChild);
+
+      yield* (yield* Deferred.await(asked)).onPlacing("job-0", true);
+
+      expect(
+        yield* sql<{ drift_before: number | null }>`select drift_before from host_applies
+          where job = 'job-0'`,
+      ).toEqual([{ drift_before: 30000 }]);
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
   it.live(
     "runs a trial again whose worker never started it, unless its run stopped meanwhile",
     () =>

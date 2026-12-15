@@ -71,6 +71,7 @@ const switched = (
   step: "deploy-tower",
   startedAt: id * 10_000,
   endedAt: fields.status === "applying" ? null : id * 10_000 + 5_000,
+  driftBefore: null,
   ...fields,
 });
 
@@ -159,6 +160,15 @@ describe("a host's drift", () => {
       ),
     ).toBeNull();
 
+    // Read as the trial switched the links: its record from before the trial, its links after (21382).
+    expect(
+      Hosts.driftSince(
+        want,
+        [trial({ status: "applying", result: null, endedAt: null }), applied],
+        kept(sys(9), { pending: false, settled: ["job-2"] }),
+      ),
+    ).toBeNull();
+
     // The trial passed: the host runs its system until the reconciler applies the generation again. The
     // host's record names the apply before the trial too.
     const left = kept(sys(9), { pending: false, settled: ["job-2", "job-3"] }, 21_000);
@@ -178,18 +188,49 @@ describe("a host's drift", () => {
     ).toBeNull();
   });
 
-  it("keeps the drift of a hand switch before a drill while its trial runs and the host is brought back", () => {
-    const byHand = kept(sys(5), { pending: false, settled: ["job-2"] }, 30_000);
-    const running = trial({ status: "applying", result: null, endedAt: null });
-    expect(Hosts.driftSince(want, [running, applied], byHand)).toBe(30_000);
+  it("keeps the drift a hand switch started before a drill while its trial runs and the host is brought back", () => {
+    // Switched by hand to sys(5) at 27_000, after the apply ended, which the trial stored as it was placed
+    // (CodeRabbit 21373).
+    const running = trial({ status: "applying", result: null, endedAt: null, driftBefore: 27_000 });
 
-    // The trial found the host on the system it was switched to by hand.
-    const found = trial({ result: passed(sys(9), sys(5)) });
-    const after = kept(sys(9), { pending: false, settled: ["job-2", "job-3"] }, 30_000);
-    expect(Hosts.driftSince(want, [found, applied], after)).toBe(30_000);
+    // A reading with the trial's switch under way, and one the agent took as the trial switched the links,
+    // its record from before and its links after (CodeRabbit 21382, 21383).
+    const pending = kept(sys(5), { pending: true, settled: ["job-2"] }, 27_000);
+    const crossed = kept(sys(9), { pending: false, settled: ["job-2"] }, 27_000);
+
+    for (const reading of [pending, crossed, undefined])
+      expect(Hosts.driftSince(want, [running, applied], reading)).toBe(27_000);
+
+    const found = trial({ result: passed(sys(9), sys(5)), driftBefore: 27_000 });
+    const after = kept(sys(9), { pending: false, settled: ["job-2", "job-3"] }, 27_000);
+    expect(Hosts.driftSince(want, [found, applied], after)).toBe(27_000);
 
     const back = switched(4, { status: "applying", result: null, startedAt: 40_000 });
-    expect(Hosts.driftSince(want, [back, found, applied], after)).toBe(30_000);
+    expect(Hosts.driftSince(want, [back, found, applied], after)).toBe(27_000);
+
+    const brought = switched(4, { status: "applied", result: passed(sys(1)) });
+    expect(Hosts.driftSince(want, [brought, found, applied], undefined)).toBeNull();
+  });
+
+  it("keeps the drift of a host that boots something else through a drill", () => {
+    // Its profile named sys(4) as the trial was placed; the trial's result names only what ran (21381).
+    const boots: Hosts.Kept = {
+      ...kept(sys(1)),
+      system: { running: sys(1), profile: sys(4), pending: false, settled: ["job-2"] },
+    };
+
+    const before = Hosts.driftSince(want, [applied], boots);
+    expect(before).toBe(applied.endedAt);
+
+    const placed = trial({ driftBefore: before });
+    const after = kept(sys(9), { pending: false, settled: ["job-2", "job-3"] });
+    expect(Hosts.driftSince(want, [placed, applied], after)).toBe(applied.endedAt);
+  });
+
+  it("keeps the drift that began before a drill whose host wasn't brought back", () => {
+    const placed = trial({ result: passed(sys(9), sys(5)), driftBefore: 27_000 });
+    const stayed = switched(4, { status: "failed", result: failed(sys(9), true) });
+    expect(Hosts.driftSince(want, [stayed, placed, applied], undefined)).toBe(27_000);
   });
 
   it("counts a drill whose host wasn't brought back as drifting since its trial started", () => {

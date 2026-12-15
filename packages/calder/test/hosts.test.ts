@@ -235,6 +235,7 @@ describe("host states", () => {
       startedAt: now - 180_000,
       job: "job-1",
       records: true,
+      driftBefore: null,
     };
 
     const row = (apply: Omit<Hosts.Switch, "id" | "result">) =>
@@ -319,6 +320,22 @@ describe("host states", () => {
     writeFileSync(join(state, "settled"), jobs.map((job) => `${job}\n`).join(""));
 
     expect(Deploy.reading({ ...links, state })?.settled).toEqual(jobs.slice(-16));
+  });
+
+  it("know a switch whose record a failed rollback left as ended, however many jobs ended after it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "calder-system-"));
+    const state = join(dir, "deploys");
+    mkdirSync(state);
+    writeFileSync(join(dir, "system"), "");
+    symlinkSync(join(dir, "system"), join(dir, "current-system"));
+    const links = Deploy.linksAt(join(dir, "current-system"), join(dir, "current-system"));
+    writeFileSync(join(state, "pending"), `${links.running()}\n${links.profile()}\njob-0`);
+
+    // Trials whose workers died before they switched, each after the rollback (CodeRabbit 21384).
+    const jobs = Array.from({ length: 17 }, (_, i) => `job-${i}`);
+    writeFileSync(join(state, "settled"), jobs.map((job) => `${job}\n`).join(""));
+
+    expect(Deploy.reading({ ...links, state })?.pending).toBe(false);
   });
 });
 
@@ -1331,6 +1348,7 @@ describe("a host's next switch", () => {
     result: null,
     startedAt: endedAt - 100,
     endedAt,
+    driftBefore: null,
   });
 
   it("waits out a died apply's backoff, counted across the trials since", () => {

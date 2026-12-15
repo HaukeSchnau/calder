@@ -6,12 +6,8 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import {
   appendFileSync,
-  closeSync,
-  fstatSync,
   mkdirSync,
-  openSync,
   readFileSync,
-  readSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -157,34 +153,13 @@ const contents = (path: string) => {
 /** More jobs than ever end after the newest switch's, since only workers the controller couldn't stop do. */
 const settledKept = 16;
 
+// The whole file, however many jobs ended since the pending record's: a rollback that failed leaves its record,
+// and the workers after it that die before they switch end without replacing it.
 const recordOf = (state: string) => {
   const pending = contents(join(state, "pending"));
-  const settled = lastLines(join(state, "settled"), settledKept);
+  const settled = (contents(join(state, "settled")) ?? "").split("\n").filter((job) => job !== "");
 
-  return { pending: switchUnderWay(pending, settled), settled };
-};
-
-/** The file's last `count` lines, from a tail that holds them: workers only ever append to it. */
-const lastLines = (path: string, count: number): ReadonlyArray<string> => {
-  try {
-    const file = openSync(path, "r");
-
-    try {
-      const size = fstatSync(file).size;
-      const tail = Buffer.alloc(Math.min(size, count * 64));
-      readSync(file, tail, 0, tail.length, size - tail.length);
-      const lines = tail.toString("utf8").split("\n");
-
-      return lines
-        .slice(tail.length < size ? 1 : 0)
-        .filter((line) => line !== "")
-        .slice(-count);
-    } finally {
-      closeSync(file);
-    }
-  } catch {
-    return [];
-  }
+  return { pending: switchUnderWay(pending, settled), settled: settled.slice(-settledKept) };
 };
 
 /** A pending record whose job ended only says where to go back to; one that names no job counts as under way. */

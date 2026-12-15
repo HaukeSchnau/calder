@@ -503,6 +503,8 @@ export const migrations = {
     // Whether the agent that took the switch reported the host's record, so its worker wrote it. Rows from
     // before took none.
     yield* sql`alter table host_applies add column records integer not null default 0`;
+    // A trial's drift as it was placed, which drift reads while the trial's drill lasts (Hosts `driftSince`).
+    yield* sql`alter table host_applies add column drift_before integer`;
   }),
 };
 

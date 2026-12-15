@@ -157,6 +157,8 @@ export interface Switch {
   readonly result: JobResult | null;
   readonly startedAt: number;
   readonly endedAt: number | null;
+  /** For a trial, since when its host hadn't run what it should as the trial was placed (`driftSince`). */
+  readonly driftBefore: number | null;
 }
 
 interface SwitchRow {
@@ -173,6 +175,7 @@ interface SwitchRow {
   result: string | null;
   started_at: number;
   ended_at: number | null;
+  drift_before: number | null;
 }
 
 const switchOf = (row: SwitchRow): Switch => ({
@@ -189,6 +192,7 @@ const switchOf = (row: SwitchRow): Switch => ({
   result: row.result === null ? null : (JSON.parse(row.result) as JobResult),
   startedAt: row.started_at,
   endedAt: row.ended_at,
+  driftBefore: row.drift_before,
 });
 
 /**
@@ -201,7 +205,7 @@ export const switches = (host: string) =>
 
     const rows =
       yield* sql<SwitchRow>`select id, job, records, kind, generation, system, status, reason, run_id, step,
-      result, started_at, ended_at from host_applies where host = ${host}
+      result, started_at, ended_at, drift_before from host_applies where host = ${host}
         and (id >= coalesce((select min(id) from (select id from host_applies where host = ${host}
             order by id desc limit 50)), 0)
           or (kind = 'apply' and generation = (select max(generation) from host_generations where host = ${host})))
@@ -217,7 +221,7 @@ const appliesOf = (host: string, generation: number) =>
 
     const rows =
       yield* sql<SwitchRow>`select id, job, records, kind, generation, system, status, reason, run_id, step,
-      result, started_at, ended_at from host_applies where host = ${host} and kind = 'apply'
+      result, started_at, ended_at, drift_before from host_applies where host = ${host} and kind = 'apply'
         and generation = ${generation} order by id desc`;
 
     return rows.map(switchOf);
@@ -231,8 +235,6 @@ const isDeployFailed = Schema.is(
   Schema.TaggedStruct("DeployFailed", { current: Schema.String, rolledBack: Schema.Boolean }),
 );
 
-const namesPrevious = Schema.is(Schema.Struct({ previous: Schema.String }));
-
 const leftOn = (result: JobResult | null) => {
   if (result?._tag === "Passed") {
     const value = Values.decode(result.value);
@@ -245,22 +247,6 @@ const leftOn = (result: JobResult | null) => {
 
   return isDeployFailed(error)
     ? { running: error.current, profile: error.rolledBack ? error.current : null }
-    : null;
-};
-
-/** What the host ran as `s` started, by its outcome, which names the system it would go back to. */
-const ranBefore = (s: Switch | undefined) => {
-  const result = s?.result ?? null;
-
-  const outcome =
-    result?._tag === "Passed"
-      ? Values.decode(result.value)
-      : result?._tag === "Failed"
-        ? Values.decode(result.error)
-        : null;
-
-  return namesPrevious(outcome) && outcome.previous !== ""
-    ? { running: outcome.previous, profile: outcome.previous }
     : null;
 };
 
@@ -316,9 +302,9 @@ const excursion = (newest: ReadonlyArray<Switch>, want: Desired) => {
  * newest switch that ended says it by its own outcome, and one whose worker died says nothing, so the host
  * counts as drifting until its reconciler's next attempt.
  * A drill's trial leaves on purpose and its reconciler brings the host back after it: while that lasts, the
- * host stands as it did before the trial, by a reading taken before it or else by what the trial found it
- * running; once bringing it back failed, or its generation failed there so nothing brings it back, it left
- * at the trial.
+ * host stands as Calder found it when the drill's first trial was placed (`driftBefore`), since no reading
+ * during the drill says what it ran before. Once bringing it back failed, or its generation failed there so
+ * nothing brings it back, it left at that trial, or earlier if it already drifted then.
  * Drift starts when the host last ran what it should, as far as Calder knows: the latest of the promotion,
  * the end of the newest switch that left it there, the start of the switch after that one, and the agent's
  * last report of it there (`desiredAt`), so moving between two wrong systems keeps the start.
@@ -330,23 +316,22 @@ export const driftSince = (
 ): number | null => {
   if (want === undefined) return null;
   const away = excursion(newest, want);
-  const drill = newest.slice(0, away);
-  const before = newest.slice(away);
+
+  if (away > 0) return newest[away - 1]!.driftBefore;
   const reading = kept?.system ?? null;
 
-  const left =
-    tookAfter(reading, before[0]) && !drill.some((s) => reading.settled?.includes(s.job))
-      ? reading
-      : (ranBefore(drill.at(-1)) ??
-        leftOn(before.find((s) => s.status !== "applying")?.result ?? null));
+  const left = tookAfter(reading, newest[0])
+    ? reading
+    : leftOn(newest.find((s) => s.status !== "applying")?.result ?? null);
 
   if (left?.running === want.system && left.profile === want.system) return null;
-  const there = before.findIndex((s) => s.status !== "applying" && leftOnSystem(s, want.system));
+  const there = newest.findIndex((s) => s.status !== "applying" && leftOnSystem(s, want.system));
+  const departed = there > 0 ? newest[there - 1]! : undefined;
 
   return Math.max(
     want.at,
-    before[there]?.endedAt ?? 0,
-    there > 0 ? before[there - 1]!.startedAt : 0,
+    newest[there]?.endedAt ?? 0,
+    departed === undefined ? 0 : (departed.driftBefore ?? departed.startedAt),
     kept?.desiredAt ?? 0,
   );
 };
@@ -786,10 +771,20 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
         const owner = spec.trial ?? step;
+
+        const before =
+          spec.trial === null
+            ? null
+            : driftSince(
+                yield* wantOf(spec.host),
+                yield* db(switches(spec.host)),
+                (yield* db(list)).find((kept) => kept.host === spec.host),
+              );
+
         yield* db(sql`insert into host_applies (host, kind, generation, system, job, run_id, step, status, started_at,
-            records)
+            records, drift_before)
           values (${spec.host}, ${spec.trial === null ? "apply" : "trial"}, ${spec.fence}, ${spec.system}, ${job},
-            ${owner?.run ?? null}, ${owner?.step ?? null}, 'applying', ${now}, ${records ? 1 : 0})
+            ${owner?.run ?? null}, ${owner?.step ?? null}, 'applying', ${now}, ${records ? 1 : 0}, ${before})
           on conflict (job) do nothing`);
         yield* pruned(spec.host);
       });
