@@ -637,9 +637,11 @@ class Unrooted extends Schema.TaggedError<Unrooted>("calder/Unrooted")("Unrooted
   attrs: Schema.Array(Schema.String),
 }) {
   override get message() {
+    const more = this.attrs.length > 10 ? ` and ${this.attrs.length - 10} more` : "";
+
     return (
-      `The derivations of ${this.attrs.join(", ")} have no root even after they were evaluated again, ` +
-      "so a collection could take them before the push, and nothing is pushed. The log says why each root failed."
+      `The derivations of ${this.attrs.slice(0, 10).join(", ")}${more} have no root even after they were evaluated ` +
+      "again, so a collection could take them before the push, and nothing is pushed. The log says why each root failed."
     );
   }
 }
