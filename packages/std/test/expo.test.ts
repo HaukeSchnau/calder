@@ -74,6 +74,8 @@ esac`,
   xcodebuild: `if [ "$1" = archive ]; then
   app=$(echo "$@" | sed 's/.*-archivePath \\([^ ]*\\).*/\\1/')/Products/Applications/Hop.app
   mkdir -p "$app/EXUpdates.bundle"
+  # As Expo's build phase does, an override replaces the fingerprint the build computes.
+  if [ -n "\${EXPO_UPDATES_FINGERPRINT_OVERRIDE:-}" ]; then printf %s "$EXPO_UPDATES_FINGERPRINT_OVERRIDE" > "$FAKE/embedded-ios"; fi
   cp "$FAKE/embedded-ios" "$app/EXUpdates.bundle/fingerprint"
 else
   cp "$(echo "$@" | sed 's/.*-exportOptionsPlist \\([^ ]*\\).*/\\1/')" "$FAKE/export.plist"
@@ -109,6 +111,7 @@ esac`,
 const gradlew = `#!/usr/bin/env bash
 echo "gradlew \${PWD#$REPO} $*" >> "$FAKE/calls"
 cp gradle.properties "$FAKE/gradle.properties"
+if [ -n "\${EXPO_UPDATES_FINGERPRINT_OVERRIDE:-}" ]; then printf %s "$EXPO_UPDATES_FINGERPRINT_OVERRIDE" > "$FAKE/embedded-android"; fi
 cp "\${@: -2:1}" "$FAKE/init.gradle"
 cmake=$(sed -n 's/^cmake\\.dir=//p' local.properties 2>/dev/null)
 "\${cmake:-$ANDROID_HOME/cmake/3.22.1}/bin/ninja" -C app/.cxx
