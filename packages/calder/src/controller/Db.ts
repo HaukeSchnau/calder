@@ -508,6 +508,18 @@ export const migrations = {
     yield* sql`alter table host_applies add column drift_before integer`;
     yield* sql`alter table host_applies add column drift_for integer`;
   }),
+  "0045_promotion_drift": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Since when the host hadn't run what it should as a generation was promoted, null when it ran it, which
+    // drift starts from (Hosts `driftSince`). Promotions from before stored none and start drift anew.
+    yield* sql`alter table host_generations add column drift_before integer`;
+    // Whether an apply died because its agent went, rather than on the host (Jobs `agentWent`), which
+    // `calder.host.apply_died` leaves out. Rows from before name it only in their reason, as Hosts `closed`
+    // wrote it then: the message, and the system the host ran after a semicolon.
+    yield* sql`alter table host_applies add column agent_went integer not null default 0`;
+    yield* sql`update host_applies set agent_went = 1 where status = 'died'
+      and (reason = 'the agent lost the worker' or reason glob 'the agent lost the worker; *')`;
+  }),
 };
 
 /**

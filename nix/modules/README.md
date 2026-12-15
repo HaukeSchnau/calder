@@ -88,7 +88,7 @@ no job of the pool runs: each job holds a shared lock on its pool's workspaces
 starts meanwhile waits for it, and it skips while a process of the pool runs without the lock. It
 removes the slots no job opened for `retention.days` (3), each project's slots past `retention.keep`
 (the agent's `slots`, which the controller numbers each agent's jobs within), the pipelines extracted (`.revs`) longer
-ago, the projects left without a slot, the shell roots of jobs that died, then the pnpm store's
+ago, the projects left without a slot, the shell and derivation roots of jobs that died, then the pnpm store's
 files no slot links any more, and every `retention.homeDays` (7) empties the pool's home, which
 holds only caches. Slots are most of the space, through the store their `node_modules` link
 into: on 2026-12-04 a slot was either opened again within two days or not for four or more.

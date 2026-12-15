@@ -296,8 +296,10 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   `Promoted { host, generation, system }`, so its run waits for no host. `calder hosts` and the UI's Hosts
   section show what each host's agent last said it runs, whether the host runs its newest generation or
   since when it hasn't, and the last switch its reconciler started; `calder.host.generation`,
-  `calder.host.apply_failed` and `calder.host.drift_seconds` export the generation, whether its apply failed,
-  and how many seconds the host hasn't run it.
+  `calder.host.apply_failed`, `calder.host.apply_died` and `calder.host.drift_seconds` export the generation,
+  whether its apply failed, how many of its applies died on the host in a row while the reconciler goes on
+  retrying, such as for a system the binary cache couldn't serve (not a worker lost because its agent went,
+  as a laptop asleep), and how many seconds the host hasn't run it.
   No clock decides what a host runs. The agent reads the host's record of its deploys' switches just before
   `/run/current-system` and the system profile, and sends both with each reading, on connecting and every
   minute: whether a switch is under way, by a `pending` record whose job isn't among the jobs that ended,
@@ -316,7 +318,10 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   if it drifted already. Drift starts when the host last ran what it should, as far as Calder knows: the
   latest of the promotion, the end of the newest switch that left it there, the start of the switch after
   that one, and the agent's last report of it there, so moving from one wrong system to another keeps the
-  start. The controller takes an agent's readings only from the connection its work stream came on, by Effect
+  start. A promotion counts only if the host ran what it should until then: the controller stores the host's
+  drift as it promotes, and a promotion that found it behind keeps when that began, so pushes that come faster
+  than a sleeping host applies them don't restart its drift. One of the system the host already runs finds it
+  behind nothing. The controller takes an agent's readings only from the connection its work stream came on, by Effect
   RPC's number for it, which rises within a controller run, while that registration lasts, and in the order
   they arrived there: a reading an exited process left on its way, or its work call, never replaces the newer
   process's, and a work call on an older connection than the one the agent works on is refused. A controller
@@ -571,6 +576,11 @@ progress. Once it ended, the comment shows each step's status, why a failed one 
 waited for a slot and ran, how long the run planned, and how long the steps on the critical path queued. `On.pullRequestClosed` rules run when
 a pull request is merged or closed, as a trusted run of the base branch's head (unless the base is a bot's
 branch) that knows the pull request's number, such as to remove its preview. `calder plan --event closed:<n>` shows them.
+
+Each step of a run sets its own commit status, `calder/<step>`, and the run sets `calder`. The run's status
+fails as soon as a step fails or dies, since the run can no longer pass, while its other steps run on: it reads
+`failed: lint; 3 steps left` and then `failed: lint` once the run ended. A skipped step doesn't fail it. A rerun
+sets it back to pending, unless a step it doesn't run again still failed, and to success once the run passes. A run a newer one superseded doesn't fail it early.
 
 Gitea doesn't send a webhook again that the controller missed, such as while a host switch restarted it.
 30 s after it starts and every 5 minutes, the controller catches up. Each default branch head and open
@@ -968,7 +978,12 @@ derivations, as from the controller's mirror. It then pushes the derivations wit
 `<store>`, the controller's store (`nix copy --derivation --to`), which sends only what the controller
 lacks: 8 s for infra's builds when it lacks nothing, 322 s for their whole closure of 51,000 paths. A worker
 in a unit asks its agent to push them (`POST /push` on its socket), which takes only derivations' paths.
-Pulling them from the controller took longer than 12 minutes, since it asks for each path in turn. The
+Pulling them from the controller took longer than 12 minutes, since it asks for each path in turn. Each
+derivation has a garbage collector root in `<workspaces>/.derivations/<job>` from when its evaluator
+reports it until the push ends: Nix holds it only while the `nix eval` that wrote it runs, and a collection
+before the push deleted fleet's in 4 of 8 runs on 14 Dec. A derivation a collection took before its root
+came, because `nix eval` exited before the worker rooted its last reports, is evaluated once more. The pool's
+retention removes the roots of a job that died. The
 evaluation counts once every derivation is valid in the controller's store. When the agent's job failed,
 such as when its push did, an agent tries once more, from its cache of what it evaluated, before the
 controller evaluates the builds itself: on 4 Dec srv-2 took 25 to 72 minutes for fleet's, which dev-hauke

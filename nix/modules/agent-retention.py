@@ -119,6 +119,7 @@ def unused(workspaces, pool, cutoff, keep, now):
         found += [(p, f"past the {keep} slots a project keeps") for p in slots if p not in stale and int(SLOT.fullmatch(p.name)[1]) >= keep]
         # A job removes its shell's root when it ends; one whose worker died left it.
         found += [(p, "left by a job that died") for p in entries(project / ".shells")]
+    found += [(p, "left by a job that died") for p in entries(workspaces / ".derivations")]
     for project in directories(workspaces / ".revs"):
         revisions = entries(project)
         stale = [p for p in revisions if p.lstat().st_mtime < cutoff]

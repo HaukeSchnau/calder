@@ -1,3 +1,4 @@
+import type * as Hosts from "#/controller/Hosts.ts";
 import { Deploy } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -338,14 +339,21 @@ describe("hostGauges", () => {
     number: 1,
     step: `deploy-${host}`,
     at: 60_000,
+    driftBefore: null,
   });
 
-  const ended = (generation: number, status: "applied" | "failed", current: number) => ({
-    id: generation,
-    job: `job-${generation}`,
+  const ended = (
+    generation: number,
+    status: "applied" | "failed" | "died",
+    current: number,
+    id = generation,
+  ) => ({
+    id,
+    job: `job-${id}`,
     records: true,
     driftBefore: null,
     driftFor: null,
+    agentWent: false,
     kind: "apply" as const,
     generation,
     system: sys(generation),
@@ -384,10 +392,38 @@ describe("hostGauges", () => {
         200_000,
       ),
     ).toEqual([
-      { host: "m1", generation: 0, failed: 0, drift: 0 },
-      { host: "srv-1", generation: 2, failed: 0, drift: 0 },
-      { host: "tower", generation: 3, failed: 1, drift: 140 },
+      { host: "m1", generation: 0, failed: 0, died: 0, drift: 0 },
+      { host: "srv-1", generation: 2, failed: 0, died: 0, drift: 0 },
+      { host: "tower", generation: 3, failed: 1, died: 0, drift: 140 },
     ]);
+  });
+
+  it("say how many applies of what a host should run died in a row, as a system the cache couldn't serve", () => {
+    const died = (...switches: ReadonlyArray<Hosts.Switch>) =>
+      hostGauges(
+        { mbp: { agent: "mbp" } },
+        [want("mbp", 3)],
+        new Map([["mbp", switches]]),
+        [],
+        200_000,
+      )[0]!.died;
+
+    expect(died()).toBe(0);
+    expect(died(ended(3, "died", 1, 12), ended(3, "died", 1, 11), ended(3, "died", 1, 10))).toBe(3);
+    // Only the desired generation's applies count, and one that applied ends the streak.
+    expect(died(ended(3, "died", 1, 12), ended(2, "died", 1, 11), ended(2, "died", 1, 10))).toBe(1);
+    expect(died(ended(3, "died", 1, 12), ended(3, "applied", 3, 11), ended(3, "died", 1, 10))).toBe(
+      1,
+    );
+    // A worker its agent lost, as a laptop asleep, neither counts nor ends the streak.
+    const went = (id: number) => ({ ...ended(3, "died", 1, id), agentWent: true });
+    expect(died(went(14), ended(3, "died", 1, 13), went(12), ended(3, "died", 1, 11))).toBe(2);
+    expect(died(went(12), went(11), went(10))).toBe(0);
+    // A retry under way doesn't end the streak, or the gauge would drop to 0 at every attempt.
+    const retrying = { ...ended(3, "died", 1, 13), status: "applying" as const, endedAt: null };
+    expect(
+      died(retrying, ended(3, "died", 1, 12), ended(3, "died", 1, 11), ended(3, "died", 1, 10)),
+    ).toBe(3);
   });
 
   it("say how long each host hasn't run what it should, by the agent the config names for it", () => {

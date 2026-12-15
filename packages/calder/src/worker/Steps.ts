@@ -456,7 +456,26 @@ export const evaluate = (job: StepJob, what: NonNullable<StepJob["evaluate"]>) =
         ? {}
         : { peak: evaluated.peak + process.memoryUsage().rss }),
     } satisfies JobResult;
-  }).pipe(Effect.flatMap((result) => pushed(result)));
+  }).pipe(
+    Effect.flatMap((result) => pushed(result)),
+    Effect.catchTags({
+      Unrooted: (e) => Effect.succeed({ _tag: "Died", message: e.message } satisfies JobResult),
+    }),
+    withDerivationRoots,
+  );
+
+const withDerivationRoots = <A, E, R>(evaluation: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const { id, remote } = yield* Job;
+
+    if (remote === null) return yield* evaluation;
+    const dir = join(remote.workspaces, ".derivations", id);
+
+    return yield* evaluation.pipe(
+      Effect.provideService(Resolve.DerivationRoots, dir),
+      Effect.ensuring(Effect.sync(() => rmSync(dir, { recursive: true, force: true }))),
+    );
+  });
 
 /**
  * The audit's evaluation (`evaluate.audit`, Resolve.ts `audit`): the records it contradicts and those it

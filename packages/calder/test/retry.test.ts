@@ -145,7 +145,7 @@ describe("a rerun in place", () => {
         let bJobs = 0;
         let retries: number | undefined;
 
-        const { status, jobs, steps } = yield* drive({
+        const { status, jobs, steps, history, statuses } = yield* drive({
           steps: [action("slow"), task("b"), task("c", ["b", "slow"])],
           result: (s) => (s === "b" && bJobs === 1 ? failed : undefined),
           work: (s) =>
@@ -177,6 +177,11 @@ describe("a rerun in place", () => {
         expect(steps.get("c")?.status).toBe("passed");
         // Waiting, c never settled blocked, which the driver would have had to run again.
         expect(retries).toBe(1);
+        expect(history).toContain("calder: failure: failed: b; 2 steps left");
+        expect(history.indexOf("calder: failure: failed: b; 2 steps left")).toBeLessThan(
+          history.indexOf("calder: pending: running again: b"),
+        );
+        expect(statuses.get("calder")).toMatch(/^success/);
       }),
   );
 

@@ -95,6 +95,9 @@ class Retention(unittest.TestCase):
         os.chmod(idle / "src/denied", 0o000)
         died = self.workspaces / "pr/t3code/.shells/slot-1-abc"
         died.mkdir(parents=True)
+        evaluated = self.workspaces / ".derivations/3fb1f0e4dd021a23"
+        evaluated.mkdir(parents=True)
+        (evaluated / "1a2b3c4d").symlink_to("/nix/store/00000000000000000000000000000000-a.drv")
         dormant = self.slot("ug-export", 0, 5).parent
         recent = self.revision("t3code", "a", 1)
         old = self.revision("t3code", "b", 4)
@@ -104,7 +107,7 @@ class Retention(unittest.TestCase):
 
         self.assertTrue(used.exists())
         self.assertTrue(recent.exists())
-        for path in (idle, died, dormant, old, gone):
+        for path in (idle, died, evaluated, dormant, old, gone):
             self.assertFalse(path.exists(), path)
             self.assertIn(str(path.relative_to(self.workspaces)), out)
         self.assertFalse((self.workspaces / ".trash").exists())
