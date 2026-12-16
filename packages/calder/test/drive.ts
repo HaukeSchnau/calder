@@ -13,6 +13,9 @@ import type * as Duration from "effect/Duration";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
+import { mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { type AgentUsage, Agents, make as makeAgents } from "#/controller/Agents.ts";
 import { Cache } from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
@@ -33,15 +36,18 @@ import {
   InfrastructureRetries,
   layerCore,
   RefuseAfterStart,
+  ReportLimit,
   RouseAfterStart,
   type RunsCore,
   SpillEvery,
 } from "#/controller/Runs.ts";
 import * as Statuses from "#/controller/Statuses.ts";
 import { Telemetry } from "#/controller/Telemetry.ts";
+import { Reported } from "#/controller/WorkerServer.ts";
 import * as Workflow from "#/controller/Workflow.ts";
 import type * as HostMemory from "#/HostMemory.ts";
 import { taskKey } from "#/Keys.ts";
+import * as Roots from "#/Roots.ts";
 import * as Values from "#/Values.ts";
 import {
   type ApplyJob,
@@ -62,6 +68,11 @@ export const unused = () => Effect.die(new Error("not used by these tests"));
 export const noEstimates: Layer.Layer<Estimates> = Layer.succeed(Estimates)({
   steps: () => Effect.succeed(new Map()),
 } as unknown as Estimates["Service"]);
+
+/** A controller whose runs take no builds an evaluation reports before it ends. */
+export const noReports: Layer.Layer<Reported> = Layer.succeed(Reported)({
+  reported: () => Effect.succeed([]),
+});
 
 /** Hosts nothing promotes or tries. */
 export const noHosts: Layer.Layer<Hosts> = Layer.succeed(Hosts)({
@@ -103,6 +114,7 @@ export interface Drive {
     step: string,
     emit: (event: JobEvent) => Effect.Effect<void>,
     gate: Gate | undefined,
+    job: Extract<Job, { _tag: "Step" }>,
   ) => Effect.Effect<void>;
   /** How a step's job ends instead of passing with its `value`. */
   readonly result?: (step: string, job: Extract<Job, { _tag: "Step" }>) => JobResult | undefined;
@@ -146,7 +158,15 @@ export interface Drive {
   readonly meanwhile?: Effect.Effect<
     void,
     never,
-    RunsCore | Workflow.Runs | SqlClient.SqlClient | Config | Mirror | Projects | Gitea
+    | RunsCore
+    | Reported
+    | Live.Live
+    | Workflow.Runs
+    | SqlClient.SqlClient
+    | Config
+    | Mirror
+    | Projects
+    | Gitea
   >;
   /**
    * Gitea's head of the default branch, with the commits it descends from as the mirror knows them once it
@@ -189,6 +209,8 @@ export interface Drive {
   readonly stateDir?: string;
   /** How many plan slots the controller has, one by default. */
   readonly planSlots?: number;
+  /** How many build slots the controller has, one by default. */
+  readonly buildSlots?: number;
   /** Bytes one of the controller's jobs may hold (Config `jobs.memory`), unlimited by default. */
   readonly jobMemory?: number;
   /**
@@ -251,11 +273,25 @@ export interface Drive {
   readonly rouseAfterStart?: Duration.Input;
   /** RefuseAfterStart: none, unless a test asks for the controller's wait for agents. */
   readonly refuseAfterStart?: Duration.Input;
+  /** ReportLimit: the controller's own unless a test asks for less. */
+  readonly reportLimit?: Duration.Input;
   /**
    * What `nix-store --check-validity --print-invalid` finds valid, such as an evaluator agent's derivations, and
    * what `nix-store --realise` can make valid; without it, the store answers nothing.
    */
   readonly valid?: (path: string) => boolean;
+  /** What each `nix-store --check-validity` waits for before it answers, nothing by default. */
+  readonly beforeValidity?: Effect.Effect<void>;
+  /**
+   * What each `nix build --out-link <link>` of the derivations given waits for before it links, nothing by
+   * default. It links once that ended, also when interrupted meanwhile, as a command stuck past SIGKILL may.
+   */
+  readonly beforeRooting?: (drvs: ReadonlyArray<string>, link: string) => Effect.Effect<void>;
+  /**
+   * Of the derivations `valid` finds, those `nix build --out-link` roots and Nix registers a root of (Roots
+   * `rootDerivations`) once `stateDir` exists: all of them by default.
+   */
+  readonly roots?: (drv: string) => boolean;
   /**
    * Makes `app-2` a rerun of `app-1`, whose steps ended like this: `secrets` is the step's secrets
    * digest, `lease` the newest run number whose step held the project's lease.
@@ -308,6 +344,7 @@ export const drive = ({
   placementKey,
   stateDir,
   planSlots,
+  buildSlots,
   jobMemory,
   hostMemory,
   nix,
@@ -318,6 +355,7 @@ export const drive = ({
   takes = () => Effect.succeed(true),
   rouseAfterStart = "0 millis",
   refuseAfterStart = "0 millis",
+  reportLimit,
   adoptedEvaluations = [],
   adoptedOn,
   adoptedBuild,
@@ -325,6 +363,9 @@ export const drive = ({
   adoptedSteps = [],
   adoptedPlan = false,
   valid,
+  beforeValidity = Effect.void,
+  beforeRooting = () => Effect.void,
+  roots = () => true,
 }: Drive) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -389,6 +430,8 @@ export const drive = ({
     const logs: Array<string> = [];
     /** Every command Calder ran, with its arguments. */
     const commands: Array<ReadonlyArray<string>> = [];
+    // Where this host's Nix registers roots (Roots `Registered`).
+    const registry = mkdtempSync(join(tmpdir(), "calder-drive-roots-"));
     /** The plan job the controller ran, with the earlier plan it handed the worker. */
     let planJob: Extract<Job, { _tag: "Plan" }> | undefined;
 
@@ -588,23 +631,28 @@ export const drive = ({
           ? { cache: { url: "http://cache.test", publish: ["nix-cache-publish"] } }
           : {}),
         ...(stateDir === undefined ? {} : { stateDir }),
-        ...(planSlots === undefined && jobMemory === undefined && hostMemory === undefined
+        ...(planSlots === undefined &&
+        buildSlots === undefined &&
+        jobMemory === undefined &&
+        hostMemory === undefined
           ? {}
           : {
               jobs: {
                 mode: "process",
-                slots: { plans: planSlots ?? 1, builds: 1, tasks: 1, actions: 1 },
+                slots: { plans: planSlots ?? 1, builds: buildSlots ?? 1, tasks: 1, actions: 1 },
                 ...(jobMemory === undefined ? {} : { memory: jobMemory }),
                 ...(hostMemory === undefined ? {} : { headroom: 1 }),
               },
             }),
       }),
+      Layer.succeed(Roots.Registered)(registry),
       Layer.succeed(InfrastructureRetries)(["5 millis", "5 millis"]),
       Layer.succeed(CacheLooks)(["0 millis", "5 millis"]),
       Layer.succeed(SpillEvery)("10 millis"),
       ...(hostMemory === undefined ? [] : [Layer.succeed(HostLive)(() => hostMemory.live())]),
       Layer.succeed(RouseAfterStart)(rouseAfterStart),
       Layer.succeed(RefuseAfterStart)(refuseAfterStart),
+      ...(reportLimit === undefined ? [] : [Layer.succeed(ReportLimit)(reportLimit)]),
       Layer.succeed(Workflow.GiteaPatience)({ within: "1 second", again: "20 millis" }),
       Live.layer,
       Layer.succeed(Agents)({
@@ -672,7 +720,8 @@ export const drive = ({
               (a) => a.startsWith("/nix/store/") && !valid!(a),
             );
 
-            return Effect.succeed(
+            return Effect.as(
+              beforeValidity,
               ChildProcessSpawner.makeHandle({
                 pid: ChildProcessSpawner.ProcessId(1),
                 exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
@@ -696,6 +745,29 @@ export const drive = ({
 
           if (collected) nix.push(command.args);
 
+          // Nix links each derivation `nix build --out-link` names and registers each link as a root.
+          const rooted =
+            ChildProcess.isStandardCommand(command) &&
+            command.command === "nix" &&
+            command.args.includes("--out-link") &&
+            valid !== undefined &&
+            command.args
+              .slice(command.args.indexOf("--") + 1)
+              .every((drv) => valid(drv) && roots(drv));
+
+          // Nix makes the link's directory if it is gone.
+          const linked = Effect.sync(() => {
+            const { args } = command as ChildProcess.StandardCommand;
+            const link = args[args.indexOf("--out-link") + 1]!;
+            mkdirSync(dirname(link), { recursive: true });
+
+            args.slice(args.indexOf("--") + 1).forEach((drv, i) => {
+              const at = i === 0 ? link : `${link}-${i}`;
+              symlinkSync(drv, at);
+              symlinkSync(at, join(registry, Roots.registration(at)));
+            });
+          });
+
           const realises =
             ChildProcess.isStandardCommand(command) &&
             valid !== undefined &&
@@ -703,12 +775,25 @@ export const drive = ({
             command.args.slice(command.args.indexOf("--realise") + 1).every((a) => valid(a));
 
           return ChildProcess.isStandardCommand(command) &&
-            (command.command === "nix-store" || collected)
-            ? Effect.succeed(
+            (command.command === "nix-store" || collected || rooted)
+            ? Effect.as(
+                rooted
+                  ? Effect.uninterruptible(
+                      Effect.andThen(
+                        beforeRooting(
+                          command.args.slice(command.args.indexOf("--") + 1),
+                          command.args[command.args.indexOf("--out-link") + 1]!,
+                        ),
+                        linked,
+                      ),
+                    )
+                  : Effect.void,
                 ChildProcessSpawner.makeHandle({
                   pid: ChildProcessSpawner.ProcessId(1),
                   exitCode: Effect.succeed(
-                    ChildProcessSpawner.ExitCode(answers || collected || realises ? 0 : 1),
+                    ChildProcessSpawner.ExitCode(
+                      answers || collected || realises || rooted ? 0 : 1,
+                    ),
                   ),
                   isRunning: Effect.succeed(false),
                   kill: () => Effect.void,
@@ -945,7 +1030,7 @@ export const drive = ({
 
             if (job._tag !== "Step" || placed(job.step, job)) yield* options.onStart ?? Effect.void;
 
-            if (job._tag === "Step") yield* work(job.step, options.onEvent, options.gate);
+            if (job._tag === "Step") yield* work(job.step, options.onEvent, options.gate, job);
 
             return {
               result: (job._tag === "Step" ? result(job.step, job) : undefined) ?? {
@@ -977,7 +1062,7 @@ export const drive = ({
             jobs.push(
               `${spec.step}${spec.evaluate === undefined ? "" : " evaluates"} (adopted${job.placement === null ? "" : ` on ${job.placement.agent}`})`,
             );
-            yield* work(spec.step, onEvent, undefined);
+            yield* work(spec.step, onEvent, undefined, spec);
 
             return {
               result: result(spec.step, spec) ?? { _tag: "Died", message: "no result" },

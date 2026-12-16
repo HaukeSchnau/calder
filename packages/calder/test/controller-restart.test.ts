@@ -43,7 +43,7 @@ import {
 } from "#/Protocol.ts";
 import { reconnecting } from "#/worker/Client.ts";
 import { config } from "./config.ts";
-import { noEstimates, noHosts, step } from "./drive.ts";
+import { noEstimates, noHosts, noReports, step } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -231,6 +231,7 @@ const controllers = (
                 Layer.succeed(Comments)({} as unknown as Comments["Service"]),
                 noHosts,
                 noEstimates,
+                noReports,
               ),
             ),
           ),

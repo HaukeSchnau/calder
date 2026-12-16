@@ -76,18 +76,22 @@ export const rootDerivations = (
 
     if (missing.length === 0) return;
 
+    // Interrupted, as a report out of time is (Runs `reported`), it ends within seconds.
     const root = (some: ReadonlyArray<string>) =>
-      Exec.run([
-        "nix",
-        "--extra-experimental-features",
-        "nix-command",
-        "build",
-        ...(options.substitute === false ? ["--option", "substitute", "false"] : []),
-        "--out-link",
-        join(dir, randomUUID()),
-        "--",
-        ...only(some),
-      ]);
+      Exec.run(
+        [
+          "nix",
+          "--extra-experimental-features",
+          "nix-command",
+          "build",
+          ...(options.substitute === false ? ["--option", "substitute", "false"] : []),
+          "--out-link",
+          join(dir, randomUUID()),
+          "--",
+          ...only(some),
+        ],
+        { forceKillAfter: "5 seconds" },
+      );
 
     yield* root(missing).pipe(
       Effect.catch((e) =>

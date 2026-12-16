@@ -78,9 +78,11 @@ const pushBytes = 2 * 1024 ** 2;
  * URL of it, and WebSockets to `/worker` are relayed both ways. With `push`, for an evaluation's worker,
  * `POST /push` with `{ "drvs": [...] }` has the agent push those derivations to the controller's store and
  * answers with `Pushed`, so the store's key never enters the worker's sandbox: one push at a time, which
- * `push` ends once its `signal` aborts, when the scope closes. With `publish`, for a build's worker, `POST
- * /publish` has the agent publish the outputs of the derivation the job builds to the binary cache and
- * answers with `Published`, one publish at a time, which also ends with the scope. Closes with the scope.
+ * `push` ends once its `signal` aborts, when the scope closes, which waits for it. `push` holds roots of
+ * the derivations until its copy ended (Agent `push`), which `GET /push` tells the worker. With `publish`,
+ * for a build's worker, `POST /publish` has the agent publish the outputs of the derivation the job builds
+ * to the binary cache and answers with `Published`, one publish at a time, which also ends with the scope.
+ * Closes with the scope.
  */
 export const serve = (
   path: string,
@@ -94,9 +96,11 @@ export const serve = (
     Effect.sync(() => {
       if (existsSync(path)) rmSync(path);
       const base = controller.replace(/\/$/, "");
-      // The job's push, which runs as the agent and outside the job's limits, ends with the job.
+      // The job's push, which runs as the agent and outside the job's limits, ends with the job, which
+      // waits for it: its roots are in the job's directory.
       const ended = new AbortController();
-      let pushing = false;
+      let pushing: Promise<unknown> | null = null;
+
       // The publish that runs, which the scope waits for once it aborted it: its command still holds the
       // agent's build slot until it exited.
       let publishing: Promise<unknown> | null = null;
@@ -121,12 +125,11 @@ export const serve = (
             if (request.headers.get("content-length") === null)
               return refuse(411, "a push says its length");
 
-            if (pushing) return refuse(409, "a push of this job's runs already");
-            pushing = true;
+            if (pushing !== null) return refuse(409, "a push of this job's runs already");
             // It answers once the derivations are in the store, minutes later for a large closure.
             server.timeout(request, 0);
 
-            return request
+            const answered = request
               .json()
               .then((body: unknown) => {
                 const drvs =
@@ -140,9 +143,19 @@ export const serve = (
                     )
                   : refuse(400, `expected { "drvs": [...] } of at most ${pushLimit}`);
               })
-              .catch((error: unknown) => refuse(400, String(error)))
-              .finally(() => (pushing = false));
+              .catch((error: unknown) => refuse(400, String(error)));
+
+            pushing = answered;
+
+            return answered.finally(() => (pushing = null));
           }
+
+          // An older agent's push holds no roots, and a worker pushes nothing to it (Steps.ts `evaluate`).
+          if (url.pathname === "/push" && push !== null && request.method === "GET")
+            return Response.json({
+              ok: true,
+              message: "a push holds roots of what it copies until its copy ended",
+            } satisfies Pushed);
 
           if (url.pathname === "/publish" && publish !== null && request.method === "POST") {
             if (publishing !== null)
@@ -247,11 +260,11 @@ export const serve = (
         },
       });
 
-      return { server, ended, publishing: () => publishing };
+      return { server, ended, publishing: () => publishing, pushing: () => pushing };
     }),
-    ({ server, ended, publishing }) =>
+    ({ server, ended, publishing, pushing }) =>
       Effect.sync(() => ended.abort()).pipe(
         Effect.andThen(Effect.promise(() => server.stop(true))),
-        Effect.andThen(Effect.promise(() => publishing() ?? Promise.resolve())),
+        Effect.andThen(Effect.promise(() => Promise.all([publishing(), pushing()]))),
       ),
   );
