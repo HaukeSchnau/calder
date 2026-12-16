@@ -182,5 +182,40 @@ describe.skipIf(!bun)("the command lines the hosts start their agents with", () 
     }).catch((e: { stdout: string; stderr: string }) => `${e.stdout}${e.stderr}`);
 
     expect(invalid).toContain("--build-min-free is bytes above 0");
+
+    const reservedFromEnv = await run("bun", base, {
+      env: {
+        ...process.env,
+        CALDER_BUILD_MIN_FREE: "53687091200",
+        CALDER_RESERVED_BUILD_MIN_FREE: "16106127360",
+      },
+      timeout: 60_000,
+    }).catch((e: { stdout: string; stderr: string }) => `${e.stdout}${e.stderr}`);
+
+    expect(reservedFromEnv).toMatch(/ENOENT: no such file or directory, open '\/nonexistent'/);
+
+    const reservedZero = await run(
+      "bun",
+      [...base, "--build-min-free", "53687091200", "--reserved-build-min-free", "0"],
+      { timeout: 60_000 },
+    ).catch((e: { stdout: string; stderr: string }) => `${e.stdout}${e.stderr}`);
+
+    expect(reservedZero).toContain("--reserved-build-min-free is bytes above 0");
+
+    const reservedAlone = await run("bun", [...base, "--reserved-build-min-free", "16106127360"], {
+      timeout: 60_000,
+    }).catch((e: { stdout: string; stderr: string }) => `${e.stdout}${e.stderr}`);
+
+    expect(reservedAlone).toContain(
+      "--reserved-build-min-free lowers the floor for reserved builds, with --build-min-free",
+    );
+
+    const reservedNotLower = await run(
+      "bun",
+      [...base, "--build-min-free", "53687091200", "--reserved-build-min-free", "53687091200"],
+      { timeout: 60_000 },
+    ).catch((e: { stdout: string; stderr: string }) => `${e.stdout}${e.stderr}`);
+
+    expect(reservedNotLower).toContain("--reserved-build-min-free must be below --build-min-free");
   }, 60_000);
 });

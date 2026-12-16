@@ -306,6 +306,12 @@ in
       example = 53687091200;
       description = "Minimum free bytes on `/nix/store` to take new Nix builds (`--build-min-free`, which the agent gets as CALDER_BUILD_MIN_FREE, so an older Calder ignores it). Below this, the agent skips new builds while running builds, normal jobs, evaluations and deploys go on, and resumes builds once free space returns. Null disables the check.";
     };
+    reservedBuildMinFree = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      example = 16106127360;
+      description = "Lower minimum free bytes on `/nix/store` for controller Nix builds that hold a reservation on this host (`--reserved-build-min-free`, which the agent gets as CALDER_RESERVED_BUILD_MIN_FREE, so an older Calder ignores it). Requires a higher `buildMinFree`. While free space stays at or above this floor, reserved builds still run here even when ordinary builds wait below `buildMinFree`. Null applies `buildMinFree` to reserved builds too.";
+    };
     deploys = {
       enable = lib.mkEnableOption "deploys of this host through the agent (Calder's Deploy.host)";
       host = lib.mkOption {
@@ -409,6 +415,12 @@ in
             message = "a Calder agent builds in its jobs' units and publishes what it builds: give services.calder.agent slots and publish";
           }
           {
+            assertion =
+              cfg.reservedBuildMinFree == null
+              || (cfg.buildMinFree != null && cfg.reservedBuildMinFree < cfg.buildMinFree);
+            message = "a Calder agent's reservedBuildMinFree lowers buildMinFree for reserved builds: set a higher services.calder.agent.buildMinFree";
+          }
+          {
             # Only the iptables firewall loads the rules below, which keep jobs off the host and its LAN.
             assertion =
               !runsJobs
@@ -467,6 +479,11 @@ in
           }
           // lib.optionalAttrs (cfg.builds > 0 && cfg.buildMinFree != null) {
             CALDER_BUILD_MIN_FREE = toString cfg.buildMinFree;
+          }
+          // lib.optionalAttrs (
+            cfg.builds > 0 && cfg.buildMinFree != null && cfg.reservedBuildMinFree != null
+          ) {
+            CALDER_RESERVED_BUILD_MIN_FREE = toString cfg.reservedBuildMinFree;
           };
           serviceConfig = {
             User = cfg.user;

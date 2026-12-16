@@ -762,6 +762,16 @@ const refusingBuilds = Schema.NullOr(Schema.String).pipe(
 );
 
 /**
+ * True only while the agent refuses ordinary Nix builds below `--build-min-free` yet still
+ * satisfies its explicitly configured lower `--reserved-build-min-free` floor and admits jobs.
+ * Older agents send none (false, gating both under `refusingBuilds`); older controllers ignore it
+ * and gate both.
+ */
+const allowsReservedBuilds = Schema.Boolean.pipe(
+  Schema.withDecodingDefaultKey(Effect.succeed(false)),
+);
+
+/**
  * What a host runs (`running`) and boots (`profile`), as store paths, with its record of its deploys'
  * switches read just before them (Deploy `reading`): whether one is under way, and the jobs whose workers
  * ended last. Older agents send neither, and older controllers ignore them.
@@ -875,6 +885,7 @@ export class AgentRpcs extends RpcGroup.make(
       builds: Schema.Int.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
       refusing,
       refusingBuilds,
+      allowsReservedBuilds,
     },
     success: AgentOrder,
     error: Unauthorized,
@@ -895,10 +906,17 @@ export class AgentRpcs extends RpcGroup.make(
   /**
    * How many jobs the agent takes from now on, its host's memory now, and why its host admits none or
    * skips new builds, if it doesn't; workers already running go on. An older controller ignores `room`,
-   * `refusing` and `refusingBuilds`.
+   * `refusing`, `refusingBuilds` and `allowsReservedBuilds`.
    */
   Rpc.make("offer", {
-    payload: { ...agentAuth, slots: Schema.Number, room, refusing, refusingBuilds },
+    payload: {
+      ...agentAuth,
+      slots: Schema.Number,
+      room,
+      refusing,
+      refusingBuilds,
+      allowsReservedBuilds,
+    },
     error: Unauthorized,
   }),
 ) {}
