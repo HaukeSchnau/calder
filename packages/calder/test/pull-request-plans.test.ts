@@ -33,6 +33,26 @@ const records = Effect.gen(function* () {
 });
 
 describe("a pull request's plan", () => {
+  it.live("keeps a passing result for the merge queue when every rule was filtered out", () =>
+    Effect.gen(function* () {
+      for (const event of [
+        pullRequest(false),
+        { _tag: "Check", ref: "calder/check/train-main", base: "main" } as const,
+      ]) {
+        const { status, statuses } = yield* drive({
+          steps: [],
+          event,
+          unplanned: true,
+          plan: { filtered: true },
+        });
+
+        expect(status).toBe("passed");
+        expect([...statuses.keys()]).toEqual(["calder"]);
+        expect(statuses.get("calder")).toMatch(/^success:/);
+      }
+    }),
+  );
+
   it.live("of a fork runs in the forks' pool", () =>
     Effect.gen(function* () {
       const { pools } = yield* drive({ steps: [check], event: pullRequest(true), unplanned: true });

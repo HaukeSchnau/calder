@@ -165,3 +165,18 @@ export const make = (mirror: string, revision: string) =>
   });
 
 export type Repo = Effect.Success<ReturnType<typeof make>>;
+
+/** Compare the head to its fork point, counting both sides of a rename. */
+export const changes = (mirror: string, branch: string, head: string) =>
+  Effect.gen(function* () {
+    const git = (args: ReadonlyArray<string>) =>
+      Exec.run(["git", "--git-dir", mirror, ...args], { env: gitEnv });
+
+    const base = (yield* git(["merge-base", "--all", `refs/heads/${branch}`, head])).trim();
+
+    if (base.includes("\n")) return undefined;
+
+    const diff = yield* git(["diff", "--name-only", "-z", "--no-renames", base, head, "--"]);
+
+    return { before: yield* make(mirror, base), paths: diff.split("\0").filter(Boolean) };
+  }).pipe(Effect.orElseSucceed(() => undefined));
