@@ -173,16 +173,17 @@ export type Kind = Pick<
 
 /** Memory held on an agent for work outside its jobs (`hold`). */
 interface Hold {
+  readonly build: boolean;
   readonly agent: string;
   readonly bytes: number;
   readonly label: string;
   readonly granted: Deferred.Deferred<void>;
   /**
-   * Where it stands: waiting, which only keeps jobs from taking its memory; draining, waiting only for
+   * Where it stands: disk keeps no room, waiting reserves memory, draining waits only for
    * the evaluations on its agent's host to end, those running and those that asked first, while none that
    * asks after it starts; or granted at `since`, holding its memory.
    */
-  state: "waiting" | "draining" | { readonly since: number };
+  state: "disk" | "waiting" | "draining" | { readonly since: number };
   readonly order: number;
   readonly onWaiting: (reason: string) => Effect.Effect<void>;
   /** The reason it last heard, so it hears only changes. */
@@ -479,6 +480,8 @@ export class Agents extends Context.Service<
       bytes: number,
       options?: {
         readonly label?: string;
+        /** A new Nix build assigned to this host by the controller's Nix daemon. */
+        readonly build?: boolean;
         readonly running?: boolean;
         readonly onWaiting?: (reason: string) => Effect.Effect<void>;
       },
@@ -602,6 +605,10 @@ export const make = (
 
   /** When the hold was granted, or null while it waits. */
   const since = (h: Hold) => (typeof h.state === "object" ? h.state.since : null);
+
+  const diskWait = (h: Hold) =>
+    h.build && since(h) === null ? (connections.get(h.agent)?.refusingBuilds ?? null) : null;
+
   const wakes = new Map<string, Wake>();
   /** When each agent last disconnected. */
   const leftAt = new Map<string, number>();
@@ -922,6 +929,7 @@ export const make = (
    * most all of it, none of an agent without `memory`, and all it asked of one not seen since the start.
    */
   const holdSize = (h: Hold) => {
+    if (diskWait(h) !== null) return 0;
     const known = seen.get(h.agent);
 
     return known === undefined || known.live
@@ -1238,10 +1246,24 @@ export const make = (
 
     for (const h of holds.slice()) {
       if (since(h) !== null) continue;
-      h.state = "waiting";
       const c = connections.get(h.agent);
       const memory = c?.memory;
       let reason: string;
+
+      // A build waiting for disk must leave memory and evaluations alone.
+      const disk = diskWait(h);
+
+      if (disk !== null) {
+        if (h.state !== "disk") {
+          h.state = "disk";
+          h.told = null;
+          yield* h.onWaiting(`${h.agent} takes no builds: ${disk}`);
+        }
+
+        continue;
+      }
+
+      h.state = "waiting";
 
       // Background evaluations on its host stop first: one may hold the room the hold waits for.
       if (memory !== undefined) preempt(evaluatorsBeside(h.agent));
@@ -1352,6 +1374,7 @@ export const make = (
             // once its agent said its host.
             !holds.some(
               (h) =>
+                diskWait(h) === null &&
                 (since(h) !== null || seen.has(h.agent)) &&
                 evaluatorsBeside(h.agent).includes(c.name),
             )
@@ -1902,6 +1925,7 @@ export const make = (
         const h = yield* Effect.acquireRelease(
           Effect.sync(() => {
             const h: Hold = {
+              build: options?.build === true,
               agent,
               bytes,
               label: options?.label ?? agent,

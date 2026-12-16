@@ -1724,6 +1724,38 @@ describe("an agent below its build disk floor", () => {
   const floor = "20.0 GiB free on /nix/store, below the 50.0 GiB floor";
   const drv = "/nix/store/00000000000000000000000000000000-check.drv";
 
+  it.effect("a reserved Nix build waits for disk without tying up the host's memory", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      const name = "dev-hauke-tasks";
+      yield* connect(agents, { name, builds: 2, memory: 8000, refusingBuilds: floor });
+      const reasons: string[] = [];
+      const granted = Deferred.makeUnsafe<void>();
+      yield* Effect.forkChild(
+        Effect.scoped(
+          agents
+            .hold(name, 5500, {
+              build: true,
+              onWaiting: (reason) => Effect.sync(() => void reasons.push(reason)),
+            })
+            .pipe(
+              Effect.andThen(Deferred.succeed(granted, undefined)),
+              Effect.andThen(Effect.never),
+            ),
+        ),
+      );
+      yield* ticks;
+      expect(yield* Deferred.isDone(granted)).toBe(false);
+      expect(reasons).toEqual([`${name} takes no builds: ${floor}`]);
+      expect(agents.usage()[0]?.room).toBe(8000);
+      yield* agents.offer(auth(name), 1, null, null, null);
+      yield* ticks;
+      expect(yield* Deferred.isDone(granted)).toBe(true);
+      yield* agents.offer(auth(name), 1, null, null, floor);
+      expect(agents.usage()[0]?.room).toBe(2500);
+    }),
+  );
+
   it.effect(
     "skips new builds while normal jobs, evaluations and deploys continue, and preserves default preference without a floor",
     () =>

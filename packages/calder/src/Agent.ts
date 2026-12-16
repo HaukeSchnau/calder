@@ -600,13 +600,7 @@ export const run = (options: Options) =>
 
     const builds = options.publish === null ? 0 : options.builds;
 
-    const buildMinFree =
-      builds > 0 &&
-      options.buildMinFree !== null &&
-      Number.isSafeInteger(options.buildMinFree) &&
-      options.buildMinFree > 0
-        ? options.buildMinFree
-        : null;
+    const buildMinFree = builds > 0 ? options.buildMinFree : null;
 
     let refusingBuilds: string | null = null;
 
