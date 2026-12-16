@@ -120,7 +120,10 @@ let
     serviceConfig =
       import ./worker-sandbox.nix {
         inherit pkgs pool;
-        inherit (cfg) memory;
+        # With headroom, memory is the admission floor. Let the evaluator use the host's reach,
+        # bounded so even an uncapped job restarts a growing evaluator (Resolve.ts jobMemory).
+        memory =
+          if uncapped && cfg.reach != null then lib.min cfg.reach (16 * 1024 * 1024 * 1024) else cfg.memory;
         limits = !uncapped;
         slice = "${jobsSlice}.slice";
         writable = [

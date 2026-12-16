@@ -1,0 +1,230 @@
+import { describe, expect, it } from "@effect/vitest";
+import * as BunChildProcessSpawner from "@effect/platform-bun/BunChildProcessSpawner";
+import * as BunFileSystem from "@effect/platform-bun/BunFileSystem";
+import * as BunPath from "@effect/platform-bun/BunPath";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { onTestFinished } from "vite-plus/test";
+import type { RunInfo } from "#/Protocol.ts";
+import { derivations, type Memory, recorder, remoteOnly, withOwnNix } from "#/worker/Resolve.ts";
+import { memoryRepo } from "./memory-repo.ts";
+
+const temporary = () => {
+  const dir = mkdtempSync(join(tmpdir(), "calder-fetcher-test-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+
+  return dir;
+};
+
+const processes = BunChildProcessSpawner.layer.pipe(
+  Layer.provide([BunFileSystem.layer, BunPath.layer]),
+);
+
+const records =
+  process.platform === "linux" &&
+  spawnSync("nix", ["--version"]).status === 0 &&
+  spawnSync("strace", ["-V"]).status === 0;
+
+/** A budget every attribute outgrows, so each gets an evaluator of its own. */
+const oneEach: Memory = { budget: 0, resident: () => 1, every: "1 hour" };
+
+/** `files` committed to a new repository, as a run of that commit and the revision a recorder reads. */
+const committed = (files: Record<string, string>) => {
+  const dir = temporary();
+
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), text);
+  }
+
+  const git = (...args: Array<string>) =>
+    execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+      encoding: "utf8",
+    }).trim();
+
+  git("init", "-q");
+  git("add", "-A");
+  git("commit", "-q", "-m", "flake");
+
+  const run = {
+    flake: `git+file://${dir}?rev=${git("rev-parse", "HEAD")}`,
+    system: "x86_64-linux",
+  } as RunInfo;
+
+  return { run, repo: memoryRepo(files) };
+};
+
+const attr = (name: string, src: string) =>
+  `checks.x86_64-linux.${name} = derivation { name = "${name}"; system = "x86_64-linux"; builder = "/bin/sh"; src = ${src}; };`;
+
+/** Evaluates `a` and `b` of the commit's flake, recorded, each in an evaluator of its own. */
+const evaluated = (files: Record<string, string>) =>
+  Effect.gen(function* () {
+    const { run, repo } = committed(files);
+    const recording = yield* recorder(run, repo);
+    expect(recording).toBeDefined();
+    const said: Array<string> = [];
+
+    const result = yield* derivations(
+      run,
+      ["checks.x86_64-linux.a", "checks.x86_64-linux.b"],
+      null,
+      (text) => Effect.sync(() => said.push(text)),
+      oneEach,
+      { recorder: recording },
+    );
+
+    expect(said.some((line) => line.includes(" with 2 evaluators"))).toBe(true);
+
+    return result;
+  }).pipe(withOwnNix, Effect.provide(processes));
+
+describe("a recorded evaluation's evaluators", () => {
+  it.live.skipIf(!records)(
+    "each record the source's files they read, though an earlier one put them in the store",
+    () =>
+      Effect.gen(function* () {
+        const result = yield* evaluated({
+          "flake.nix": `{ outputs = _: { ${attr("a", "./sub")} ${attr("b", "./sub")} }; }\n`,
+          "sub/file": "hello\n",
+        });
+
+        const { footprints, evaluations } = result.recorded!;
+        expect(evaluations.map((e) => e.attr).toSorted()).toEqual([
+          "checks.x86_64-linux.a",
+          "checks.x86_64-linux.b",
+        ]);
+
+        // With the fetcher cache the first evaluator left, Nix took the hash of sub it cached and the second
+        // read none of sub's files: b's footprint lacked sub/file, and a change to it would have reused b.
+        for (const evaluation of evaluations) {
+          const { entries } = footprints.find((f) => f.id === evaluation.footprint)!;
+          expect(entries.slice(0, evaluation.count)).toContainEqual(["sub/file", "read"]);
+        }
+      }),
+    60_000,
+  );
+
+  it.live.skipIf(!records)(
+    "download a tarball once for all of them",
+    () =>
+      Effect.gen(function* () {
+        // A tarball of one file, served over HTTP, counting its downloads.
+        const tree = temporary();
+        mkdirSync(join(tree, "t"));
+        writeFileSync(join(tree, "t", "file"), "hello\n");
+        execFileSync("tar", ["-czf", join(tree, "t.tar.gz"), "-C", tree, "t"]);
+        const tarball = readFileSync(join(tree, "t.tar.gz"));
+
+        const narHash = execFileSync("nix", ["hash", "path", join(tree, "t")], {
+          encoding: "utf8",
+        });
+
+        let downloads = 0;
+
+        const server = yield* Effect.acquireRelease(
+          Effect.callback<ReturnType<typeof createServer>>((resume) => {
+            const s = createServer((_, response) => {
+              downloads++;
+              response.end(tarball);
+            });
+
+            s.once("error", (error) => resume(Effect.die(error)));
+            s.listen(0, "127.0.0.1", () => resume(Effect.succeed(s)));
+          }),
+          (s) => Effect.sync(() => s.close()),
+        );
+
+        const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/t.tar.gz`;
+        const fetched = `(builtins.fetchTree { type = "tarball"; url = "${url}"; narHash = "${narHash.trim()}"; })`;
+
+        const result = yield* evaluated({
+          "flake.nix": `{ outputs = _: { ${attr("a", fetched)} ${attr("b", fetched)} }; }\n`,
+        });
+
+        expect(result.derivations.get("checks.x86_64-linux.b")?.drv).toMatch(/-b\.drv$/);
+        expect(downloads).toBe(1);
+      }).pipe(Effect.scoped),
+    60_000,
+  );
+});
+
+describe("a fetcher cache between evaluators", () => {
+  const cache = (rows: ReadonlyArray<readonly [string, Record<string, string>]>) => {
+    const dir = temporary();
+    const db = new DatabaseSync(join(dir, "fetcher-cache-v4.sqlite"));
+    db.exec(
+      "create table Cache (domain text not null, key text not null, value text not null, timestamp integer not null, primary key (domain, key))",
+    );
+    const insert = db.prepare("insert into Cache values (?, ?, '{}', 0)");
+
+    for (const [domain, key] of rows) insert.run(domain, JSON.stringify(key));
+    db.close();
+    mkdirSync(join(dir, "tarball-cache-v2"));
+    mkdirSync(join(dir, "gitv3"));
+    writeFileSync(join(dir, "eval-cache-v6"), "");
+
+    return dir;
+  };
+
+  const left = (dir: string) => {
+    const db = new DatabaseSync(join(dir, "fetcher-cache-v4.sqlite"));
+    const rows = db.prepare("select domain, key from Cache order by domain, key").all();
+    db.close();
+
+    return rows.map((row) => [row["domain"], JSON.parse(String(row["key"]))]);
+  };
+
+  it("keeps only what Nix downloaded over HTTP(S), and the Git repository it unpacks tarballs into", () => {
+    const github = { url: "https://api.github.com/repos/NixOS/nixpkgs/tarball/abc" };
+    const tarball = { url: "http://127.0.0.1:1/t.tar.gz" };
+    const rev = { rev: "abc" };
+
+    const dir = cache([
+      ["tarball", github],
+      ["file", tarball],
+      ["gitRevToTreeHash", rev],
+      ["gitRevToLastModified", rev],
+      ["treeHashToNarHash", { treeHash: "def" }],
+      // The source's files by their path, a tarball and a file in the store, and a local repository.
+      ["sourcePathToHash", { fingerprint: "path:sha256-source", method: "nar", path: "/sub" }],
+      ["tarball", { url: "file:///nix/store/0000000000000000000000000000000-source/t.tar.gz" }],
+      ["file", { url: "file:///nix/store/0000000000000000000000000000000-source/f" }],
+      ["gitLastModified", { rev: "abc" }],
+      ["file", { path: "unknown" }],
+    ]);
+
+    remoteOnly(dir);
+
+    expect(left(dir)).toEqual([
+      ["file", tarball],
+      ["gitRevToLastModified", rev],
+      ["gitRevToTreeHash", rev],
+      ["tarball", github],
+      ["treeHashToNarHash", { treeHash: "def" }],
+    ]);
+    expect(readdirSync(dir).toSorted()).toEqual(["fetcher-cache-v4.sqlite", "tarball-cache-v2"]);
+  });
+
+  it("empties a cache it can't read", () => {
+    const dir = cache([]);
+    writeFileSync(join(dir, "fetcher-cache-v4.sqlite"), "not a database");
+    remoteOnly(dir);
+    expect(existsSync(dir)).toBe(false);
+  });
+});

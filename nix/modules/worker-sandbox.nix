@@ -11,7 +11,8 @@
 # Without `limits`, a job's unit has no memory limit of its own: the host admits jobs by its free memory
 # (agent.nix and controller.nix `headroom`), and one may grow into whatever is free. It still swaps at most
 # 1 GiB, so a runaway job meets the OOM killer, which kills jobs first (OOMScoreAdjust below), instead of
-# pushing the host into swap: tower has 32 GiB of it on disk.
+# pushing the host into swap: tower has 32 GiB of it on disk. `memory` then only sizes the job's
+# evaluator, which an agent derives from its `reach` (agent.nix).
 {
   pkgs,
   pool,
