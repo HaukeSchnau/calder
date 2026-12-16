@@ -230,6 +230,23 @@ const agent = Command.make(
   (flags) => {
     const pools = Option.getOrNull(flags.pools)?.split(",") ?? null;
 
+    const buildMinFree = Option.getOrNull(flags.buildMinFree);
+    const reservedBuildMinFree = Option.getOrNull(flags.reservedBuildMinFree);
+
+    if (buildMinFree !== null && (!Number.isSafeInteger(buildMinFree) || buildMinFree <= 0))
+      return Effect.die(new Error("--build-min-free is bytes above 0"));
+
+    if (reservedBuildMinFree !== null) {
+      if (!Number.isSafeInteger(reservedBuildMinFree) || reservedBuildMinFree <= 0)
+        return Effect.die(new Error("--reserved-build-min-free is bytes above 0"));
+
+      if (buildMinFree === null)
+        return Effect.die(new Error("--reserved-build-min-free requires --build-min-free"));
+
+      if (reservedBuildMinFree >= buildMinFree)
+        return Effect.die(new Error("--reserved-build-min-free must be below --build-min-free"));
+    }
+
     return Option.isSome(flags.deploys) !== Option.isSome(flags.switch)
       ? Effect.die(new Error("--deploys and --switch go together"))
       : Option.isSome(flags.headroom) && HostMemory.headroomOf(flags.headroom.value) === null
@@ -246,90 +263,69 @@ const agent = Command.make(
               )
             : Option.isSome(flags.reach) && Option.isNone(flags.headroom)
               ? Effect.die(new Error("--reach places jobs by the host's memory, with --headroom"))
-              : Option.isSome(flags.buildMinFree) &&
-                  (!Number.isSafeInteger(flags.buildMinFree.value) || flags.buildMinFree.value <= 0)
-                ? Effect.die(new Error("--build-min-free is bytes above 0"))
-                : Option.isSome(flags.reservedBuildMinFree) &&
-                    (!Number.isSafeInteger(flags.reservedBuildMinFree.value) ||
-                      flags.reservedBuildMinFree.value <= 0)
-                  ? Effect.die(new Error("--reserved-build-min-free is bytes above 0"))
-                  : Option.isSome(flags.reservedBuildMinFree) && Option.isNone(flags.buildMinFree)
+              : flags.builds < 0 || (flags.builds > 0 && Option.isNone(flags.publish))
+                ? Effect.die(
+                    new Error(
+                      "--builds needs --publish: the controller and other hosts read what an agent built from the binary cache",
+                    ),
+                  )
+                : Option.isSome(flags.evaluator) && Option.isSome(flags.evaluationStore)
+                  ? Effect.die(
+                      new Error(
+                        "an evaluator agent takes evaluations only, and --evaluation-store has an agent take them too: choose one",
+                      ),
+                    )
+                  : Option.isSome(flags.units) && Option.isSome(flags.evaluator)
                     ? Effect.die(
                         new Error(
-                          "--reserved-build-min-free lowers the floor for reserved builds, with --build-min-free",
+                          "an evaluator agent runs its workers itself: --units and --evaluator don't go together",
                         ),
                       )
-                    : Option.isSome(flags.reservedBuildMinFree) &&
-                        Option.isSome(flags.buildMinFree) &&
-                        flags.reservedBuildMinFree.value >= flags.buildMinFree.value
+                    : Option.isSome(flags.evaluationStore) &&
+                        (Option.isNone(flags.units) || Option.isSome(flags.sandbox))
                       ? Effect.die(
-                          new Error("--reserved-build-min-free must be below --build-min-free"),
+                          new Error(
+                            "--evaluation-store needs --units without --sandbox: an evaluation's unit is what bounds its memory, and a pull request's runs sandboxed there",
+                          ),
                         )
-                      : flags.builds < 0 || (flags.builds > 0 && Option.isNone(flags.publish))
+                      : Option.isSome(flags.sandbox) && Option.isNone(flags.units)
                         ? Effect.die(
                             new Error(
-                              "--builds needs --publish: the controller and other hosts read what an agent built from the binary cache",
+                              "--sandbox needs --units, where its jobs get their directories",
                             ),
                           )
-                        : Option.isSome(flags.evaluator) && Option.isSome(flags.evaluationStore)
+                        : pools !== null && !pools.every(Schema.is(Pool))
                           ? Effect.die(
                               new Error(
-                                "an evaluator agent takes evaluations only, and --evaluation-store has an agent take them too: choose one",
+                                `--pools names a pool other than ${Pool.literals.join(", ")}`,
                               ),
                             )
-                          : Option.isSome(flags.units) && Option.isSome(flags.evaluator)
-                            ? Effect.die(
-                                new Error(
-                                  "an evaluator agent runs its workers itself: --units and --evaluator don't go together",
-                                ),
-                              )
-                            : Option.isSome(flags.evaluationStore) &&
-                                (Option.isNone(flags.units) || Option.isSome(flags.sandbox))
-                              ? Effect.die(
-                                  new Error(
-                                    "--evaluation-store needs --units without --sandbox: an evaluation's unit is what bounds its memory, and a pull request's runs sandboxed there",
-                                  ),
-                                )
-                              : Option.isSome(flags.sandbox) && Option.isNone(flags.units)
-                                ? Effect.die(
-                                    new Error(
-                                      "--sandbox needs --units, where its jobs get their directories",
-                                    ),
-                                  )
-                                : pools !== null && !pools.every(Schema.is(Pool))
-                                  ? Effect.die(
-                                      new Error(
-                                        `--pools names a pool other than ${Pool.literals.join(", ")}`,
-                                      ),
-                                    )
-                                  : Agent.run({
-                                      ...flags,
-                                      platform: system,
-                                      calder: [process.argv[0]!, process.argv[1]!],
-                                      slotsFile: Option.getOrNull(flags.slotsFile),
-                                      memory: Option.getOrNull(flags.memory),
-                                      each: Option.getOrNull(flags.each),
-                                      headroom: Option.getOrNull(flags.headroom),
-                                      reach: Option.getOrNull(flags.reach),
-                                      admission: Option.getOrNull(flags.admission),
-                                      evaluator: Option.getOrNull(flags.evaluator),
-                                      evaluationStore: Option.getOrNull(flags.evaluationStore),
-                                      units: Option.getOrNull(flags.units),
-                                      sandbox: Option.getOrNull(flags.sandbox),
-                                      publish: Option.getOrNull(flags.publish),
-                                      buildMinFree: Option.getOrNull(flags.buildMinFree),
-                                      reservedBuildMinFree: Option.getOrNull(
-                                        flags.reservedBuildMinFree,
-                                      ),
-                                      pools,
-                                      deploys:
-                                        Option.isSome(flags.deploys) && Option.isSome(flags.switch)
-                                          ? {
-                                              host: flags.deploys.value,
-                                              switch: flags.switch.value,
-                                            }
-                                          : null,
-                                    });
+                          : Agent.run({
+                              ...flags,
+                              platform: system,
+                              calder: [process.argv[0]!, process.argv[1]!],
+                              slotsFile: Option.getOrNull(flags.slotsFile),
+                              memory: Option.getOrNull(flags.memory),
+                              each: Option.getOrNull(flags.each),
+                              headroom: Option.getOrNull(flags.headroom),
+                              reach: Option.getOrNull(flags.reach),
+                              admission: Option.getOrNull(flags.admission),
+                              evaluator: Option.getOrNull(flags.evaluator),
+                              evaluationStore: Option.getOrNull(flags.evaluationStore),
+                              units: Option.getOrNull(flags.units),
+                              sandbox: Option.getOrNull(flags.sandbox),
+                              publish: Option.getOrNull(flags.publish),
+                              buildMinFree,
+                              reservedBuildMinFree: Option.getOrNull(flags.reservedBuildMinFree),
+                              pools,
+                              deploys:
+                                Option.isSome(flags.deploys) && Option.isSome(flags.switch)
+                                  ? {
+                                      host: flags.deploys.value,
+                                      switch: flags.switch.value,
+                                    }
+                                  : null,
+                            });
   },
 ).pipe(Command.withDescription("Run the controller's jobs for this host's platform"));
 

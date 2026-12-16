@@ -2257,7 +2257,7 @@ export const make = (
             if (connection === undefined || known === undefined) return;
 
             const allowsReserved =
-              refusing === null && refusingBuilds !== null && allowsReservedBuilds === true;
+              refusing === null && refusingBuilds !== null && allowsReservedBuilds;
 
             const changed = connection.slots !== slots;
             const turned = connection.refusing !== refusing;

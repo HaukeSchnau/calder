@@ -128,7 +128,15 @@ describe.skipIf(!bun)("the command lines the hosts start their agents with", () 
       Object.values(hosts).map((args) =>
         run(
           "bun",
-          [main, "agent", "--url", "http://127.0.0.1:9", "--token-file", "/nonexistent", ...args],
+          [
+            main,
+            "agent",
+            "--url",
+            "http://127.0.0.1:9",
+            "--token-file",
+            "/nonexistent/calder-agent-missing-token",
+            ...args,
+          ],
           { timeout: 60_000 },
         ).catch((e: { stdout: string; stderr: string }) => `${e.stdout}${e.stderr}`),
       ),
@@ -136,7 +144,7 @@ describe.skipIf(!bun)("the command lines the hosts start their agents with", () 
 
     for (const [i, output] of outputs.entries())
       expect(output, Object.keys(hosts)[i]).toMatch(
-        /ENOENT: no such file or directory, open '\/nonexistent'/,
+        /ENOENT: no such file or directory, open '\/nonexistent\/calder-agent-missing-token'/,
       );
   }, 60_000);
 
@@ -166,7 +174,7 @@ describe.skipIf(!bun)("the command lines the hosts start their agents with", () 
       "--url",
       "http://127.0.0.1:9",
       "--token-file",
-      "/nonexistent",
+      "/nonexistent/calder-agent-missing-token",
       ...hosts["agent.nix with fleet's memory budget, as tower's"]!,
     ];
 
@@ -175,7 +183,9 @@ describe.skipIf(!bun)("the command lines the hosts start their agents with", () 
       timeout: 60_000,
     }).catch((e: { stdout: string; stderr: string }) => `${e.stdout}${e.stderr}`);
 
-    expect(fromEnv).toMatch(/ENOENT: no such file or directory, open '\/nonexistent'/);
+    expect(fromEnv).toMatch(
+      /ENOENT: no such file or directory, open '\/nonexistent\/calder-agent-missing-token'/,
+    );
 
     const invalid = await run("bun", [...base, "--build-min-free", "0"], {
       timeout: 60_000,
@@ -192,7 +202,9 @@ describe.skipIf(!bun)("the command lines the hosts start their agents with", () 
       timeout: 60_000,
     }).catch((e: { stdout: string; stderr: string }) => `${e.stdout}${e.stderr}`);
 
-    expect(reservedFromEnv).toMatch(/ENOENT: no such file or directory, open '\/nonexistent'/);
+    expect(reservedFromEnv).toMatch(
+      /ENOENT: no such file or directory, open '\/nonexistent\/calder-agent-missing-token'/,
+    );
 
     const reservedZero = await run(
       "bun",
@@ -206,9 +218,7 @@ describe.skipIf(!bun)("the command lines the hosts start their agents with", () 
       timeout: 60_000,
     }).catch((e: { stdout: string; stderr: string }) => `${e.stdout}${e.stderr}`);
 
-    expect(reservedAlone).toContain(
-      "--reserved-build-min-free lowers the floor for reserved builds, with --build-min-free",
-    );
+    expect(reservedAlone).toContain("--reserved-build-min-free requires --build-min-free");
 
     const reservedNotLower = await run(
       "bun",

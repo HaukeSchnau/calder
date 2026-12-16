@@ -50,7 +50,7 @@ const systemEvery = "1 minute";
 /** How often an agent with an admission command asks whether its host admits jobs (`refusal`). */
 const admissionEvery = "30 seconds";
 
-/** How often an agent with `--build-min-free` checks free space on `/nix/store` (`buildDiskRefusal`). */
+/** How often an agent with `--build-min-free` checks free space on `/nix/store` (`buildDiskState`). */
 const buildDiskEvery = "30 seconds";
 
 const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
@@ -108,16 +108,6 @@ export const buildDiskState = (
     allowsReservedBuilds,
   };
 };
-
-/**
- * Why the host takes no new Nix builds now (`calder agent --build-min-free`), or null when `minFree`
- * is unset, enough space is free, or the filesystem can't be read.
- */
-export const buildDiskRefusal = (
-  minFree: number | null,
-  path = "/nix/store",
-  readFree: (path: string) => number | null = freeDisk,
-): string | null => buildDiskState(minFree, null, path, readFree).refusingBuilds;
 
 const blocked = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ blocked_reasons: Schema.Array(Schema.String) })),
@@ -643,14 +633,7 @@ export const run = (options: Options) =>
 
     const buildMinFree = builds > 0 ? options.buildMinFree : null;
 
-    const reservedBuildMinFree =
-      buildMinFree !== null &&
-      options.reservedBuildMinFree !== null &&
-      Number.isSafeInteger(options.reservedBuildMinFree) &&
-      options.reservedBuildMinFree > 0 &&
-      options.reservedBuildMinFree < buildMinFree
-        ? options.reservedBuildMinFree
-        : null;
+    const reservedBuildMinFree = options.reservedBuildMinFree;
 
     let buildDisk: BuildDiskState = { refusingBuilds: null, allowsReservedBuilds: false };
 
