@@ -7,6 +7,7 @@ import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Agents from "#/controller/Agents.ts";
+import * as Slots from "#/controller/Slots.ts";
 import * as HostMemory from "#/HostMemory.ts";
 import { agentToken } from "#/Keys.ts";
 import type { AgentOrder, Pool } from "#/Protocol.ts";
@@ -1730,29 +1731,69 @@ describe("an agent below its build disk floor", () => {
       const name = "dev-hauke-tasks";
       yield* connect(agents, { name, builds: 2, memory: 8000, refusingBuilds: floor });
       const reasons: string[] = [];
+      const memory = Slots.hostGate({ live: () => ({ free: 3000, pressure: 0 }), each: 1000 });
+      const builds = Slots.make({ capacity: 1, memory });
+      const tasks = Slots.make({ capacity: 1, memory });
+      const claim = { project: "fleet", run: 0, expected: 0, memory: 5500 };
       const granted = Deferred.makeUnsafe<void>();
-      yield* Effect.forkChild(
-        Effect.scoped(
-          agents
-            .hold(name, 5500, {
-              build: true,
-              onWaiting: (reason) => Effect.sync(() => void reasons.push(reason)),
-            })
-            .pipe(
-              Effect.andThen(Deferred.succeed(granted, undefined)),
-              Effect.andThen(Effect.never),
-            ),
+      const finish = Deferred.makeUnsafe<void>();
+
+      const run = Effect.forkChild(
+        builds.with(
+          claim,
+          Effect.scoped(
+            builds
+              .aside(claim, (park, build) =>
+                agents.hold(name, 5500, {
+                  build,
+                  onWaiting: (reason) =>
+                    Effect.andThen(
+                      park,
+                      Effect.sync(() => void reasons.push(reason)),
+                    ),
+                }),
+              )
+              .pipe(
+                Effect.andThen(Deferred.succeed(granted, undefined)),
+                Effect.andThen(Deferred.await(finish)),
+              ),
+          ),
         ),
       );
+
+      const drill = yield* run;
+
       yield* ticks;
       expect(yield* Deferred.isDone(granted)).toBe(false);
       expect(reasons).toEqual([`${name} takes no builds: ${floor}`]);
       expect(agents.usage()[0]?.room).toBe(8000);
+      expect(memory.reserved).toBe(0);
+      expect(memory.admitted).toBe(0);
+
+      const task = yield* Effect.forkChild(tasks.with({ ...claim, memory: 1000 }, Effect.never));
+      yield* ticks;
+      expect(tasks.usage().running).toBe(1);
       yield* agents.offer(auth(name), 1, null, null, null);
       yield* ticks;
+      expect(yield* Deferred.isDone(granted)).toBe(false);
+      yield* Fiber.interrupt(task);
+      yield* agents.offer(auth(name), 2, null, null, null);
+      yield* ticks;
       expect(yield* Deferred.isDone(granted)).toBe(true);
+      expect(memory.reserved).toBe(5500);
       yield* agents.offer(auth(name), 1, null, null, floor);
       expect(agents.usage()[0]?.room).toBe(2500);
+      yield* Deferred.succeed(finish, undefined);
+      yield* Fiber.join(drill);
+      expect(memory.reserved).toBe(0);
+      expect(memory.admitted).toBe(0);
+
+      const cancelled = yield* run;
+      yield* ticks;
+      yield* Fiber.interrupt(cancelled);
+      expect(memory.reserved).toBe(0);
+      expect(memory.admitted).toBe(0);
+      expect(builds.usage().running).toBe(0);
     }),
   );
 

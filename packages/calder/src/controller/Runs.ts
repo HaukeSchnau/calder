@@ -2462,9 +2462,9 @@ export const layerCore = Layer.effectContext(
             const reserve = options.reserve;
 
             if (reserve !== undefined)
-              yield* options.slots.aside(claim, (park) =>
+              yield* options.slots.aside(claim, (park, build) =>
                 agents.hold(reserve.agent, reserve.memory, {
-                  build: true,
+                  build,
                   label: `${run.id} ${row.name}`,
                   onWaiting: (reason) => Effect.andThen(park, waiting(run.id, row.name, reason)),
                 }),

@@ -173,7 +173,7 @@ export type Kind = Pick<
 
 /** Memory held on an agent for work outside its jobs (`hold`). */
 interface Hold {
-  readonly build: boolean;
+  readonly build: Slots.BuildReservation | undefined;
   readonly agent: string;
   readonly bytes: number;
   readonly label: string;
@@ -481,7 +481,7 @@ export class Agents extends Context.Service<
       options?: {
         readonly label?: string;
         /** A new Nix build assigned to this host by the controller's Nix daemon. */
-        readonly build?: boolean;
+        readonly build?: Slots.BuildReservation;
         readonly running?: boolean;
         readonly onWaiting?: (reason: string) => Effect.Effect<void>;
       },
@@ -607,7 +607,7 @@ export const make = (
   const since = (h: Hold) => (typeof h.state === "object" ? h.state.since : null);
 
   const diskWait = (h: Hold) =>
-    h.build && since(h) === null ? (connections.get(h.agent)?.refusingBuilds ?? null) : null;
+    h.build && since(h) === null ? (seen.get(h.agent)?.refusingBuilds ?? null) : null;
 
   const wakes = new Map<string, Wake>();
   /** When each agent last disconnected. */
@@ -929,7 +929,7 @@ export const make = (
    * most all of it, none of an agent without `memory`, and all it asked of one not seen since the start.
    */
   const holdSize = (h: Hold) => {
-    if (diskWait(h) !== null) return 0;
+    if (h.state === "disk" || diskWait(h) !== null) return 0;
     const known = seen.get(h.agent);
 
     return known === undefined || known.live
@@ -1253,11 +1253,21 @@ export const make = (
       // A build waiting for disk must leave memory and evaluations alone.
       const disk = diskWait(h);
 
-      if (disk !== null) {
-        if (h.state !== "disk") {
+      if (h.build && disk !== null) {
+        if (h.state !== "disk" || h.told !== null) {
           h.state = "disk";
           h.told = null;
+          yield* h.build.release;
           yield* h.onWaiting(`${h.agent} takes no builds: ${disk}`);
+        }
+
+        continue;
+      }
+
+      if (h.build && h.state === "disk" && !h.build.tryReserve()) {
+        if (h.told === null) {
+          h.told = "room on the controller after the build disk wait";
+          yield* h.onWaiting(h.told);
         }
 
         continue;
@@ -1374,6 +1384,7 @@ export const make = (
             // once its agent said its host.
             !holds.some(
               (h) =>
+                h.state !== "disk" &&
                 diskWait(h) === null &&
                 (since(h) !== null || seen.has(h.agent)) &&
                 evaluatorsBeside(h.agent).includes(c.name),
@@ -1925,7 +1936,7 @@ export const make = (
         const h = yield* Effect.acquireRelease(
           Effect.sync(() => {
             const h: Hold = {
-              build: options?.build === true,
+              build: options?.build,
               agent,
               bytes,
               label: options?.label ?? agent,
