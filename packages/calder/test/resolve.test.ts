@@ -1,11 +1,12 @@
 import { cmd, Event, Files, Flake, Calder, On, Report, Secret, Step, Task } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
-import { Pnpm } from "@calder-ci/std";
+import { Alchemy, Pnpm } from "@calder-ci/std";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as PlatformError from "effect/PlatformError";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
+import { reusable } from "#/controller/Rows.ts";
 import type { PlanSpec, RunInfo } from "#/Protocol.ts";
 import { paths, resolve } from "#/worker/Resolve.ts";
 import { memoryRepo } from "./memory-repo.ts";
@@ -47,6 +48,42 @@ const app = {
 };
 
 describe("resolve", () => {
+  it.effect(
+    "a leased Alchemy deploy reuses unchanged inputs on push and runs on its schedule",
+    () =>
+      Effect.gen(function* () {
+        const stack = { setup: Pnpm.install({}), env: "cloudflare" };
+        const deploy = Alchemy.deploy(stack, { stage: "prod", inputs: Files.of("stack.ts") });
+        const cron = "0 * * * *";
+
+        const project = Calder.project({
+          rules: [On.push("main", [deploy]), On.schedule(cron, { reuse: "none" }, [deploy])],
+        });
+
+        const planned = (tree: Record<string, string>, event = run.event) =>
+          Effect.gen(function* () {
+            const spec = yield* resolve(
+              yield* Calder.plan(project, event),
+              project,
+              { ...run, event },
+              memoryRepo(tree),
+            );
+
+            const step = spec.steps.find((s) => s.name === deploy.name)!;
+            expect(step.task?.lease).toBe(true);
+
+            return { key: step.task!.keyBase, reuse: reusable(step, spec.reuse) };
+          });
+
+        const tree = { ...app, "stack.ts": "first" };
+        const push = yield* planned(tree);
+        expect(push.reuse).toBe(true);
+        expect(yield* planned({ ...tree, "README.md": "docs" })).toEqual(push);
+        expect((yield* planned({ ...tree, "stack.ts": "second" })).key).not.toBe(push.key);
+        expect(yield* planned(tree, Event.schedule(cron))).toEqual({ key: push.key, reuse: false });
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noProcesses)),
+  );
+
   it.effect("a task's key and its files' keys cover its setup", () =>
     Effect.gen(function* () {
       const test = (args: ReadonlyArray<string>) =>

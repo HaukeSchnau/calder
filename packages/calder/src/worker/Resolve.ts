@@ -11,6 +11,7 @@ import {
 import { spawn } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Cmd, Event, Files, Flake, Calder, Step } from "@calder-ci/core";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -785,7 +786,7 @@ export const appOf = (
       const out = yield* Exec.exec(
         [...straced(join(scratch, "trace")), "nix", "eval", "--json", "--expr", expr],
         {
-          env: { ...process.env, ...emptyCache(scratch) },
+          env: { ...process.env, ...cacheAt(join(scratch, "cache")) },
         },
       ).pipe(Effect.orElseSucceed(() => ({ exitCode: 1, stdout: "", stderr: "" })));
 
@@ -894,15 +895,46 @@ export const ownNix = Effect.acquireRelease(
 export const withOwnNix = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.scoped(Effect.andThen(ownNix, effect));
 
+// Nix 2.34 reads NIX_CACHE_HOME before XDG_CACHE_HOME.
+const cacheAt = (dir: string) => ({ NIX_CACHE_HOME: dir, XDG_CACHE_HOME: dir });
+
+// Nix 2.34 stores downloaded trees alongside the fetcher database.
+const downloads = new Set([
+  "fetcher-cache-v4.sqlite",
+  "fetcher-cache-v4.sqlite-wal",
+  "fetcher-cache-v4.sqlite-shm",
+  "fetcher-cache-v4.sqlite-journal",
+  "tarball-cache-v2",
+]);
+
 /**
- * A recorded `nix eval`'s fetcher cache: an empty one, so a hash cached for a path an earlier command of
- * the job copied doesn't hide that this evaluation read its files. Nix 2.34 reads NIX_CACHE_HOME before
- * XDG_CACHE_HOME.
+ * Keep remote downloads between evaluators. A cached `sourcePathToHash` lets Nix copy a local
+ * directory without reading its files again, leaving them out of the next attribute's footprint.
+ * Discard unknown caches so a new Nix can at worst cost another download.
  */
-const emptyCache = (scratch: string) => ({
-  NIX_CACHE_HOME: join(scratch, "cache"),
-  XDG_CACHE_HOME: join(scratch, "cache"),
-});
+export const remoteOnly = (dir: string) => {
+  const file = join(dir, "fetcher-cache-v4.sqlite");
+
+  if (!existsSync(file)) return rmSync(dir, { recursive: true, force: true });
+
+  try {
+    for (const name of readdirSync(dir))
+      if (!downloads.has(name)) rmSync(join(dir, name), { recursive: true, force: true });
+
+    const db = new DatabaseSync(file);
+
+    try {
+      db.exec(`delete from Cache where (
+        (domain in ('file', 'tarball') and
+          (json_extract(key, '$.url') like 'http://%' or json_extract(key, '$.url') like 'https://%'))
+        or domain in ('gitRevToTreeHash', 'gitRevToLastModified', 'treeHashToNarHash')) is not true`);
+    } finally {
+      db.close();
+    }
+  } catch {
+    rmSync(dir, { recursive: true, force: true });
+  }
+};
 
 /**
  * The cache of a local worker's evaluations, or null for none: a pull request's pool's home is one every
@@ -1162,7 +1194,7 @@ const evaluator = (
   attrs: ReadonlyArray<string>,
   memory: Memory,
   beat: Beat,
-  recorder?: Recorder,
+  recorder?: Recorder & { readonly scratch: string },
 ) =>
   Effect.gen(function* () {
     const unexpected = (what: string) =>
@@ -1200,14 +1232,18 @@ const evaluator = (
       in builtins.seq (builtins.seq f (builtins.trace "calder-flake-${tag}" null))
         (builtins.foldl' (_: x: x) null (builtins.genList (i: report i (at (builtins.elemAt paths i))) ${paths.length}))`;
 
-    const scratch = mkdtempSync(join(tmpdir(), "calder-footprint-"));
+    const traceFile = recorder === undefined ? undefined : join(recorder.scratch, "trace");
     const nix = ["nix", "eval", "--json", "--log-format", "internal-json", "--expr", expr];
-    const argv = recorder === undefined ? nix : [...straced(join(scratch, "trace")), ...nix];
+    const argv = traceFile === undefined ? nix : [...straced(traceFile), ...nix];
     const fetching = yield* FetchEnv;
 
     // The worker's environment, which strace needs to find nix, and only then what fetching adds.
     const env = {
-      env: { ...process.env, ...fetching, ...(recorder === undefined ? {} : emptyCache(scratch)) },
+      env: {
+        ...process.env,
+        ...fetching,
+        ...(recorder === undefined ? {} : cacheAt(join(recorder.scratch, "cache"))),
+      },
     };
 
     const got: Array<Derivation | null> = [];
@@ -1368,10 +1404,8 @@ const evaluator = (
 
     const heartbeat = (id: number) =>
       Effect.gen(function* () {
-        const trace = recorder === undefined ? undefined : join(scratch, "trace");
-
         const look = (daemon: string | null) =>
-          Heartbeat.sample(id, { resident: memory.resident, trace, daemon });
+          Heartbeat.sample(id, { resident: memory.resident, trace: traceFile, daemon });
 
         // Nix's CPU time counts from its start, before which only strace may run.
         let before: Heartbeat.Sample = { ...look(null), cpu: 0 };
@@ -1413,24 +1447,21 @@ const evaluator = (
             ? Effect.succeed("killed" as const)
             : Effect.fail(e),
       }),
-      Effect.ensuring(
-        Effect.sync(() => rmSync(join(scratch, "cache"), { recursive: true, force: true })),
-      ),
     );
 
     const trace = yield* Effect.sync(() => {
+      if (recorder === undefined || traceFile === undefined) return undefined;
+
       try {
-        return recorder === undefined
-          ? undefined
-          : Footprint.parseTrace(
-              readFileSync(join(scratch, "trace"), "utf8"),
-              recorder.source,
-              recorder.nonce,
-            );
+        return Footprint.parseTrace(
+          readFileSync(traceFile, "utf8"),
+          recorder.source,
+          recorder.nonce,
+        );
       } catch {
         return undefined;
       } finally {
-        rmSync(scratch, { recursive: true, force: true });
+        rmSync(traceFile, { force: true });
       }
     });
 
@@ -1530,6 +1561,17 @@ const evaluate = (
   recorder?: Recorder,
 ) =>
   Effect.gen(function* () {
+    const recording =
+      recorder === undefined
+        ? undefined
+        : {
+            ...recorder,
+            scratch: yield* Effect.acquireRelease(
+              Effect.sync(() => mkdtempSync(join(tmpdir(), "calder-footprint-"))),
+              (dir) => Effect.sync(() => rmSync(dir, { recursive: true, force: true })),
+            ),
+          };
+
     const started = Date.now();
 
     const passes: Array<{
@@ -1551,12 +1593,14 @@ const evaluate = (
     while (done < attrs.length) {
       const rest = attrs.slice(done);
 
+      if (recording !== undefined && evaluators > 0) remoteOnly(join(recording.scratch, "cache"));
+
       const pass = yield* evaluator(
         flake,
         rest,
         memory,
         { log, cadence, before: done, total: attrs.length },
-        recorder,
+        recording,
       );
 
       if (recorder !== undefined)
@@ -1613,7 +1657,7 @@ const evaluate = (
     );
 
     return { derivations, errors, tooLarge, recorded, peak } as Evaluated;
-  });
+  }).pipe(Effect.scoped);
 
 /** What a plan records footprints with: the source in the store, the `path:` URL that reads it there, and its git tree. */
 export interface Recorder {
