@@ -1,11 +1,30 @@
+import { Domain } from "@calder-ci/api";
 import { BunServices } from "@effect/platform-bun";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import type * as Rpc from "effect/rpc/Rpc";
+import type * as RpcGroup from "effect/rpc/RpcGroup";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Agent from "#/Agent.ts";
+import { AgentRpcs } from "#/Protocol.ts";
+
+type Work = Rpc.Payload<Extract<RpcGroup.Rpcs<typeof AgentRpcs>, { readonly _tag: "work" }>>;
+
+type Offer = Rpc.Payload<Extract<RpcGroup.Rpcs<typeof AgentRpcs>, { readonly _tag: "offer" }>>;
+
+const decodeWork = Schema.decodeUnknownSync(
+  AgentRpcs.requests.get("work")!.payloadSchema,
+) as unknown as (input: unknown) => Work;
+
+const decodeOffer = Schema.decodeUnknownSync(
+  AgentRpcs.requests.get("offer")!.payloadSchema,
+) as unknown as (input: unknown) => Offer;
+
+const decodeOverview = Schema.decodeSync(Domain.Overview);
 
 /** Starts a process in its own group, like the agent's workers, and returns its pid. */
 const start = (argv: ReadonlyArray<string>) => {
@@ -120,4 +139,80 @@ describe("Agent", () => {
         rmSync(dir, { recursive: true, force: true });
       }).pipe(Effect.provide(BunServices.layer)),
   );
+
+  it("checks free disk against the build floor, recovers when space returns, and admits when unset or unreadable", () => {
+    const GiB = 1024 ** 3;
+    const floor = 50 * GiB;
+    let free: number | null = 20 * GiB;
+    const read = () => free;
+
+    expect(Agent.buildDiskRefusal(null, "/nix/store", read)).toBeNull();
+    expect(Agent.buildDiskRefusal(0, "/nix/store", read)).toBeNull();
+    expect(Agent.buildDiskRefusal(-1, "/nix/store", read)).toBeNull();
+    expect(Agent.buildDiskRefusal(floor, "/nix/store", read)).toBe(
+      "20.0 GiB free on /nix/store, below the 50.0 GiB floor",
+    );
+
+    free = floor;
+    expect(Agent.buildDiskRefusal(floor, "/nix/store", read)).toBeNull();
+
+    free = 60 * GiB;
+    expect(Agent.buildDiskRefusal(floor, "/nix/store", read)).toBeNull();
+
+    free = null;
+    expect(Agent.buildDiskRefusal(floor, "/nix/store", read)).toBeNull();
+
+    const dir = tmpdir();
+    const available = Agent.freeDisk(dir);
+    expect(available).toEqual(expect.any(Number));
+    expect(available!).toBeGreaterThan(0);
+    expect(Agent.buildDiskRefusal(1, dir)).toBeNull();
+    expect(Agent.buildDiskRefusal(Number.MAX_SAFE_INTEGER, dir)).toContain(`free on ${dir}, below`);
+    expect(Agent.freeDisk("/nonexistent/calder-disk-check")).toBeNull();
+  });
+
+  it("defaults refusingBuilds to null for older agents and controllers during rolling upgrades", () => {
+    const work = decodeWork({
+      token: "t",
+      name: "tower",
+      platform: "x86_64-linux",
+      slots: 2,
+      running: [],
+      build: "b",
+      compatibility: 10,
+    });
+
+    expect(work.refusingBuilds).toBeNull();
+
+    const offer = decodeOffer({
+      token: "t",
+      name: "tower",
+      slots: 2,
+    });
+
+    expect(offer.refusingBuilds).toBeNull();
+
+    const overview = decodeOverview({
+      seq: 1,
+      host: "srv-2",
+      projects: [],
+      active: [],
+      recent: [],
+      slots: { tasks: 0, tasksMax: 2, builds: 0, buildsMax: 2 },
+      agents: [
+        {
+          name: "tower",
+          platform: "x86_64-linux",
+          slots: 2,
+          running: 0,
+          connected: true,
+          build: "b",
+          compatibility: 10,
+          current: true,
+        },
+      ],
+    });
+
+    expect(overview.agents[0]?.refusingBuilds).toBeNull();
+  });
 });

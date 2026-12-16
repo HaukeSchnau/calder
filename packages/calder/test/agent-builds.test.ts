@@ -28,6 +28,7 @@ const builder = (
   builds: number,
   free = builds,
   pools: AgentUsage["pools"] = ["trusted", "default-branch"],
+  refusingBuilds: string | null = null,
 ): AgentUsage => ({
   name,
   platform,
@@ -45,7 +46,7 @@ const builder = (
   deploys: null,
   free: 2,
   builds,
-  freeBuilds: free,
+  freeBuilds: refusingBuilds === null ? free : 0,
   memory: null,
   each: null,
   room: null,
@@ -54,6 +55,7 @@ const builder = (
   first: false,
   stale: false,
   refusing: null,
+  refusingBuilds,
   leftAt: null,
 });
 
@@ -284,5 +286,68 @@ describe("a build on an agent", () => {
 
       expect(placements.get("m1")?.build).toBeUndefined();
     }),
+  );
+
+  it.live(
+    "of another system still waits for agents when all builders are below their disk floor, rather than falling back here",
+    () =>
+      Effect.gen(function* () {
+        const floor = "20.0 GiB free on /nix/store, below the 50.0 GiB floor";
+        const mac = build("m1", "aarch64-darwin");
+        const { cache, built } = cacheOf();
+
+        const { status, placements } = yield* drive({
+          steps: [mac],
+          publishes: true,
+          agents: () => [
+            builder("m1", "aarch64-darwin", 2, 2, ["trusted", "default-branch"], floor),
+          ],
+          cache,
+          work: () => built,
+          result: () => passed(mac.build!.out!),
+        });
+
+        expect(status).toBe("passed");
+        expect(placements.get("m1")).toMatchObject({
+          remote: true,
+          offload: false,
+          build: mac.build!.drv,
+        });
+      }),
+  );
+
+  it.live(
+    "of this host's system skips a low-disk builder and offloads to another eligible builder",
+    () =>
+      Effect.gen(function* () {
+        const floor = "20.0 GiB free on /nix/store, below the 50.0 GiB floor";
+        const step = build("check", "x86_64-linux");
+        const { cache, built } = cacheOf();
+
+        const offloaded = yield* drive({
+          steps: [step],
+          publishes: true,
+          agents: () => [
+            builder("dev-hauke-tasks", "x86_64-linux", 2, 2, ["trusted", "default-branch"], floor),
+            builder("tower", "x86_64-linux", 2, 2),
+          ],
+          cache,
+          work: () => built,
+          result: () => passed(step.build!.out!),
+        });
+
+        expect(offloaded.placements.get("check")).toMatchObject({ remote: true, offload: true });
+
+        const allLow = yield* drive({
+          steps: [step],
+          publishes: true,
+          agents: () => [
+            builder("dev-hauke-tasks", "x86_64-linux", 2, 2, ["trusted", "default-branch"], floor),
+          ],
+          result: () => passed(step.build!.out!),
+        });
+
+        expect(allLow.placements.get("check")).toMatchObject({ remote: false });
+      }),
   );
 });

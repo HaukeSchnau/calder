@@ -226,7 +226,7 @@ const agent = (path: string, scope: Scope.Scope, held?: Hold) =>
     );
 
     // A round trip: the controller has numbered this connection.
-    yield* client.offer({ ...auth, slots: 0, room: null, refusing: null });
+    yield* client.offer({ ...auth, slots: 0, room: null, refusing: null, refusingBuilds: null });
 
     return client;
   });

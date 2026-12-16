@@ -7,6 +7,7 @@ import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Agents from "#/controller/Agents.ts";
+import * as Slots from "#/controller/Slots.ts";
 import * as HostMemory from "#/HostMemory.ts";
 import { agentToken } from "#/Keys.ts";
 import type { AgentOrder, Pool } from "#/Protocol.ts";
@@ -38,11 +39,13 @@ const connect = (
     room = null,
     builds,
     refusing = null,
+    refusingBuilds = null,
     records,
   }: {
     records?: boolean;
     builds?: number;
     refusing?: string | null;
+    refusingBuilds?: string | null;
     memory?: number | null;
     each?: number | null;
     host?: string | null;
@@ -88,6 +91,7 @@ const connect = (
           room,
           ...(builds === undefined ? {} : { builds }),
           refusing,
+          refusingBuilds,
           ...(records === undefined ? {} : { records }),
         },
         0,
@@ -201,6 +205,7 @@ describe("Agents", () => {
           first: false,
           stale: false,
           refusing: null,
+          refusingBuilds: null,
           leftAt: null,
           live: false,
         },
@@ -1712,6 +1717,363 @@ describe("an agent whose host admits no jobs", () => {
         ]);
         yield* agents.exited(auth("dev-hauke"), "eval", 0);
         expect(yield* Fiber.join(evaluation)).toBe(0);
+      }),
+  );
+});
+
+describe("an agent below its build disk floor", () => {
+  const floor = "20.0 GiB free on /nix/store, below the 50.0 GiB floor";
+  const drv = "/nix/store/00000000000000000000000000000000-check.drv";
+
+  it.effect("a reserved Nix build waits for disk without tying up the host's memory", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      const name = "dev-hauke-tasks";
+      yield* connect(agents, { name, builds: 2, memory: 8000, refusingBuilds: floor });
+      const reasons: string[] = [];
+      const memory = Slots.hostGate({ live: () => ({ free: 3000, pressure: 0 }), each: 1000 });
+      const builds = Slots.make({ capacity: 1, memory });
+      const tasks = Slots.make({ capacity: 1, memory });
+      const claim = { project: "fleet", run: 0, expected: 0, memory: 5500 };
+      const granted = Deferred.makeUnsafe<void>();
+      const finish = Deferred.makeUnsafe<void>();
+
+      const run = Effect.forkChild(
+        builds.with(
+          claim,
+          Effect.scoped(
+            builds
+              .aside(claim, (park, build) =>
+                agents.hold(name, 5500, {
+                  build,
+                  onWaiting: (reason) =>
+                    Effect.andThen(
+                      park,
+                      Effect.sync(() => void reasons.push(reason)),
+                    ),
+                }),
+              )
+              .pipe(
+                Effect.andThen(Deferred.succeed(granted, undefined)),
+                Effect.andThen(Deferred.await(finish)),
+              ),
+          ),
+        ),
+      );
+
+      const drill = yield* run;
+
+      yield* ticks;
+      expect(yield* Deferred.isDone(granted)).toBe(false);
+      expect(reasons).toEqual([`${name} takes no builds: ${floor}`]);
+      expect(agents.usage()[0]?.room).toBe(8000);
+      expect(memory.reserved).toBe(0);
+      expect(memory.admitted).toBe(0);
+
+      const task = yield* Effect.forkChild(tasks.with({ ...claim, memory: 1000 }, Effect.never));
+      yield* ticks;
+      expect(tasks.usage().running).toBe(1);
+      const queued = yield* Effect.forkChild(tasks.with({ ...claim, memory: 1000 }, Effect.never));
+      yield* ticks;
+      expect(tasks.usage().waiting).toBe(1);
+      yield* agents.offer(auth(name), 1, null, null, null);
+      yield* ticks;
+      expect(yield* Deferred.isDone(granted)).toBe(false);
+      yield* Fiber.interrupt(task);
+      yield* ticks;
+      // The gate hands the free memory to the recovered build before another agent report.
+      expect(memory.reserved).toBe(5500);
+      expect(tasks.usage().running).toBe(0);
+      yield* agents.offer(auth(name), 2, null, null, null);
+      yield* ticks;
+      expect(yield* Deferred.isDone(granted)).toBe(true);
+      expect(memory.reserved).toBe(5500);
+      yield* agents.offer(auth(name), 1, null, null, floor);
+      expect(agents.usage()[0]?.room).toBe(2500);
+      yield* Deferred.succeed(finish, undefined);
+      yield* Fiber.join(drill);
+      yield* ticks;
+      expect(tasks.usage().running).toBe(1);
+      yield* Fiber.interrupt(queued);
+      expect(memory.reserved).toBe(0);
+      expect(memory.admitted).toBe(0);
+
+      const cancelled = yield* run;
+      yield* ticks;
+      const other = yield* Effect.forkChild(tasks.with({ ...claim, memory: 1000 }, Effect.never));
+      yield* ticks;
+      yield* agents.offer(auth(name), 1, null, null, null);
+      yield* ticks;
+      expect(memory.reserved).toBe(1000);
+      yield* Fiber.interrupt(cancelled);
+      yield* Fiber.interrupt(other);
+      expect(memory.reserved).toBe(0);
+      expect(memory.admitted).toBe(0);
+      expect(builds.usage().running).toBe(0);
+    }),
+  );
+
+  it.effect(
+    "skips new builds while normal jobs, evaluations and deploys continue, and preserves default preference without a floor",
+    () =>
+      Effect.gen(function* () {
+        // Without a build disk floor, default portableOnly preference stays unchanged.
+        const defaults = Agents.make("key", 1);
+
+        const defaultDev = yield* connect(defaults, {
+          name: "dev-hauke-tasks",
+          platform: "x86_64-linux",
+          slots: 2,
+          portableOnly: true,
+          builds: 2,
+        });
+
+        const defaultTower = yield* connect(defaults, {
+          name: "tower",
+          platform: "x86_64-linux",
+          slots: 2,
+          builds: 2,
+        });
+
+        yield* Effect.forkChild(
+          defaults.run({ id: "b0", token: "tb0" }, "x86_64-linux", { build: drv }),
+        );
+        yield* ticks;
+        expect(defaultDev.orders.map((o) => (o._tag === "Start" ? o.job : o._tag))).toEqual(["b0"]);
+        expect(defaultTower.orders).toEqual([]);
+
+        // With dev-hauke-tasks below its build disk floor, tower takes the build while dev-hauke-tasks
+        // keeps taking tasks, evaluations and its host's deploys.
+        const agents = Agents.make("key", 1, [], null, { "dev-hauke": "dev-hauke-tasks" });
+
+        const dev = yield* connect(agents, {
+          name: "dev-hauke-tasks",
+          platform: "x86_64-linux",
+          slots: 2,
+          portableOnly: true,
+          evaluates: true,
+          builds: 2,
+          deploys: "dev-hauke",
+          refusingBuilds: floor,
+        });
+
+        const tower = yield* connect(agents, {
+          name: "tower",
+          platform: "x86_64-linux",
+          slots: 2,
+          builds: 2,
+        });
+
+        expect(agents.usage().find((a) => a.name === "dev-hauke-tasks")).toMatchObject({
+          free: 2,
+          builds: 2,
+          freeBuilds: 0,
+          refusing: null,
+          refusingBuilds: floor,
+        });
+
+        const buildJob = yield* Effect.forkChild(
+          agents.run({ id: "b1", token: "tb1" }, "x86_64-linux", { build: drv }),
+        );
+
+        const taskJob = yield* Effect.forkChild(
+          agents.run({ id: "t1", token: "tt1" }, "aarch64-linux", { also: ["x86_64-linux"] }),
+        );
+
+        const evalJob = yield* Effect.forkChild(
+          agents.run({ id: "e1", token: "te1" }, "aarch64-linux", { evaluation: true }),
+        );
+
+        const deployJob = yield* Effect.forkChild(
+          agents.run({ id: "d1", token: "td1" }, "x86_64-linux", { host: "dev-hauke" }),
+        );
+
+        yield* ticks;
+        expect(tower.orders).toEqual([
+          { _tag: "Start", job: "b1", token: "tb1", pool: "trusted", build: drv },
+        ]);
+        expect(dev.orders).toEqual([
+          { _tag: "Start", job: "t1", token: "tt1", pool: "trusted" },
+          { _tag: "Start", job: "e1", token: "te1", pool: "trusted", evaluation: true },
+          { _tag: "Start", job: "d1", token: "td1", pool: "trusted", deploy: true },
+        ]);
+
+        yield* agents.exited(auth("tower"), "b1", 0);
+        yield* agents.exited(auth("dev-hauke-tasks"), "t1", 0);
+        yield* agents.exited(auth("dev-hauke-tasks"), "e1", 0);
+        yield* agents.exited(auth("dev-hauke-tasks"), "d1", 0);
+        expect(yield* Fiber.join(buildJob)).toBe(0);
+        expect(yield* Fiber.join(taskJob)).toBe(0);
+        expect(yield* Fiber.join(evalJob)).toBe(0);
+        expect(yield* Fiber.join(deployJob)).toBe(0);
+      }),
+  );
+
+  it.effect("wakes an eligible sleeper builder to take the build", () =>
+    Effect.gen(function* () {
+      const { agents, woken } = sleeping(Effect.void);
+      const reasons: Array<string> = [];
+
+      const dev = yield* connect(agents, {
+        name: "dev-hauke-tasks",
+        platform: "x86_64-linux",
+        slots: 2,
+        portableOnly: true,
+        builds: 2,
+        refusingBuilds: floor,
+      });
+
+      const buildJob = yield* Effect.forkChild(
+        agents.run({ id: "b1", token: "tb1" }, "x86_64-linux", {
+          build: drv,
+          onWaiting: (reason) => Effect.sync(() => void reasons.push(reason)),
+        }),
+      );
+
+      yield* ticks;
+      expect(dev.orders).toEqual([]);
+      expect(woken.count).toBe(1);
+      expect(reasons.at(-1)).toBe(
+        `an agent of x86_64-linux that builds to take it; waking tower; dev-hauke-tasks takes no builds: ${floor}`,
+      );
+
+      const tower = yield* connect(agents, {
+        name: "tower",
+        platform: "x86_64-linux",
+        slots: 2,
+        builds: 2,
+      });
+
+      expect(tower.orders).toEqual([
+        { _tag: "Start", job: "b1", token: "tb1", pool: "trusted", build: drv },
+      ]);
+      yield* agents.exited(auth("tower"), "b1", 0);
+      expect(yield* Fiber.join(buildJob)).toBe(0);
+    }),
+  );
+
+  it.effect(
+    "waits visibly instead of abandoning when all builders are below their floor, and recovers when space returns",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const towerFloor = "15.0 GiB free on /nix/store, below the 50.0 GiB floor";
+        const reasons: Array<string> = [];
+        const log: Array<string> = [];
+
+        const dev = yield* connect(agents, {
+          name: "dev-hauke-tasks",
+          platform: "x86_64-linux",
+          slots: 2,
+          portableOnly: true,
+          builds: 2,
+          refusingBuilds: floor,
+        });
+
+        yield* connect(agents, {
+          name: "tower",
+          platform: "x86_64-linux",
+          slots: 2,
+          builds: 2,
+          refusingBuilds: towerFloor,
+        });
+
+        const buildJob = yield* Effect.forkChild(
+          agents.run({ id: "b1", token: "tb1" }, "x86_64-linux", {
+            build: drv,
+            onWaiting: (reason) => Effect.sync(() => void reasons.push(reason)),
+            onLog: (line) => Effect.sync(() => void log.push(line)),
+          }),
+        );
+
+        yield* ticks;
+        yield* later("10 minutes");
+        // Still waiting rather than returning -2 to fall back to the controller.
+        expect(buildJob.pollUnsafe()).toBeUndefined();
+        expect(reasons.at(-1)).toBe(
+          `an agent of x86_64-linux that builds to take it; dev-hauke-tasks takes no builds: ${floor}; tower takes no builds: ${towerFloor}`,
+        );
+
+        // Fluctuating free space while staying below the floor updates usage without spamming logs.
+        const updatedFloor = "14.5 GiB free on /nix/store, below the 50.0 GiB floor";
+        yield* agents.offer(auth("tower"), 2, null, null, updatedFloor);
+        yield* ticks;
+        expect(log).toEqual([]);
+        expect(agents.usage().find((a) => a.name === "tower")?.refusingBuilds).toBe(updatedFloor);
+
+        // Once space returns on dev-hauke-tasks, the waiting build starts there.
+        yield* agents.offer(auth("dev-hauke-tasks"), 2, null, null, null);
+        yield* ticks;
+        expect(log).toEqual(["dev-hauke-tasks takes builds again"]);
+        expect(dev.orders).toEqual([
+          { _tag: "Start", job: "b1", token: "tb1", pool: "trusted", build: drv },
+        ]);
+        expect(agents.usage().find((a) => a.name === "dev-hauke-tasks")).toMatchObject({
+          freeBuilds: 1,
+          refusingBuilds: null,
+        });
+
+        yield* agents.exited(auth("dev-hauke-tasks"), "b1", 0);
+        expect(yield* Fiber.join(buildJob)).toBe(0);
+      }),
+  );
+
+  it.effect(
+    "lets a running build finish when space drops mid-flight, skips new builds, and resumes on recovery",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const reasons: Array<string> = [];
+        const log: Array<string> = [];
+
+        const dev = yield* connect(agents, {
+          name: "dev-hauke-tasks",
+          platform: "x86_64-linux",
+          slots: 2,
+          builds: 2,
+        });
+
+        const running = yield* Effect.forkChild(
+          agents.run({ id: "b1", token: "tb1" }, "x86_64-linux", { build: drv }),
+        );
+
+        yield* ticks;
+        expect(dev.orders).toEqual([
+          { _tag: "Start", job: "b1", token: "tb1", pool: "trusted", build: drv },
+        ]);
+
+        // Space drops below the floor: b1 keeps running, b2 waits visibly even though 1 build slot is free.
+        yield* agents.offer(auth("dev-hauke-tasks"), 2, null, null, floor);
+
+        const queued = yield* Effect.forkChild(
+          agents.run({ id: "b2", token: "tb2" }, "x86_64-linux", {
+            build: drv,
+            onWaiting: (reason) => Effect.sync(() => void reasons.push(reason)),
+            onLog: (line) => Effect.sync(() => void log.push(line)),
+          }),
+        );
+
+        yield* ticks;
+        expect(dev.orders).toHaveLength(1);
+        expect(reasons.at(-1)).toBe(
+          `an agent of x86_64-linux that builds to take it; dev-hauke-tasks takes no builds: ${floor}`,
+        );
+
+        // Finishing b1 does not start b2 while space is still low.
+        yield* agents.exited(auth("dev-hauke-tasks"), "b1", 0);
+        expect(yield* Fiber.join(running)).toBe(0);
+        yield* ticks;
+        expect(dev.orders).toHaveLength(1);
+
+        // Space returns and b2 starts immediately.
+        yield* agents.offer(auth("dev-hauke-tasks"), 2, null, null, null);
+        yield* ticks;
+        expect(log).toContain("dev-hauke-tasks takes builds again");
+        expect(dev.orders.slice(1)).toEqual([
+          { _tag: "Start", job: "b2", token: "tb2", pool: "trusted", build: drv },
+        ]);
+        yield* agents.exited(auth("dev-hauke-tasks"), "b2", 0);
+        expect(yield* Fiber.join(queued)).toBe(0);
       }),
   );
 });

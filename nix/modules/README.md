@@ -80,7 +80,9 @@ places jobs; its jobs then run in their pool's uncapped unit, which the module d
 that an older Calder starts. The controller's `headroom` does the same for its own jobs. `memoryGate` offers only the slots whose jobs fit beside a reserve (agent-slots.py). With `slots = 0` and `deploys.enable` it only deploys the host. With
 `builds`, it also takes that many of the controller's builds of its platform at once, in its jobs' units,
 which the host's Nix daemon builds outside the jobs' slice, and `publish`, the host's command that puts
-paths into the binary cache, publishes their outputs; it runs as the agent's user.
+paths into the binary cache, publishes their outputs; it runs as the agent's user. With `buildMinFree`,
+it skips new builds while `/nix/store` has fewer free bytes than that, leaving running builds, normal
+jobs, evaluations and deploys unaffected until space returns.
 
 Its retention (`retention`, on by default) runs hourly for each pool as the pool's user, at an instant
 no job of the pool runs: each job holds a shared lock on its pool's workspaces

@@ -300,6 +300,12 @@ in
       example = "/run/current-system/sw/bin/nix-cache-publish";
       description = "The host's command that puts a build's outputs, its arguments, into the binary cache and returns once the cache serves them (`--publish`, which the agent gets as CALDER_PUBLISH_COMMAND). It runs as the agent's user: a job's unit asks the agent to publish the outputs of the derivation it builds.";
     };
+    buildMinFree = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      example = 53687091200;
+      description = "Minimum free bytes on `/nix/store` to take new Nix builds (`--build-min-free`, which the agent gets as CALDER_BUILD_MIN_FREE, so an older Calder ignores it). Below this, the agent skips new builds while running builds, normal jobs, evaluations and deploys go on, and resumes builds once free space returns. Null disables the check.";
+    };
     deploys = {
       enable = lib.mkEnableOption "deploys of this host through the agent (Calder's Deploy.host)";
       host = lib.mkOption {
@@ -458,6 +464,9 @@ in
           // lib.optionalAttrs (cfg.builds > 0) {
             CALDER_BUILDS = toString cfg.builds;
             CALDER_PUBLISH_COMMAND = cfg.publish;
+          }
+          // lib.optionalAttrs (cfg.builds > 0 && cfg.buildMinFree != null) {
+            CALDER_BUILD_MIN_FREE = toString cfg.buildMinFree;
           };
           serviceConfig = {
             User = cfg.user;

@@ -60,6 +60,12 @@ export interface Claim {
   readonly deploy?: boolean;
 }
 
+/** A disk wait releases the controller's memory too, until the build can fit again. */
+export interface BuildReservation {
+  readonly release: Effect.Effect<void>;
+  readonly tryReserve: () => boolean;
+}
+
 interface Waiter extends Claim {
   /** The claim as its caller holds it, so `waitsFor` can tell it from the others. */
   readonly claim: Claim;
@@ -120,6 +126,9 @@ export const hostGate = (options: {
   readonly each: number;
 }) => {
   const pools = new Set<Gated>();
+  // A recovered build already had a turn. Give it the next opening before queued work can
+  // consume the memory again, even if it needs the host to drain completely.
+  const recovering = new Set<() => boolean>();
 
   return {
     ...options,
@@ -129,7 +138,13 @@ export const hostGate = (options: {
     /** Counts the claims its pools queue, in the order they queue. */
     queued: 0,
     pools,
+    recovering,
     poke: () => {
+      for (const reserve of recovering) {
+        if (!reserve()) break;
+        recovering.delete(reserve);
+      }
+
       while (true) {
         let best: { readonly pool: Gated; readonly waiter: Waiter } | undefined;
 
@@ -366,7 +381,10 @@ export const make = (options: {
   };
 
   /** Whether a claim may have a slot now: a free one, and room on the host for it (`memory`). */
-  const eligible = (w: Claim) => free(w) && roomy(w) && !away(w);
+  const waitsForRecovery = (w: Claim) =>
+    gate !== undefined && gate.recovering.size > 0 && w.deploy !== true;
+
+  const eligible = (w: Claim) => free(w) && !waitsForRecovery(w) && roomy(w) && !away(w);
 
   /**
    * Whether `a` goes before `b` in a pool with `memory`: by priority, then a claim of a project within its
@@ -494,6 +512,8 @@ export const make = (options: {
 
     if (away(claim))
       return `none for it while an agent of ${claim.spill!.to.slice(1).join(" or ")} may take it`;
+
+    if (waitsForRecovery(claim)) return "a reserved build to reclaim this host's memory";
     // The waiters the queue's order puts first: critical ones, then by `before`.
     const at = now();
 
@@ -621,12 +641,15 @@ export const make = (options: {
      * claims take it meanwhile. Afterwards it holds its slot again at once, even past capacity, and the
      * claims that wait go only once the pool is under it again. Four rebuild drills that took turns on
      * one agent's memory held all of fleet's x86_64-linux build slots for hours while they waited (F76).
-     * What it reserved of this host's memory (`memory`) stays reserved: an agent on this host waits for
+     * A disk wait can release this host's memory too. Otherwise it stays reserved: a local agent waits for
      * that room, and its hold doesn't see what the pool's other jobs reserved. One that reserved none, whose
      * agent runs elsewhere, doesn't count as the host's job meanwhile, so the host's first job still starts
      * whatever its memory (`hostGate`).
      */
-    aside: <A, E, R>(claim: Claim, effect: (park: Effect.Effect<void>) => Effect.Effect<A, E, R>) =>
+    aside: <A, E, R>(
+      claim: Claim,
+      effect: (park: Effect.Effect<void>, build: BuildReservation) => Effect.Effect<A, E, R>,
+    ) =>
       Effect.suspend(() => {
         const holder = held.get(claim);
         // Whoever calls `park` may do so late, such as Agents' `grantHolds` for a hold it read before the
@@ -643,8 +666,54 @@ export const make = (options: {
           grant();
         });
 
+        let released = false;
+
+        const restore = () => {
+          if (!released || gate === undefined || holder === undefined) return;
+          gate.admitted++;
+          gate.reserved += holder.reserves;
+          released = false;
+        };
+
+        const resume = () => {
+          if (!roomy(claim)) return false;
+          restore();
+
+          return true;
+        };
+
+        const build: BuildReservation = {
+          release: Effect.andThen(
+            park,
+            Effect.sync(() => {
+              if (ended || !holder || !gate || elsewhere) return;
+
+              if (released) {
+                if (gate.recovering.delete(resume)) grant();
+
+                return;
+              }
+
+              gate.admitted--;
+              gate.reserved -= holder.reserves;
+              released = true;
+              grant();
+            }),
+          ),
+          tryReserve: () => {
+            if (!released || !gate) return true;
+            gate.recovering.add(resume);
+            grant();
+
+            return !released;
+          },
+        };
+
         const back = Effect.sync(() => {
           ended = true;
+          gate?.recovering.delete(resume);
+          // Balance the outer release even when an interruption ended a disk wait.
+          restore();
 
           if (holder === undefined || !holder.aside) return;
           holder.aside = false;
@@ -652,7 +721,7 @@ export const make = (options: {
           if (elsewhere) gate.admitted++;
         });
 
-        return effect(park).pipe(Effect.ensuring(back));
+        return effect(park, build).pipe(Effect.ensuring(back));
       }),
     usage: () => ({
       running: counted().length,

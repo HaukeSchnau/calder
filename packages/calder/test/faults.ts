@@ -335,6 +335,7 @@ export const m1: AgentUsage = {
   first: false,
   stale: false,
   refusing: null,
+  refusingBuilds: null,
   leftAt: null,
 };
 
