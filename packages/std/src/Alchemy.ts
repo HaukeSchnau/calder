@@ -3,6 +3,7 @@ import {
   Cmd,
   cmd,
   CurrentRun,
+  type Files,
   type Flake,
   PullRequest,
   Secret,
@@ -198,6 +199,15 @@ export interface DeployOptions {
   readonly name?: string;
   readonly after?: ReadonlyArray<Step.Any>;
   readonly artifacts?: Artifacts;
+  /**
+   * What the stack reads, such as its directory. With them, the deploy is keyed like any task, by these
+   * files, its setup, toolchain, command, artifacts and the names of its secrets, not their contents, and
+   * a rule that reuses results takes its step's latest result with that key instead of deploying again.
+   * Without, it runs every time its rule does. A rule with `reuse: "none"` or `"builds"`, such as an
+   * hourly schedule that repairs drift, still runs it every time, and so does a deploy after an action
+   * or a step that never reuses.
+   */
+  readonly inputs?: Files.Files;
 }
 
 const checkDeploy = strict<DeployOptions>("Alchemy.deploy", {
@@ -205,6 +215,7 @@ const checkDeploy = strict<DeployOptions>("Alchemy.deploy", {
   name: true,
   after: true,
   artifacts: true,
+  inputs: true,
 });
 
 /**
@@ -212,8 +223,9 @@ const checkDeploy = strict<DeployOptions>("Alchemy.deploy", {
  * run that a newer one replaced doesn't deploy. On a push, it doesn't deploy once the branch moved
  * past its revision. The stack gets the lease's fencing token as `FLEET_FENCE` and the revision as
  * `CALDER_REVISION`. It runs every time its rule does, since Alchemy only changes what differs from its
- * state, except in a rerun of a run where it passed with the same key and secrets and no newer run
- * deployed since (`calder rerun --force` runs it). Its value is the stack's `outputs`.
+ * state, unless it names its `inputs`, and except in a rerun of a run where it passed with the same key
+ * and secrets and no newer run deployed since (`calder rerun --force` runs it). Its value is the stack's
+ * `outputs`.
  */
 export const deploy = <A = void>(stack: Stack<A>, options: DeployOptions) => {
   const name = options.name ?? `deploy-${options.stage}`;
@@ -225,7 +237,7 @@ export const deploy = <A = void>(stack: Stack<A>, options: DeployOptions) => {
     setup: stack.setup,
     after: options.after ?? [],
     lease: true,
-    reuse: "never",
+    ...(options.inputs === undefined ? { reuse: "never" as const } : { inputs: options.inputs }),
     run: run(stack, "deploy", [{ text: stageName(options.stage) }]),
     ...(options.artifacts === undefined ? {} : { artifacts: options.artifacts }),
     ...valueOf(stack),

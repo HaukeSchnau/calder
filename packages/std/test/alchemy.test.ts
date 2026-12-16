@@ -264,6 +264,25 @@ describe("Alchemy.deploy", () => {
     ]);
   });
 
+  it("runs every time its rule does, unless it names its inputs, by which it is then keyed", () => {
+    const stack = { shell, setup: Pnpm.install({ shell, dir: "stacks" }), dir: "stacks", env: "cloudflare" };
+    const always = Alchemy.deploy(stack, { stage: "prod" });
+    const inputs = Files.glob("stacks/**", "fleet.json");
+    const gated = Alchemy.deploy(stack, { stage: "prod", inputs });
+
+    if (always.def._tag !== "Task" || gated.def._tag !== "Task") throw new Error("not a task");
+    expect(always.def.reuse).toBe("never");
+    expect(always.def.inputs).toEqual(Files.all());
+    expect(gated.def.reuse).toBeUndefined();
+    expect(gated.def.inputs).toBe(inputs);
+    // Either way it holds the lease and deploys the stage.
+    expect([always.def.lease, gated.def.lease]).toEqual([true, true]);
+    expect(execute(gated, { dir: "stacks" }).calls).toEqual(execute(always, { dir: "stacks" }).calls);
+    expect(() => Alchemy.deploy(stack, { stage: "prod", input: inputs } as never)).toThrow(
+      /input/,
+    );
+  });
+
   it("holds the lease for a pull request's preview and its removal, which then take turns", () => {
     const stack = { shell, setup: Pnpm.install({ shell }), env: "cloudflare" };
     const [preview] = Alchemy.preview(stack, { url: () => "https://pr.example" });

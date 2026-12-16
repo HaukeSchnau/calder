@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { spawn } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { Cmd, Event, Files, Flake, Calder, Step } from "@calder-ci/core";
 import * as Context from "effect/Context";
@@ -899,10 +900,50 @@ export const withOwnNix = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
  * the job copied doesn't hide that this evaluation read its files. Nix 2.34 reads NIX_CACHE_HOME before
  * XDG_CACHE_HOME.
  */
-const emptyCache = (scratch: string) => ({
-  NIX_CACHE_HOME: join(scratch, "cache"),
-  XDG_CACHE_HOME: join(scratch, "cache"),
-});
+const emptyCache = (scratch: string) => cacheAt(join(scratch, "cache"));
+
+const cacheAt = (dir: string) => ({ NIX_CACHE_HOME: dir, XDG_CACHE_HOME: dir });
+
+/** What of a fetcher cache Nix downloaded over HTTP(S) (`remoteOnly`), by Nix 2.34's file names. */
+const downloads = new Set([
+  "fetcher-cache-v4.sqlite",
+  "fetcher-cache-v4.sqlite-wal",
+  "fetcher-cache-v4.sqlite-shm",
+  "fetcher-cache-v4.sqlite-journal",
+  // The Git repository Nix unpacks tarballs and forges' archives into, whose trees the entries name.
+  "tarball-cache-v2",
+]);
+
+/**
+ * Empties the fetcher cache in `dir` of everything but what Nix downloaded over HTTP(S): files and
+ * tarballs by their URL, forges' archives by commit, and the trees and NAR hashes of what it unpacked.
+ * The rest goes, chiefly `sourcePathToHash`, which maps paths of a store path such as the source's to
+ * their hashes, so a hit hides that Nix read the files (`emptyCache`). A cache this can't read, such as
+ * another Nix's, goes whole.
+ */
+export const remoteOnly = (dir: string) => {
+  if (!existsSync(dir)) return;
+
+  for (const name of readdirSync(dir))
+    if (!downloads.has(name)) rmSync(join(dir, name), { recursive: true, force: true });
+  const file = join(dir, "fetcher-cache-v4.sqlite");
+
+  if (!existsSync(file)) return;
+
+  try {
+    const db = new DatabaseSync(file);
+
+    try {
+      db.exec(`delete from Cache where not (
+        (domain in ('file', 'tarball') and (json_extract(key, '$.url') like 'http://%' or json_extract(key, '$.url') like 'https://%'))
+        or domain in ('gitRevToTreeHash', 'gitRevToLastModified', 'treeHashToNarHash'))`);
+    } finally {
+      db.close();
+    }
+  } catch {
+    for (const name of readdirSync(dir)) rmSync(join(dir, name), { recursive: true, force: true });
+  }
+};
 
 /**
  * The cache of a local worker's evaluations, or null for none: a pull request's pool's home is one every
@@ -1162,9 +1203,10 @@ const evaluator = (
   attrs: ReadonlyArray<string>,
   memory: Memory,
   beat: Beat,
-  recorder?: Recorder,
+  recording?: { readonly recorder: Recorder; readonly cache: string },
 ) =>
   Effect.gen(function* () {
+    const recorder = recording?.recorder;
     const unexpected = (what: string) =>
       Exec.CommandFailed.make({
         command: `nix eval of ${flake}`,
@@ -1205,9 +1247,15 @@ const evaluator = (
     const argv = recorder === undefined ? nix : [...straced(join(scratch, "trace")), ...nix];
     const fetching = yield* FetchEnv;
 
+    if (recording !== undefined) remoteOnly(recording.cache);
+
     // The worker's environment, which strace needs to find nix, and only then what fetching adds.
     const env = {
-      env: { ...process.env, ...fetching, ...(recorder === undefined ? {} : emptyCache(scratch)) },
+      env: {
+        ...process.env,
+        ...fetching,
+        ...(recording === undefined ? {} : cacheAt(recording.cache)),
+      },
     };
 
     const got: Array<Derivation | null> = [];
@@ -1413,9 +1461,6 @@ const evaluator = (
             ? Effect.succeed("killed" as const)
             : Effect.fail(e),
       }),
-      Effect.ensuring(
-        Effect.sync(() => rmSync(join(scratch, "cache"), { recursive: true, force: true })),
-      ),
     );
 
     const trace = yield* Effect.sync(() => {
@@ -1529,7 +1574,27 @@ const evaluate = (
   cadence: Heartbeat.Cadence,
   recorder?: Recorder,
 ) =>
+  Effect.suspend(() => {
+    if (recorder === undefined) return evaluating(flake, attrs, memory, log, cadence);
+    // One fetcher cache for all its evaluators, of what Nix downloads (`remoteOnly`), so a tarball one
+    // fetched, such as a devenv.lock's nixpkgs, isn't fetched again by the next.
+    const cache = mkdtempSync(join(tmpdir(), "calder-fetcher-"));
+
+    return evaluating(flake, attrs, memory, log, cadence, { recorder, cache }).pipe(
+      Effect.ensuring(Effect.sync(() => rmSync(cache, { recursive: true, force: true }))),
+    );
+  });
+
+const evaluating = (
+  flake: string,
+  attrs: ReadonlyArray<string>,
+  memory: Memory,
+  log: Log,
+  cadence: Heartbeat.Cadence,
+  recording?: { readonly recorder: Recorder; readonly cache: string },
+) =>
   Effect.gen(function* () {
+    const recorder = recording?.recorder;
     const started = Date.now();
 
     const passes: Array<{
@@ -1556,7 +1621,7 @@ const evaluate = (
         rest,
         memory,
         { log, cadence, before: done, total: attrs.length },
-        recorder,
+        recording,
       );
 
       if (recorder !== undefined)

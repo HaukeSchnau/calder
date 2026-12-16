@@ -120,7 +120,12 @@ let
     serviceConfig =
       import ./worker-sandbox.nix {
         inherit pkgs pool;
-        inherit (cfg) memory;
+        # An uncapped unit's evaluator goes on in a new one at 80% of `memory` (worker-sandbox.nix), and
+        # the controller already admitted the job by the host's free memory, so it may grow towards
+        # `reach`. Up to 16 GiB, so a leaking evaluator still restarts: at `memory`, dev-hauke's 5 GiB
+        # floor, fleet's evaluation restarted 6 to 9 times (Dec 2026).
+        memory =
+          if uncapped && cfg.reach != null then lib.min cfg.reach (16 * 1024 * 1024 * 1024) else cfg.memory;
         limits = !uncapped;
         slice = "${jobsSlice}.slice";
         writable = [
