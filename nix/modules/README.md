@@ -82,7 +82,8 @@ that an older Calder starts. The controller's `headroom` does the same for its o
 which the host's Nix daemon builds outside the jobs' slice, and `publish`, the host's command that puts
 paths into the binary cache, publishes their outputs; it runs as the agent's user. With `buildMinFree`,
 it skips new builds while `/nix/store` has fewer free bytes than that, leaving running builds, normal
-jobs, evaluations and deploys unaffected until space returns.
+jobs, evaluations and deploys unaffected until space returns. With `reservedBuildMinFree` set lower than
+`buildMinFree`, controller Nix builds that hold a reservation on the host still run down to that floor.
 
 Its retention (`retention`, on by default) runs hourly for each pool as the pool's user, at an instant
 no job of the pool runs: each job holds a shared lock on its pool's workspaces

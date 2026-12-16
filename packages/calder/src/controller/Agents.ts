@@ -69,6 +69,8 @@ interface Connection {
   refusing: string | null;
   /** Why its host takes no new Nix builds now (`calder agent --build-min-free`), or null: other jobs still run there. */
   refusingBuilds: string | null;
+  /** True only while refusing ordinary builds yet still above an explicit lower reserved-build floor. */
+  allowsReservedBuilds: boolean;
   readonly orders: Queue.Queue<AgentOrder, Unauthorized | Cause.Done>;
   /** The socket its `work` call came on (Effect RPC's client id, which rises within a controller run). */
   readonly socket: number;
@@ -516,6 +518,7 @@ export class Agents extends Context.Service<
         readonly builds?: number;
         readonly refusing?: string | null;
         readonly refusingBuilds?: string | null;
+        readonly allowsReservedBuilds?: boolean;
       },
       socket: number,
     ) => Stream.Stream<AgentOrder, Unauthorized>;
@@ -542,6 +545,7 @@ export class Agents extends Context.Service<
       room?: HostMemory.Live | null,
       refusing?: string | null,
       refusingBuilds?: string | null,
+      allowsReservedBuilds?: boolean,
     ) => Effect.Effect<void, Unauthorized>;
     readonly usage: () => ReadonlyArray<AgentUsage>;
     /** How many of the project's jobs take slots of agents of `platforms` now, for queues that spill to agents (Slots `spill`). */
@@ -606,8 +610,14 @@ export const make = (
   /** When the hold was granted, or null while it waits. */
   const since = (h: Hold) => (typeof h.state === "object" ? h.state.since : null);
 
-  const diskWait = (h: Hold) =>
-    h.build && since(h) === null ? (seen.get(h.agent)?.refusingBuilds ?? null) : null;
+  const diskWait = (h: Hold) => {
+    if (!h.build || since(h) !== null) return null;
+    const known = seen.get(h.agent);
+
+    if (known === undefined || known.refusingBuilds === null) return null;
+
+    return known.refusing === null && known.allowsReservedBuilds ? null : known.refusingBuilds;
+  };
 
   const wakes = new Map<string, Wake>();
   /** When each agent last disconnected. */
@@ -677,6 +687,7 @@ export const make = (
       readonly builds: number;
       refusing: string | null;
       refusingBuilds: string | null;
+      allowsReservedBuilds: boolean;
     }
   >();
 
@@ -2037,7 +2048,12 @@ export const make = (
               const each = bytes(agent.each);
               const host = agent.host ?? null;
               const builds = Math.max(0, agent.builds ?? 0);
+              const refusing = agent.refusing ?? null;
               const refusingBuilds = agent.refusingBuilds ?? null;
+
+              const allowsReservedBuilds =
+                refusing === null && refusingBuilds !== null && agent.allowsReservedBuilds === true;
+
               const beforeBuilds = seen.get(auth.name)?.refusingBuilds ?? null;
 
               const live =
@@ -2061,8 +2077,9 @@ export const make = (
                 host,
                 live,
                 builds,
-                refusing: agent.refusing ?? null,
+                refusing,
                 refusingBuilds,
+                allowsReservedBuilds,
                 orders,
                 socket,
                 records: agent.records === true,
@@ -2100,8 +2117,9 @@ export const make = (
                 host,
                 live: live !== null,
                 builds,
-                refusing: agent.refusing ?? null,
+                refusing,
                 refusingBuilds,
+                allowsReservedBuilds,
               });
               const unknown = agent.running.filter((job) => !placed.has(job));
 
@@ -2136,7 +2154,7 @@ export const make = (
                 }) connected${connection.refusing === null ? "" : `; its host admits no jobs: ${connection.refusing}`}${
                   connection.refusingBuilds === null
                     ? ""
-                    : `; takes no builds: ${connection.refusingBuilds}`
+                    : `; takes no${connection.allowsReservedBuilds ? " ordinary" : ""} builds: ${connection.refusingBuilds}`
                 }`,
               );
               const woken = wakes.get(auth.name);
@@ -2221,24 +2239,45 @@ export const make = (
         ),
       );
     },
-    offer: (auth, slots, room, refusing = null, refusingBuilds = null) =>
+    offer: (
+      auth,
+      slots,
+      room,
+      refusing = null,
+      refusingBuilds = null,
+      allowsReservedBuilds = false,
+    ) =>
       check(auth).pipe(
         Effect.andThen(
           Effect.gen(function* () {
+            const now = yield* Clock.currentTimeMillis;
             const connection = connections.get(auth.name);
             const known = seen.get(auth.name);
 
             if (connection === undefined || known === undefined) return;
+
+            const allowsReserved =
+              refusing === null && refusingBuilds !== null && allowsReservedBuilds;
+
             const changed = connection.slots !== slots;
             const turned = connection.refusing !== refusing;
-            const buildsChanged = connection.refusingBuilds !== refusingBuilds;
             const buildsTurned = (connection.refusingBuilds === null) !== (refusingBuilds === null);
+            const reservedChanged = connection.allowsReservedBuilds !== allowsReserved;
 
-            if (!changed && !turned && !buildsChanged && connection.live === null) return;
+            // Apply the agent's admission state together before yielding so concurrent checks see no torn pair.
+            connection.refusing = refusing;
+            known.refusing = refusing;
+            connection.refusingBuilds = refusingBuilds;
+            known.refusingBuilds = refusingBuilds;
+            connection.allowsReservedBuilds = allowsReserved;
+            known.allowsReservedBuilds = allowsReserved;
+
+            if (connection.live !== null) connection.live = { sample: liveOf(room), at: now };
+
+            connection.slots = slots;
+            known.slots = slots;
 
             if (turned) {
-              connection.refusing = refusing;
-              known.refusing = refusing;
               yield* refusing === null
                 ? Effect.logInfo(`agent ${auth.name}'s host admits jobs again`)
                 : Effect.logWarning(`agent ${auth.name}'s host admits no jobs: ${refusing}`);
@@ -2251,15 +2290,12 @@ export const make = (
               );
             }
 
-            if (buildsChanged) {
-              connection.refusingBuilds = refusingBuilds;
-              known.refusingBuilds = refusingBuilds;
-            }
-
             if (buildsTurned) {
               yield* refusingBuilds === null
                 ? Effect.logInfo(`agent ${auth.name} takes builds again`)
-                : Effect.logWarning(`agent ${auth.name} takes no builds: ${refusingBuilds}`);
+                : Effect.logWarning(
+                    `agent ${auth.name} takes no${allowsReserved ? " ordinary" : ""} builds: ${refusingBuilds}`,
+                  );
               yield* tell(
                 connection.platform,
                 refusingBuilds === null
@@ -2267,19 +2303,19 @@ export const make = (
                   : `${auth.name} takes no builds: ${refusingBuilds}`,
                 true,
               );
+            } else if (reservedChanged && refusingBuilds !== null) {
+              yield* allowsReserved
+                ? Effect.logInfo(`agent ${auth.name} takes reserved builds again`)
+                : Effect.logWarning(
+                    `agent ${auth.name} takes no reserved builds: ${refusingBuilds}`,
+                  );
             }
 
-            if (connection.live !== null)
-              connection.live = { sample: liveOf(room), at: yield* Clock.currentTimeMillis };
-
-            if (changed) {
-              connection.slots = slots;
-              known.slots = slots;
-              yield* Effect.logInfo(`agent ${auth.name} offers ${slots} slots`);
-            }
+            if (changed) yield* Effect.logInfo(`agent ${auth.name} offers ${slots} slots`);
 
             // What is free changes all the time, so a job that waits for room looks again at every report.
-            if (changed || turned || buildsTurned || connection.live !== null) yield* assign;
+            if (changed || turned || buildsTurned || reservedChanged || connection.live !== null)
+              yield* assign;
           }),
         ),
       ),
@@ -2288,6 +2324,7 @@ export const make = (
       const drain = drained();
 
       return [...seen].map(([name, a]) => {
+        const { allowsReservedBuilds: _, ...summary } = a;
         const jobs = on(name);
         const slots = slotted(name);
 
@@ -2299,7 +2336,7 @@ export const make = (
 
         return {
           name,
-          ...a,
+          ...summary,
           leftAt: connections.has(name) ? null : (leftAt.get(name) ?? null),
           running: jobs.length,
           connected: connections.has(name),

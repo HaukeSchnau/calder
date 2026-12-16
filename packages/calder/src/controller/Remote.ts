@@ -26,8 +26,8 @@ export const agentHandlers = AgentRpcs.toLayer(
       exited: ({ token, name, job, code }) => agents.exited({ token, name }, job, code),
       system: ({ token, name, system }, { client }) =>
         agents.system({ token, name }, system, client.id),
-      offer: ({ token, name, slots, room, refusing, refusingBuilds }) =>
-        agents.offer({ token, name }, slots, room, refusing, refusingBuilds),
+      offer: ({ token, name, slots, room, refusing, refusingBuilds, allowsReservedBuilds }) =>
+        agents.offer({ token, name }, slots, room, refusing, refusingBuilds, allowsReservedBuilds),
     };
   }),
 );

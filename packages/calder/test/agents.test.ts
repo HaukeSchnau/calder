@@ -40,12 +40,14 @@ const connect = (
     builds,
     refusing = null,
     refusingBuilds = null,
+    allowsReservedBuilds,
     records,
   }: {
     records?: boolean;
     builds?: number;
     refusing?: string | null;
     refusingBuilds?: string | null;
+    allowsReservedBuilds?: boolean;
     memory?: number | null;
     each?: number | null;
     host?: string | null;
@@ -92,6 +94,7 @@ const connect = (
           ...(builds === undefined ? {} : { builds }),
           refusing,
           refusingBuilds,
+          ...(allowsReservedBuilds === undefined ? {} : { allowsReservedBuilds }),
           ...(records === undefined ? {} : { records }),
         },
         0,
@@ -1725,27 +1728,24 @@ describe("an agent below its build disk floor", () => {
   const floor = "20.0 GiB free on /nix/store, below the 50.0 GiB floor";
   const drv = "/nix/store/00000000000000000000000000000000-check.drv";
 
-  it.effect("a reserved Nix build waits for disk without tying up the host's memory", () =>
+  const name = "dev-hauke-tasks";
+  const claim = { project: "fleet", run: 0, expected: 0, memory: 5500 };
+
+  const startReserved = (agents: Agents.Agents["Service"], builds: Slots.Slots, label: string) =>
     Effect.gen(function* () {
-      const agents = Agents.make("key", 1);
-      const name = "dev-hauke-tasks";
-      yield* connect(agents, { name, builds: 2, memory: 8000, refusingBuilds: floor });
       const reasons: string[] = [];
-      const memory = Slots.hostGate({ live: () => ({ free: 3000, pressure: 0 }), each: 1000 });
-      const builds = Slots.make({ capacity: 1, memory });
-      const tasks = Slots.make({ capacity: 1, memory });
-      const claim = { project: "fleet", run: 0, expected: 0, memory: 5500 };
       const granted = Deferred.makeUnsafe<void>();
       const finish = Deferred.makeUnsafe<void>();
 
-      const run = Effect.forkChild(
+      const fiber = yield* Effect.forkChild(
         builds.with(
           claim,
           Effect.scoped(
             builds
               .aside(claim, (park, build) =>
-                agents.hold(name, 5500, {
+                agents.hold(name, claim.memory, {
                   build,
+                  label,
                   onWaiting: (reason) =>
                     Effect.andThen(
                       park,
@@ -1761,7 +1761,23 @@ describe("an agent below its build disk floor", () => {
         ),
       );
 
-      const drill = yield* run;
+      return { fiber, granted, finish, reasons };
+    });
+
+  it.effect("a reserved Nix build waits for disk without tying up the host's memory", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      yield* connect(agents, { name, builds: 2, memory: 8000, refusingBuilds: floor });
+      const memory = Slots.hostGate({ live: () => ({ free: 3000, pressure: 0 }), each: 1000 });
+      const builds = Slots.make({ capacity: 1, memory });
+      const tasks = Slots.make({ capacity: 1, memory });
+
+      const {
+        fiber: drill,
+        granted,
+        finish,
+        reasons,
+      } = yield* startReserved(agents, builds, "drill");
 
       yield* ticks;
       expect(yield* Deferred.isDone(granted)).toBe(false);
@@ -1798,7 +1814,7 @@ describe("an agent below its build disk floor", () => {
       expect(memory.reserved).toBe(0);
       expect(memory.admitted).toBe(0);
 
-      const cancelled = yield* run;
+      const { fiber: cancelled } = yield* startReserved(agents, builds, "cancelled");
       yield* ticks;
       const other = yield* Effect.forkChild(tasks.with({ ...claim, memory: 1000 }, Effect.never));
       yield* ticks;
@@ -1810,6 +1826,155 @@ describe("an agent below its build disk floor", () => {
       expect(memory.reserved).toBe(0);
       expect(memory.admitted).toBe(0);
       expect(builds.usage().running).toBe(0);
+    }),
+  );
+
+  it.effect("resumes only reserved builds above their lower floor while the host admits jobs", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+
+      const belowBoth =
+        "10.0 GiB free on /nix/store, below the 50.0 GiB floor (and 15.0 GiB reserved floor)";
+
+      const dev = yield* connect(agents, {
+        name,
+        platform: "x86_64-linux",
+        slots: 2,
+        builds: 2,
+        memory: 8000,
+        refusingBuilds: floor,
+        allowsReservedBuilds: true,
+      });
+
+      // Ordinary builds are still refused in the mid-band.
+      const ordinaryLog: Array<string> = [];
+
+      const ordinary = yield* Effect.forkChild(
+        agents.run({ id: "b-ord", token: "tb-ord" }, "x86_64-linux", {
+          build: drv,
+          onLog: (line) => Effect.sync(() => void ordinaryLog.push(line)),
+        }),
+      );
+
+      yield* ticks;
+      expect(dev.orders).toEqual([]);
+      expect(agents.usage().find((a) => a.name === name)).toMatchObject({
+        freeBuilds: 0,
+        refusingBuilds: floor,
+      });
+
+      // Reserved build proceeds in the mid-band and holds its RAM.
+      let liveFree = 20000;
+
+      const memory = Slots.hostGate({
+        live: () => ({ free: liveFree, pressure: 0 }),
+        each: 1000,
+      });
+
+      const builds = Slots.make({ capacity: 2, memory });
+      const tasks = Slots.make({ capacity: 1, memory });
+
+      const first = yield* startReserved(agents, builds, "vm-1");
+      yield* ticks;
+      expect(yield* Deferred.isDone(first.granted)).toBe(true);
+      expect(first.reasons).toEqual([]);
+      expect(agents.usage()[0]?.room).toBe(2500);
+      expect(memory.reserved).toBe(5500);
+
+      // A second reserved build waits for agent RAM while mid-band, then drops to disk wait when space
+      // falls below both floors (releasing controller RAM while the already-granted first build finishes).
+      const second = yield* startReserved(agents, builds, "vm-2");
+      yield* ticks;
+      expect(yield* Deferred.isDone(second.granted)).toBe(false);
+      expect(memory.reserved).toBe(11000);
+
+      yield* agents.offer(auth(name), 2, null, null, belowBoth, false);
+      yield* ticks;
+      expect(second.reasons.at(-1)).toBe(`${name} takes no builds: ${belowBoth}`);
+      // First build still holds its 5500 on controller and agent; second build released controller and agent RAM.
+      expect(agents.usage()[0]?.room).toBe(2500);
+      expect(memory.reserved).toBe(5500);
+
+      // First build finishes; second still stays in disk wait because disk is below both floors.
+      yield* Deferred.succeed(first.finish, undefined);
+      yield* Fiber.join(first.fiber);
+      yield* ticks;
+      expect(yield* Deferred.isDone(second.granted)).toBe(false);
+      expect(memory.reserved).toBe(0);
+      expect(memory.admitted).toBe(0);
+      expect(agents.usage()[0]?.room).toBe(8000);
+
+      // Controller task runs while second build is in disk wait, plus a queued task behind it.
+      liveFree = 3000;
+
+      const runningTask = yield* Effect.forkChild(
+        tasks.with({ ...claim, memory: 1000 }, Effect.never),
+      );
+
+      yield* ticks;
+      expect(tasks.usage().running).toBe(1);
+
+      const queuedTask = yield* Effect.forkChild(
+        tasks.with({ ...claim, memory: 1000 }, Effect.never),
+      );
+
+      yield* ticks;
+      expect(tasks.usage().waiting).toBe(1);
+
+      // Recovery to mid-band without changing general refusal state (refusingBuilds remains non-null,
+      // even with the exact same string): wakes reserved build without starting or logging ordinary builds.
+      yield* agents.offer(auth(name), 2, null, null, belowBoth, true);
+      yield* ticks;
+      expect(ordinaryLog).toEqual([]);
+      expect(dev.orders).toEqual([]);
+      expect(yield* Deferred.isDone(second.granted)).toBe(false);
+      expect(second.reasons.at(-1)).toBe("room on the controller after the build disk wait");
+
+      // If space drops back below both during controller RAM recovery, vm-2 returns to disk wait.
+      yield* agents.offer(auth(name), 2, null, null, belowBoth, false);
+      yield* ticks;
+      expect(second.reasons.at(-1)).toBe(`${name} takes no builds: ${belowBoth}`);
+      expect(memory.recovering.size).toBe(0);
+
+      // Space recovers to mid-band again; finishing runningTask hands the next memory opening to vm-2.
+      yield* agents.offer(auth(name), 2, null, null, floor, true);
+      yield* ticks;
+      expect(yield* Deferred.isDone(second.granted)).toBe(false);
+      yield* Fiber.interrupt(runningTask);
+      yield* ticks;
+      expect(memory.reserved).toBe(5500);
+      expect(tasks.usage().running).toBe(0);
+      // Next wakeCheck grants vm-2 while ordinary builds remain refused.
+      yield* later("15 seconds");
+      expect(yield* Deferred.isDone(second.granted)).toBe(true);
+      expect(dev.orders).toEqual([]);
+      expect(ordinaryLog).toEqual([]);
+
+      yield* Deferred.succeed(second.finish, undefined);
+      yield* Fiber.join(second.fiber);
+      yield* ticks;
+      expect(tasks.usage().running).toBe(1);
+      yield* Fiber.interrupt(queuedTask);
+
+      // Task refusal (refusing !== null) is never overridden even if allowsReservedBuilds is sent true.
+      yield* agents.offer(auth(name), 0, null, "AC power unavailable", floor, true);
+      yield* ticks;
+      const third = yield* startReserved(agents, builds, "vm-3");
+      yield* ticks;
+      expect(yield* Deferred.isDone(third.granted)).toBe(false);
+      expect(third.reasons).toEqual([`${name} takes no builds: ${floor}`]);
+      expect(memory.reserved).toBe(0);
+      expect(agents.usage()[0]).toMatchObject({ free: 0, freeBuilds: 0 });
+
+      // Once task refusal clears while still mid-band, vm-3 proceeds while ordinary builds still wait.
+      yield* agents.offer(auth(name), 2, null, null, floor, true);
+      yield* ticks;
+      expect(yield* Deferred.isDone(third.granted)).toBe(true);
+      expect(dev.orders).toEqual([]);
+
+      yield* Deferred.succeed(third.finish, undefined);
+      yield* Fiber.join(third.fiber);
+      yield* Fiber.interrupt(ordinary);
     }),
   );
 

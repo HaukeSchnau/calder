@@ -50,7 +50,7 @@ const systemEvery = "1 minute";
 /** How often an agent with an admission command asks whether its host admits jobs (`refusal`). */
 const admissionEvery = "30 seconds";
 
-/** How often an agent with `--build-min-free` checks free space on `/nix/store` (`buildDiskRefusal`). */
+/** How often an agent with `--build-min-free` checks free space on `/nix/store` (`buildDiskState`). */
 const buildDiskEvery = "30 seconds";
 
 const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
@@ -66,21 +66,47 @@ export const freeDisk = (path = "/nix/store"): number | null => {
   }
 };
 
+export interface BuildDiskState {
+  readonly refusingBuilds: string | null;
+  readonly allowsReservedBuilds: boolean;
+}
+
 /**
- * Why the host takes no new Nix builds now (`calder agent --build-min-free`), or null when `minFree`
- * is unset, enough space is free, or the filesystem can't be read.
+ * Disk gate state for new Nix builds (`--build-min-free` and optional lower `--reserved-build-min-free`)
+ * from one filesystem sample. Unset `minFree` or an unreadable filesystem admits builds as before;
+ * `allowsReservedBuilds` is true only when ordinary builds are refused and an explicit lower
+ * `reservedMinFree` is still satisfied.
  */
-export const buildDiskRefusal = (
+export const buildDiskState = (
   minFree: number | null,
+  reservedMinFree: number | null = null,
   path = "/nix/store",
   readFree: (path: string) => number | null = freeDisk,
-): string | null => {
-  if (minFree === null || !Number.isSafeInteger(minFree) || minFree <= 0) return null;
+): BuildDiskState => {
+  if (minFree === null || !Number.isSafeInteger(minFree) || minFree <= 0)
+    return { refusingBuilds: null, allowsReservedBuilds: false };
   const free = readFree(path);
 
-  if (free === null || !Number.isFinite(free) || free >= minFree) return null;
+  if (free === null || !Number.isFinite(free) || free >= minFree)
+    return { refusingBuilds: null, allowsReservedBuilds: false };
 
-  return `${gib(Math.max(0, free))} free on ${path}, below the ${gib(minFree)} floor`;
+  const hasReservedFloor =
+    reservedMinFree !== null &&
+    Number.isSafeInteger(reservedMinFree) &&
+    reservedMinFree > 0 &&
+    reservedMinFree < minFree;
+
+  const allowsReservedBuilds = hasReservedFloor && free >= reservedMinFree;
+
+  const suffix =
+    hasReservedFloor && !allowsReservedBuilds
+      ? ` (and ${gib(reservedMinFree)} reserved floor)`
+      : "";
+
+  return {
+    refusingBuilds: `${gib(Math.max(0, free))} free on ${path}, below the ${gib(minFree)} floor${suffix}`,
+    allowsReservedBuilds,
+  };
 };
 
 const blocked = Schema.decodeUnknownOption(
@@ -197,6 +223,11 @@ export interface Options {
    * this the agent skips new builds while running builds, normal jobs, evaluations and deploys go on.
    */
   readonly buildMinFree: number | null;
+  /**
+   * Lower minimum free bytes on `/nix/store` for controller Nix builds holding a reservation on this
+   * host (`calder agent --reserved-build-min-free`), when `buildMinFree` is set higher.
+   */
+  readonly reservedBuildMinFree: number | null;
 }
 
 /**
@@ -602,18 +633,35 @@ export const run = (options: Options) =>
 
     const buildMinFree = builds > 0 ? options.buildMinFree : null;
 
-    let refusingBuilds: string | null = null;
+    const reservedBuildMinFree = options.reservedBuildMinFree;
+
+    let buildDisk: BuildDiskState = { refusingBuilds: null, allowsReservedBuilds: false };
+
+    const buildDiskNow = (): BuildDiskState => ({
+      refusingBuilds: buildDisk.refusingBuilds,
+      allowsReservedBuilds: refusing === null && buildDisk.allowsReservedBuilds,
+    });
 
     const refreshBuildDisk = () =>
       Effect.gen(function* () {
         if (buildMinFree === null) return;
-        const now = buildDiskRefusal(buildMinFree);
+        const prev = buildDisk;
+        const next = buildDiskState(buildMinFree, reservedBuildMinFree);
+        buildDisk = next;
 
-        if ((now === null) !== (refusingBuilds === null))
-          yield* now === null
+        if ((next.refusingBuilds === null) !== (prev.refusingBuilds === null))
+          yield* next.refusingBuilds === null
             ? Effect.logInfo("the host takes builds again")
-            : Effect.logWarning(`the host takes no builds: ${now}`);
-        refusingBuilds = now;
+            : Effect.logWarning(
+                `the host takes no${next.allowsReservedBuilds ? " ordinary" : ""} builds: ${next.refusingBuilds}`,
+              );
+        else if (
+          next.refusingBuilds !== null &&
+          next.allowsReservedBuilds !== prev.allowsReservedBuilds
+        )
+          yield* next.allowsReservedBuilds
+            ? Effect.logInfo("the host takes reserved builds again")
+            : Effect.logWarning(`the host takes no reserved builds: ${next.refusingBuilds}`);
       });
 
     // Whether it admits by its host's memory, as the controller decides it too.
@@ -832,7 +880,7 @@ export const run = (options: Options) =>
         const slots = offerNow();
 
         if (slots === offering && headroom === null) return;
-        yield* client.offer({ ...auth, slots, room: room(), refusing, refusingBuilds });
+        yield* client.offer({ ...auth, slots, room: room(), refusing, ...buildDiskNow() });
         offering = slots;
       }).pipe(
         Effect.ignore,
@@ -845,7 +893,13 @@ export const run = (options: Options) =>
       yield* Effect.gen(function* () {
         yield* refreshBuildDisk();
         offering = offerNow();
-        yield* client.offer({ ...auth, slots: offering, room: room(), refusing, refusingBuilds });
+        yield* client.offer({
+          ...auth,
+          slots: offering,
+          room: room(),
+          refusing,
+          ...buildDiskNow(),
+        });
       }).pipe(Effect.ignore, Effect.repeat(Schedule.spaced(buildDiskEvery)), Effect.forkScoped);
     }
 
@@ -867,14 +921,21 @@ export const run = (options: Options) =>
 
       yield* Effect.gen(function* () {
         const now = yield* refusal(command);
+        const prev = refusing;
+        refusing = now;
+        offering = offerNow();
 
-        if (now !== refusing)
+        if (now !== prev)
           yield* now === null
             ? Effect.logInfo("the host admits jobs again")
             : Effect.logWarning(`the host admits no jobs: ${now}`);
-        refusing = now;
-        offering = offerNow();
-        yield* client.offer({ ...auth, slots: offering, room: room(), refusing, refusingBuilds });
+        yield* client.offer({
+          ...auth,
+          slots: offering,
+          room: room(),
+          refusing,
+          ...buildDiskNow(),
+        });
       }).pipe(Effect.ignore, Effect.repeat(Schedule.spaced(admissionEvery)), Effect.forkScoped);
     }
 
@@ -887,7 +948,7 @@ export const run = (options: Options) =>
           : `, deploying ${options.deploys.host} with ${options.deploys.switch}`) +
         (builds === 0
           ? ""
-          : `, building ${builds} at once${buildMinFree === null ? "" : ` while ${gib(buildMinFree)} is free`} and publishing with ${options.publish}`),
+          : `, building ${builds} at once${buildMinFree === null ? "" : ` while ${gib(buildMinFree)} is free${reservedBuildMinFree === null ? "" : ` (${gib(reservedBuildMinFree)} for reserved builds)`}`} and publishing with ${options.publish}`),
     );
 
     return yield* Effect.gen(function* () {
@@ -921,7 +982,7 @@ export const run = (options: Options) =>
           room: room(),
           builds,
           refusing,
-          refusingBuilds,
+          ...buildDiskNow(),
         })
         .pipe(Stream.runForEach(obey));
     }).pipe(

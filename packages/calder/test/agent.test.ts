@@ -140,38 +140,64 @@ describe("Agent", () => {
       }).pipe(Effect.provide(BunServices.layer)),
   );
 
-  it("checks free disk against the build floor, recovers when space returns, and admits when unset or unreadable", () => {
+  it("uses one disk sample for both build thresholds and skips it when disabled", () => {
     const GiB = 1024 ** 3;
     const floor = 50 * GiB;
-    let free: number | null = 20 * GiB;
-    const read = () => free;
+    const lower = 15 * GiB;
+    const open = { refusingBuilds: null, allowsReservedBuilds: false };
+    let reads = 0;
 
-    expect(Agent.buildDiskRefusal(null, "/nix/store", read)).toBeNull();
-    expect(Agent.buildDiskRefusal(0, "/nix/store", read)).toBeNull();
-    expect(Agent.buildDiskRefusal(-1, "/nix/store", read)).toBeNull();
-    expect(Agent.buildDiskRefusal(floor, "/nix/store", read)).toBe(
-      "20.0 GiB free on /nix/store, below the 50.0 GiB floor",
-    );
+    const sample = (min: number | null, reserved: number | null, free: number | null) => {
+      const before = reads;
 
-    free = floor;
-    expect(Agent.buildDiskRefusal(floor, "/nix/store", read)).toBeNull();
+      const result = Agent.buildDiskState(min, reserved, "/nix/store", () => {
+        reads++;
 
-    free = 60 * GiB;
-    expect(Agent.buildDiskRefusal(floor, "/nix/store", read)).toBeNull();
+        return free;
+      });
 
-    free = null;
-    expect(Agent.buildDiskRefusal(floor, "/nix/store", read)).toBeNull();
+      expect(reads - before).toBe(min !== null && min > 0 ? 1 : 0);
 
-    const dir = tmpdir();
-    const available = Agent.freeDisk(dir);
-    expect(available).toEqual(expect.any(Number));
-    expect(available!).toBeGreaterThan(0);
-    expect(Agent.buildDiskRefusal(1, dir)).toBeNull();
-    expect(Agent.buildDiskRefusal(Number.MAX_SAFE_INTEGER, dir)).toContain(`free on ${dir}, below`);
-    expect(Agent.freeDisk("/nonexistent/calder-disk-check")).toBeNull();
+      return result;
+    };
+
+    for (const disabled of [null, 0, -1]) expect(sample(disabled, lower, 0)).toEqual(open);
+
+    for (const available of [null, floor, 60 * GiB])
+      expect(sample(floor, lower, available)).toEqual(open);
+
+    const reason = "20.0 GiB free on /nix/store, below the 50.0 GiB floor";
+
+    for (const reserved of [null, floor, 60 * GiB])
+      expect(sample(floor, reserved, 20 * GiB)).toEqual({
+        refusingBuilds: reason,
+        allowsReservedBuilds: false,
+      });
+
+    expect(sample(floor, lower, 20 * GiB)).toEqual({
+      refusingBuilds: reason,
+      allowsReservedBuilds: true,
+    });
+    expect(sample(floor, lower, lower).allowsReservedBuilds).toBe(true);
+    expect(sample(floor, lower, lower - 1)).toEqual({
+      refusingBuilds: expect.stringContaining("15.0 GiB reserved floor"),
+      allowsReservedBuilds: false,
+    });
   });
 
-  it("defaults refusingBuilds to null for older agents and controllers during rolling upgrades", () => {
+  it("reads available disk on a real filesystem and admits when it cannot read it", () => {
+    const dir = tmpdir();
+    expect(Agent.freeDisk(dir)).toBeGreaterThan(0);
+    expect(Agent.buildDiskState(1, null, dir).refusingBuilds).toBeNull();
+    expect(Agent.buildDiskState(Number.MAX_SAFE_INTEGER, null, dir).refusingBuilds).toContain(
+      `free on ${dir}, below`,
+    );
+    expect(
+      Agent.buildDiskState(1, null, "/nonexistent/calder-disk-check").refusingBuilds,
+    ).toBeNull();
+  });
+
+  it("defaults refusingBuilds and allowsReservedBuilds safely for rolling upgrades", () => {
     const work = decodeWork({
       token: "t",
       name: "tower",
@@ -183,14 +209,39 @@ describe("Agent", () => {
     });
 
     expect(work.refusingBuilds).toBeNull();
+    expect(work.allowsReservedBuilds).toBe(false);
 
     const offer = decodeOffer({
       token: "t",
       name: "tower",
       slots: 2,
+      refusingBuilds: "20.0 GiB free on /nix/store, below the 50.0 GiB floor",
     });
 
-    expect(offer.refusingBuilds).toBeNull();
+    expect(offer.refusingBuilds).toBe("20.0 GiB free on /nix/store, below the 50.0 GiB floor");
+    expect(offer.allowsReservedBuilds).toBe(false);
+
+    // Older controllers without allowsReservedBuilds ignore the extra field and still see refusingBuilds.
+    const olderOfferSchema = Schema.Struct({
+      token: Schema.String,
+      name: Schema.String,
+      slots: Schema.Number,
+      refusingBuilds: Schema.NullOr(Schema.String).pipe(
+        Schema.withDecodingDefaultKey(Effect.succeed<string | null>(null)),
+      ),
+    });
+
+    const olderDecoded = Schema.decodeUnknownSync(olderOfferSchema)({
+      token: "t",
+      name: "dev-hauke-tasks",
+      slots: 2,
+      refusingBuilds: "20.0 GiB free on /nix/store, below the 50.0 GiB floor",
+      allowsReservedBuilds: true,
+    });
+
+    expect(olderDecoded.refusingBuilds).toBe(
+      "20.0 GiB free on /nix/store, below the 50.0 GiB floor",
+    );
 
     const overview = decodeOverview({
       seq: 1,
