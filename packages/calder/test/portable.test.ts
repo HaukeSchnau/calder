@@ -70,6 +70,7 @@ const agent = (
   first: false,
   stale: false,
   refusing: null,
+  refusingBuilds: null,
   leftAt: null,
   live: false,
   host: null,

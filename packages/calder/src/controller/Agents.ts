@@ -67,6 +67,8 @@ interface Connection {
   readonly builds: number;
   /** Why its host admits no job now (`calder agent --admission`), or null: it then takes only deploys. */
   refusing: string | null;
+  /** Why its host takes no new Nix builds now (`calder agent --build-min-free`), or null: other jobs still run there. */
+  refusingBuilds: string | null;
   readonly orders: Queue.Queue<AgentOrder, Unauthorized | Cause.Done>;
   /** The socket its `work` call came on (Effect RPC's client id, which rises within a controller run). */
   readonly socket: number;
@@ -254,6 +256,8 @@ export interface AgentUsage {
   readonly builds: number;
   /** Why its host admits no job now, or null. It then offers no slots and takes only deploys. */
   readonly refusing: string | null;
+  /** Why its host takes no new Nix builds now, or null. It then offers no build slots while other jobs go on. */
+  readonly refusingBuilds: string | null;
   /** When it last disconnected, while it is away; null while connected or not seen leaving. */
   readonly leftAt: number | null;
   /** How many jobs it would take right now: none while it is away, refusing, behind or stopping a worker. */
@@ -508,6 +512,7 @@ export class Agents extends Context.Service<
         readonly room?: HostMemory.Live | null;
         readonly builds?: number;
         readonly refusing?: string | null;
+        readonly refusingBuilds?: string | null;
       },
       socket: number,
     ) => Stream.Stream<AgentOrder, Unauthorized>;
@@ -527,12 +532,13 @@ export class Agents extends Context.Service<
       system: HostSystem | null,
       socket: number,
     ) => Effect.Effect<void, Unauthorized>;
-    /** `refusing` says why the agent's host admits no job now; it then takes only deploys. */
+    /** `refusing` says why the agent's host admits no job now (takes only deploys); `refusingBuilds` why it skips new builds. */
     readonly offer: (
       auth: { readonly token: string; readonly name: string },
       slots: number,
       room?: HostMemory.Live | null,
       refusing?: string | null,
+      refusingBuilds?: string | null,
     ) => Effect.Effect<void, Unauthorized>;
     readonly usage: () => ReadonlyArray<AgentUsage>;
     /** How many of the project's jobs take slots of agents of `platforms` now, for queues that spill to agents (Slots `spill`). */
@@ -663,6 +669,7 @@ export const make = (
       readonly live: boolean;
       readonly builds: number;
       refusing: string | null;
+      refusingBuilds: string | null;
     }
   >();
 
@@ -1326,6 +1333,7 @@ export const make = (
     // Nix's daemon builds it, outside the agent's jobs and their memory.
     if (waiter.build !== null)
       return (
+        c.refusingBuilds === null &&
         runsKind(c, waiter) &&
         c.compatibility === version &&
         building(c.name) < c.builds &&
@@ -1528,13 +1536,15 @@ export const make = (
   /** Agents with workers adopted at the start that hadn't connected then, whose grace runs (`away`). */
   const absent = new Set<string>();
 
-  /** Why each agent `of` would take nothing now: its host admits no jobs, or it is away. */
+  /** Why each agent `of` would take nothing now: its host admits no jobs, takes no builds, or it is away. */
   const unavailable = (
     of: (a: {
       readonly platform: string;
       readonly evaluator: boolean;
       readonly evaluates: boolean;
+      readonly builds: number;
     }) => boolean,
+    build = false,
   ) =>
     [...seen].flatMap(([name, a]) =>
       !of(a)
@@ -1545,7 +1555,9 @@ export const make = (
             : [`${name} is away`]
           : a.refusing !== null
             ? [`${name}'s host admits no jobs: ${a.refusing}`]
-            : [],
+            : build && a.refusingBuilds !== null
+              ? [`${name} takes no builds: ${a.refusingBuilds}`]
+              : [],
     );
 
   /**
@@ -1583,7 +1595,10 @@ export const make = (
               ? []
               : [wake.failure ?? `waking ${s.name}`];
           }),
-          ...unavailable((a) => a.platform === platform && !a.evaluator),
+          ...unavailable(
+            (a) => a.platform === platform && !a.evaluator && (!build || a.builds > 0),
+            build,
+          ),
         ].join("; ");
 
   /** What a deploy of `host` waits for: its agent, as it is now. */
@@ -1598,9 +1613,15 @@ export const make = (
   };
 
   /** Tells the jobs that wait for `platform` what happened, and what they wait for now. */
-  const tell = (platform: string, text: string) =>
+  const tell = (platform: string, text: string, buildsOnly = false) =>
     Effect.forEach(
-      waiters.filter((w) => w.platform === platform && !w.evaluation && w.host === null),
+      waiters.filter(
+        (w) =>
+          w.platform === platform &&
+          !w.evaluation &&
+          w.host === null &&
+          (!buildsOnly || w.build !== null),
+      ),
       (w) =>
         Effect.suspend(() =>
           // A job an agent took meanwhile no longer waits.
@@ -1981,6 +2002,8 @@ export const make = (
               const each = bytes(agent.each);
               const host = agent.host ?? null;
               const builds = Math.max(0, agent.builds ?? 0);
+              const refusingBuilds = agent.refusingBuilds ?? null;
+              const beforeBuilds = seen.get(auth.name)?.refusingBuilds ?? null;
 
               const live =
                 headroom === null
@@ -2004,6 +2027,7 @@ export const make = (
                 live,
                 builds,
                 refusing: agent.refusing ?? null,
+                refusingBuilds,
                 orders,
                 socket,
                 records: agent.records === true,
@@ -2042,6 +2066,7 @@ export const make = (
                 live: live !== null,
                 builds,
                 refusing: agent.refusing ?? null,
+                refusingBuilds,
               });
               const unknown = agent.running.filter((job) => !placed.has(job));
 
@@ -2073,7 +2098,11 @@ export const make = (
                   evaluating ? ", evaluates" : ""
                 }${builds === 0 ? "" : `, ${builds} builds`}${pools.some(sandboxed) ? ", pull requests sandboxed" : ""}${
                   deploys === null ? "" : `, deploys ${deploys}`
-                }) connected${connection.refusing === null ? "" : `; its host admits no jobs: ${connection.refusing}`}`,
+                }) connected${connection.refusing === null ? "" : `; its host admits no jobs: ${connection.refusing}`}${
+                  connection.refusingBuilds === null
+                    ? ""
+                    : `; takes no builds: ${connection.refusingBuilds}`
+                }`,
               );
               const woken = wakes.get(auth.name);
 
@@ -2099,7 +2128,17 @@ export const make = (
 
               // It may have come back without the builds it took before, or of another version.
               yield* unbuildable;
+
+              if (beforeBuilds !== null && refusingBuilds === null)
+                yield* tell(agent.platform, `${auth.name} takes builds again`, true);
               yield* assign;
+
+              if (beforeBuilds === null && refusingBuilds !== null)
+                yield* tell(
+                  agent.platform,
+                  `${auth.name} takes no builds: ${refusingBuilds}`,
+                  true,
+                );
               yield* Effect.addFinalizer(() =>
                 Effect.gen(function* () {
                   // Read first: between taking the connection away and recording when, nothing may run, or
@@ -2147,7 +2186,7 @@ export const make = (
         ),
       );
     },
-    offer: (auth, slots, room, refusing = null) =>
+    offer: (auth, slots, room, refusing = null, refusingBuilds = null) =>
       check(auth).pipe(
         Effect.andThen(
           Effect.gen(function* () {
@@ -2157,8 +2196,10 @@ export const make = (
             if (connection === undefined || known === undefined) return;
             const changed = connection.slots !== slots;
             const turned = connection.refusing !== refusing;
+            const buildsChanged = connection.refusingBuilds !== refusingBuilds;
+            const buildsTurned = (connection.refusingBuilds === null) !== (refusingBuilds === null);
 
-            if (!changed && !turned && connection.live === null) return;
+            if (!changed && !turned && !buildsChanged && connection.live === null) return;
 
             if (turned) {
               connection.refusing = refusing;
@@ -2175,6 +2216,24 @@ export const make = (
               );
             }
 
+            if (buildsChanged) {
+              connection.refusingBuilds = refusingBuilds;
+              known.refusingBuilds = refusingBuilds;
+            }
+
+            if (buildsTurned) {
+              yield* refusingBuilds === null
+                ? Effect.logInfo(`agent ${auth.name} takes builds again`)
+                : Effect.logWarning(`agent ${auth.name} takes no builds: ${refusingBuilds}`);
+              yield* tell(
+                connection.platform,
+                refusingBuilds === null
+                  ? `${auth.name} takes builds again`
+                  : `${auth.name} takes no builds: ${refusingBuilds}`,
+                true,
+              );
+            }
+
             if (connection.live !== null)
               connection.live = { sample: liveOf(room), at: yield* Clock.currentTimeMillis };
 
@@ -2185,7 +2244,7 @@ export const make = (
             }
 
             // What is free changes all the time, so a job that waits for room looks again at every report.
-            yield* assign;
+            if (changed || turned || buildsTurned || connection.live !== null) yield* assign;
           }),
         ),
       ),
@@ -2212,7 +2271,8 @@ export const make = (
           graced: graced.has(name),
           current: a.compatibility === version,
           free: taking ? Math.max(0, a.slots - slots.length) : 0,
-          freeBuilds: taking ? Math.max(0, a.builds - building(name)) : 0,
+          freeBuilds:
+            taking && a.refusingBuilds === null ? Math.max(0, a.builds - building(name)) : 0,
           // As `fits` sees it: what the waiting holds and the oldest waiting job keep is no job's room.
           room:
             a.memory === null && !a.live

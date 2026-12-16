@@ -754,6 +754,14 @@ const refusing = Schema.NullOr(Schema.String).pipe(
 );
 
 /**
+ * Why the agent's host takes no new Nix builds now (`calder agent --build-min-free`), or null; older
+ * agents send none. Other jobs, evaluations and deploys still run there.
+ */
+const refusingBuilds = Schema.NullOr(Schema.String).pipe(
+  Schema.withDecodingDefaultKey(Effect.succeed<string | null>(null)),
+);
+
+/**
  * What a host runs (`running`) and boots (`profile`), as store paths, with its record of its deploys'
  * switches read just before them (Deploy `reading`): whether one is under way, and the jobs whose workers
  * ended last. Older agents send neither, and older controllers ignore them.
@@ -866,6 +874,7 @@ export class AgentRpcs extends RpcGroup.make(
        */
       builds: Schema.Int.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
       refusing,
+      refusingBuilds,
     },
     success: AgentOrder,
     error: Unauthorized,
@@ -884,11 +893,12 @@ export class AgentRpcs extends RpcGroup.make(
     error: Unauthorized,
   }),
   /**
-   * How many jobs the agent takes from now on, its host's memory now, and why its host admits none, if it
-   * doesn't; workers already running go on. An older controller ignores `room` and `refusing`.
+   * How many jobs the agent takes from now on, its host's memory now, and why its host admits none or
+   * skips new builds, if it doesn't; workers already running go on. An older controller ignores `room`,
+   * `refusing` and `refusingBuilds`.
    */
   Rpc.make("offer", {
-    payload: { ...agentAuth, slots: Schema.Number, room, refusing },
+    payload: { ...agentAuth, slots: Schema.Number, room, refusing, refusingBuilds },
     error: Unauthorized,
   }),
 ) {}

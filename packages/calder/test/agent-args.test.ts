@@ -158,4 +158,29 @@ describe.skipIf(!bun)("the command lines the hosts start their agents with", () 
       ).toBe(true);
     }
   }, 60_000);
+
+  it("reads CALDER_BUILD_MIN_FREE and validates --build-min-free as positive bytes", async () => {
+    const base = [
+      main,
+      "agent",
+      "--url",
+      "http://127.0.0.1:9",
+      "--token-file",
+      "/nonexistent",
+      ...hosts["agent.nix with fleet's memory budget, as tower's"]!,
+    ];
+
+    const fromEnv = await run("bun", base, {
+      env: { ...process.env, CALDER_BUILD_MIN_FREE: "53687091200" },
+      timeout: 60_000,
+    }).catch((e: { stdout: string; stderr: string }) => `${e.stdout}${e.stderr}`);
+
+    expect(fromEnv).toMatch(/ENOENT: no such file or directory, open '\/nonexistent'/);
+
+    const invalid = await run("bun", [...base, "--build-min-free", "0"], {
+      timeout: 60_000,
+    }).catch((e: { stdout: string; stderr: string }) => `${e.stdout}${e.stderr}`);
+
+    expect(invalid).toContain("--build-min-free is bytes above 0");
+  }, 60_000);
 });

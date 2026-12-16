@@ -19,6 +19,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statfsSync,
   writeFileSync,
 } from "node:fs";
 import { hostname } from "node:os";
@@ -48,6 +49,39 @@ const systemEvery = "1 minute";
 
 /** How often an agent with an admission command asks whether its host admits jobs (`refusal`). */
 const admissionEvery = "30 seconds";
+
+/** How often an agent with `--build-min-free` checks free space on `/nix/store` (`buildDiskRefusal`). */
+const buildDiskEvery = "30 seconds";
+
+const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+
+/** Bytes available to unprivileged users on `path`'s filesystem, or null when it can't be read. */
+export const freeDisk = (path = "/nix/store"): number | null => {
+  try {
+    const stats = statfsSync(path);
+
+    return stats.bavail * stats.bsize;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Why the host takes no new Nix builds now (`calder agent --build-min-free`), or null when `minFree`
+ * is unset, enough space is free, or the filesystem can't be read.
+ */
+export const buildDiskRefusal = (
+  minFree: number | null,
+  path = "/nix/store",
+  readFree: (path: string) => number | null = freeDisk,
+): string | null => {
+  if (minFree === null || !Number.isSafeInteger(minFree) || minFree <= 0) return null;
+  const free = readFree(path);
+
+  if (free === null || !Number.isFinite(free) || free >= minFree) return null;
+
+  return `${gib(Math.max(0, free))} free on ${path}, below the ${gib(minFree)} floor`;
+};
 
 const blocked = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ blocked_reasons: Schema.Array(Schema.String) })),
@@ -158,6 +192,11 @@ export interface Options {
    * `publish`), so its credentials stay with the agent; one the agent starts itself runs it.
    */
   readonly publish: string | null;
+  /**
+   * Minimum free bytes on `/nix/store` to take new Nix builds (`calder agent --build-min-free`): below
+   * this the agent skips new builds while running builds, normal jobs, evaluations and deploys go on.
+   */
+  readonly buildMinFree: number | null;
 }
 
 /**
@@ -559,6 +598,30 @@ export const run = (options: Options) =>
     const offerNow = () => (refusing === null ? offered() : 0);
     let offering = offerNow();
 
+    const builds = options.publish === null ? 0 : options.builds;
+
+    const buildMinFree =
+      builds > 0 &&
+      options.buildMinFree !== null &&
+      Number.isSafeInteger(options.buildMinFree) &&
+      options.buildMinFree > 0
+        ? options.buildMinFree
+        : null;
+
+    let refusingBuilds: string | null = null;
+
+    const refreshBuildDisk = () =>
+      Effect.gen(function* () {
+        if (buildMinFree === null) return;
+        const now = buildDiskRefusal(buildMinFree);
+
+        if ((now === null) !== (refusingBuilds === null))
+          yield* now === null
+            ? Effect.logInfo("the host takes builds again")
+            : Effect.logWarning(`the host takes no builds: ${now}`);
+        refusingBuilds = now;
+      });
+
     // Whether it admits by its host's memory, as the controller decides it too.
     const headroom = HostMemory.headroomOf(options.headroom);
     const room = () => (headroom === null ? null : HostMemory.now(headroom));
@@ -771,16 +834,25 @@ export const run = (options: Options) =>
 
     if (options.slotsFile !== null || headroom !== null) {
       yield* Effect.gen(function* () {
+        if (headroom !== null) yield* refreshBuildDisk();
         const slots = offerNow();
 
         if (slots === offering && headroom === null) return;
-        yield* client.offer({ ...auth, slots, room: room(), refusing });
+        yield* client.offer({ ...auth, slots, room: room(), refusing, refusingBuilds });
         offering = slots;
       }).pipe(
         Effect.ignore,
         Effect.repeat(Schedule.spaced(headroom === null ? "10 seconds" : reportEvery)),
         Effect.forkScoped,
       );
+    }
+
+    if (buildMinFree !== null && headroom === null) {
+      yield* Effect.gen(function* () {
+        yield* refreshBuildDisk();
+        offering = offerNow();
+        yield* client.offer({ ...auth, slots: offering, room: room(), refusing, refusingBuilds });
+      }).pipe(Effect.ignore, Effect.repeat(Schedule.spaced(buildDiskEvery)), Effect.forkScoped);
     }
 
     const hostSystem = () =>
@@ -808,7 +880,7 @@ export const run = (options: Options) =>
             : Effect.logWarning(`the host admits no jobs: ${now}`);
         refusing = now;
         offering = offerNow();
-        yield* client.offer({ ...auth, slots: offering, room: room(), refusing });
+        yield* client.offer({ ...auth, slots: offering, room: room(), refusing, refusingBuilds });
       }).pipe(Effect.ignore, Effect.repeat(Schedule.spaced(admissionEvery)), Effect.forkScoped);
     }
 
@@ -819,15 +891,16 @@ export const run = (options: Options) =>
         (options.deploys === null
           ? ""
           : `, deploying ${options.deploys.host} with ${options.deploys.switch}`) +
-        (options.builds === 0 || options.publish === null
+        (builds === 0
           ? ""
-          : `, building ${options.builds} at once and publishing with ${options.publish}`),
+          : `, building ${builds} at once${buildMinFree === null ? "" : ` while ${gib(buildMinFree)} is free`} and publishing with ${options.publish}`),
     );
 
     return yield* Effect.gen(function* () {
       // Asked before it connects, since a refusal that reaches the controller only by `offer` comes after
       // the backlog that waited for the agent has landed on it.
       if (options.admission !== null) refusing = yield* refusal(options.admission);
+      yield* refreshBuildDisk();
       offering = offerNow();
 
       return yield* client
@@ -852,8 +925,9 @@ export const run = (options: Options) =>
           headroom,
           reach: options.reach,
           room: room(),
-          builds: options.publish === null ? 0 : options.builds,
+          builds,
           refusing,
+          refusingBuilds,
         })
         .pipe(Stream.runForEach(obey));
     }).pipe(

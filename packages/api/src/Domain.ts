@@ -564,6 +564,10 @@ export const Overview = Schema.Struct({
       refusing: Schema.NullOr(Schema.String).pipe(
         Schema.withDecodingDefaultKey(Effect.succeed(null)),
       ),
+      /** Why its host takes no new Nix builds now (`calder agent --build-min-free`), or null. */
+      refusingBuilds: Schema.NullOr(Schema.String).pipe(
+        Schema.withDecodingDefaultKey(Effect.succeed(null)),
+      ),
       /** When it disconnected, while it is away and the controller saw it leave. */
       leftAt: Schema.NullOr(Schema.Number).pipe(
         Schema.withDecodingDefaultKey(Effect.succeed(null)),
