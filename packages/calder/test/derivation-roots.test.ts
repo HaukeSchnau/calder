@@ -16,6 +16,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import type * as Os from "node:os";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Job as JobSpec, JobResult, RunInfo } from "#/Protocol.ts";
@@ -41,6 +42,12 @@ vi.mock("node:crypto", async (original) => {
     },
   };
 });
+
+// The fake models a collection between two sequential evaluations of the same attributes.
+vi.mock("node:os", async (original) => ({
+  ...(await original<typeof Os>()),
+  availableParallelism: () => 1,
+}));
 
 const attrs = Array.from({ length: 5 }, (_, i) => `checks.x86_64-linux.host-${i}`);
 const drvOf = (attr: string) => `/nix/store/${"0".repeat(32)}-${attr.split(".").at(-1)}.drv`;

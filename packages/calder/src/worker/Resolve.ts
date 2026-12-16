@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { spawn } from "node:child_process";
-import { homedir, tmpdir } from "node:os";
+import { availableParallelism, homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Cmd, Event, Files, Flake, Calder, Step } from "@calder-ci/core";
@@ -512,13 +512,12 @@ export interface Evaluated {
   readonly tooLarge: ReadonlyMap<string, TooLarge>;
   /** The footprints its evaluators recorded, when it had a recorder. */
   readonly recorded?: Records;
-  /** Bytes its largest evaluator held, when one ran rather than the cache answering. */
+  /** Peak resident bytes summed across concurrent shards, absent for cache hits. */
   readonly peak?: number;
 }
 
 /**
- * Evaluates every attribute's derivation, sharing one evaluator while it fits the job's memory (see
- * `evaluate`).
+ * Evaluates the missing derivations in shards that share the job's memory budget (`evaluate`).
  *
  * A revision evaluates to the same derivations every time, and `--expr` bypasses Nix's eval cache:
  * a schedule that plans an unchanged head evaluated infra's hosts again each hour, 6.5 GB for four
@@ -712,25 +711,14 @@ const derivationsOf = (
               result: { derivations: hits, errors: new Map(), tooLarge: new Map() } as Evaluated,
               entry: {},
             };
-          // Recording that fails, such as strace without ptrace, leaves the plan to evaluate as before.
-          const cadence = options.heartbeat ?? Heartbeat.cadence;
 
           const evaluated = yield* evaluate(
             run.flake,
             missing,
             memory,
             log,
-            cadence,
+            options.heartbeat ?? Heartbeat.cadence,
             options.recorder,
-          ).pipe(
-            Effect.catchTags({
-              CommandFailed: (e) =>
-                options.recorder === undefined
-                  ? Effect.fail(e)
-                  : log(
-                      `recording what Nix read failed, so this plan records nothing: ${e.stderr.trim().split("\n").slice(-3).join(" ")}`,
-                    ).pipe(Effect.andThen(evaluate(run.flake, missing, memory, log, cadence))),
-            }),
           );
 
           const result: Evaluated = {
@@ -1325,7 +1313,8 @@ const evaluator = (
           yield* (yield* Reported)(attrs[index]!, derivation);
         got.push(bad === null ? derivation : null);
 
-        if (got.length < attrs.length && full()) return yield* Stopped.make();
+        if (got.length === attrs.length) resident();
+        else if (full()) return yield* Stopped.make();
       });
 
     const logged = (line: string) => {
@@ -1534,34 +1523,87 @@ export class TooLarge extends Schema.TaggedError<TooLarge>("calder/TooLarge")("T
 /** What outgrew the budget when the evaluator hadn't loaded the flake yet. */
 const loadingTheFlake = "loading the flake";
 
+/** Leave each evaluator enough space for a host configuration, even when the jobs slice is busy. */
+export const shardPlan = (size: number, memory: Memory, cpus: number) => {
+  if (size < 4 || cpus < 2) return { count: 1, memory };
+
+  const room = memory.room?.() ?? Infinity;
+  const fits = Math.floor(Math.min(memory.budget ?? Infinity, room) / (4 * 2 ** 30));
+  const count = Math.max(1, Math.min(4, cpus, fits));
+
+  if (count === 1) return { count, memory };
+
+  return {
+    count,
+    memory: {
+      ...memory,
+      budget: memory.budget === null ? null : Math.floor(memory.budget / count),
+      room: () => {
+        const now = memory.room?.() ?? null;
+
+        return now === null ? null : Math.floor(now / count);
+      },
+    },
+  };
+};
+
 /**
- * Evaluates the attributes in order, sharing an evaluator between them, so what they have in common,
- * such as nixpkgs, is evaluated once: t3code's nine took 19 s of CPU in one evaluator and 66 s in one
- * each. An evaluator keeps every value it computed, though: infra's six hosts in one held 7 GB, more than
- * a pull request's job may use, which stalled its plans for an hour. So an evaluator stops once it holds
- * more than the budget, and a new one goes on from the attribute it was in, or the next. It doesn't stop
- * earlier on a guess: attributes that share a configuration, such as srv-2's contract check and srv-2,
- * add little after the first, and stopping between them when the next might grow as much as the largest
- * so far evaluated srv-2's configuration twice, 10 minutes of CPU instead of 6. An attribute that outgrows the budget in
- * an evaluator of its own is `tooLarge`, since its build would swap as much, and the rest go on without
- * it; a flake that outgrows it loading fails the evaluation (`TooLarge`). One that
- * fails in a way Nix can't catch, such as a missing attribute or an input that couldn't be fetched, gets one
- * more try in a fresh evaluator; failing again, it is left out of `derivations`, so nothing caches it, and
- * `errors` has Nix's reason. One that throws, which `tryEval` catches, is null.
+ * Keep dependency order within each shard. Related checks share evaluation work and reads, so prefer
+ * their prefix's shard until full. Numbered hosts like srv-1 and srv-2 are independent.
  */
-/** How long a failed attribute waits before its second try. */
+export const shardAttrs = (
+  attrs: ReadonlyArray<string>,
+  count: number,
+): ReadonlyArray<ReadonlyArray<string>> => {
+  if (attrs.length === 0) return [];
+
+  if (count <= 1) return [attrs];
+  const size = Math.min(attrs.length, count);
+  const shards = Array.from({ length: size }, () => new Array<string>());
+  const preferred = new Map<string, number>();
+  const capacity = Math.floor(attrs.length / size);
+  const extra = attrs.length % size;
+  const full = (i: number) => shards[i]!.length >= capacity + (i < extra ? 1 : 0);
+
+  for (const attr of attrs) {
+    const parts = Flake.components(attr)!;
+    const depth = ["checks", "packages", "devShells"].includes(parts[0]!) ? 3 : 2;
+    const path = parts.slice(0, depth);
+    const name = path.pop()!;
+    const key = JSON.stringify([...path, name.replace(/-[a-zA-Z].*$/, "")]);
+    let index = preferred.get(key);
+
+    if (index === undefined || full(index)) {
+      index = 0;
+
+      for (let i = 1; i < size; i++)
+        if (!full(i) && (full(index) || shards[i]!.length < shards[index]!.length)) index = i;
+      preferred.set(key, index);
+    }
+
+    shards[index]!.push(attr);
+  }
+
+  return shards;
+};
+
 const retryAfter = "2 seconds";
 
-const evaluate = (
+/**
+ * One sequential chain of evaluators. A fresh pass gives the interrupted attribute the whole shard.
+ * If even that fails, let it use the whole job once the other shards finish.
+ */
+const evaluateShard = (
   flake: string,
   attrs: ReadonlyArray<string>,
   memory: Memory,
   log: Log,
   cadence: Heartbeat.Cadence,
-  recorder?: Recorder,
+  recorder: Recorder | undefined,
+  shared: boolean,
 ) =>
   Effect.gen(function* () {
-    const recording =
+    let recording =
       recorder === undefined
         ? undefined
         : {
@@ -1572,7 +1614,7 @@ const evaluate = (
             ),
           };
 
-    const started = Date.now();
+    const retry: Array<string> = [];
 
     const passes: Array<{
       readonly attrs: ReadonlyArray<string>;
@@ -1595,15 +1637,24 @@ const evaluate = (
 
       if (recording !== undefined && evaluators > 0) remoteOnly(join(recording.scratch, "cache"));
 
-      const pass = yield* evaluator(
-        flake,
-        rest,
-        memory,
-        { log, cadence, before: done, total: attrs.length },
-        recording,
+      const beat = { log, cadence, before: done, total: attrs.length };
+
+      const pass = yield* evaluator(flake, rest, memory, beat, recording).pipe(
+        Effect.catchTags({
+          CommandFailed: (e) => {
+            if (recording === undefined) return Effect.fail(e);
+
+            // Don't replay other shards' reports if strace fails on this pass.
+            recording = undefined;
+
+            return log(
+              `recording what Nix read failed, so evaluation continues without recording: ${e.stderr.trim().split("\n").slice(-3).join(" ")}`,
+            ).pipe(Effect.andThen(evaluator(flake, rest, memory, beat)));
+          },
+        }),
       );
 
-      if (recorder !== undefined)
+      if (recording !== undefined)
         passes.push({ attrs: rest.slice(0, pass.got.length), trace: pass.trace });
       evaluators++;
 
@@ -1620,6 +1671,17 @@ const evaluate = (
       const next = rest[pass.got.length];
 
       if (next === undefined || (pass.stop === "over" && pass.got.length > 0)) continue;
+
+      if (pass.stop === "over" && shared) {
+        if (!pass.loaded) {
+          retry.push(...rest);
+          break;
+        }
+
+        retry.push(next);
+        done++;
+        continue;
+      }
 
       if (pass.stop === "over" && !pass.loaded)
         return yield* TooLarge.make({ attr: loadingTheFlake, budget: memory.budget ?? 0 });
@@ -1644,20 +1706,69 @@ const evaluate = (
       yield* log(`${next} did not evaluate: ${pass.error}`);
     }
 
+    return { derivations, errors, tooLarge, passes, peak, evaluators, forRoom, retry };
+  }).pipe(Effect.scoped);
+
+const evaluate = (
+  flake: string,
+  attrs: ReadonlyArray<string>,
+  memory: Memory,
+  log: Log,
+  cadence: Heartbeat.Cadence,
+  recorder?: Recorder,
+) =>
+  Effect.gen(function* () {
+    const started = Date.now();
+    const plan = shardPlan(attrs.length, memory, availableParallelism());
+
+    const shards = yield* Effect.forEach(
+      shardAttrs(attrs, plan.count),
+      (some, i) =>
+        evaluateShard(
+          flake,
+          some,
+          plan.memory,
+          plan.count === 1 ? log : (text) => log(`shard ${i + 1}/${plan.count}: ${text}`),
+          cadence,
+          recorder,
+          plan.count > 1,
+        ),
+      { concurrency: plan.count },
+    );
+
+    let peak = shards.reduce((sum, shard) => sum + shard.peak, 0);
+    const retry = shards.flatMap((s) => s.retry);
+
+    if (retry.length > 0) {
+      yield* log(`retrying ${retry.length} attributes with the full job budget`);
+      const last = yield* evaluateShard(flake, retry, memory, log, cadence, recorder, false);
+      peak = Math.max(peak, last.peak);
+      shards.push(last);
+    }
+
+    const derivations = new Map(shards.flatMap((s) => [...s.derivations]));
+    const errors = new Map(shards.flatMap((s) => [...s.errors]));
+    const tooLarge = new Map(shards.flatMap((s) => [...s.tooLarge]));
+    const evaluators = shards.reduce((sum, shard) => sum + shard.evaluators, 0);
+    const forRoom = shards.reduce((sum, shard) => sum + shard.forRoom, 0);
+    const parallel = plan.count === 1 ? "" : ` across ${plan.count} shards`;
     const budget = memory.budget === null ? "" : ` of ${gib(memory.budget)}`;
     const slice = forRoom === 0 ? "" : `, ${forRoom} of them for want of room in the jobs slice`;
     yield* log(
-      `evaluated ${derivations.size} attributes of the flake in ${Date.now() - started} ms with ${evaluators} evaluators${slice}, holding at most ${gib(peak)}${budget}`,
+      `evaluated ${derivations.size} attributes of the flake in ${Date.now() - started} ms with ${evaluators} evaluators${parallel}${slice}, holding at most ${gib(peak)}${budget}`,
     );
 
-    if (recorder === undefined) return { derivations, errors, tooLarge, peak } as Evaluated;
+    const passes = shards.flatMap((s) => s.passes);
+
+    if (recorder === undefined || passes.length === 0)
+      return { derivations, errors, tooLarge, peak } as Evaluated;
     const recorded = yield* records(recorder, passes, derivations);
     yield* log(
       `recorded footprints of ${recorded.evaluations.length} of ${attrs.length} attributes`,
     );
 
     return { derivations, errors, tooLarge, recorded, peak } as Evaluated;
-  }).pipe(Effect.scoped);
+  });
 
 /** What a plan records footprints with: the source in the store, the `path:` URL that reads it there, and its git tree. */
 export interface Recorder {
