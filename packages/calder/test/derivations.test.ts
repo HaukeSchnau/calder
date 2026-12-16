@@ -1,7 +1,9 @@
 import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import type * as Os from "node:os";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -20,7 +22,14 @@ import {
   fromEarlier,
   jobMemory,
   type Memory,
+  shardAttrs,
+  shardPlan,
 } from "#/worker/Resolve.ts";
+
+vi.mock("node:os", async (original) => ({
+  ...(await original<typeof Os>()),
+  availableParallelism: () => 4,
+}));
 
 const run = (flake: string) => ({ flake }) as RunInfo;
 
@@ -217,6 +226,112 @@ const nix = (
 };
 
 const unlimited: Memory = { budget: null, resident: () => 0, every: "1 second" };
+
+describe("evaluation shards", () => {
+  it("limits concurrency by attributes, CPUs, job budget and current slice room", () => {
+    const tower = { ...unlimited, budget: 4.2 * GiB };
+    const dev = { ...unlimited, budget: Math.floor(12.6 * GiB) };
+    expect(shardPlan(86, tower, 24)).toEqual({ count: 1, memory: tower });
+    expect(shardPlan(3, dev, 24).count).toBe(1);
+    expect(shardPlan(86, unlimited, 24)).toMatchObject({ count: 4, memory: { budget: null } });
+    expect(shardPlan(86, dev, 2).count).toBe(2);
+    const plan = shardPlan(86, dev, 24);
+    expect(plan.count).toBe(3);
+    expect(plan.memory.budget).toBe(Math.floor(dev.budget / 3));
+
+    let room = 9 * GiB;
+    const busy = shardPlan(86, { ...dev, room: () => room }, 24);
+    expect(busy.count).toBe(2);
+    room = 5 * GiB;
+    expect(busy.memory.room?.()).toBe(2.5 * GiB);
+  });
+
+  it("keeps related checks and VM drivers together, in order, and spreads independent hosts", () => {
+    const names = [
+      "kit-lint",
+      "srv-1",
+      "srv-2",
+      "kit-nix",
+      "rebuild-drill.driver",
+      "rebuild-drill",
+      "code-lint",
+      "model-lint",
+    ];
+
+    const attrs = names.map((name) => `checks.x86_64-linux.${name}`);
+    const shards = shardAttrs(attrs, 4);
+    expect(shards).toEqual(shardAttrs(attrs, 4));
+    expect(shards.flat().toSorted()).toEqual(attrs.toSorted());
+    const of = (index: number) => shards.find((shard) => shard.includes(attrs[index]!));
+    expect(of(0)).toEqual([attrs[0], attrs[3]]);
+    expect(of(1)).not.toBe(of(2));
+    expect(of(4)).toEqual(of(5));
+  });
+
+  it("balances even one large family without dropping or reordering attributes", () => {
+    const attrs = Array.from({ length: 11 }, (_, i) => `checks.x86_64-linux.kit-name-${i}`);
+    const shards = shardAttrs(attrs, 4);
+    expect(shards.map((s) => s.length).toSorted((a, b) => b - a)).toEqual([3, 3, 3, 2]);
+    expect(shards.flat().toSorted()).toEqual(attrs.toSorted());
+
+    for (const shard of shards) {
+      const positions = shard.map((attr) => attrs.indexOf(attr));
+      expect(positions).toEqual(positions.toSorted((a, b) => a - b));
+    }
+
+    expect(shardAttrs([], 4)).toEqual([]);
+    expect(shardAttrs(["a"], 4)).toEqual([["a"]]);
+    expect(shardAttrs(attrs, 1)).toEqual([attrs]);
+  });
+
+  it("spreads heavy hosts and keeps .driver pairs atomic even after a large kit-* family", () => {
+    const light = [
+      ...Array.from({ length: 13 }, (_, i) => `checks.x86_64-linux.kit-realizer-${i}`),
+      ...Array.from({ length: 8 }, (_, i) => `checks.x86_64-linux.kit-workspace-repos-${i}`),
+      "checks.x86_64-linux.kit-diagrams",
+      "checks.x86_64-linux.kit-explorer",
+      "checks.x86_64-linux.kit-lint",
+      ...Array.from({ length: 20 }, (_, i) => `checks.x86_64-linux.check-${i}`),
+    ];
+
+    const heavy = [
+      "checks.x86_64-linux.agent-browser-lanes",
+      "checks.x86_64-linux.kit-realizer-vms",
+      "checks.x86_64-linux.rebuild-drill.driver",
+      "checks.x86_64-linux.rebuild-drill",
+      "checks.x86_64-linux.host-deploys.driver",
+      "checks.x86_64-linux.host-deploys",
+      "checks.x86_64-linux.dev-hauke",
+      "checks.aarch64-darwin.m1",
+      "checks.aarch64-darwin.mbp",
+      "checks.aarch64-linux.srv-1",
+      "checks.aarch64-linux.srv-2",
+      "checks.x86_64-linux.tower",
+    ];
+
+    const heavySet = new Set(heavy);
+    const attrs = [...light, ...heavy];
+
+    for (const count of [3, 4]) {
+      const shards = shardAttrs(attrs, count);
+      expect(shards).toHaveLength(count);
+      expect(shards.flat().toSorted()).toEqual(attrs.toSorted());
+
+      // Every shard must receive heavy targets so parallelism is never starved.
+      for (const shard of shards)
+        expect(shard.filter((a) => heavySet.has(a)).length).toBeGreaterThanOrEqual(2);
+
+      // Each .driver and its VM test must stay in the same shard with driver before VM test.
+      for (const vm of ["rebuild-drill", "host-deploys"]) {
+        const driver = `checks.x86_64-linux.${vm}.driver`;
+        const test = `checks.x86_64-linux.${vm}`;
+        const shard = shards.find((s) => s.includes(driver))!;
+        expect(shard.includes(test)).toBe(true);
+        expect(shard.indexOf(driver)).toBeLessThan(shard.indexOf(test));
+      }
+    }
+  });
+});
 
 describe("derivations", () => {
   it.effect("evaluates a locked revision once while its derivations are in the store", () =>
@@ -431,6 +546,54 @@ describe("evaluating within the job's memory", () => {
 
       return { result, errors, tooLarge, logged };
     });
+
+  it.live("reserves the sum of shard peaks and only rejects attributes above the full budget", () =>
+    Effect.gen(function* () {
+      const fake = nix(() => true, {
+        attrs: { a: { bytes: GiB }, c: { bytes: 2 * GiB }, d: { bytes: GiB } },
+      });
+
+      const result = yield* derivations(
+        run("flake"),
+        ["a", "b", "c", "d"],
+        null,
+        undefined,
+        fake.memory(16 * GiB),
+      ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake.spawner));
+
+      expect(result.peak).toBe(5 * GiB);
+
+      let attempts = 0;
+
+      const large = nix(() => true, {
+        attrs: {
+          huge: { bytes: 17 * GiB },
+          get host() {
+            // Holds 5 GiB while evaluating the first time, then reports on the full-budget retry.
+            return ++attempts === 1 ? { bytes: 5 * GiB } : {};
+          },
+        },
+        hang: 4 * GiB,
+      });
+
+      const checked = yield* evaluate(large, ["a", "huge", "host", "d"], 16 * GiB);
+      expect(checked.result).toEqual(new Map(["a", "host", "d"].map((name) => [name, drv(name)])));
+      expect([...checked.tooLarge.values()]).toMatchObject([{ attr: "huge", budget: 16 * GiB }]);
+      expect(attempts).toBe(2);
+    }),
+  );
+
+  it.live("checks a flake that exceeds a shard against the whole job before failing", () =>
+    Effect.gen(function* () {
+      const fake = nix(() => true, { heavyFlake: 17 * GiB });
+      const error = yield* Effect.flip(evaluate(fake, ["a", "b", "c", "d"], 16 * GiB));
+      expect(error).toMatchObject({
+        _tag: "TooLarge",
+        attr: "loading the flake",
+        budget: 16 * GiB,
+      });
+    }),
+  );
 
   it.live("shares one evaluator while the attributes fit", () =>
     Effect.gen(function* () {

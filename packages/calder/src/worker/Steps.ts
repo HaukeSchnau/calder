@@ -387,8 +387,8 @@ const published = (
   });
 
 /**
- * The builds a plan left unevaluated, evaluated the way plans evaluate, in one evaluator while they fit
- * the job's memory, recording what they read for the plans after them. The job fails only where Nix does,
+ * The builds a plan left unevaluated, evaluated in the same shards as a plan,
+ * recording what they read for the plans after them. The job fails only where Nix does,
  * such as for a flake that doesn't load; each build then evaluates its own attribute.
  */
 export const evaluate = (job: StepJob, what: NonNullable<StepJob["evaluate"]>) =>
