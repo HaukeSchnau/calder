@@ -1773,10 +1773,17 @@ describe("an agent below its build disk floor", () => {
       const task = yield* Effect.forkChild(tasks.with({ ...claim, memory: 1000 }, Effect.never));
       yield* ticks;
       expect(tasks.usage().running).toBe(1);
+      const queued = yield* Effect.forkChild(tasks.with({ ...claim, memory: 1000 }, Effect.never));
+      yield* ticks;
+      expect(tasks.usage().waiting).toBe(1);
       yield* agents.offer(auth(name), 1, null, null, null);
       yield* ticks;
       expect(yield* Deferred.isDone(granted)).toBe(false);
       yield* Fiber.interrupt(task);
+      yield* ticks;
+      // The gate hands the free memory to the recovered build before another agent report.
+      expect(memory.reserved).toBe(5500);
+      expect(tasks.usage().running).toBe(0);
       yield* agents.offer(auth(name), 2, null, null, null);
       yield* ticks;
       expect(yield* Deferred.isDone(granted)).toBe(true);
@@ -1785,12 +1792,21 @@ describe("an agent below its build disk floor", () => {
       expect(agents.usage()[0]?.room).toBe(2500);
       yield* Deferred.succeed(finish, undefined);
       yield* Fiber.join(drill);
+      yield* ticks;
+      expect(tasks.usage().running).toBe(1);
+      yield* Fiber.interrupt(queued);
       expect(memory.reserved).toBe(0);
       expect(memory.admitted).toBe(0);
 
       const cancelled = yield* run;
       yield* ticks;
+      const other = yield* Effect.forkChild(tasks.with({ ...claim, memory: 1000 }, Effect.never));
+      yield* ticks;
+      yield* agents.offer(auth(name), 1, null, null, null);
+      yield* ticks;
+      expect(memory.reserved).toBe(1000);
       yield* Fiber.interrupt(cancelled);
+      yield* Fiber.interrupt(other);
       expect(memory.reserved).toBe(0);
       expect(memory.admitted).toBe(0);
       expect(builds.usage().running).toBe(0);
