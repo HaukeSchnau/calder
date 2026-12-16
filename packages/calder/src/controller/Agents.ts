@@ -2261,18 +2261,8 @@ export const make = (
 
             const changed = connection.slots !== slots;
             const turned = connection.refusing !== refusing;
-            const buildsChanged = connection.refusingBuilds !== refusingBuilds;
             const buildsTurned = (connection.refusingBuilds === null) !== (refusingBuilds === null);
             const reservedChanged = connection.allowsReservedBuilds !== allowsReserved;
-
-            if (
-              !changed &&
-              !turned &&
-              !buildsChanged &&
-              !reservedChanged &&
-              connection.live === null
-            )
-              return;
 
             // Apply the agent's admission state together before yielding so concurrent checks see no torn pair.
             connection.refusing = refusing;
@@ -2284,10 +2274,8 @@ export const make = (
 
             if (connection.live !== null) connection.live = { sample: liveOf(room), at: now };
 
-            if (changed) {
-              connection.slots = slots;
-              known.slots = slots;
-            }
+            connection.slots = slots;
+            known.slots = slots;
 
             if (turned) {
               yield* refusing === null
