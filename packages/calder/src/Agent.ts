@@ -19,6 +19,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statfsSync,
   writeFileSync,
 } from "node:fs";
 import { hostname } from "node:os";
@@ -48,6 +49,65 @@ const systemEvery = "1 minute";
 
 /** How often an agent with an admission command asks whether its host admits jobs (`refusal`). */
 const admissionEvery = "30 seconds";
+
+/** How often an agent with `--build-min-free` checks free space on `/nix/store` (`buildDiskState`). */
+const buildDiskEvery = "30 seconds";
+
+const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+
+/** Bytes available to unprivileged users on `path`'s filesystem, or null when it can't be read. */
+export const freeDisk = (path = "/nix/store"): number | null => {
+  try {
+    const stats = statfsSync(path);
+
+    return stats.bavail * stats.bsize;
+  } catch {
+    return null;
+  }
+};
+
+export interface BuildDiskState {
+  readonly refusingBuilds: string | null;
+  readonly allowsReservedBuilds: boolean;
+}
+
+/**
+ * Disk gate state for new Nix builds (`--build-min-free` and optional lower `--reserved-build-min-free`)
+ * from one filesystem sample. Unset `minFree` or an unreadable filesystem admits builds as before;
+ * `allowsReservedBuilds` is true only when ordinary builds are refused and an explicit lower
+ * `reservedMinFree` is still satisfied.
+ */
+export const buildDiskState = (
+  minFree: number | null,
+  reservedMinFree: number | null = null,
+  path = "/nix/store",
+  readFree: (path: string) => number | null = freeDisk,
+): BuildDiskState => {
+  if (minFree === null || !Number.isSafeInteger(minFree) || minFree <= 0)
+    return { refusingBuilds: null, allowsReservedBuilds: false };
+  const free = readFree(path);
+
+  if (free === null || !Number.isFinite(free) || free >= minFree)
+    return { refusingBuilds: null, allowsReservedBuilds: false };
+
+  const hasReservedFloor =
+    reservedMinFree !== null &&
+    Number.isSafeInteger(reservedMinFree) &&
+    reservedMinFree > 0 &&
+    reservedMinFree < minFree;
+
+  const allowsReservedBuilds = hasReservedFloor && free >= reservedMinFree;
+
+  const suffix =
+    hasReservedFloor && !allowsReservedBuilds
+      ? ` (and ${gib(reservedMinFree)} reserved floor)`
+      : "";
+
+  return {
+    refusingBuilds: `${gib(Math.max(0, free))} free on ${path}, below the ${gib(minFree)} floor${suffix}`,
+    allowsReservedBuilds,
+  };
+};
 
 const blocked = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ blocked_reasons: Schema.Array(Schema.String) })),
@@ -158,6 +218,16 @@ export interface Options {
    * `publish`), so its credentials stay with the agent; one the agent starts itself runs it.
    */
   readonly publish: string | null;
+  /**
+   * Minimum free bytes on `/nix/store` to take new Nix builds (`calder agent --build-min-free`): below
+   * this the agent skips new builds while running builds, normal jobs, evaluations and deploys go on.
+   */
+  readonly buildMinFree: number | null;
+  /**
+   * Lower minimum free bytes on `/nix/store` for controller Nix builds holding a reservation on this
+   * host (`calder agent --reserved-build-min-free`), when `buildMinFree` is set higher.
+   */
+  readonly reservedBuildMinFree: number | null;
 }
 
 /**
@@ -559,6 +629,41 @@ export const run = (options: Options) =>
     const offerNow = () => (refusing === null ? offered() : 0);
     let offering = offerNow();
 
+    const builds = options.publish === null ? 0 : options.builds;
+
+    const buildMinFree = builds > 0 ? options.buildMinFree : null;
+
+    const reservedBuildMinFree = options.reservedBuildMinFree;
+
+    let buildDisk: BuildDiskState = { refusingBuilds: null, allowsReservedBuilds: false };
+
+    const buildDiskNow = (): BuildDiskState => ({
+      refusingBuilds: buildDisk.refusingBuilds,
+      allowsReservedBuilds: refusing === null && buildDisk.allowsReservedBuilds,
+    });
+
+    const refreshBuildDisk = () =>
+      Effect.gen(function* () {
+        if (buildMinFree === null) return;
+        const prev = buildDisk;
+        const next = buildDiskState(buildMinFree, reservedBuildMinFree);
+        buildDisk = next;
+
+        if ((next.refusingBuilds === null) !== (prev.refusingBuilds === null))
+          yield* next.refusingBuilds === null
+            ? Effect.logInfo("the host takes builds again")
+            : Effect.logWarning(
+                `the host takes no${next.allowsReservedBuilds ? " ordinary" : ""} builds: ${next.refusingBuilds}`,
+              );
+        else if (
+          next.refusingBuilds !== null &&
+          next.allowsReservedBuilds !== prev.allowsReservedBuilds
+        )
+          yield* next.allowsReservedBuilds
+            ? Effect.logInfo("the host takes reserved builds again")
+            : Effect.logWarning(`the host takes no reserved builds: ${next.refusingBuilds}`);
+      });
+
     // Whether it admits by its host's memory, as the controller decides it too.
     const headroom = HostMemory.headroomOf(options.headroom);
     const room = () => (headroom === null ? null : HostMemory.now(headroom));
@@ -771,16 +876,31 @@ export const run = (options: Options) =>
 
     if (options.slotsFile !== null || headroom !== null) {
       yield* Effect.gen(function* () {
+        if (headroom !== null) yield* refreshBuildDisk();
         const slots = offerNow();
 
         if (slots === offering && headroom === null) return;
-        yield* client.offer({ ...auth, slots, room: room(), refusing });
+        yield* client.offer({ ...auth, slots, room: room(), refusing, ...buildDiskNow() });
         offering = slots;
       }).pipe(
         Effect.ignore,
         Effect.repeat(Schedule.spaced(headroom === null ? "10 seconds" : reportEvery)),
         Effect.forkScoped,
       );
+    }
+
+    if (buildMinFree !== null && headroom === null) {
+      yield* Effect.gen(function* () {
+        yield* refreshBuildDisk();
+        offering = offerNow();
+        yield* client.offer({
+          ...auth,
+          slots: offering,
+          room: room(),
+          refusing,
+          ...buildDiskNow(),
+        });
+      }).pipe(Effect.ignore, Effect.repeat(Schedule.spaced(buildDiskEvery)), Effect.forkScoped);
     }
 
     const hostSystem = () =>
@@ -801,14 +921,21 @@ export const run = (options: Options) =>
 
       yield* Effect.gen(function* () {
         const now = yield* refusal(command);
+        const prev = refusing;
+        refusing = now;
+        offering = offerNow();
 
-        if (now !== refusing)
+        if (now !== prev)
           yield* now === null
             ? Effect.logInfo("the host admits jobs again")
             : Effect.logWarning(`the host admits no jobs: ${now}`);
-        refusing = now;
-        offering = offerNow();
-        yield* client.offer({ ...auth, slots: offering, room: room(), refusing });
+        yield* client.offer({
+          ...auth,
+          slots: offering,
+          room: room(),
+          refusing,
+          ...buildDiskNow(),
+        });
       }).pipe(Effect.ignore, Effect.repeat(Schedule.spaced(admissionEvery)), Effect.forkScoped);
     }
 
@@ -819,15 +946,16 @@ export const run = (options: Options) =>
         (options.deploys === null
           ? ""
           : `, deploying ${options.deploys.host} with ${options.deploys.switch}`) +
-        (options.builds === 0 || options.publish === null
+        (builds === 0
           ? ""
-          : `, building ${options.builds} at once and publishing with ${options.publish}`),
+          : `, building ${builds} at once${buildMinFree === null ? "" : ` while ${gib(buildMinFree)} is free${reservedBuildMinFree === null ? "" : ` (${gib(reservedBuildMinFree)} for reserved builds)`}`} and publishing with ${options.publish}`),
     );
 
     return yield* Effect.gen(function* () {
       // Asked before it connects, since a refusal that reaches the controller only by `offer` comes after
       // the backlog that waited for the agent has landed on it.
       if (options.admission !== null) refusing = yield* refusal(options.admission);
+      yield* refreshBuildDisk();
       offering = offerNow();
 
       return yield* client
@@ -852,8 +980,9 @@ export const run = (options: Options) =>
           headroom,
           reach: options.reach,
           room: room(),
-          builds: options.publish === null ? 0 : options.builds,
+          builds,
           refusing,
+          ...buildDiskNow(),
         })
         .pipe(Stream.runForEach(obey));
     }).pipe(

@@ -1229,7 +1229,7 @@ export const layerCore = Layer.effectContext(
           );
         }
 
-        if (spec.steps.length === 0) return yield* matchesNoRule(run, event);
+        if (spec.steps.length === 0 && !spec.filtered) return yield* matchesNoRule(run, event);
 
         // A cancel that came in while the plan job ran wins.
         const stored = yield* db(
@@ -2462,8 +2462,9 @@ export const layerCore = Layer.effectContext(
             const reserve = options.reserve;
 
             if (reserve !== undefined)
-              yield* options.slots.aside(claim, (park) =>
+              yield* options.slots.aside(claim, (park, build) =>
                 agents.hold(reserve.agent, reserve.memory, {
+                  build,
                   label: `${run.id} ${row.name}`,
                   onWaiting: (reason) => Effect.andThen(park, waiting(run.id, row.name, reason)),
                 }),

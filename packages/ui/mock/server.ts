@@ -111,6 +111,7 @@ function overview(world: World, now: number, seq: number): Domain.Overview {
         evaluates: false,
         portableOnly: false,
         refusing: null,
+        refusingBuilds: null,
         leftAt: world.agentGoneAt,
       },
     ],

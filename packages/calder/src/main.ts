@@ -212,9 +212,40 @@ const agent = Command.make(
       Flag.withFallbackConfig(Config.String("CALDER_PUBLISH_COMMAND")),
       Flag.optional,
     ),
+    buildMinFree: Flag.Int("build-min-free").pipe(
+      Flag.withDescription(
+        "Minimum free bytes on /nix/store to take new Nix builds: below this the agent skips new builds while running builds, normal jobs, evaluations and deploys go on (default $CALDER_BUILD_MIN_FREE)",
+      ),
+      Flag.withFallbackConfig(Config.Int("CALDER_BUILD_MIN_FREE")),
+      Flag.optional,
+    ),
+    reservedBuildMinFree: Flag.Int("reserved-build-min-free").pipe(
+      Flag.withDescription(
+        "Lower minimum free bytes on /nix/store for controller Nix builds that hold a reservation on this host: while free space stays at or above this floor, reserved builds still run here when ordinary builds wait below --build-min-free (default $CALDER_RESERVED_BUILD_MIN_FREE)",
+      ),
+      Flag.withFallbackConfig(Config.Int("CALDER_RESERVED_BUILD_MIN_FREE")),
+      Flag.optional,
+    ),
   },
   (flags) => {
     const pools = Option.getOrNull(flags.pools)?.split(",") ?? null;
+
+    const buildMinFree = Option.getOrNull(flags.buildMinFree);
+    const reservedBuildMinFree = Option.getOrNull(flags.reservedBuildMinFree);
+
+    if (buildMinFree !== null && (!Number.isSafeInteger(buildMinFree) || buildMinFree <= 0))
+      return Effect.die(new Error("--build-min-free is bytes above 0"));
+
+    if (reservedBuildMinFree !== null) {
+      if (!Number.isSafeInteger(reservedBuildMinFree) || reservedBuildMinFree <= 0)
+        return Effect.die(new Error("--reserved-build-min-free is bytes above 0"));
+
+      if (buildMinFree === null)
+        return Effect.die(new Error("--reserved-build-min-free requires --build-min-free"));
+
+      if (reservedBuildMinFree >= buildMinFree)
+        return Effect.die(new Error("--reserved-build-min-free must be below --build-min-free"));
+    }
 
     return Option.isSome(flags.deploys) !== Option.isSome(flags.switch)
       ? Effect.die(new Error("--deploys and --switch go together"))
@@ -284,10 +315,15 @@ const agent = Command.make(
                               units: Option.getOrNull(flags.units),
                               sandbox: Option.getOrNull(flags.sandbox),
                               publish: Option.getOrNull(flags.publish),
+                              buildMinFree,
+                              reservedBuildMinFree: Option.getOrNull(flags.reservedBuildMinFree),
                               pools,
                               deploys:
                                 Option.isSome(flags.deploys) && Option.isSome(flags.switch)
-                                  ? { host: flags.deploys.value, switch: flags.switch.value }
+                                  ? {
+                                      host: flags.deploys.value,
+                                      switch: flags.switch.value,
+                                    }
                                   : null,
                             });
   },
