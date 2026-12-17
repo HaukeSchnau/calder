@@ -303,7 +303,8 @@ const agent = Command.make(
                           : Agent.run({
                               ...flags,
                               platform: system,
-                              calder: [process.argv[0]!, process.argv[1]!],
+                              // With Bun's own flags, such as the package's `--config=/dev/null --no-env-file`.
+                              calder: [process.argv[0]!, ...process.execArgv, process.argv[1]!],
                               slotsFile: Option.getOrNull(flags.slotsFile),
                               memory: Option.getOrNull(flags.memory),
                               each: Option.getOrNull(flags.each),
