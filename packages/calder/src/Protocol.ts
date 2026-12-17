@@ -498,7 +498,7 @@ export const JobResult = Schema.Union([
     /** An audit's evaluation: the attributes whose records it couldn't check, since Nix gave no answer. */
     unchecked: Schema.optional(Schema.Array(Schema.String)),
     /**
-     * Bytes the evaluation held at most: its largest evaluator's and the worker's own. The project's later
+     * Peak bytes summed across concurrent evaluators, plus the worker's own. The project's later
      * evaluations reserve what its last ones held on the agent that takes them (Estimates `evaluations`).
      */
     peak: Schema.optional(Schema.Number),

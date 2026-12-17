@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as BunChildProcessSpawner from "@effect/platform-bun/BunChildProcessSpawner";
 import * as BunFileSystem from "@effect/platform-bun/BunFileSystem";
 import * as BunPath from "@effect/platform-bun/BunPath";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -16,13 +17,28 @@ import {
 } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import type * as Os from "node:os";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { onTestFinished } from "vite-plus/test";
+import { onTestFinished, vi } from "vite-plus/test";
 import type { RunInfo } from "#/Protocol.ts";
-import { derivations, type Memory, recorder, remoteOnly, withOwnNix } from "#/worker/Resolve.ts";
+import * as Footprint from "#/worker/Footprint.ts";
+import {
+  derivations,
+  fromRecords,
+  type Memory,
+  recorder,
+  remoteOnly,
+  Reported,
+  withOwnNix,
+} from "#/worker/Resolve.ts";
 import { memoryRepo } from "./memory-repo.ts";
+
+vi.mock("node:os", async (original) => ({
+  ...(await original<typeof Os>()),
+  availableParallelism: () => 4,
+}));
 
 const temporary = () => {
   const dir = mkdtempSync(join(tmpdir(), "calder-fetcher-test-"));
@@ -95,6 +111,58 @@ const evaluated = (files: Record<string, string>) =>
   }).pipe(withOwnNix, Effect.provide(processes));
 
 describe("a recorded evaluation's evaluators", () => {
+  it.live.skipIf(!records)(
+    "isolate reads across concurrent reports and keep the other shards when one attribute fails",
+    () =>
+      Effect.gen(function* () {
+        const names = ["a", "b", "c", "d"];
+        const attrs = names.map((name) => `checks.x86_64-linux.${name}`);
+
+        const files = {
+          "flake.nix": `{ outputs = _: { ${names.map((name) => attr(name, `builtins.readFile ./${name}.txt`)).join("\n")} }; }\n`,
+          ...Object.fromEntries(names.map((name) => [`${name}.txt`, name])),
+        };
+
+        const { run, repo } = committed(files);
+        const recording = yield* recorder(run, repo);
+        expect(recording).toBeDefined();
+        const changed = Footprint.tree(yield* memoryRepo({ ...files, "a.txt": "changed" }).entries);
+
+        const evaluate = (budget: number, some: ReadonlyArray<string>) =>
+          derivations(run, some, null, undefined, { ...oneEach, budget }, { recorder: recording });
+
+        const serial = yield* evaluate(4 * 2 ** 30, attrs);
+        expect(serial.recorded!.evaluations).toHaveLength(4);
+        expect(serial.recorded!.footprints).toHaveLength(1);
+        expect(fromRecords(serial.recorded!, attrs, changed, recording!.context).size).toBe(0);
+
+        const reports: Array<string> = [];
+        const all = yield* Deferred.make<void>();
+        const missing = "checks.x86_64-linux.missing";
+
+        const parallel = yield* evaluate(16 * 2 ** 30, [...attrs, missing]).pipe(
+          Effect.provideService(Reported, (name, value) =>
+            Effect.gen(function* () {
+              expect(value).toEqual(serial.derivations.get(name));
+              reports.push(name);
+
+              // No shard may finish its first report until all four have arrived.
+              if (reports.length === 4) yield* Deferred.succeed(all, undefined);
+              yield* Deferred.await(all);
+            }),
+          ),
+        );
+
+        expect(reports.toSorted()).toEqual(attrs);
+        expect(parallel.derivations).toEqual(serial.derivations);
+        expect([...parallel.errors.keys()]).toEqual([missing]);
+        expect(parallel.recorded!.footprints).toHaveLength(4);
+        const hits = fromRecords(parallel.recorded!, attrs, changed, recording!.context);
+        expect([...hits.keys()].toSorted()).toEqual(attrs.slice(1));
+      }).pipe(withOwnNix, Effect.provide(processes)),
+    120_000,
+  );
+
   it.live.skipIf(!records)(
     "each record the source's files they read, though an earlier one put them in the store",
     () =>
