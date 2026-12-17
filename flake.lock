@@ -46,16 +46,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1796637760,
-        "narHash": "sha256-Hnxf/D7KJiXpCkl+Ve8fvAOkptWZ92bGK0QdOv+AeS8=",
+        "lastModified": 1797416648,
+        "narHash": "sha256-f6MdAisYmttlfAma/TlSbgQrqWPART6uPAN1orCrg2w=",
         "owner": "HaukeSchnau",
         "repo": "projects-sdk",
-        "rev": "a1e4ccc0fe23adedbdbf915bd175ec80cd5e3cdf",
+        "rev": "3e74798e8e10b610c060820a584a9a90c8701fd8",
         "type": "github"
       },
       "original": {
         "owner": "HaukeSchnau",
-        "ref": "v0.5.0",
+        "ref": "v0.8.0",
         "repo": "projects-sdk",
         "type": "github"
       }

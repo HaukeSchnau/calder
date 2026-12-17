@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     projects-sdk = {
-      url = "github:HaukeSchnau/projects-sdk/v0.5.0";
+      url = "github:HaukeSchnau/projects-sdk/v0.8.0";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
@@ -26,7 +26,10 @@
     in
     {
       packages = forAll (pkgs: rec {
-        calder = pkgs.callPackage ./nix/package.nix { toolchain = toolchain pkgs; };
+        calder = pkgs.callPackage ./nix/package.nix {
+          toolchain = toolchain pkgs;
+          sdk = projects-sdk;
+        };
         site = pkgs.callPackage ./nix/site.nix { };
         default = calder;
       });
