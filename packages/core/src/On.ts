@@ -1,4 +1,5 @@
 import type * as Schema from "effect/Schema";
+import type * as Files from "./Files.ts";
 import { strict } from "./Options.ts";
 import type { Step } from "./Step.ts";
 
@@ -13,6 +14,11 @@ export type Reuse =
   /** Every task runs again. */
   | "none";
 
+export interface PullRequestOptions {
+  /** Run when the pull request changes any of these files. Without a usable base, run anyway. */
+  readonly when?: Files.Files;
+}
+
 export interface Options {
   readonly reuse?: Reuse;
 }
@@ -23,12 +29,13 @@ export interface ManualOptions<
   readonly inputs?: I;
 }
 
+const checkPullRequest = strict<PullRequestOptions>("On.pullRequest", { when: true });
 const checkPush = strict<Options>("On.push", { reuse: true });
 const checkSchedule = strict<Options>("On.schedule", { reuse: true });
 const checkManual = strict<ManualOptions>("On.manual", { inputs: true, reuse: true });
 
 export type Trigger =
-  | { readonly _tag: "PullRequest" }
+  | { readonly _tag: "PullRequest"; readonly when: Files.Files | undefined }
   | { readonly _tag: "Preview" }
   | { readonly _tag: "PullRequestClosed" }
   | { readonly _tag: "Push"; readonly branch: string }
@@ -52,10 +59,23 @@ const make = <T extends "pr" | "trusted", R>(
   targets: ReadonlyArray<Step.Any>,
 ): Rule<T, R> => ({ [TypeId]: variance, trust, trigger, reuse, targets });
 
-/** Runs on every pull request. Steps with grants are refused, and the run gets `PrBase`. */
-export const pullRequest = <const T extends ReadonlyArray<Step<any, any, any, any>>>(
-  targets: T,
-): Rule<"pr", Step.Services<T[number]>> => make("pr", { _tag: "PullRequest" }, "all", targets);
+/** Runs on pull requests and checks. Steps with grants are refused, and the run gets `PrBase`. */
+export const pullRequest: {
+  <const T extends ReadonlyArray<Step<any, any, any, any>>>(
+    targets: T,
+  ): Rule<"pr", Step.Services<T[number]>>;
+  <const T extends ReadonlyArray<Step<any, any, any, any>>>(
+    options: PullRequestOptions,
+    targets: T,
+  ): Rule<"pr", Step.Services<T[number]>>;
+} = (...args: [ReadonlyArray<Step.Any>] | [PullRequestOptions, ReadonlyArray<Step.Any>]) => {
+  const [options, targets]: [PullRequestOptions, ReadonlyArray<Step.Any>] =
+    args.length === 1 ? [{}, args[0]] : args;
+
+  checkPullRequest(options);
+
+  return make("pr", { _tag: "PullRequest", when: options.when }, "all", targets);
+};
 
 /**
  * Runs on pull requests from a branch of the same repository, next to the `pullRequest` rules. Its

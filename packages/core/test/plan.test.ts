@@ -23,6 +23,48 @@ import { comment, flake, gate, preview, project, promote, qa, release, smoke } f
 const names = (plan: Calder.Plan) => plan.steps.map((s) => s.name);
 
 describe("Calder.plan", () => {
+  it("rejects misspelled pull request options", () => {
+    expect(() =>
+      // @ts-expect-error: the filter is named when
+      On.pullRequest({ wen: Files.all() }, [qa]),
+    ).toThrow(`On.pullRequest: this Calder doesn't know the option "wen"`);
+  });
+
+  it.effect("filters rules before expanding their targets and dependencies", () =>
+    Effect.gen(function* () {
+      const when = Files.of("boot");
+      const prepare = Task.make("prepare", { run: cmd`prepare` });
+      const drill = Task.make("drill", { after: [prepare], run: cmd`drill` });
+
+      const pipeline = Calder.project({
+        rules: [On.pullRequest({ when }, [drill, qa]), On.pullRequest([qa])],
+      });
+
+      for (const event of [Event.pullRequest({ number: 1 }), Event.check({ ref: "train" })]) {
+        const skipped = yield* Calder.plan(pipeline, event, { unchanged: new Set([when]) });
+        expect(skipped.runs(drill)).toBe(false);
+        expect(skipped.runs(prepare)).toBe(false);
+        expect(skipped.get(qa)?.target).toBe(true);
+        const unknown = yield* Calder.plan(pipeline, event);
+        expect(unknown.runs(drill)).toBe(true);
+        expect(unknown.runs(prepare)).toBe(true);
+      }
+    }),
+  );
+
+  it.effect("rejects even optional pull request filters with only exclusions", () =>
+    Effect.gen(function* () {
+      const when = Files.optional(Files.glob("!docs/**"));
+      const pipeline = Calder.project({ rules: [On.pullRequest({ when }, [qa])] });
+
+      const error = yield* Calder.plan(pipeline, Event.pullRequest({ number: 1 })).pipe(
+        Effect.flip,
+      );
+
+      expect(error.message).toContain("On.pullRequest's when has globs that only leave files out");
+    }),
+  );
+
   it.effect("pull requests never deploy", () =>
     Effect.gen(function* () {
       const plan = yield* Calder.plan(project, Event.pullRequest({ number: 57 }));

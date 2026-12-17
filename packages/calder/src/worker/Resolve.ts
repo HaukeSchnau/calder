@@ -203,9 +203,50 @@ export const paths = (
     }
   });
 
+const filters = (project: Calder.Project) =>
+  project.rules.flatMap(({ trigger }) =>
+    trigger._tag === "PullRequest" && trigger.when !== undefined ? [trigger.when] : [],
+  );
+
+export const pullRequestChanges = (project: Calder.Project, run: RunInfo, repo: RepoAt) =>
+  Effect.gen(function* () {
+    const { event } = run;
+    const unchanged = new Set<Files.Files>();
+    const when = filters(project);
+
+    if ((event._tag !== "PullRequest" && event._tag !== "Check") || when.length === 0)
+      return { unchanged, changed: [] };
+
+    const diff = yield* Repo.changes(run.mirror, event.base, run.revision);
+
+    if (diff === undefined) return { unchanged, changed: [] };
+
+    if (diff.paths.length === 0) return { unchanged: new Set(when), changed: [] };
+
+    // Resolved paths can be directories. Index their ancestors once for all the filters.
+    const touched = new Set<string>();
+
+    for (const file of diff.paths) {
+      for (let path = file; !touched.has(path); path = dirname(path)) touched.add(path);
+    }
+
+    // A deletion can remove the last match of a glob, or an import from the head's graph.
+    for (const files of when) {
+      const matches = (at: RepoAt) =>
+        Effect.map(paths(at, files), (selected) => selected.some((path) => touched.has(path)));
+
+      if (yield* matches(repo)) continue;
+      const before = yield* matches(diff.before).pipe(Effect.orElseSucceed(() => true));
+
+      if (!before) unchanged.add(files);
+    }
+
+    return { unchanged, changed: diff.paths };
+  });
+
 /** The paths and patterns of `files` that match nothing at the revision, except `optional` ones. */
 const unmatched = (
-  repo: RepoAt,
+  candidates: RepoAt["files"],
   files: Files.Files,
 ): Effect.Effect<ReadonlyArray<Files.Unmatched>, Exec.ExecError, Exec.Spawner> =>
   Effect.gen(function* () {
@@ -215,7 +256,7 @@ const unmatched = (
         return [];
       case "Of":
       case "Workspace": {
-        const all = yield* repo.files;
+        const all = yield* candidates;
 
         return (files._tag === "Of" ? files.paths : files.dirs)
           .filter(
@@ -226,9 +267,9 @@ const unmatched = (
 
       case "Glob":
       case "Imports":
-        return Files.unmatched(files.patterns, yield* repo.files);
+        return Files.unmatched(files.patterns, yield* candidates);
       case "Union":
-        return (yield* Effect.forEach(files.members, (m) => unmatched(repo, m))).flat();
+        return (yield* Effect.forEach(files.members, (m) => unmatched(candidates, m))).flat();
     }
   });
 
@@ -236,11 +277,22 @@ const unmatched = (
  * Fails the plan when a path or pattern the project wrote matches no file: its key would never change.
  * Every task's and setup's files count, also those of steps this event doesn't run.
  */
-export const checkFiles = (project: Calder.Project, repo: RepoAt) =>
+export const checkFiles = (
+  project: Calder.Project,
+  repo: RepoAt,
+  changed: ReadonlyArray<string> = [],
+) =>
   Effect.gen(function* () {
     const universe = yield* Calder.universe(project);
 
+    // A deleted path still counts for a rule, but a step must read its inputs at the head.
+    const either =
+      changed.length === 0
+        ? repo.files
+        : yield* Effect.cached(Effect.map(repo.files, (all) => [...all, ...changed]));
+
     const written = [
+      ...filters(project).map((files) => ["On.pullRequest's when", files, either] as const),
       ...(project.shared === undefined
         ? []
         : [["the project's shared files", project.shared] as const]),
@@ -261,8 +313,10 @@ export const checkFiles = (project: Calder.Project, repo: RepoAt) =>
       }),
     ];
 
-    const found = (yield* Effect.forEach(written, ([where, files]) =>
-      Effect.map(unmatched(repo, files), (patterns) => patterns.map((u) => ({ ...u, where }))),
+    const found = (yield* Effect.forEach(written, ([where, files, candidates = repo.files]) =>
+      Effect.map(unmatched(candidates, files), (patterns) =>
+        patterns.map((u) => ({ ...u, where })),
+      ),
     )).flat();
 
     const listed = (negated: boolean) =>
@@ -2370,10 +2424,11 @@ export const resolve = (
   options: {
     /** Footprint records this run may trust. */
     readonly records?: Records | undefined;
+    readonly changed?: ReadonlyArray<string>;
   } = {},
 ) =>
   Effect.gen(function* () {
-    yield* checkFiles(project, repo);
+    yield* checkFiles(project, repo, options.changed);
     const shared = project.shared === undefined ? [] : yield* paths(repo, project.shared);
     const { shells, spares, attrs } = planAttrs(plan, run.system);
     const others = othersOf(run.system);
