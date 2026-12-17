@@ -3,6 +3,7 @@ import {
   Cmd,
   cmd,
   CurrentRun,
+  type Files,
   type Flake,
   PullRequest,
   Secret,
@@ -198,6 +199,13 @@ export interface DeployOptions {
   readonly name?: string;
   readonly after?: ReadonlyArray<Step.Any>;
   readonly artifacts?: Artifacts;
+  /**
+   * Files the stack reads. Set this to reuse the step's latest successful deploy when its task key
+   * still matches. Include every file that can affect the stack. The key also covers the setup,
+   * toolchain, command, artifacts and secret names. Rotating a secret alone leaves the key unchanged.
+   * Use a schedule with `reuse: "none"` to reconcile drift even when the key matches.
+   */
+  readonly inputs?: Files.Files;
 }
 
 const checkDeploy = strict<DeployOptions>("Alchemy.deploy", {
@@ -205,15 +213,16 @@ const checkDeploy = strict<DeployOptions>("Alchemy.deploy", {
   name: true,
   after: true,
   artifacts: true,
+  inputs: true,
 });
 
 /**
  * `alchemy deploy --stage <stage>`, holding the project's deploy lease: one deploy at a time, and a
  * run that a newer one replaced doesn't deploy. On a push, it doesn't deploy once the branch moved
  * past its revision. The stack gets the lease's fencing token as `FLEET_FENCE` and the revision as
- * `CALDER_REVISION`. It runs every time its rule does, since Alchemy only changes what differs from its
- * state, except in a rerun of a run where it passed with the same key and secrets and no newer run
- * deployed since (`calder rerun --force` runs it). Its value is the stack's `outputs`.
+ * `CALDER_REVISION`. By default every run deploys. Set `inputs` to allow reuse. A rerun may still take
+ * a successful deploy from the original run if its key and secrets match and no newer run deployed
+ * since. `calder rerun --force` runs it again. Its value is the stack's `outputs`.
  */
 export const deploy = <A = void>(stack: Stack<A>, options: DeployOptions) => {
   const name = options.name ?? `deploy-${options.stage}`;
@@ -225,7 +234,7 @@ export const deploy = <A = void>(stack: Stack<A>, options: DeployOptions) => {
     setup: stack.setup,
     after: options.after ?? [],
     lease: true,
-    reuse: "never",
+    ...(options.inputs === undefined ? { reuse: "never" as const } : { inputs: options.inputs }),
     run: run(stack, "deploy", [{ text: stageName(options.stage) }]),
     ...(options.artifacts === undefined ? {} : { artifacts: options.artifacts }),
     ...valueOf(stack),
