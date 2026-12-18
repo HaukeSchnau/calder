@@ -994,7 +994,7 @@ function fitServices(root, pinout) {
         class: "diag",
         html:
           diagHTML(TSC.commentInPush) +
-          '<span class="oline diag-cut">tsrs goes on to compare PullRequest with Gitea; cut here.</span>',
+          '<span class="oline diag-cut">tsrs goes on to compare PullRequest with Git; cut here.</span>',
       });
     }
 

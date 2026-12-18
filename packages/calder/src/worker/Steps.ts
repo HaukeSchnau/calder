@@ -7,7 +7,6 @@ import {
   Flake,
   Fleet,
   Git,
-  Gitea,
   Calder,
   PullRequest,
   Rejected,
@@ -1815,17 +1814,6 @@ const services = (job: StepJob, project: Calder.Project, step: string, grants: S
         Context.add(Git, {
           head: (branch) =>
             rpc(client.gitHead({ ...auth, branch })).pipe(Effect.map((s) => Calder.Sha.make(s))),
-        }),
-        Context.add(Gitea, {
-          dispatch: (workflow, options) =>
-            rpc(
-              client.giteaDispatch({
-                ...auth,
-                workflow,
-                ref: options?.ref ?? null,
-                inputs: { ...options?.inputs },
-              }),
-            ),
         }),
         Context.add(Cache, {
           publish: (path, options) =>

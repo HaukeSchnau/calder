@@ -513,13 +513,6 @@ const job = (id: string, token: string, remote: Client.Remote | null, bridged: b
         ...connected.client,
         pullRequestComment: (payload) =>
           connected.client.pullRequestComment({ ...payload, markdown: redact(payload.markdown) }),
-        giteaDispatch: (payload) =>
-          connected.client.giteaDispatch({
-            ...payload,
-            inputs: Object.fromEntries(
-              Object.entries(payload.inputs).map(([k, v]) => [k, redact(v)]),
-            ),
-          }),
       },
       emit: (event) => connected.emit(Redact.event(redact, event)),
       log: (stream, text) => connected.log(stream, redact(text)),

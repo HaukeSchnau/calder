@@ -128,7 +128,6 @@ const world = (pulls: ReadonlyArray<Pull>, headDelay: Duration.Input = 0) =>
             requiredChecks: unused,
             pullTitle: unused,
             comment: unused,
-            dispatch: unused,
             repos: unused,
             hasFile: unused,
             fullName: (repo) => Effect.succeed(repo),
