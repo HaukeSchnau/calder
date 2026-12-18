@@ -16,6 +16,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import * as Agent from "./Agent.ts";
+import * as Build from "./Build.ts";
 import * as HostMemory from "./HostMemory.ts";
 import * as Check from "./Check.ts";
 import * as Cli from "./Cli.ts";
@@ -303,8 +304,7 @@ const agent = Command.make(
                           : Agent.run({
                               ...flags,
                               platform: system,
-                              // With Bun's own flags, such as the package's `--config=/dev/null --no-env-file`.
-                              calder: [process.argv[0]!, ...process.execArgv, process.argv[1]!],
+                              calder: Build.command,
                               slotsFile: Option.getOrNull(flags.slotsFile),
                               memory: Option.getOrNull(flags.memory),
                               each: Option.getOrNull(flags.each),

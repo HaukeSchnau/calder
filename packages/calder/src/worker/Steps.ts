@@ -351,7 +351,11 @@ const published = (
         ? yield* Publish.outputs(remote.publish, drv)
         : remote.bridged === true
           ? yield* Effect.tryPromise(() =>
-              fetch(`${remote.url}/publish`, { method: "POST" }).then(async (response) => {
+              fetch(`${remote.url}/publish`, {
+                method: "POST",
+                // Bun gives up on a request idle for 5 minutes, and the agent answers once the cache serves the outputs.
+                timeout: false,
+              }).then(async (response) => {
                 const body = (await response.json().catch(() => null)) as {
                   readonly ok?: unknown;
                   readonly message?: unknown;
@@ -1624,6 +1628,8 @@ export const download = (self: Job["Service"], path: string, file: string) =>
       const response = yield* Effect.tryPromise(() =>
         fetch(`${self.remote!.url}/store?path=${encodeURIComponent(path)}`, {
           headers: { Authorization: `Bearer ${self.id}:${self.token}` },
+          // Bun gives up on a request idle for 5 minutes, which the controller may take to answer.
+          timeout: false,
         }),
       );
 
@@ -1683,6 +1689,8 @@ export const upload = (self: Job["Service"], name: string, path: string) =>
             // fleet's Bun has that fix.
             body: Bun.file(archive).stream(),
             headers: { Authorization: `Bearer ${self.id}:${self.token}` },
+            // Bun gives up on a request idle for 5 minutes, which the controller may take to answer.
+            timeout: false,
           }),
         );
 

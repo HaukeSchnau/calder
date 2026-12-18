@@ -205,6 +205,8 @@ export const serve = (
             body,
             redirect: "manual",
             decompress: false,
+            // Bun gives up on a request idle for 5 minutes, and the controller may answer later.
+            timeout: false,
           })
             .then(
               (response) =>
