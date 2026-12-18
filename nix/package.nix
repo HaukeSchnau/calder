@@ -32,12 +32,20 @@ stdenvNoCC.mkDerivation (finalAttrs: {
   version = "0.1.0";
   inherit src;
 
-  # Every platform's optional packages, so that every system has this one hash.
+  # The optional packages of every platform the fleet runs, so that every system has this one hash.
+  # macOS packages name no libc and match any.
   bunDeps = fetchBunDeps {
     inherit (finalAttrs) pname version src;
-    os = "*";
-    cpu = "*";
-    hash = "sha256-2/z+g4/iYFOE3FqnVIZWiE1BWTcAOY9QYyn4M9gQizg=";
+    os = [
+      "linux"
+      "darwin"
+    ];
+    cpu = [
+      "x64"
+      "arm64"
+    ];
+    libc = "glibc";
+    hash = "sha256-5YSsXVlSijGGFIGqaD1V46yZJTEIiFHc9qM0BeicAjk=";
   };
 
   nativeBuildInputs = [
