@@ -27,7 +27,6 @@ export const SERVICES = [
   "HttpClient",
   "PullRequest",
   "Git",
-  "Gitea",
   "Cache",
   'Secret<"deploy-token">',
 ];
@@ -43,7 +42,7 @@ export const RULES = {
     line: 34,
   },
   push: {
-    supplies: ["CurrentRun", "Git", "Gitea", "Cache", "HttpClient"],
+    supplies: ["CurrentRun", "Git", "Cache", "HttpClient"],
     floor: "open",
     label: 'On.push("main")',
     line: 35,

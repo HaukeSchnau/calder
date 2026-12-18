@@ -880,7 +880,6 @@ export const drive = ({
           ),
         pullTitle: () => Effect.succeed("title"),
         comment: unused,
-        dispatch: unused,
         repos: unused,
         hasFile: unused,
         fullName: unused,

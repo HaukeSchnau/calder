@@ -302,7 +302,6 @@ const setup = (
             status: unused,
             requiredChecks: unused,
             pullTitle: unused,
-            dispatch: unused,
             repos: unused,
             hasFile: unused,
             fullName: unused,

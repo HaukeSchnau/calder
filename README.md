@@ -210,7 +210,7 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   enrols by itself takes its default branch from Gitea, not from the webhook. A project with them names its `defaultBranch`,
   since Calder otherwise takes it to be `main` until Gitea told it. The worker replaces the job's secrets and its token
   with `***` in what leaves it, also where JSON, a URL, a form or base64 encodes them: logs, test messages,
-  pull-request comments, dispatch inputs and why a step failed or was skipped. A secret counts from 4
+  pull-request comments and why a step failed or was skipped. A secret counts from 4
   characters. Of one with several, such as a dotenv file, a key or a service account's JSON, each line,
   each `KEY=value` line's value and each JSON string, with the lines of a string or of a double-quoted
   value, counts from 8. Masking works line by line, so it
