@@ -5,7 +5,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     projects-sdk = {
       # projects-sdk#20's commit, for fetchBunDeps' platform lists, until its tag is cut.
-      url = "git+https://git.schnau.dev/schnau/projects-sdk?ref=feat/bun-deps-platform-lists&rev=848de72930f1283067c780afea390f48d7da8ab4";
+      url = "github:HaukeSchnau/projects-sdk/848de72930f1283067c780afea390f48d7da8ab4";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
