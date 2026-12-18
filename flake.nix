@@ -4,7 +4,8 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     projects-sdk = {
-      url = "github:HaukeSchnau/projects-sdk/v0.5.0";
+      # projects-sdk#20's commit, for fetchBunDeps' platform lists, until its tag is cut.
+      url = "github:HaukeSchnau/projects-sdk/848de72930f1283067c780afea390f48d7da8ab4";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
@@ -26,7 +27,10 @@
     in
     {
       packages = forAll (pkgs: rec {
-        calder = pkgs.callPackage ./nix/package.nix { toolchain = toolchain pkgs; };
+        calder = pkgs.callPackage ./nix/package.nix {
+          toolchain = toolchain pkgs;
+          sdk = projects-sdk;
+        };
         site = pkgs.callPackage ./nix/site.nix { };
         default = calder;
       });

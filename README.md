@@ -1218,8 +1218,8 @@ only a person changes, starts no rerun either; a rerun that another failed step 
 | `nix`             | The flake's packages, and the NixOS and darwin modules that run the controller, agents and deploys on a host (`nix/modules/README.md`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 ```
-pnpm install
-pnpm check      # vp check: oxfmt, oxlint and the type check of every package
-pnpm test       # vp test run
+bun install
+bun run check   # vp check: oxfmt, oxlint and the type check of every package
+bun run test    # vp test run on Node, then on Bun
 nix build .#calder
 ```

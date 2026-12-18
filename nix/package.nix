@@ -1,9 +1,9 @@
 {
   lib,
   stdenvNoCC,
+  callPackage,
   toolchain,
-  fetchPnpmDeps,
-  pnpmConfigHook,
+  sdk,
   makeWrapper,
   git,
   gnutar,
@@ -18,37 +18,47 @@ let
     inherit root;
     fileset = lib.fileset.difference (lib.fileset.unions [
       ../package.json
-      ../pnpm-lock.yaml
-      ../pnpm-workspace.yaml
+      ../bun.lock
       ../tsconfig.base.json
       ../packages
       ../sdk
     ]) (lib.fileset.fileFilter (f: f.name == "node_modules" || f.hasExt "png") root);
   };
+  fetchBunDeps = callPackage "${sdk}/lib/fetch-bun-deps.nix" { };
+  bunConfigHook = callPackage "${sdk}/lib/bun-config-hook.nix" { };
 in
 stdenvNoCC.mkDerivation (finalAttrs: {
   pname = "calder";
   version = "0.1.0";
   inherit src;
 
-  pnpmDeps = fetchPnpmDeps {
+  # The optional packages of every platform the fleet runs, so that every system has this one hash.
+  # macOS packages name no libc and match any.
+  bunDeps = fetchBunDeps {
     inherit (finalAttrs) pname version src;
-    inherit (toolchain) pnpm;
-    fetcherVersion = 4;
-    hash = "sha256-urk5n/mSHDV++O9o4p1Ov4UEHuMp8aEY3HvkzIq9sN0=";
+    os = [
+      "linux"
+      "darwin"
+    ];
+    cpu = [
+      "x64"
+      "arm64"
+    ];
+    libc = "glibc";
+    hash = "sha256-5YSsXVlSijGGFIGqaD1V46yZJTEIiFHc9qM0BeicAjk=";
   };
 
   nativeBuildInputs = [
+    # The UI's build runs `vp`, whose bin starts with `#!/usr/bin/env node`.
     toolchain.nodejs
-    toolchain.pnpm
-    pnpmConfigHook
+    bunConfigHook
     makeWrapper
   ];
 
   buildPhase = ''
     runHook preBuild
     if [ -f packages/ui/package.json ]; then
-      pnpm --filter @calder-ci/ui build
+      bun run --filter @calder-ci/ui build
     fi
     runHook postBuild
   '';
@@ -59,9 +69,11 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     runHook preInstall
     # Vite+, tsrs and the UI's build tools stay out of the package, which needs only what Calder runs with.
     # That includes @schnau/tsconfig, which tsconfig.base.json extends: none of its options change how Bun runs the sources.
-    pnpm install --offline --prod --frozen-lockfile --ignore-scripts --config.modules-cache-max-age=0
+    # A second install keeps what the first installed, so the build's node_modules go first.
+    find . -name node_modules -type d -prune -exec rm -rf {} +
+    bun install --frozen-lockfile --offline --ignore-scripts --no-progress --backend=copyfile --production
     mkdir -p $out/lib/calder $out/bin
-    cp -a package.json pnpm-workspace.yaml tsconfig.base.json node_modules packages sdk $out/lib/calder/
+    cp -a package.json tsconfig.base.json node_modules packages sdk $out/lib/calder/
     # The source's path depends only on its content, so every platform's build of it gets the same id.
     # Twelve characters, because Nix would take the whole hash for a runtime reference to the source.
     basename "$src" | cut -c1-12 > $out/lib/calder/build
