@@ -90,25 +90,39 @@ export const parseTrace = (log: string, source: string, nonce: string): Trace =>
         string | undefined,
       ];
 
-      // The path argument: the first string, after a directory descriptor for the *at calls.
+      // The path argument: the first string, after a directory descriptor for the *at calls, which
+      // `strace -y` follows with the path it names.
       const atCall =
         name.endsWith("at") || name === "openat2" || name === "statx" || name === "faccessat2";
 
-      const path = /"((?:[^"\\]|\\.)*)"(\.\.\.)?/.exec(
-        atCall ? args.replace(/^[^,]*, */, "") : args,
-      );
+      const descriptor = atCall ? /^(AT_FDCWD|-?\d+)(?:<((?:[^>\\]|\\.)*)>)?, */.exec(args) : null;
+
+      const afterDescriptor = descriptor === null ? args : args.slice(descriptor[0].length);
+      const path = /"((?:[^"\\]|\\.)*)"(\.\.\.)?/.exec(afterDescriptor);
 
       if (path === null) return false;
-      const [, text, truncated] = path as unknown as [string, string, string | undefined];
-      const dirfd = atCall ? args.split(",")[0]!.trim() : "AT_FDCWD";
+      const [, given, truncated] = path as unknown as [string, string, string | undefined];
+      // The flags, after the path, whose name could spell one.
+      const flags = afterDescriptor.slice(path.index + path[0].length);
+      const dirfd = descriptor?.[1] ?? "AT_FDCWD";
 
-      if (text === "") return !mentions; // fstat of an open descriptor: its open counted.
+      // fstat of an open descriptor: its open counted.
+      if (given === "") return dirfd !== "AT_FDCWD" || !mentions;
+      let text = given;
 
       if (!text.startsWith("/")) {
-        // Relative to a descriptor, which could be inside the source.
-        if (dirfd !== "AT_FDCWD") fail();
+        // Relative to a descriptor, which could be inside the source: Nix 2.35 opens the source once and
+        // reaches everything in it relative to that descriptor or to ones it opened from it.
+        const base = descriptor?.[2];
+        const parts = text.split("/").filter((part) => part !== "" && part !== ".");
 
-        return true;
+        if (base === undefined || base.includes("\\") || parts.includes("..")) {
+          if (dirfd !== "AT_FDCWD") fail();
+
+          return true;
+        }
+
+        text = [base, ...parts].join("/");
       }
 
       const failed = result.startsWith("-");
@@ -146,10 +160,11 @@ export const parseTrace = (log: string, source: string, nonce: string): Trace =>
         return true;
       }
 
+      // An O_PATH descriptor can't be read or listed, only walked through.
       const access: Access = name.startsWith("readlink")
         ? "read"
-        : name.startsWith("open")
-          ? /O_DIRECTORY/.test(args)
+        : name.startsWith("open") && !/\bO_PATH\b/.test(flags)
+          ? /\bO_DIRECTORY\b/.test(flags)
             ? "list"
             : "read"
           : "lookup";

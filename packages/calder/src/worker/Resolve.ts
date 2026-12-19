@@ -1547,6 +1547,8 @@ const straced = (file: string) => [
   "strace",
   "-f",
   "-qq",
+  // Each descriptor's path, which a call relative to it needs (Footprint.parseTrace).
+  "-y",
   "--seccomp-bpf",
   "-s",
   "4096",
@@ -1906,7 +1908,9 @@ const contextOf = (settings: { readonly nix: string; readonly ifd: string }, sys
  * A recorder for the run's revision, or none where Calder can't record: not Linux, no strace, or a flake
  * Nix won't describe. Without one, a plan evaluates as before and records nothing. `path:<source>` with the
  * commit's `rev`, `revCount`, `lastModified` and `narHash` evaluates to the same derivations as the mirror's
- * `git+file:` URL, but Nix reads its files from the store, where strace sees them.
+ * `git+file:` URL, but Nix reads its files from the store, where strace sees them. Since Nix 2.35
+ * `nix flake metadata` only hashes the source and names a store path that may not exist, so the recorder
+ * prefetches it, which puts it in the store.
  */
 export const recorder = (run: RunInfo, repo: RepoAt) =>
   Effect.gen(function* () {
@@ -1915,23 +1919,27 @@ export const recorder = (run: RunInfo, repo: RepoAt) =>
     if ((yield* Exec.exec(["strace", "-V"])).exitCode !== 0) return undefined;
     const fetching = { env: { ...process.env, ...(yield* FetchEnv) } };
 
-    const { path, locked } = JSON.parse(
-      yield* Exec.run(["nix", "flake", "metadata", "--json", run.flake], fetching),
+    const {
+      storePath: path,
+      hash: narHash,
+      locked,
+    } = JSON.parse(
+      yield* Exec.run(["nix", "flake", "prefetch", "--json", run.flake], fetching),
     ) as {
-      readonly path?: string;
+      readonly storePath?: string;
+      readonly hash?: string;
       readonly locked?: {
         readonly rev?: string;
         readonly revCount?: number;
         readonly lastModified?: number;
-        readonly narHash?: string;
       };
     };
 
     if (
       path === undefined ||
+      narHash === undefined ||
       locked?.rev === undefined ||
-      locked.lastModified === undefined ||
-      locked.narHash === undefined
+      locked.lastModified === undefined
     )
       return undefined;
     const context = yield* evaluationContext(run.system);
@@ -1969,7 +1977,7 @@ export const recorder = (run: RunInfo, repo: RepoAt) =>
       `rev=${locked.rev}`,
       ...(locked.revCount === undefined ? [] : [`revCount=${locked.revCount}`]),
       `lastModified=${locked.lastModified}`,
-      `narHash=${encodeURIComponent(locked.narHash)}`,
+      `narHash=${encodeURIComponent(narHash)}`,
     ].join("&");
 
     return {
@@ -1977,8 +1985,8 @@ export const recorder = (run: RunInfo, repo: RepoAt) =>
       url: `path:${path}?${query}`,
       revision: locked.rev,
       at: Footprint.tree(yield* repo.entries),
-      marks: [...marksOf(locked.rev, locked.lastModified), locked.narHash, path],
-      narHash: locked.narHash,
+      marks: [...marksOf(locked.rev, locked.lastModified), narHash, path],
+      narHash,
       pinned: new Set([...inputs(archive).filter((p) => p !== path), ...own]),
       context,
       nonce: randomBytes(8).toString("hex"),

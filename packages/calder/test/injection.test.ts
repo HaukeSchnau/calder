@@ -286,6 +286,13 @@ describe("an evaluation", () => {
         db.close();
         expect(path(nix("flake", "metadata", "--json", run.flake))).toBe(stored);
         expect(path(nix("flake", "archive", "--json", "--dry-run", run.flake))).toBe(stored);
+        expect(
+          (
+            JSON.parse(nix("flake", "prefetch", "--json", run.flake).stdout) as {
+              storePath: string;
+            }
+          ).storePath,
+        ).toBe(stored);
 
         const recorded = Effect.gen(function* () {
           const before = { ...process.env };
@@ -315,7 +322,8 @@ describe("an evaluation", () => {
         yield* recorded;
         mkdirSync(join(home, ".config", "nix"), { recursive: true });
         writeFileSync(join(home, ".config", "nix", "nix.conf"), "store = dummy://\n");
-        expect(nix("flake", "metadata", "--json", run.flake).status).not.toBe(0);
+        // Since Nix 2.35 `nix flake metadata` needs no store; the recorder's prefetch does.
+        expect(nix("flake", "prefetch", "--json", run.flake).status).not.toBe(0);
         yield* recorded;
       }),
   );
