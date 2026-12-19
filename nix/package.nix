@@ -77,8 +77,10 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     # The source's path depends only on its content, so every platform's build of it gets the same id.
     # Twelve characters, because Nix would take the whole hash for a runtime reference to the source.
     basename "$src" | cut -c1-12 > $out/lib/calder/build
+    # Bun would otherwise load the bunfig.toml and .env of the directory it starts in: a repository for
+    # `calder check`, and for a worker its pool's home, which the pool's jobs write.
     makeWrapper ${lib.getExe toolchain.bun} $out/bin/calder \
-      --add-flags $out/lib/calder/packages/calder/src/main.ts \
+      --add-flags "--config=/dev/null --no-env-file $out/lib/calder/packages/calder/src/main.ts" \
       --prefix PATH : ${
         lib.makeBinPath (
           [
