@@ -35,22 +35,6 @@ export class Git extends Context.Service<
   static head = (branch: string) => Git.use((git) => git.head(branch));
 }
 
-export class Gitea extends Context.Service<
-  Gitea,
-  {
-    /** Starts a Gitea Actions workflow of this repository (for jobs that stay on act_runner). */
-    readonly dispatch: (
-      workflow: string,
-      options?: { readonly ref?: string; readonly inputs?: { readonly [name: string]: string } },
-    ) => Effect.Effect<void>;
-  }
->()("@calder-ci/core/Gitea") {
-  static dispatch = (
-    workflow: string,
-    options?: { readonly ref?: string; readonly inputs?: { readonly [name: string]: string } },
-  ) => Gitea.use((gitea) => gitea.dispatch(workflow, options));
-}
-
 export class Cache extends Context.Service<
   Cache,
   {
@@ -161,7 +145,7 @@ export class Fleet extends Context.Service<
 }
 
 /** What trusted rules (push, schedule, manual) provide. */
-export type Base = CurrentRun | Git | Gitea | Cache | HttpClient.HttpClient;
+export type Base = CurrentRun | Git | Cache | HttpClient.HttpClient;
 
 /** What pull-request rules provide. */
 export type PrBase = CurrentRun | PullRequest | HttpClient.HttpClient;

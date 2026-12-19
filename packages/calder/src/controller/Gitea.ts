@@ -123,12 +123,6 @@ export class Gitea extends Context.Service<
       body: string,
       existing: number | null,
     ) => Effect.Effect<number>;
-    readonly dispatch: (
-      repo: string,
-      workflow: string,
-      ref: string,
-      inputs: Record<string, string>,
-    ) => Effect.Effect<void>;
     /** The owner's repositories the bot can see, without archived or empty ones. */
     readonly repos: (
       owner: string,
@@ -321,12 +315,6 @@ export const layer = Layer.effect(Gitea)(
               )
         ).pipe(Effect.orDie);
       },
-      dispatch: (repo, workflow, ref, inputs) =>
-        send(
-          "post",
-          `/repos/${repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`,
-          { ref, inputs },
-        ).pipe(Effect.asVoid, Effect.orDie),
       repos: (owner) =>
         Effect.gen(function* () {
           const found: Array<typeof Repo.Type> = [];

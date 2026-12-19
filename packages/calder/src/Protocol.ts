@@ -600,15 +600,6 @@ export class WorkerRpcs extends RpcGroup.make(
     success: Schema.String,
     error: Unauthorized,
   }),
-  Rpc.make("giteaDispatch", {
-    payload: {
-      ...auth,
-      workflow: Schema.String,
-      ref: Schema.NullOr(Schema.String),
-      inputs: Schema.Record(Schema.String, Schema.String),
-    },
-    error: Unauthorized,
-  }),
   Rpc.make("cachePublish", {
     payload: {
       ...auth,

@@ -33,7 +33,6 @@ export {
   CurrentRun,
   Fleet,
   Git,
-  Gitea,
   type Lease,
   type PrBase,
   PullRequest,

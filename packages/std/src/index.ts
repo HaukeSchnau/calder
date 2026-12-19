@@ -6,8 +6,6 @@ export * as Environments from "./Environments.ts";
 
 export * as Expo from "./Expo.ts";
 
-export * as Gitea from "./Gitea.ts";
-
 export * as Npm from "./Npm.ts";
 
 export * as Pnpm from "./Pnpm.ts";
