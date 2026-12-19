@@ -351,7 +351,11 @@ const published = (
         ? yield* Publish.outputs(remote.publish, drv)
         : remote.bridged === true
           ? yield* Effect.tryPromise(() =>
-              fetch(`${remote.url}/publish`, { method: "POST" }).then(async (response) => {
+              fetch(`${remote.url}/publish`, {
+                method: "POST",
+                // Bun aborts a fetch idle for 5 to 6 minutes (its 300 s default, swept once a minute), and the agent answers once the cache serves the outputs.
+                timeout: false,
+              }).then(async (response) => {
                 const body = (await response.json().catch(() => null)) as {
                   readonly ok?: unknown;
                   readonly message?: unknown;
@@ -739,7 +743,7 @@ const push = (drvs: ReadonlyArray<string>) =>
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ drvs }),
-          // Bun gives up on a request idle for 5 minutes, and the agent answers once the copy ended.
+          // Bun aborts a fetch idle for 5 to 6 minutes (its 300 s default, swept once a minute), and the agent answers once the copy ended.
           timeout: false,
         })
           .then(async (response) => {
@@ -1624,6 +1628,8 @@ export const download = (self: Job["Service"], path: string, file: string) =>
       const response = yield* Effect.tryPromise(() =>
         fetch(`${self.remote!.url}/store?path=${encodeURIComponent(path)}`, {
           headers: { Authorization: `Bearer ${self.id}:${self.token}` },
+          // Bun aborts a fetch idle for 5 to 6 minutes (its 300 s default, swept once a minute), which the controller may take to answer.
+          timeout: false,
         }),
       );
 
@@ -1683,6 +1689,8 @@ export const upload = (self: Job["Service"], name: string, path: string) =>
             // fleet's Bun has that fix.
             body: Bun.file(archive).stream(),
             headers: { Authorization: `Bearer ${self.id}:${self.token}` },
+            // Bun aborts a fetch idle for 5 to 6 minutes (its 300 s default, swept once a minute), which the controller may take to answer.
+            timeout: false,
           }),
         );
 

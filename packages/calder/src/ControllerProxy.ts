@@ -205,6 +205,8 @@ export const serve = (
             body,
             redirect: "manual",
             decompress: false,
+            // Bun aborts a fetch idle for 5 to 6 minutes (its 300 s default, swept once a minute), and the controller may answer later.
+            timeout: false,
           })
             .then(
               (response) =>
