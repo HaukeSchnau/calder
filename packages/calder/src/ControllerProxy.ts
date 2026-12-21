@@ -72,6 +72,8 @@ export interface Pushed {
 const pushLimit = 10_000;
 const pushBytes = 2 * 1024 ** 2;
 
+const unixIdleTimeout = { idleTimeout: 0 };
+
 /**
  * Serves the controller to one job's worker on a unix socket, which the worker's unit can reach from its
  * own network namespace (`Main.bridge`): requests to `forwarded` routes go on to `controller`, the agent's
@@ -111,6 +113,10 @@ export const serve = (
         unix: path,
         // Outputs such as packaged desktop apps, far past Bun's 128 MiB default (controller/Http.ts).
         maxRequestBodySize: 8 * 1024 ** 3,
+        // Bun ends a connection idle for 10 s, a forwarded request waiting for the controller's answer
+        // included, and a push or publish may wait minutes. On a unix socket Bun ignores
+        // `server.timeout(request, 0)` (1.4.4), and its types forbid the `idleTimeout` it honors there.
+        ...(unixIdleTimeout as object),
         fetch(request, server) {
           const url = new URL(request.url);
 
@@ -127,7 +133,6 @@ export const serve = (
 
             if (pushing !== null) return refuse(409, "a push of this job's runs already");
             // It answers once the derivations are in the store, minutes later for a large closure.
-            server.timeout(request, 0);
 
             const answered = request
               .json()
@@ -164,7 +169,6 @@ export const serve = (
                 { status: 409 },
               );
             // It answers once the cache serves the outputs, minutes later for a large closure.
-            server.timeout(request, 0);
             const published = publish(ended.signal);
             publishing = published.then(
               () => (publishing = null),
@@ -201,6 +205,8 @@ export const serve = (
             body,
             redirect: "manual",
             decompress: false,
+            // Bun aborts a fetch idle for 5 to 6 minutes (its 300 s default, swept once a minute), and the controller may answer later.
+            timeout: false,
           })
             .then(
               (response) =>
