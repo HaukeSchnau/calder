@@ -9,8 +9,8 @@
     "catalog": {
       "@schnau/oxlint": "^0.1.2",
       "@schnau/tsconfig": "^0.1.3",
-      "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8001",
-      "vite-plus": "1.8.0"
+      "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4001",
+      "vite-plus": "1.11.1"
     }
   },
   "type": "module",
@@ -20,23 +20,15 @@
     "test": "vp test run && bun --bun node_modules/.bin/vp test run"
   },
   "devDependencies": {
-    "@effect/tsgo": "0.74.1",
+    "@effect/tsgo": "0.79.0",
     "@effect/vitest": "4.0.0",
     "@schnau/oxlint": "catalog:",
     "@schnau/tsconfig": "catalog:",
     "@types/bun": "1.4.2",
-    "tsrs": "7.1.0-beta.tsrs4",
+    "tsrs": "7.1.0-rc.5",
     "vite-plus": "catalog:"
   },
   "overrides": {
-    "@vitest/browser-preview@*": "5.1.2",
-    "@vitest/browser@*": "5.1.2",
-    "@vitest/mocker@*": "5.1.2",
-    "@vitest/pretty-format@*": "5.1.2",
-    "@vitest/snapshot@*": "5.1.2",
-    "@vitest/spy@*": "5.1.2",
-    "@vitest/ui@*": "5.1.2",
-    "@vitest/utils@*": "5.1.2",
     "vite@*": "catalog:",
     "vitest@*": "5.1.2"
   },

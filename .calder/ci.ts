@@ -5,6 +5,8 @@ import { flake } from "./flake.ts";
 const shell = flake.devShells.default;
 const install = Bun.install({ shell });
 const tests = ["packages/*/test/**/*.test.ts"];
+// Both runtimes shard the suite. Each shard otherwise starts enough workers to fill the host.
+const workers = ["--maxWorkers", "2"];
 
 /**
  * The VM tests (nix/modules/checks.nix) boot a VM, which needs KVM: the controller sends x86_64-linux
@@ -38,8 +40,8 @@ export default Project.standard({
         Files.optional(Files.glob("**/tsconfig*.json")),
       ),
       vitest: ["bun", "--bun", "node_modules/.bin/vp", "test"],
-      args: ["--passWithNoTests"],
+      args: ["--passWithNoTests", ...workers],
     }),
   ],
-  vp: { shell, setup: install, test: { tests, shards: 2 } },
+  vp: { shell, setup: install, test: { tests, shards: 2, args: workers } },
 });

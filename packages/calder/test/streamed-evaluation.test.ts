@@ -1091,7 +1091,9 @@ describe("a run's builds, evaluated together", () => {
             ? Deferred.succeed(evaluating, undefined).pipe(Effect.andThen(Deferred.await(finish)))
             : name === "b"
               ? Deferred.succeed(bStarted, undefined).pipe(Effect.andThen(Deferred.await(releaseB)))
-              : Effect.sync(() => void attempts++).pipe(
+              : Effect.sync(() => {
+                  attempts++;
+                }).pipe(
                   Effect.andThen(Deferred.succeed(aStarted, undefined)),
                   Effect.andThen(Deferred.await(releaseA)),
                 ),

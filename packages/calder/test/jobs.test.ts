@@ -286,7 +286,9 @@ describe("a job on an agent", () => {
         const logs: Array<string> = [];
 
         const onEvent = (event: JobEvent) =>
-          Effect.sync(() => void (event._tag === "Log" && logs.push(event.text)));
+          Effect.sync(() => {
+            if (event._tag === "Log") logs.push(event.text);
+          });
 
         const job = yield* Effect.forkChild(
           jobs.run(testServer, { pool: "trusted", agent: true, onEvent, timeout: 45 * 60_000 }),
@@ -325,7 +327,9 @@ describe("a job on an agent", () => {
         const logs: Array<string> = [];
 
         const onEvent = (event: JobEvent) =>
-          Effect.sync(() => void (event._tag === "Log" && logs.push(event.text)));
+          Effect.sync(() => {
+            if (event._tag === "Log") logs.push(event.text);
+          });
 
         const tower = yield* connect();
 
@@ -512,7 +516,9 @@ describe("a local job", () => {
         const logs: Array<string> = [];
 
         const onEvent = (event: JobEvent) =>
-          Effect.sync(() => void (event._tag === "Log" && logs.push(event.text)));
+          Effect.sync(() => {
+            if (event._tag === "Log") logs.push(event.text);
+          });
 
         const job = yield* Effect.forkChild(
           jobs.run(testServer, { pool: "pr", onEvent, timeout: 60_000 }),

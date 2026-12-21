@@ -20,7 +20,9 @@ export const layer = (url: string) => {
       Layer.provide(RpcSerialization.layerJson),
       Layer.provide(
         Layer.succeed(RpcClient.ConnectionHooks)({
-          onConnect: Effect.sync(() => void opened++),
+          onConnect: Effect.sync(() => {
+            opened++;
+          }),
           onDisconnect: Effect.void,
         }),
       ),

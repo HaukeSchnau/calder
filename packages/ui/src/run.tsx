@@ -105,7 +105,6 @@ function RunView({
   const [height, setHeight] = useState(prefs.height);
 
   const setTab = (t: Tab) => {
-    // oxlint-disable-next-line react/immutability -- `prefs` outlives the view, so the next run opens on the same tab
     prefs.tab = t;
     setTabState(t);
     setOpen(true);
