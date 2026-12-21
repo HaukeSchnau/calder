@@ -374,7 +374,10 @@ describe("a rerun in place of a step that reads a build", () => {
         },
         valid: (path) => path === out && out === held && forget.rootable !== false,
         value: (s) => (s === "bundle" ? out : null),
-        work: (s) => Effect.sync(() => void (s === "bundle" && (built = true))),
+        work: (s) =>
+          Effect.sync(() => {
+            if (s === "bundle") built = true;
+          }),
         result: (s) => {
           if (s !== "preview") return undefined;
           previews++;

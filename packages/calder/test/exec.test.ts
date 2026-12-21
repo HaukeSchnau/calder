@@ -82,9 +82,15 @@ describe("a streamed command's process group", { timeout: 30_000 }, () => {
           exitCode: Effect.as(Effect.sleep(exits), ChildProcessSpawner.ExitCode(code)),
           isRunning: Effect.succeed(false),
           kill: () =>
-            Effect.sync(() => void seen.waits++).pipe(
+            Effect.sync(() => {
+              seen.waits++;
+            }).pipe(
               Effect.andThen(Effect.sleep("100 millis")),
-              Effect.andThen(Effect.sync(() => void seen.stopped++)),
+              Effect.andThen(
+                Effect.sync(() => {
+                  seen.stopped++;
+                }),
+              ),
             ),
           stdin: Sink.drain,
           stdout: Stream.empty,
