@@ -376,6 +376,11 @@ export const startUnit = <E, R>(
     }
   });
 
+type UnitState =
+  | { readonly _tag: "Alive" }
+  | { readonly _tag: "Stopped"; readonly result: string }
+  | { readonly _tag: "Unknown"; readonly reason: string };
+
 const parseCpuUsec = (stat: string) => Number(/usage_usec (\d+)/.exec(stat)?.[1] ?? 0);
 
 const cgroups = "/sys/fs/cgroup";
@@ -451,22 +456,29 @@ export const layer = Layer.effect(Jobs)(
         Effect.map((r) => (r.stdout.trim() === "" ? undefined : join(cgroups, r.stdout.trim()))),
       );
 
-    /** Whether the unit is still alive, and why it died if not. */
+    /**
+     * What systemd says of the unit. A probe that fails, as `systemctl` does while D-Bus is too busy to
+     * answer on a loaded host, says nothing: systemd reports a unit that stopped, and one it doesn't know,
+     * as `inactive` or `failed`.
+     */
     const unitState = (template: string, id: string) =>
       exec(["systemctl", "show", "-p", "ActiveState", "-p", "Result", unitOf(template, id)]).pipe(
-        Effect.map((r) => {
-          const props = Object.fromEntries(
-            r.stdout
-              .trim()
-              .split("\n")
-              .map((l) => l.split("=") as [string, string]),
-          );
+        Effect.map((r): UnitState => {
+          const active = /^ActiveState=(.+)$/m.exec(r.stdout)?.[1];
 
-          return {
-            active: props.ActiveState === "active" || props.ActiveState === "activating",
-            result: props.Result ?? "",
-          };
+          if (r.exitCode !== 0 || active === undefined)
+            return {
+              _tag: "Unknown",
+              reason: r.stderr.trim().split("\n")[0] || `systemctl exited with ${r.exitCode}`,
+            };
+
+          return active === "inactive" || active === "failed"
+            ? { _tag: "Stopped", result: /^Result=(.*)$/m.exec(r.stdout)?.[1] ?? "" }
+            : { _tag: "Alive" };
         }),
+        Effect.catch((error) =>
+          Effect.succeed<UnitState>({ _tag: "Unknown", reason: error.message }),
+        ),
       );
 
     /** Samples a local worker's cgroup while it runs, and turns a unit that died without a result into one. */
@@ -519,11 +531,32 @@ export const layer = Layer.effect(Jobs)(
           };
         });
 
+        const unit = unitOf(job.template, job.id);
+        // Probes in a row that got no answer. A worker that ends while systemd can't say so ends at the next
+        // answer, by its step's timeout (`expire`), or by its own result, which comes without systemd.
+        let failed = 0;
+
         const watch = Effect.gen(function* () {
           yield* sample.pipe(Effect.ignore);
           const state = yield* unitState(job.template, job.id);
 
-          if (!state.active) {
+          if (state._tag === "Unknown") {
+            if (failed++ === 0)
+              yield* Effect.logWarning(
+                `systemd didn't say how ${unit} is, so its worker counts as running: ${state.reason}`,
+              );
+
+            return;
+          }
+
+          if (failed > 0) {
+            yield* Effect.logInfo(
+              `systemd said how ${unit} is again after ${failed} failed probes`,
+            );
+            failed = 0;
+          }
+
+          if (state._tag === "Stopped") {
             yield* Effect.sleep("1 second");
             const done = yield* Deferred.poll(job.result);
 
@@ -705,7 +738,9 @@ export const layer = Layer.effect(Jobs)(
         (finished !== null ||
           (row.remote === 1
             ? placement !== null
-            : config.jobs.mode === "systemd" && (yield* unitState(template, row.id)).active));
+            : config.jobs.mode === "systemd" &&
+              // One systemd can't tell about is adopted, and its step watches it like any other.
+              (yield* unitState(template, row.id))._tag !== "Stopped"));
 
       if (!running) {
         yield* db(sql`delete from jobs where id = ${row.id}`);
@@ -946,7 +981,9 @@ export const layer = Layer.effect(Jobs)(
           const log = (text: string) =>
             options.onEvent({ _tag: "Log", stream: "calder", text, timestamp: Date.now() });
 
-          const unitResult = Effect.map(unitState(job.template, id), (state) => state.result);
+          const unitResult = Effect.map(unitState(job.template, id), (state) =>
+            state._tag === "Stopped" ? state.result : "",
+          );
 
           const failed = yield* startUnit(
             exec(["systemctl", "start", unitOf(job.template, id)]),

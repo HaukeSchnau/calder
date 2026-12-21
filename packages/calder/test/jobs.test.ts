@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -527,6 +528,151 @@ describe("a local job", () => {
           "the worker hadn't ended 5m after the step's timeout of 1m, so the controller stops it",
           "the controller couldn't stop the worker, which may still run",
         ]);
+      }).pipe(Effect.scoped),
+  );
+});
+
+interface Output {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+/** What `systemctl show -p ActiveState -p Result` answered on a real host, systemd 262. */
+const shown = {
+  running: { exitCode: 0, stdout: "ActiveState=active\nResult=success\n", stderr: "" },
+  stopping: { exitCode: 0, stdout: "ActiveState=deactivating\nResult=success\n", stderr: "" },
+  exited: { exitCode: 0, stdout: "ActiveState=failed\nResult=exit-code\n", stderr: "" },
+  // systemd reports a unit it doesn't know as one that stopped.
+  missing: { exitCode: 0, stdout: "ActiveState=inactive\nResult=success\n", stderr: "" },
+  // A bus that took the connection and never answered.
+  noAnswer: {
+    exitCode: 1,
+    stdout: "",
+    stderr: "Failed to get properties: Transport endpoint is not connected\n",
+  },
+  empty: { exitCode: 0, stdout: "", stderr: "" },
+} satisfies Record<string, Output>;
+
+/**
+ * systemd whose `systemctl show` of a worker's unit answers what `at` gives for the ms since the unit
+ * started. Remembers when the controller stopped the unit.
+ */
+const scriptedSystemd = (at: (elapsed: number) => Output) => {
+  const stops: Array<number> = [];
+  let startedAt = 0;
+
+  const spawner = ChildProcessSpawner.make((command) =>
+    Effect.gen(function* () {
+      const args = ChildProcess.isStandardCommand(command) ? command.args : [];
+      const now = yield* Clock.currentTimeMillis;
+
+      if (args[0] === "start") startedAt = now;
+
+      if (args[0] === "stop") stops.push(now - startedAt);
+
+      const output =
+        args[0] === "show" && args.includes("ActiveState")
+          ? at(now - startedAt)
+          : { exitCode: 0, stdout: "", stderr: "" };
+
+      return ChildProcessSpawner.makeHandle({
+        pid: ChildProcessSpawner.ProcessId(1),
+        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(output.exitCode)),
+        isRunning: Effect.succeed(false),
+        kill: () => Effect.void,
+        stdin: Sink.drain,
+        stdout: Stream.make(new TextEncoder().encode(output.stdout)),
+        stderr: Stream.make(new TextEncoder().encode(output.stderr)),
+        all: Stream.empty,
+        getInputFd: () => Sink.drain,
+        getOutputFd: () => Stream.empty,
+        unref: Effect.succeed(Effect.void),
+      });
+    }),
+  );
+
+  return { spawner, stops };
+};
+
+describe("a local job whose unit systemd reports", () => {
+  const running = (systemd: ReturnType<typeof scriptedSystemd>) =>
+    Effect.gen(function* () {
+      const { jobs } = yield* controller(systemd.spawner, "systemd");
+
+      return yield* Effect.forkChild(
+        jobs.run(testServer, { pool: "pr", onEvent: () => Effect.void }),
+      );
+    });
+
+  it.effect(
+    "runs on while systemd can't say how its unit is, and ends once systemd says it stopped",
+    () =>
+      Effect.gen(function* () {
+        // srv-2 under load 60 to 140: most probes fail, some get through, then the worker exits.
+        const failures = [shown.noAnswer, shown.empty, shown.running];
+
+        const systemd = scriptedSystemd((elapsed) =>
+          elapsed < 4_000
+            ? shown.running
+            : elapsed < 180_000
+              ? failures[Math.floor(elapsed / 2_000) % failures.length]!
+              : elapsed < 190_000
+                ? shown.stopping
+                : shown.exited,
+        );
+
+        const job = yield* running(systemd);
+
+        yield* later("3 minutes");
+        expect(job.pollUnsafe()).toBeUndefined();
+        // A unit that stops is still alive.
+        yield* later("8 seconds");
+        expect(job.pollUnsafe()).toBeUndefined();
+        yield* later("10 seconds");
+
+        expect((yield* Fiber.join(job)).result).toEqual({
+          _tag: "Died",
+          message: "the worker exited without a result (exit-code)",
+          exited: true,
+        });
+        expect(systemd.stops).toEqual([]);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("ends once systemd no longer knows its unit", () =>
+    Effect.gen(function* () {
+      const systemd = scriptedSystemd((elapsed) =>
+        elapsed < 10_000 ? shown.running : shown.missing,
+      );
+
+      const job = yield* running(systemd);
+      yield* later("15 seconds");
+
+      expect((yield* Fiber.join(job)).result).toEqual({
+        _tag: "Died",
+        message: "the worker exited without a result (success)",
+        exited: true,
+      });
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "runs on however long systemd can't say how its unit is, and is never stopped for it",
+    () =>
+      Effect.gen(function* () {
+        const systemd = scriptedSystemd((elapsed) =>
+          elapsed < 4_000 ? shown.running : elapsed < 3_600_000 ? shown.noAnswer : shown.exited,
+        );
+
+        const job = yield* running(systemd);
+
+        yield* later("59 minutes");
+        expect(job.pollUnsafe()).toBeUndefined();
+        yield* later("2 minutes");
+
+        expect((yield* Fiber.join(job)).result).toMatchObject({ _tag: "Died", exited: true });
+        expect(systemd.stops).toEqual([]);
       }).pipe(Effect.scoped),
   );
 });
