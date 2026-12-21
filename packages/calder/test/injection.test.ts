@@ -82,7 +82,7 @@ describe("attribute paths", () => {
           run,
           ["checks.x86_64-linux.a", injected],
           mkdtempSync(join(tmpdir(), "calder-cache-")),
-        ).pipe(Effect.provide(processes));
+        ).pipe(withOwnNix, Effect.provide(processes));
 
         expect(result.derivations.get("checks.x86_64-linux.a")?.drv).toMatch(/-a\.drv$/);
         expect(result.derivations.get(injected) ?? null).toBeNull();
@@ -119,7 +119,7 @@ describe("attribute paths", () => {
           run,
           ["checks.x86_64-linux.a"],
           mkdtempSync(join(tmpdir(), "calder-cache-")),
-        ).pipe(Effect.provide(processes));
+        ).pipe(withOwnNix, Effect.provide(processes));
 
         expect(result.derivations.get("checks.x86_64-linux.a")?.drv).toMatch(/-a\.drv$/);
       }),
@@ -149,7 +149,7 @@ describe("attribute paths", () => {
           run,
           ["checks.x86_64-linux.evil"],
           mkdtempSync(join(tmpdir(), "calder-cache-")),
-        ).pipe(Effect.provide(processes));
+        ).pipe(withOwnNix, Effect.provide(processes));
 
         expect(result.derivations.get("checks.x86_64-linux.evil") ?? null).toBeNull();
         expect(result.errors.get("checks.x86_64-linux.evil")).toBe(

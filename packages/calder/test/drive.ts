@@ -13,7 +13,7 @@ import type * as Duration from "effect/Duration";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
-import { mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { type AgentUsage, Agents, make as makeAgents } from "#/controller/Agents.ts";
@@ -205,7 +205,7 @@ export interface Drive {
   ) => number | undefined;
   /** The controller's placement key, none by default. */
   readonly placementKey?: string;
-  /** The controller's state directory, one that doesn't exist by default. */
+  /** The controller's state directory, private to this run by default. */
   readonly stateDir?: string;
   /** How many plan slots the controller has, one by default. */
   readonly planSlots?: number;
@@ -288,8 +288,7 @@ export interface Drive {
    */
   readonly beforeRooting?: (drvs: ReadonlyArray<string>, link: string) => Effect.Effect<void>;
   /**
-   * Of the derivations `valid` finds, those `nix build --out-link` roots and Nix registers a root of (Roots
-   * `rootDerivations`) once `stateDir` exists: all of them by default.
+   * Which derivations `nix build --out-link` roots. By default all except those `valid` rejects.
    */
   readonly roots?: (drv: string) => boolean;
   /**
@@ -342,7 +341,7 @@ export const drive = ({
   rerunOf,
   applies,
   placementKey,
-  stateDir,
+  stateDir: suppliedStateDir,
   planSlots,
   buildSlots,
   jobMemory,
@@ -430,8 +429,14 @@ export const drive = ({
     const logs: Array<string> = [];
     /** Every command Calder ran, with its arguments. */
     const commands: Array<ReadonlyArray<string>> = [];
+
     // Where this host's Nix registers roots (Roots `Registered`).
-    const registry = mkdtempSync(join(tmpdir(), "calder-drive-roots-"));
+    const registry = yield* Effect.acquireRelease(
+      Effect.sync(() => mkdtempSync(join(tmpdir(), "calder-drive-roots-"))),
+      (dir) => Effect.sync(() => rmSync(dir, { recursive: true, force: true })),
+    );
+
+    const stateDir = suppliedStateDir ?? join(registry, "state");
     /** The plan job the controller ran, with the earlier plan it handed the worker. */
     let planJob: Extract<Job, { _tag: "Plan" }> | undefined;
 
@@ -630,7 +635,7 @@ export const drive = ({
         ...(publishes
           ? { cache: { url: "http://cache.test", publish: ["nix-cache-publish"] } }
           : {}),
-        ...(stateDir === undefined ? {} : { stateDir }),
+        stateDir,
         ...(planSlots === undefined &&
         buildSlots === undefined &&
         jobMemory === undefined &&
@@ -751,10 +756,9 @@ export const drive = ({
             ChildProcess.isStandardCommand(command) &&
             command.command === "nix" &&
             command.args.includes("--out-link") &&
-            valid !== undefined &&
             command.args
               .slice(command.args.indexOf("--") + 1)
-              .every((drv) => valid(drv) && roots(drv));
+              .every((drv) => (valid?.(drv) ?? true) && roots(drv));
 
           // Nix makes the link's directory if it is gone.
           const linked = Effect.sync(() => {
@@ -1166,6 +1170,7 @@ export const drive = ({
       placements,
       prefers,
       workspaces,
+      stateDir,
       timeouts,
       roused,
       records,
@@ -1175,4 +1180,4 @@ export const drive = ({
       planJob,
       read: yield* read,
     };
-  }).pipe(Effect.provide(sqlite));
+  }).pipe(Effect.provide(sqlite), Effect.scoped);

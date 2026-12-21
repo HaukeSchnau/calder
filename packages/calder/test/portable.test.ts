@@ -119,7 +119,7 @@ describe("a task that may run on another Linux system", () => {
 
   it.live("leaves an agent's slot to the agent that takes it, and takes this host's here", () =>
     Effect.gen(function* () {
-      const { status, workspaces } = yield* drive({
+      const { status, workspaces, stateDir } = yield* drive({
         steps: [task("test", ["aarch64-linux"]), task("lint")],
         agents: () => [agent("m1-linux", "aarch64-linux", 2)],
       });
@@ -127,7 +127,7 @@ describe("a task that may run on another Linux system", () => {
       expect(status).toBe("passed");
       expect(workspaces.get("test")).toEqual({ workspace: null, workspaces: "default-branch/app" });
       expect(workspaces.get("lint")).toEqual({
-        workspace: "/nonexistent/state/workspaces/default-branch/app/slot-0",
+        workspace: `${stateDir}/workspaces/default-branch/app/slot-0`,
         workspaces: undefined,
       });
     }),
