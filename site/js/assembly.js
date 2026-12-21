@@ -758,7 +758,7 @@ export class AssemblyView {
           }
 
           // Where this rule supplies nothing, the rail is solid: outlined only while that socket is lit.
-          for (const sv of SERVICES.slice(0, 6)) {
+          for (const sv of SERVICES.slice(0, -1)) {
             if (RULES[rule].supplies.includes(sv)) continue;
             const hx = seat.x + pinX(sv) - DIM.pin.clear;
             s(

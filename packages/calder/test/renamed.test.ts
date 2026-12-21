@@ -47,7 +47,6 @@ const world = Effect.gen(function* () {
           requiredChecks: unused,
           pullTitle: unused,
           comment: unused,
-          dispatch: unused,
           pull: unused,
           mergedPull: unused,
           mergePull: unused,

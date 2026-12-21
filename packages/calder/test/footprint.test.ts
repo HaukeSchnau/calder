@@ -179,6 +179,64 @@ describe("footprints", () => {
       counts(`1 openat(AT_FDCWD, "${src}/secret", O_RDONLY) = -1 EACCES (Permission denied)`),
     ).toEqual([1, null, null]);
   });
+
+  it("follows Nix 2.35, which reaches the source's files relative to descriptors strace -y names", () => {
+    const at = files({ "flake.nix": "1", "sub/a.nix": "2", "sub/l.nix": "3", O_PATH: "4" });
+    const fd = (path: string) => `6<${path}>`;
+
+    // Lines as strace -y printed them for Nix 2.35.6, which opens the source once (posix-source-accessor.cc).
+    const trace = Footprint.parseTrace(
+      [
+        `1 openat(AT_FDCWD</tmp>, "${src}", O_RDONLY|O_NOFOLLOW|O_CLOEXEC) = 6<${src}>`,
+        `1 newfstatat(${fd(src)}, "", {st_mode=S_IFDIR|0555, st_size=4, ...}, AT_EMPTY_PATH) = 0`,
+        `1 openat2(${fd(src)}, "flake.nix", {flags=O_RDONLY|O_CLOEXEC, resolve=RESOLVE_NO_SYMLINKS|RESOLVE_BENEATH}, 24) = 4<${src}/flake.nix>`,
+        `1 newfstatat(${fd(src)}, "flake.lock", 0x7ffc, AT_SYMLINK_NOFOLLOW) = -1 ENOENT (No such file or directory)`,
+        `1 newfstatat(${fd(src)}, ".calder-derivation-${nonce}-0", 0x7ffc, AT_SYMLINK_NOFOLLOW) = -1 ENOENT (No such file or directory)`,
+        `1 openat2(${fd(src)}, "sub", {flags=O_RDONLY|O_CLOEXEC|O_PATH|O_DIRECTORY, resolve=RESOLVE_NO_SYMLINKS|RESOLVE_BENEATH}, 24) = 4<${src}/sub>`,
+        `1 openat2(4<${src}/sub>, "a.nix", {flags=O_RDONLY|O_CLOEXEC, resolve=RESOLVE_NO_SYMLINKS|RESOLVE_BENEATH}, 24) = 10<${src}/sub/a.nix>`,
+        `1 readlinkat(4<${src}/sub>, "l.nix", "a.nix", 1024) = 5`,
+        `1 openat(${fd(src)}, ".", O_RDONLY|O_CLOEXEC|O_DIRECTORY) = 4<${src}>`,
+        // A file whose name spells a flag is read all the same.
+        `1 openat2(${fd(src)}, "O_PATH", {flags=O_RDONLY|O_CLOEXEC, resolve=RESOLVE_BENEATH}, 24) = 4<${src}/O_PATH>`,
+        mark(1),
+      ].join("\n"),
+      src,
+      nonce,
+    );
+
+    expect(trace.broken).toBeNull();
+    expect(Footprint.footprints(trace, at).entries).toEqual([
+      ["", "list"],
+      ["flake.nix", "read"],
+      ["flake.lock", "lookup"],
+      ["sub", "lookup"],
+      ["sub/a.nix", "read"],
+      ["sub/l.nix", "read"],
+      ["O_PATH", "read"],
+    ]);
+
+    const counts = (line: string) =>
+      Footprint.footprints(
+        Footprint.parseTrace(
+          [open(`${src}/flake.nix`), mark(0), line, mark(1)].join("\n"),
+          src,
+          nonce,
+        ),
+        at,
+      ).counts;
+
+    // A descriptor strace couldn't name, or a path that climbs out of it, could be anywhere.
+    expect(counts(`1 openat(6, "flake.nix", O_RDONLY) = 10`)).toEqual([1, null]);
+    expect(
+      counts(
+        `1 openat(6</nix/store/11111111111111111111111111111111-x/a>, "../../${src.slice(11)}/flake.nix", O_RDONLY) = 10`,
+      ),
+    ).toEqual([1, null]);
+    // A descriptor outside the source is Nix's own.
+    expect(counts(`1 openat(6</etc>, "nix/nix.conf", O_RDONLY) = 10</etc/nix/nix.conf>`)).toEqual([
+      1, 1,
+    ]);
+  });
 });
 
 describe("records", () => {
@@ -269,9 +327,11 @@ describe("records", () => {
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, answering(answers)),
           );
 
+        // What `nix flake prefetch --json` says.
         const metadata = JSON.stringify({
-          path: src,
-          locked: { rev: "a".repeat(40), revCount: 3, lastModified: 1, narHash: "sha256-x=" },
+          storePath: src,
+          hash: "sha256-x=",
+          locked: { rev: "a".repeat(40), revCount: 3, lastModified: 1 },
         });
 
         const nix = {

@@ -210,7 +210,7 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   enrols by itself takes its default branch from Gitea, not from the webhook. A project with them names its `defaultBranch`,
   since Calder otherwise takes it to be `main` until Gitea told it. The worker replaces the job's secrets and its token
   with `***` in what leaves it, also where JSON, a URL, a form or base64 encodes them: logs, test messages,
-  pull-request comments, dispatch inputs and why a step failed or was skipped. A secret counts from 4
+  pull-request comments and why a step failed or was skipped. A secret counts from 4
   characters. Of one with several, such as a dotenv file, a key or a service account's JSON, each line,
   each `KEY=value` line's value and each JSON string, with the lines of a string or of a double-quoted
   value, counts from 8. Masking works line by line, so it
@@ -559,6 +559,13 @@ cancelled when the controller starts, and running it again starts a new run like
 branch is never the bot's. Every other branch is trusted, so the repository's branch protection must let
 the bot push only the branches `untrustedBranches` names, and only the trusted push every other branch.
 The controller logs each run it doesn't trust.
+
+`On.pullRequest({ when: Files.glob("boot/**") }, [drill])` runs `drill` when a pull request,
+`calder check` or a merge train changes a file under `boot/` since the merge base. Deletions and
+both sides of a rename count. Other rules can still request the same step. Without a usable diff,
+including in `calder plan --event pr`, Calder includes every pull request rule. A step omitted from
+the plan has no commit status, so keep it out of branch protection's required checks. If the filters
+omit every step, the run still reports success as `calder`.
 
 `On.preview` rules run next to the pull-request rules, but only for pull requests from a branch of the
 same repository that isn't a bot's, never for forks or `calder check`. Their tasks may read the project's

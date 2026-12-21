@@ -23,7 +23,15 @@ import * as Egress from "./Egress.ts";
 import * as Load from "./Load.ts";
 import * as Redact from "./Redact.ts";
 import * as Repo from "./Repo.ts";
-import { FetchEnv, heldRecords, lock as lockFile, resolve, withOwnNix } from "./Resolve.ts";
+import {
+  checkFiles,
+  FetchEnv,
+  heldRecords,
+  lock as lockFile,
+  pullRequestChanges,
+  resolve,
+  withOwnNix,
+} from "./Resolve.ts";
 import * as Steps from "./Steps.ts";
 import * as Tunnel from "#/Tunnel.ts";
 
@@ -60,7 +68,11 @@ export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
   Effect.gen(function* () {
     const project = yield* Load.project(spec.run.pipelineDir);
 
+    const repo = yield* Repo.make(spec.run.mirror, spec.run.revision);
+    const { unchanged, changed } = yield* pullRequestChanges(project, spec.run, repo);
+
     const planned = yield* Calder.plan(project, spec.run.event, {
+      unchanged,
       requiredChecks: spec.requiredChecks,
       trust: spec.run.trust,
     });
@@ -102,11 +114,15 @@ export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
       steps: [],
     };
 
-    // Nothing to run (a push to a branch no rule names), or only the rules asked for: skip evaluating the flake.
+    if (planned.steps.length === 0 && unchanged.size > 0) {
+      yield* checkFiles(project, repo, changed);
+
+      return { _tag: "Planned", plan: { ...empty, filtered: true } } satisfies JobResult;
+    }
+
+    // A push to a branch no rule names, or only the rules asked for: skip evaluating the flake.
     if (planned.steps.length === 0 || spec.rules === true)
       return { _tag: "Planned", plan: empty } satisfies JobResult;
-
-    const repo = yield* Repo.make(spec.run.mirror, spec.run.revision);
 
     if (spec.audit === true) {
       const held =
@@ -122,6 +138,7 @@ export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
 
     const plan = yield* resolve(planned, project, spec.run, repo, spec.earlier ?? undefined, {
       records: spec.records,
+      changed,
     });
 
     return {
@@ -496,13 +513,6 @@ const job = (id: string, token: string, remote: Client.Remote | null, bridged: b
         ...connected.client,
         pullRequestComment: (payload) =>
           connected.client.pullRequestComment({ ...payload, markdown: redact(payload.markdown) }),
-        giteaDispatch: (payload) =>
-          connected.client.giteaDispatch({
-            ...payload,
-            inputs: Object.fromEntries(
-              Object.entries(payload.inputs).map(([k, v]) => [k, redact(v)]),
-            ),
-          }),
       },
       emit: (event) => connected.emit(Redact.event(redact, event)),
       log: (stream, text) => connected.log(stream, redact(text)),

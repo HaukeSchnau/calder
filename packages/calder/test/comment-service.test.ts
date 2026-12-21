@@ -82,7 +82,6 @@ const setup = (accept: (body: string) => Effect.Effect<void> = () => Effect.void
               requiredChecks: unused,
               head: unused,
               pullTitle: unused,
-              dispatch: unused,
               repos: unused,
               hasFile: unused,
               fullName: unused,
