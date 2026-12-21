@@ -1,8 +1,10 @@
-import { Flake, Nix } from "@calder-ci/core";
-import { Pnpm, Project } from "@calder-ci/std";
+import { Files, Flake, Nix } from "@calder-ci/core";
+import { Bun, Project, Vitest } from "@calder-ci/std";
 import { flake } from "./flake.ts";
 
 const shell = flake.devShells.default;
+const install = Bun.install({ shell });
+const tests = ["packages/*/test/**/*.test.ts"];
 
 /**
  * The VM tests (nix/modules/checks.nix) boot a VM, which needs KVM: the controller sends x86_64-linux
@@ -21,10 +23,23 @@ const checks = Object.fromEntries(
  */
 export default Project.standard({
   flake: { ...flake, checks },
-  checks: vmTests.map((name) => Nix.build(Flake.attr(`checks.x86_64-linux.${name}`), { name })),
-  vp: {
-    shell,
-    setup: Pnpm.install({ shell }),
-    test: { tests: ["packages/*/test/**/*.test.ts"], shards: 2 },
-  },
+  checks: [
+    ...vmTests.map((name) => Nix.build(Flake.attr(`checks.x86_64-linux.${name}`), { name })),
+    // `test` runs vitest on Node and `test-bun` on the Bun that Calder runs on, with the same keys.
+    // `bun --bun vp` would also put Bun on PATH as `node`, which std's scripts run in projects' shells.
+    Vitest.files({
+      name: "test-bun",
+      shell,
+      setup: install,
+      tests,
+      shards: 2,
+      inputs: Files.union(
+        Files.imports("vite.config.ts"),
+        Files.optional(Files.glob("**/tsconfig*.json")),
+      ),
+      vitest: ["bun", "--bun", "node_modules/.bin/vp", "test"],
+      args: ["--passWithNoTests"],
+    }),
+  ],
+  vp: { shell, setup: install, test: { tests, shards: 2 } },
 });

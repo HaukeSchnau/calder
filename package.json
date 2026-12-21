@@ -1,11 +1,23 @@
 {
   "name": "calder",
   "private": true,
+  "workspaces": {
+    "packages": [
+      "packages/*",
+      "sdk"
+    ],
+    "catalog": {
+      "@schnau/oxlint": "^0.1.2",
+      "@schnau/tsconfig": "^0.1.3",
+      "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8001",
+      "vite-plus": "1.8.0"
+    }
+  },
   "type": "module",
   "scripts": {
     "prepare": "effect-tsgo patch --oxlint --tsrs --no-typescript",
     "check": "vp check",
-    "test": "vp test run"
+    "test": "vp test run && bun --bun node_modules/.bin/vp test run"
   },
   "devDependencies": {
     "@effect/tsgo": "0.74.1",
@@ -16,8 +28,17 @@
     "tsrs": "7.1.0-beta.tsrs4",
     "vite-plus": "catalog:"
   },
-  "engines": {
-    "node": ">=26"
+  "overrides": {
+    "@vitest/browser-preview@*": "5.1.2",
+    "@vitest/browser@*": "5.1.2",
+    "@vitest/mocker@*": "5.1.2",
+    "@vitest/pretty-format@*": "5.1.2",
+    "@vitest/snapshot@*": "5.1.2",
+    "@vitest/spy@*": "5.1.2",
+    "@vitest/ui@*": "5.1.2",
+    "@vitest/utils@*": "5.1.2",
+    "vite@*": "catalog:",
+    "vitest@*": "5.1.2"
   },
-  "packageManager": "pnpm@12.9.0"
+  "trustedDependencies": []
 }
