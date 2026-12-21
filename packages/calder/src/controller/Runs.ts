@@ -1229,7 +1229,7 @@ export const layerCore = Layer.effectContext(
           );
         }
 
-        if (spec.steps.length === 0) return yield* matchesNoRule(run, event);
+        if (spec.steps.length === 0 && !spec.filtered) return yield* matchesNoRule(run, event);
 
         // A cancel that came in while the plan job ran wins.
         const stored = yield* db(

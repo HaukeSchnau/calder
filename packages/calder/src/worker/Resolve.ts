@@ -9,8 +9,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { spawn } from "node:child_process";
-import { homedir, tmpdir } from "node:os";
+import { availableParallelism, homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Cmd, Event, Files, Flake, Calder, Step } from "@calder-ci/core";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -203,9 +204,50 @@ export const paths = (
     }
   });
 
+const filters = (project: Calder.Project) =>
+  project.rules.flatMap(({ trigger }) =>
+    trigger._tag === "PullRequest" && trigger.when !== undefined ? [trigger.when] : [],
+  );
+
+export const pullRequestChanges = (project: Calder.Project, run: RunInfo, repo: RepoAt) =>
+  Effect.gen(function* () {
+    const { event } = run;
+    const unchanged = new Set<Files.Files>();
+    const when = filters(project);
+
+    if ((event._tag !== "PullRequest" && event._tag !== "Check") || when.length === 0)
+      return { unchanged, changed: [] };
+
+    const diff = yield* Repo.changes(run.mirror, event.base, run.revision);
+
+    if (diff === undefined) return { unchanged, changed: [] };
+
+    if (diff.paths.length === 0) return { unchanged: new Set(when), changed: [] };
+
+    // Resolved paths can be directories. Index their ancestors once for all the filters.
+    const touched = new Set<string>();
+
+    for (const file of diff.paths) {
+      for (let path = file; !touched.has(path); path = dirname(path)) touched.add(path);
+    }
+
+    // A deletion can remove the last match of a glob, or an import from the head's graph.
+    for (const files of when) {
+      const matches = (at: RepoAt) =>
+        Effect.map(paths(at, files), (selected) => selected.some((path) => touched.has(path)));
+
+      if (yield* matches(repo)) continue;
+      const before = yield* matches(diff.before).pipe(Effect.orElseSucceed(() => true));
+
+      if (!before) unchanged.add(files);
+    }
+
+    return { unchanged, changed: diff.paths };
+  });
+
 /** The paths and patterns of `files` that match nothing at the revision, except `optional` ones. */
 const unmatched = (
-  repo: RepoAt,
+  candidates: RepoAt["files"],
   files: Files.Files,
 ): Effect.Effect<ReadonlyArray<Files.Unmatched>, Exec.ExecError, Exec.Spawner> =>
   Effect.gen(function* () {
@@ -215,7 +257,7 @@ const unmatched = (
         return [];
       case "Of":
       case "Workspace": {
-        const all = yield* repo.files;
+        const all = yield* candidates;
 
         return (files._tag === "Of" ? files.paths : files.dirs)
           .filter(
@@ -226,9 +268,9 @@ const unmatched = (
 
       case "Glob":
       case "Imports":
-        return Files.unmatched(files.patterns, yield* repo.files);
+        return Files.unmatched(files.patterns, yield* candidates);
       case "Union":
-        return (yield* Effect.forEach(files.members, (m) => unmatched(repo, m))).flat();
+        return (yield* Effect.forEach(files.members, (m) => unmatched(candidates, m))).flat();
     }
   });
 
@@ -236,11 +278,22 @@ const unmatched = (
  * Fails the plan when a path or pattern the project wrote matches no file: its key would never change.
  * Every task's and setup's files count, also those of steps this event doesn't run.
  */
-export const checkFiles = (project: Calder.Project, repo: RepoAt) =>
+export const checkFiles = (
+  project: Calder.Project,
+  repo: RepoAt,
+  changed: ReadonlyArray<string> = [],
+) =>
   Effect.gen(function* () {
     const universe = yield* Calder.universe(project);
 
+    // A deleted path still counts for a rule, but a step must read its inputs at the head.
+    const either =
+      changed.length === 0
+        ? repo.files
+        : yield* Effect.cached(Effect.map(repo.files, (all) => [...all, ...changed]));
+
     const written = [
+      ...filters(project).map((files) => ["On.pullRequest's when", files, either] as const),
       ...(project.shared === undefined
         ? []
         : [["the project's shared files", project.shared] as const]),
@@ -261,8 +314,10 @@ export const checkFiles = (project: Calder.Project, repo: RepoAt) =>
       }),
     ];
 
-    const found = (yield* Effect.forEach(written, ([where, files]) =>
-      Effect.map(unmatched(repo, files), (patterns) => patterns.map((u) => ({ ...u, where }))),
+    const found = (yield* Effect.forEach(written, ([where, files, candidates = repo.files]) =>
+      Effect.map(unmatched(candidates, files), (patterns) =>
+        patterns.map((u) => ({ ...u, where })),
+      ),
     )).flat();
 
     const listed = (negated: boolean) =>
@@ -511,13 +566,12 @@ export interface Evaluated {
   readonly tooLarge: ReadonlyMap<string, TooLarge>;
   /** The footprints its evaluators recorded, when it had a recorder. */
   readonly recorded?: Records;
-  /** Bytes its largest evaluator held, when one ran rather than the cache answering. */
+  /** Peak resident bytes summed across concurrent shards, absent for cache hits. */
   readonly peak?: number;
 }
 
 /**
- * Evaluates every attribute's derivation, sharing one evaluator while it fits the job's memory (see
- * `evaluate`).
+ * Evaluates the missing derivations in shards that share the job's memory budget (`evaluate`).
  *
  * A revision evaluates to the same derivations every time, and `--expr` bypasses Nix's eval cache:
  * a schedule that plans an unchanged head evaluated infra's hosts again each hour, 6.5 GB for four
@@ -711,25 +765,14 @@ const derivationsOf = (
               result: { derivations: hits, errors: new Map(), tooLarge: new Map() } as Evaluated,
               entry: {},
             };
-          // Recording that fails, such as strace without ptrace, leaves the plan to evaluate as before.
-          const cadence = options.heartbeat ?? Heartbeat.cadence;
 
           const evaluated = yield* evaluate(
             run.flake,
             missing,
             memory,
             log,
-            cadence,
+            options.heartbeat ?? Heartbeat.cadence,
             options.recorder,
-          ).pipe(
-            Effect.catchTags({
-              CommandFailed: (e) =>
-                options.recorder === undefined
-                  ? Effect.fail(e)
-                  : log(
-                      `recording what Nix read failed, so this plan records nothing: ${e.stderr.trim().split("\n").slice(-3).join(" ")}`,
-                    ).pipe(Effect.andThen(evaluate(run.flake, missing, memory, log, cadence))),
-            }),
           );
 
           const result: Evaluated = {
@@ -785,7 +828,7 @@ export const appOf = (
       const out = yield* Exec.exec(
         [...straced(join(scratch, "trace")), "nix", "eval", "--json", "--expr", expr],
         {
-          env: { ...process.env, ...emptyCache(scratch) },
+          env: { ...process.env, ...cacheAt(join(scratch, "cache")) },
         },
       ).pipe(Effect.orElseSucceed(() => ({ exitCode: 1, stdout: "", stderr: "" })));
 
@@ -894,15 +937,46 @@ export const ownNix = Effect.acquireRelease(
 export const withOwnNix = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.scoped(Effect.andThen(ownNix, effect));
 
+// Nix 2.34 reads NIX_CACHE_HOME before XDG_CACHE_HOME.
+const cacheAt = (dir: string) => ({ NIX_CACHE_HOME: dir, XDG_CACHE_HOME: dir });
+
+// Nix 2.34 stores downloaded trees alongside the fetcher database.
+const downloads = new Set([
+  "fetcher-cache-v4.sqlite",
+  "fetcher-cache-v4.sqlite-wal",
+  "fetcher-cache-v4.sqlite-shm",
+  "fetcher-cache-v4.sqlite-journal",
+  "tarball-cache-v2",
+]);
+
 /**
- * A recorded `nix eval`'s fetcher cache: an empty one, so a hash cached for a path an earlier command of
- * the job copied doesn't hide that this evaluation read its files. Nix 2.34 reads NIX_CACHE_HOME before
- * XDG_CACHE_HOME.
+ * Keep remote downloads between evaluators. A cached `sourcePathToHash` lets Nix copy a local
+ * directory without reading its files again, leaving them out of the next attribute's footprint.
+ * Discard unknown caches so a new Nix can at worst cost another download.
  */
-const emptyCache = (scratch: string) => ({
-  NIX_CACHE_HOME: join(scratch, "cache"),
-  XDG_CACHE_HOME: join(scratch, "cache"),
-});
+export const remoteOnly = (dir: string) => {
+  const file = join(dir, "fetcher-cache-v4.sqlite");
+
+  if (!existsSync(file)) return rmSync(dir, { recursive: true, force: true });
+
+  try {
+    for (const name of readdirSync(dir))
+      if (!downloads.has(name)) rmSync(join(dir, name), { recursive: true, force: true });
+
+    const db = new DatabaseSync(file);
+
+    try {
+      db.exec(`delete from Cache where (
+        (domain in ('file', 'tarball') and
+          (json_extract(key, '$.url') like 'http://%' or json_extract(key, '$.url') like 'https://%'))
+        or domain in ('gitRevToTreeHash', 'gitRevToLastModified', 'treeHashToNarHash')) is not true`);
+    } finally {
+      db.close();
+    }
+  } catch {
+    rmSync(dir, { recursive: true, force: true });
+  }
+};
 
 /**
  * The cache of a local worker's evaluations, or null for none: a pull request's pool's home is one every
@@ -1162,7 +1236,7 @@ const evaluator = (
   attrs: ReadonlyArray<string>,
   memory: Memory,
   beat: Beat,
-  recorder?: Recorder,
+  recorder?: Recorder & { readonly scratch: string },
 ) =>
   Effect.gen(function* () {
     const unexpected = (what: string) =>
@@ -1200,14 +1274,18 @@ const evaluator = (
       in builtins.seq (builtins.seq f (builtins.trace "calder-flake-${tag}" null))
         (builtins.foldl' (_: x: x) null (builtins.genList (i: report i (at (builtins.elemAt paths i))) ${paths.length}))`;
 
-    const scratch = mkdtempSync(join(tmpdir(), "calder-footprint-"));
+    const traceFile = recorder === undefined ? undefined : join(recorder.scratch, "trace");
     const nix = ["nix", "eval", "--json", "--log-format", "internal-json", "--expr", expr];
-    const argv = recorder === undefined ? nix : [...straced(join(scratch, "trace")), ...nix];
+    const argv = traceFile === undefined ? nix : [...straced(traceFile), ...nix];
     const fetching = yield* FetchEnv;
 
     // The worker's environment, which strace needs to find nix, and only then what fetching adds.
     const env = {
-      env: { ...process.env, ...fetching, ...(recorder === undefined ? {} : emptyCache(scratch)) },
+      env: {
+        ...process.env,
+        ...fetching,
+        ...(recorder === undefined ? {} : cacheAt(join(recorder.scratch, "cache"))),
+      },
     };
 
     const got: Array<Derivation | null> = [];
@@ -1289,7 +1367,8 @@ const evaluator = (
           yield* (yield* Reported)(attrs[index]!, derivation);
         got.push(bad === null ? derivation : null);
 
-        if (got.length < attrs.length && full()) return yield* Stopped.make();
+        if (got.length === attrs.length) resident();
+        else if (full()) return yield* Stopped.make();
       });
 
     const logged = (line: string) => {
@@ -1368,10 +1447,8 @@ const evaluator = (
 
     const heartbeat = (id: number) =>
       Effect.gen(function* () {
-        const trace = recorder === undefined ? undefined : join(scratch, "trace");
-
         const look = (daemon: string | null) =>
-          Heartbeat.sample(id, { resident: memory.resident, trace, daemon });
+          Heartbeat.sample(id, { resident: memory.resident, trace: traceFile, daemon });
 
         // Nix's CPU time counts from its start, before which only strace may run.
         let before: Heartbeat.Sample = { ...look(null), cpu: 0 };
@@ -1413,24 +1490,21 @@ const evaluator = (
             ? Effect.succeed("killed" as const)
             : Effect.fail(e),
       }),
-      Effect.ensuring(
-        Effect.sync(() => rmSync(join(scratch, "cache"), { recursive: true, force: true })),
-      ),
     );
 
     const trace = yield* Effect.sync(() => {
+      if (recorder === undefined || traceFile === undefined) return undefined;
+
       try {
-        return recorder === undefined
-          ? undefined
-          : Footprint.parseTrace(
-              readFileSync(join(scratch, "trace"), "utf8"),
-              recorder.source,
-              recorder.nonce,
-            );
+        return Footprint.parseTrace(
+          readFileSync(traceFile, "utf8"),
+          recorder.source,
+          recorder.nonce,
+        );
       } catch {
         return undefined;
       } finally {
-        rmSync(scratch, { recursive: true, force: true });
+        rmSync(traceFile, { force: true });
       }
     });
 
@@ -1473,6 +1547,8 @@ const straced = (file: string) => [
   "strace",
   "-f",
   "-qq",
+  // Each descriptor's path, which a call relative to it needs (Footprint.parseTrace).
+  "-y",
   "--seccomp-bpf",
   "-s",
   "4096",
@@ -1503,34 +1579,136 @@ export class TooLarge extends Schema.TaggedError<TooLarge>("calder/TooLarge")("T
 /** What outgrew the budget when the evaluator hadn't loaded the flake yet. */
 const loadingTheFlake = "loading the flake";
 
+/** Leave each evaluator enough space for a host configuration, even when the jobs slice is busy. */
+export const shardPlan = (size: number, memory: Memory, cpus: number) => {
+  if (size < 4 || cpus < 2) return { count: 1, memory };
+
+  const room = memory.room?.() ?? Infinity;
+  const fits = Math.floor(Math.min(memory.budget ?? Infinity, room) / (4 * 2 ** 30));
+  const count = Math.max(1, Math.min(4, cpus, fits));
+
+  if (count === 1) return { count, memory };
+
+  return {
+    count,
+    memory: {
+      ...memory,
+      budget: memory.budget === null ? null : Math.floor(memory.budget / count),
+      room: () => {
+        const now = memory.room?.() ?? null;
+
+        return now === null ? null : Math.floor(now / count);
+      },
+    },
+  };
+};
+
 /**
- * Evaluates the attributes in order, sharing an evaluator between them, so what they have in common,
- * such as nixpkgs, is evaluated once: t3code's nine took 19 s of CPU in one evaluator and 66 s in one
- * each. An evaluator keeps every value it computed, though: infra's six hosts in one held 7 GB, more than
- * a pull request's job may use, which stalled its plans for an hour. So an evaluator stops once it holds
- * more than the budget, and a new one goes on from the attribute it was in, or the next. It doesn't stop
- * earlier on a guess: attributes that share a configuration, such as srv-2's contract check and srv-2,
- * add little after the first, and stopping between them when the next might grow as much as the largest
- * so far evaluated srv-2's configuration twice, 10 minutes of CPU instead of 6. An attribute that outgrows the budget in
- * an evaluator of its own is `tooLarge`, since its build would swap as much, and the rest go on without
- * it; a flake that outgrows it loading fails the evaluation (`TooLarge`). One that
- * fails in a way Nix can't catch, such as a missing attribute or an input that couldn't be fetched, gets one
- * more try in a fresh evaluator; failing again, it is left out of `derivations`, so nothing caches it, and
- * `errors` has Nix's reason. One that throws, which `tryEval` catches, is null.
+ * Assign exact base-attribute pairs (such as `.driver` and its VM test) to the same shard, then
+ * populate each shard in the original attribute order so earlier dependencies stay ahead of later
+ * ones. Prefer a finer prefix family's shard while it stays near the lightest shard so one large
+ * family (like `kit-*`) cannot fill a shard before later hosts and VM tests arrive.
  */
-/** How long a failed attribute waits before its second try. */
+export const shardAttrs = (
+  attrs: ReadonlyArray<string>,
+  count: number,
+): ReadonlyArray<ReadonlyArray<string>> => {
+  if (attrs.length === 0) return [];
+
+  if (count <= 1) return [attrs];
+  const size = Math.min(attrs.length, count);
+  const units = new Array<{ readonly key: string; readonly family: string; count: number }>();
+
+  const byBase = new Map<
+    string,
+    { readonly key: string; readonly family: string; count: number }
+  >();
+
+  const attrBases = new Array<string>();
+
+  for (const attr of attrs) {
+    const parts = Flake.components(attr) ?? [attr];
+    const depth = ["checks", "packages", "devShells"].includes(parts[0]!) ? 3 : 2;
+    const baseParts = parts.slice(0, depth);
+    const baseKey = JSON.stringify(baseParts);
+    attrBases.push(baseKey);
+    let unit = byBase.get(baseKey);
+
+    if (unit === undefined) {
+      const name = baseParts[baseParts.length - 1]!;
+      const segs = name.split("-");
+
+      const prefix =
+        segs.length >= 3 && /^[a-zA-Z]/.test(segs[1]!)
+          ? `${segs[0]}-${segs[1]}`
+          : name.replace(/-[a-zA-Z].*$/, "");
+
+      const family = JSON.stringify([...baseParts.slice(0, -1), prefix]);
+      unit = { key: baseKey, family, count: 0 };
+      byBase.set(baseKey, unit);
+      units.push(unit);
+    }
+
+    unit.count++;
+  }
+
+  const counts = Array.from({ length: size }, () => 0);
+  const shardOf = new Map<string, number>();
+  const preferred = new Map<string, number>();
+  const maxLead = Math.max(2, Math.floor(attrs.length / (size * 4)));
+  const softCap = Math.ceil(attrs.length / size);
+
+  for (const unit of units) {
+    let min = 0;
+
+    for (let i = 1; i < size; i++) if (counts[i]! < counts[min]!) min = i;
+    const pref = preferred.get(unit.family);
+
+    const index =
+      pref !== undefined && counts[pref]! < softCap && counts[pref]! - counts[min]! < maxLead
+        ? pref
+        : min;
+
+    preferred.set(unit.family, index);
+    shardOf.set(unit.key, index);
+    counts[index] = counts[index]! + unit.count;
+  }
+
+  const shards = Array.from({ length: size }, () => new Array<string>());
+
+  for (const [i, attr] of attrs.entries()) shards[shardOf.get(attrBases[i]!)!]!.push(attr);
+
+  return shards.filter((shard) => shard.length > 0);
+};
+
 const retryAfter = "2 seconds";
 
-const evaluate = (
+/**
+ * One sequential chain of evaluators. A fresh pass gives the interrupted attribute the whole shard.
+ * If even that fails, let it use the whole job once the other shards finish.
+ */
+const evaluateShard = (
   flake: string,
   attrs: ReadonlyArray<string>,
   memory: Memory,
   log: Log,
   cadence: Heartbeat.Cadence,
-  recorder?: Recorder,
+  recorder: Recorder | undefined,
+  shared: boolean,
 ) =>
   Effect.gen(function* () {
-    const started = Date.now();
+    let recording =
+      recorder === undefined
+        ? undefined
+        : {
+            ...recorder,
+            scratch: yield* Effect.acquireRelease(
+              Effect.sync(() => mkdtempSync(join(tmpdir(), "calder-footprint-"))),
+              (dir) => Effect.sync(() => rmSync(dir, { recursive: true, force: true })),
+            ),
+          };
+
+    const retry: Array<string> = [];
 
     const passes: Array<{
       readonly attrs: ReadonlyArray<string>;
@@ -1551,15 +1729,26 @@ const evaluate = (
     while (done < attrs.length) {
       const rest = attrs.slice(done);
 
-      const pass = yield* evaluator(
-        flake,
-        rest,
-        memory,
-        { log, cadence, before: done, total: attrs.length },
-        recorder,
+      if (recording !== undefined && evaluators > 0) remoteOnly(join(recording.scratch, "cache"));
+
+      const beat = { log, cadence, before: done, total: attrs.length };
+
+      const pass = yield* evaluator(flake, rest, memory, beat, recording).pipe(
+        Effect.catchTags({
+          CommandFailed: (e) => {
+            if (recording === undefined) return Effect.fail(e);
+
+            // Don't replay other shards' reports if strace fails on this pass.
+            recording = undefined;
+
+            return log(
+              `recording what Nix read failed, so evaluation continues without recording: ${e.stderr.trim().split("\n").slice(-3).join(" ")}`,
+            ).pipe(Effect.andThen(evaluator(flake, rest, memory, beat)));
+          },
+        }),
       );
 
-      if (recorder !== undefined)
+      if (recording !== undefined)
         passes.push({ attrs: rest.slice(0, pass.got.length), trace: pass.trace });
       evaluators++;
 
@@ -1576,6 +1765,17 @@ const evaluate = (
       const next = rest[pass.got.length];
 
       if (next === undefined || (pass.stop === "over" && pass.got.length > 0)) continue;
+
+      if (pass.stop === "over" && shared) {
+        if (!pass.loaded) {
+          retry.push(...rest);
+          break;
+        }
+
+        retry.push(next);
+        done++;
+        continue;
+      }
 
       if (pass.stop === "over" && !pass.loaded)
         return yield* TooLarge.make({ attr: loadingTheFlake, budget: memory.budget ?? 0 });
@@ -1600,13 +1800,62 @@ const evaluate = (
       yield* log(`${next} did not evaluate: ${pass.error}`);
     }
 
+    return { derivations, errors, tooLarge, passes, peak, evaluators, forRoom, retry };
+  }).pipe(Effect.scoped);
+
+const evaluate = (
+  flake: string,
+  attrs: ReadonlyArray<string>,
+  memory: Memory,
+  log: Log,
+  cadence: Heartbeat.Cadence,
+  recorder?: Recorder,
+) =>
+  Effect.gen(function* () {
+    const started = Date.now();
+    const plan = shardPlan(attrs.length, memory, availableParallelism());
+
+    const shards = yield* Effect.forEach(
+      shardAttrs(attrs, plan.count),
+      (some, i) =>
+        evaluateShard(
+          flake,
+          some,
+          plan.memory,
+          plan.count === 1 ? log : (text) => log(`shard ${i + 1}/${plan.count}: ${text}`),
+          cadence,
+          recorder,
+          plan.count > 1,
+        ),
+      { concurrency: plan.count },
+    );
+
+    let peak = shards.reduce((sum, shard) => sum + shard.peak, 0);
+    const retry = shards.flatMap((s) => s.retry);
+
+    if (retry.length > 0) {
+      yield* log(`retrying ${retry.length} attributes with the full job budget`);
+      const last = yield* evaluateShard(flake, retry, memory, log, cadence, recorder, false);
+      peak = Math.max(peak, last.peak);
+      shards.push(last);
+    }
+
+    const derivations = new Map(shards.flatMap((s) => [...s.derivations]));
+    const errors = new Map(shards.flatMap((s) => [...s.errors]));
+    const tooLarge = new Map(shards.flatMap((s) => [...s.tooLarge]));
+    const evaluators = shards.reduce((sum, shard) => sum + shard.evaluators, 0);
+    const forRoom = shards.reduce((sum, shard) => sum + shard.forRoom, 0);
+    const parallel = plan.count === 1 ? "" : ` across ${plan.count} shards`;
     const budget = memory.budget === null ? "" : ` of ${gib(memory.budget)}`;
     const slice = forRoom === 0 ? "" : `, ${forRoom} of them for want of room in the jobs slice`;
     yield* log(
-      `evaluated ${derivations.size} attributes of the flake in ${Date.now() - started} ms with ${evaluators} evaluators${slice}, holding at most ${gib(peak)}${budget}`,
+      `evaluated ${derivations.size} attributes of the flake in ${Date.now() - started} ms with ${evaluators} evaluators${parallel}${slice}, holding at most ${gib(peak)}${budget}`,
     );
 
-    if (recorder === undefined) return { derivations, errors, tooLarge, peak } as Evaluated;
+    const passes = shards.flatMap((s) => s.passes);
+
+    if (recorder === undefined || passes.length === 0)
+      return { derivations, errors, tooLarge, peak } as Evaluated;
     const recorded = yield* records(recorder, passes, derivations);
     yield* log(
       `recorded footprints of ${recorded.evaluations.length} of ${attrs.length} attributes`,
@@ -1659,7 +1908,9 @@ const contextOf = (settings: { readonly nix: string; readonly ifd: string }, sys
  * A recorder for the run's revision, or none where Calder can't record: not Linux, no strace, or a flake
  * Nix won't describe. Without one, a plan evaluates as before and records nothing. `path:<source>` with the
  * commit's `rev`, `revCount`, `lastModified` and `narHash` evaluates to the same derivations as the mirror's
- * `git+file:` URL, but Nix reads its files from the store, where strace sees them.
+ * `git+file:` URL, but Nix reads its files from the store, where strace sees them. Since Nix 2.35
+ * `nix flake metadata` only hashes the source and names a store path that may not exist, so the recorder
+ * prefetches it, which puts it in the store.
  */
 export const recorder = (run: RunInfo, repo: RepoAt) =>
   Effect.gen(function* () {
@@ -1668,23 +1919,27 @@ export const recorder = (run: RunInfo, repo: RepoAt) =>
     if ((yield* Exec.exec(["strace", "-V"])).exitCode !== 0) return undefined;
     const fetching = { env: { ...process.env, ...(yield* FetchEnv) } };
 
-    const { path, locked } = JSON.parse(
-      yield* Exec.run(["nix", "flake", "metadata", "--json", run.flake], fetching),
+    const {
+      storePath: path,
+      hash: narHash,
+      locked,
+    } = JSON.parse(
+      yield* Exec.run(["nix", "flake", "prefetch", "--json", run.flake], fetching),
     ) as {
-      readonly path?: string;
+      readonly storePath?: string;
+      readonly hash?: string;
       readonly locked?: {
         readonly rev?: string;
         readonly revCount?: number;
         readonly lastModified?: number;
-        readonly narHash?: string;
       };
     };
 
     if (
       path === undefined ||
+      narHash === undefined ||
       locked?.rev === undefined ||
-      locked.lastModified === undefined ||
-      locked.narHash === undefined
+      locked.lastModified === undefined
     )
       return undefined;
     const context = yield* evaluationContext(run.system);
@@ -1722,7 +1977,7 @@ export const recorder = (run: RunInfo, repo: RepoAt) =>
       `rev=${locked.rev}`,
       ...(locked.revCount === undefined ? [] : [`revCount=${locked.revCount}`]),
       `lastModified=${locked.lastModified}`,
-      `narHash=${encodeURIComponent(locked.narHash)}`,
+      `narHash=${encodeURIComponent(narHash)}`,
     ].join("&");
 
     return {
@@ -1730,8 +1985,8 @@ export const recorder = (run: RunInfo, repo: RepoAt) =>
       url: `path:${path}?${query}`,
       revision: locked.rev,
       at: Footprint.tree(yield* repo.entries),
-      marks: [...marksOf(locked.rev, locked.lastModified), locked.narHash, path],
-      narHash: locked.narHash,
+      marks: [...marksOf(locked.rev, locked.lastModified), narHash, path],
+      narHash,
       pinned: new Set([...inputs(archive).filter((p) => p !== path), ...own]),
       context,
       nonce: randomBytes(8).toString("hex"),
@@ -2370,10 +2625,11 @@ export const resolve = (
   options: {
     /** Footprint records this run may trust. */
     readonly records?: Records | undefined;
+    readonly changed?: ReadonlyArray<string>;
   } = {},
 ) =>
   Effect.gen(function* () {
-    yield* checkFiles(project, repo);
+    yield* checkFiles(project, repo, options.changed);
     const shared = project.shared === undefined ? [] : yield* paths(repo, project.shared);
     const { shells, spares, attrs } = planAttrs(plan, run.system);
     const others = othersOf(run.system);

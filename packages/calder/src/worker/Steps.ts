@@ -7,7 +7,6 @@ import {
   Flake,
   Fleet,
   Git,
-  Gitea,
   Calder,
   PullRequest,
   Rejected,
@@ -387,8 +386,8 @@ const published = (
   });
 
 /**
- * The builds a plan left unevaluated, evaluated the way plans evaluate, in one evaluator while they fit
- * the job's memory, recording what they read for the plans after them. The job fails only where Nix does,
+ * The builds a plan left unevaluated, evaluated in the same shards as a plan,
+ * recording what they read for the plans after them. The job fails only where Nix does,
  * such as for a flake that doesn't load; each build then evaluates its own attribute.
  */
 export const evaluate = (job: StepJob, what: NonNullable<StepJob["evaluate"]>) =>
@@ -1815,17 +1814,6 @@ const services = (job: StepJob, project: Calder.Project, step: string, grants: S
         Context.add(Git, {
           head: (branch) =>
             rpc(client.gitHead({ ...auth, branch })).pipe(Effect.map((s) => Calder.Sha.make(s))),
-        }),
-        Context.add(Gitea, {
-          dispatch: (workflow, options) =>
-            rpc(
-              client.giteaDispatch({
-                ...auth,
-                workflow,
-                ref: options?.ref ?? null,
-                inputs: { ...options?.inputs },
-              }),
-            ),
         }),
         Context.add(Cache, {
           publish: (path, options) =>

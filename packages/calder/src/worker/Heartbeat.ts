@@ -151,10 +151,17 @@ const lastOpened = (trace: string) => {
     const path = tail
       .toString("utf8")
       .split("\n")
-      .map(
-        (line) =>
-          /^\d+ +open(?:at2?)?\((?:\w+, *)?"(\/nix\/store\/(?:[^"\\]|\\.)*)"/.exec(line)?.[1],
-      )
+      .map((line) => {
+        const call =
+          /^\d+ +open(?:at2?)?\((?:\w+(?:<((?:[^>\\]|\\.)*)>)?, *)?"((?:[^"\\]|\\.)*)"/.exec(line);
+
+        if (call === null) return undefined;
+        const [, base, given] = call as unknown as [string, string | undefined, string];
+        // Relative to a descriptor, as Nix 2.35 reads a source: the path `strace -y` gave it.
+        const path = given.startsWith("/") || base === undefined ? given : `${base}/${given}`;
+
+        return path.startsWith("/nix/store/") ? path : undefined;
+      })
       .findLast((p) => p !== undefined);
 
     return { path, size };

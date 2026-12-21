@@ -61,6 +61,8 @@ export interface Plan {
 }
 
 export interface Options {
+  /** Pull request filters known to be unchanged. Without a diff every rule runs. */
+  readonly unchanged?: ReadonlySet<Files.Files>;
   /** Status contexts that branch protection requires, such as `calder/qa`. */
   readonly requiredChecks?: ReadonlyArray<string>;
   /**
@@ -72,14 +74,15 @@ export interface Options {
 
 const fail = (message: string) => PlanError.make({ message });
 
-const matches = (rule: Rule<any, any>, event: Event): boolean => {
+const matches = (rule: Rule<any, any>, event: Event, options: Options): boolean => {
   const t = rule.trigger;
 
   switch (event._tag) {
     case "PullRequest":
-      return t._tag === "PullRequest" || (t._tag === "Preview" && event.fork === false);
     case "Check":
-      return t._tag === "PullRequest";
+      if (t._tag === "Preview") return event._tag === "PullRequest" && event.fork === false;
+
+      return t._tag === "PullRequest" && (t.when === undefined || !options.unchanged?.has(t.when));
     case "PullRequestClosed":
       return t._tag === "PullRequestClosed";
     case "Push":
@@ -144,6 +147,15 @@ export const universe = (project: Project): Effect.Effect<Map<string, Step.Any>,
     };
 
     for (const rule of project.rules) {
+      if (rule.trigger._tag === "PullRequest" && rule.trigger.when !== undefined) {
+        const lists = Files.includeless(rule.trigger.when);
+
+        if (lists.length > 0)
+          return yield* fail(
+            `On.pullRequest's when has globs that only leave files out, ${lists.map((l) => JSON.stringify(l)).join(", ")}: add one that includes files`,
+          );
+      }
+
       for (const target of rule.targets) {
         if (!isStep(target))
           return yield* fail(`a rule lists something that isn't a step: ${String(target)}`);
@@ -169,7 +181,7 @@ export const plan = (
     const all = yield* universe(project);
     const canonical = (step: Step.Any) => all.get(step.name) ?? step;
 
-    const rules = project.rules.filter((rule) => matches(rule, event));
+    const rules = project.rules.filter((rule) => matches(rule, event, options));
 
     const trust: "pr" | "trusted" =
       event._tag === "PullRequest" || event._tag === "Check" || options.trust === "pr"

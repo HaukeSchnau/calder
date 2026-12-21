@@ -228,6 +228,8 @@ export const PlanSpec = Schema.Struct({
   generated: Schema.optional(Schema.Array(Schema.String)),
   /** The pipeline's `regenerated` files and their commands, which the merge queue runs on a conflict in them. Older plans lack it. */
   regenerated: Schema.optional(Schema.Array(Regenerated)),
+  /** A pull request or check whose file filters skipped all targets still needs a result for the merge queue. */
+  filtered: Schema.optional(Schema.Boolean),
   steps: Schema.Array(PlannedStep),
   /**
    * What the plan evaluated, by attribute: the builds' and dev shells' derivations, which a later plan
@@ -496,7 +498,7 @@ export const JobResult = Schema.Union([
     /** An audit's evaluation: the attributes whose records it couldn't check, since Nix gave no answer. */
     unchecked: Schema.optional(Schema.Array(Schema.String)),
     /**
-     * Bytes the evaluation held at most: its largest evaluator's and the worker's own. The project's later
+     * Peak bytes summed across concurrent evaluators, plus the worker's own. The project's later
      * evaluations reserve what its last ones held on the agent that takes them (Estimates `evaluations`).
      */
     peak: Schema.optional(Schema.Number),
@@ -596,15 +598,6 @@ export class WorkerRpcs extends RpcGroup.make(
   Rpc.make("gitHead", {
     payload: { ...auth, branch: Schema.String },
     success: Schema.String,
-    error: Unauthorized,
-  }),
-  Rpc.make("giteaDispatch", {
-    payload: {
-      ...auth,
-      workflow: Schema.String,
-      ref: Schema.NullOr(Schema.String),
-      inputs: Schema.Record(Schema.String, Schema.String),
-    },
     error: Unauthorized,
   }),
   Rpc.make("cachePublish", {

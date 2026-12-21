@@ -319,18 +319,6 @@ export const handlers = WorkerRpcs.toLayer(
 
           return yield* gitea.head(projects.get(runOf(active).project)!.repo, branch);
         }),
-      giteaDispatch: ({ job, token, workflow, ref, inputs }) =>
-        Effect.gen(function* () {
-          const active = yield* trusted(job, token);
-          const run = runOf(active);
-          const project = projects.get(run.project)!;
-          yield* gitea.dispatch(
-            project.repo,
-            workflow,
-            ref ?? run.branch ?? project.defaultBranch,
-            inputs,
-          );
-        }),
       cachePublish: ({ job, token, path, artifact, system }) =>
         Effect.gen(function* () {
           const active = yield* trusted(job, token);
