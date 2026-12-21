@@ -514,7 +514,10 @@ export const JobResult = Schema.Union([
   }),
   Schema.TaggedStruct("Died", {
     message: Schema.String,
-    /** The worker exited without a result rather than report why it died (Jobs), so it may run again. */
+    /**
+     * The worker exited without a result rather than report why it died (Jobs), so it may run again: set
+     * only once its process or unit is known to have ended, since its retry takes its slot.
+     */
     exited: Schema.optional(Schema.Boolean),
   }),
   /** A task that didn't do its work: a newer run's same step took the deploy lease, or it exited with its `skipCode`. */
