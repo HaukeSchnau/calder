@@ -57,6 +57,7 @@ const follow = (knot: ReturnType<typeof knots.make>, options: Parameters<typeof 
 
     const services = yield* Layer.build(
       Intake.layer.pipe(
+        Layer.provideMerge(Layer.fresh(Tangled.pulls)),
         Layer.provideMerge(
           Layer.succeed(Mirror)({
             fetch: () => Effect.void,
@@ -69,7 +70,7 @@ const follow = (knot: ReturnType<typeof knots.make>, options: Parameters<typeof 
           Layer.succeed(Closes)({ close: () => Effect.void, catchUp: () => Effect.void }),
         ]),
         Layer.provideMerge(Projects.layer),
-        Layer.provideMerge(Layer.fresh(Layer.mergeAll(Tangled.hosting, Tangled.pulls))),
+        Layer.provideMerge(Layer.fresh(Tangled.hosting)),
         Layer.provideMerge(Layer.fresh(Knot.layer)),
         Layer.provide([config({ tangled, ...options }), knot.client]),
       ),

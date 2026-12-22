@@ -25,6 +25,16 @@ export const hosting = Layer.effect(Hosting)(
     const config = yield* Config;
     const base = config.gitea.url.replace(/\/$/, "");
 
+    const access = (repo: string) => ({
+      url: `${base}/${repo}.git`,
+      env: {
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "http.extraHeader",
+        GIT_CONFIG_VALUE_0: `Authorization: token ${config.giteaToken}`,
+        GIT_TERMINAL_PROMPT: "0",
+      },
+    });
+
     return {
       repos: Effect.forEach(config.owners, (owner) => gitea.repos(owner)).pipe(
         Effect.map((lists) => lists.flat().map(found)),
@@ -49,13 +59,7 @@ export const hosting = Layer.effect(Hosting)(
       carriesPipeline: (repo, ref) => gitea.hasFile(repo, ref, ".calder/ci.ts"),
       remote: (repo) =>
         Effect.succeed({
-          url: `${base}/${repo}.git`,
-          env: {
-            GIT_CONFIG_COUNT: "1",
-            GIT_CONFIG_KEY_0: "http.extraHeader",
-            GIT_CONFIG_VALUE_0: `Authorization: token ${config.giteaToken}`,
-            GIT_TERMINAL_PROMPT: "0",
-          },
+          ...access(repo),
           refs: [
             "+refs/heads/*:refs/heads/*",
             "+refs/pull/*/head:refs/pull/*/head",
@@ -63,6 +67,7 @@ export const hosting = Layer.effect(Hosting)(
             "+refs/calder/check/*:refs/calder/check/*",
           ],
         }),
+      push: (repo) => Effect.succeed(access(repo)),
       urls: (repo) => urls(config.gitea.url, repo),
     };
   }),
@@ -95,9 +100,11 @@ export const pulls = Layer.effect(Pulls)(
           }),
         ),
       land: (repo, pull) =>
-        gitea
-          .mergePull(repo, pull.number, pull.sha)
-          .pipe(Effect.mapError((message) => `Gitea refused the merge: ${message}`)),
+        gitea.mergePull(repo, pull.number, pull.sha).pipe(
+          Effect.as(true),
+          Effect.mapError((message) => `Gitea refused the merge: ${message}`),
+        ),
+      landed: () => Effect.void,
     };
   }),
 );

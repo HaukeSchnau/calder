@@ -81,6 +81,7 @@ const world = (pulls: ReadonlyArray<Pull>, headDelay: Duration.Input = 0) =>
             fetch: () => Effect.void,
             hasPipeline: () => Effect.succeed(true),
             mergeBase: unused,
+            join: unused,
             pipelineTree: unused,
             commit: unused,
             between: unused,

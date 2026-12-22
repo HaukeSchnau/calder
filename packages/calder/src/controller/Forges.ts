@@ -32,6 +32,7 @@ const bothHosting = Layer.effect(Hosting)(
       head: (repo, branch) => of(repo).head(repo, branch),
       carriesPipeline: (repo, ref) => of(repo).carriesPipeline(repo, ref),
       remote: (repo) => of(repo).remote(repo),
+      push: (repo) => of(repo).push(repo),
       urls: (repo) => of(repo).urls(repo),
     };
   }),
@@ -50,6 +51,7 @@ const bothPulls = Layer.effect(Pulls)(
       comment: (repo, number, markdown, existing) =>
         of(repo).comment(repo, number, markdown, existing),
       land: (repo, pull) => of(repo).land(repo, pull),
+      landed: (repo, pull) => of(repo).landed(repo, pull),
     };
   }),
 );

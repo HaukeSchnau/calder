@@ -49,6 +49,8 @@ export class Hosting extends Context.Service<
     /** Whether a revision or branch carries `.calder/ci.ts`, for a repository that may have no mirror yet. */
     readonly carriesPipeline: (repo: Repo, ref: string) => Effect.Effect<boolean>;
     readonly remote: (repo: Repo) => Effect.Effect<Remote>;
+    /** How git pushes to the repository, once: on Tangled its token lasts a minute. */
+    readonly push: (repo: Repo) => Effect.Effect<Pick<Remote, "url" | "env">>;
     /** Every URL a flake input may name the repository with. */
     readonly urls: (repo: Repo) => ReadonlyArray<string>;
   }
@@ -111,8 +113,15 @@ export class Pulls extends Context.Service<
     ) => Effect.Effect<string>;
     /**
      * Merges an open pull request that contains its base, with a merge commit, if its head is still `pull.sha`.
-     * Fails with why it was refused, for people.
+     * False when it or its base changed meanwhile, so that the caller looks again. Fails with why it was
+     * refused, for people.
      */
-    readonly land: (repo: Repo, pull: Pull) => Effect.Effect<void, string>;
+    readonly land: (repo: Repo, pull: Pull) => Effect.Effect<boolean, string>;
+    /**
+     * Marks a pull request merged whose head, `pull.sha`, is in its base: one that `land` or a train merged,
+     * also before the controller stopped. One that is marked already, or whose head moved on, stays as it is.
+     * Gitea finds merges on its own (autodetect_manual_merge). Tries once, since the caller asks again.
+     */
+    readonly landed: (repo: Repo, pull: Pull) => Effect.Effect<void>;
   }
 >()("calder/controller/Pulls") {}

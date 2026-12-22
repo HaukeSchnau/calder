@@ -832,6 +832,7 @@ export const drive = ({
         fetch: () => Effect.sync(() => void (fetched = true)),
         hasPipeline: () => Effect.succeed(true),
         mergeBase: unused,
+        join: unused,
         pipelineTree: () =>
           Effect.sync(() => {
             if (defaultBranchLater !== undefined) project.defaultBranch = defaultBranchLater;
