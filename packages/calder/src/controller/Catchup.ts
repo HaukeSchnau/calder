@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
 import { Closes } from "./Closes.ts";
+import { Hosting } from "./Forge.ts";
 import { Gitea } from "./Gitea.ts";
 import { Mirror } from "./Mirror.ts";
 import { Projects } from "./Projects.ts";
@@ -16,6 +17,7 @@ import { type RunInput, Runs } from "./Workflow.ts";
  */
 export const make = Effect.gen(function* () {
   const projects = yield* Projects;
+  const hosting = yield* Hosting;
   const gitea = yield* Gitea;
   const mirror = yield* Mirror;
   const runs = yield* Runs;
@@ -45,14 +47,14 @@ export const make = Effect.gen(function* () {
       projects.all(),
       (project) =>
         Effect.gen(function* () {
-          const name = yield* gitea.fullName(project.repo);
+          const name = yield* hosting.nameNow(project.repo);
 
           if (
             name.toLowerCase() !== project.repo.toLowerCase() &&
             (yield* projects.moved(project, name))
           )
             return;
-          const head = yield* gitea.head(project.repo, project.defaultBranch);
+          const head = yield* hosting.head(project.repo, project.defaultBranch);
           yield* ensure(project.name, head, {
             project: project.name,
             event: { _tag: "Push", branch: project.defaultBranch },

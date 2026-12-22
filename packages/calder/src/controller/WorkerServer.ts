@@ -26,6 +26,7 @@ import { Comments } from "./Comments.ts";
 import { Config } from "./Config.ts";
 import { Estimates } from "./Estimates.ts";
 import * as Fleet from "./Fleet.ts";
+import { Hosting } from "./Forge.ts";
 import { Gitea } from "./Gitea.ts";
 import { type ActiveJob, Jobs, notStarted, workersGroup } from "./Jobs.ts";
 import { Leases } from "./Leases.ts";
@@ -135,6 +136,7 @@ export const handlers = WorkerRpcs.toLayer(
     const fleet = yield* Fleet.Fleet;
     const live = yield* Live;
     const estimates = yield* Estimates;
+    const hosting = yield* Hosting;
     const gitea = yield* Gitea;
     const sql = yield* SqlClient.SqlClient;
     const projects = yield* Projects;
@@ -319,7 +321,7 @@ export const handlers = WorkerRpcs.toLayer(
         Effect.gen(function* () {
           const active = yield* trusted(job, token);
 
-          return yield* gitea.head(projects.get(runOf(active).project)!.repo, branch);
+          return yield* hosting.head(projects.get(runOf(active).project)!.repo, branch);
         }),
       cachePublish: ({ job, token, path, artifact, system }) =>
         Effect.gen(function* () {
@@ -461,7 +463,7 @@ export const handlers = WorkerRpcs.toLayer(
             current === null
               ? undefined
               : "branch" in current
-                ? gitea
+                ? hosting
                     .head(repo, current.branch)
                     .pipe(
                       Effect.map((head) =>

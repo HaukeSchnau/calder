@@ -9,6 +9,7 @@ import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { Config } from "./Config.ts";
+import type { GiteaRepo } from "./Forge.ts";
 import * as Trust from "./Trust.ts";
 
 export type StatusState = "pending" | "success" | "error" | "failure" | "warning";
@@ -55,7 +56,7 @@ const PullState = Schema.Struct({
 const ErrorBody = Schema.Struct({ message: Schema.optional(Schema.String) });
 
 const Repo = Schema.Struct({
-  full_name: Schema.String,
+  full_name: Schema.TemplateLiteral([Schema.String, "/", Schema.String]),
   default_branch: Schema.String,
   archived: Schema.Boolean,
   empty: Schema.Boolean,
@@ -72,6 +73,18 @@ const transient = {
     Schedule.upTo({ duration: "5 minutes" }),
   ),
 };
+
+/** Gitea has nothing there, or nothing it shows the bot. */
+const missing = (error: unknown) =>
+  HttpClientError.isHttpClientError(error) &&
+  error.reason._tag === "StatusCodeError" &&
+  error.reason.response.status === 404;
+
+/** A repository as Gitea has it. */
+export interface Found {
+  readonly repo: GiteaRepo;
+  readonly defaultBranch: string;
+}
 
 /** A pull request's closing: Gitea closed or merged it at `closedAt` (Gitea's `closed_at`, in milliseconds). */
 export interface Closing {
@@ -106,12 +119,13 @@ export class Gitea extends Context.Service<
       existing: number | null,
     ) => Effect.Effect<number>;
     /** The owner's repositories the bot can see, without archived or empty ones. */
-    readonly repos: (
-      owner: string,
-    ) => Effect.Effect<ReadonlyArray<{ readonly repo: string; readonly defaultBranch: string }>>;
+    readonly repos: (owner: string) => Effect.Effect<ReadonlyArray<Found>>;
+    /**
+     * The repository under the name Gitea has for it now, which differs from `repo` once it was renamed or
+     * transferred. Undefined when the bot can see none.
+     */
+    readonly repo: (repo: string) => Effect.Effect<Found | undefined>;
     readonly hasFile: (repo: string, ref: string, path: string) => Effect.Effect<boolean>;
-    /** The repository's `owner/name` at Gitea, which differs from `repo` once it was renamed or transferred. */
-    readonly fullName: (repo: string) => Effect.Effect<string>;
     readonly pull: (
       repo: string,
       number: number,
@@ -265,17 +279,12 @@ export const layer = Layer.effect(Gitea)(
 
         const post = id(send("post", `/repos/${repo}/issues/${number}/comments`, { body }));
 
-        // A comment someone deleted can't be edited; a new one takes its place. Other refusals stay errors.
-        const gone = (error: unknown) =>
-          HttpClientError.isHttpClientError(error) &&
-          error.reason._tag === "StatusCodeError" &&
-          error.reason.response.status === 404;
-
         return (
           existing === null
             ? post
             : id(send("patch", `/repos/${repo}/issues/comments/${existing}`, { body })).pipe(
-                Effect.catchIf(gone, () => post),
+                // A comment someone deleted can't be edited; a new one takes its place. Other refusals stay errors.
+                Effect.catchIf(missing, () => post),
               )
         ).pipe(Effect.orDie);
       },
@@ -298,6 +307,16 @@ export const layer = Layer.effect(Gitea)(
             .filter((r) => !r.archived && !r.empty)
             .map((r) => ({ repo: r.full_name, defaultBranch: r.default_branch }));
         }).pipe(Effect.orDie),
+      // Gitea redirects a repository's old name to its new one, which this follows.
+      repo: (repo) =>
+        get(`/repos/${repo}`, Repo).pipe(
+          Effect.map((r): Found | undefined => ({
+            repo: r.full_name,
+            defaultBranch: r.default_branch,
+          })),
+          Effect.catchIf(missing, () => Effect.undefined),
+          Effect.orDie,
+        ),
       openPulls: (repo) =>
         get(`/repos/${repo}/pulls?state=open&limit=50`, Schema.Array(OpenPull)).pipe(
           Effect.map((pulls) =>
@@ -357,12 +376,6 @@ export const layer = Layer.effect(Gitea)(
         client.get(`${base}/repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`).pipe(
           Effect.as(true),
           Effect.orElseSucceed(() => false),
-        ),
-      // Gitea redirects a repository's old name to its new one, which this follows.
-      fullName: (repo) =>
-        get(`/repos/${repo}`, Schema.Struct({ full_name: Schema.String })).pipe(
-          Effect.map((r) => r.full_name),
-          Effect.orDie,
         ),
     };
   }),

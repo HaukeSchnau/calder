@@ -11,7 +11,7 @@ import { vi } from "vite-plus/test";
 import { Cache } from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
 import * as Fleet from "#/controller/Fleet.ts";
-import { Gitea } from "#/controller/Gitea.ts";
+import type { Gitea } from "#/controller/Gitea.ts";
 import { type ActiveJob, Jobs } from "#/controller/Jobs.ts";
 import * as Leases from "#/controller/Leases.ts";
 import { Live } from "#/controller/Live.ts";
@@ -19,6 +19,7 @@ import { Projects } from "#/controller/Projects.ts";
 import { handlers } from "#/controller/WorkerServer.ts";
 import { type JobResult, WorkerRpcs } from "#/Protocol.ts";
 import { config } from "./config.ts";
+import * as forge from "./forge.ts";
 import { noEstimates, noHosts, noReports, step } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";
 
@@ -130,7 +131,7 @@ describe("a task with a named lease", () => {
             deployTargets: unused,
           } as unknown as Fleet.Fleet["Service"]),
           Layer.succeed(Live)({ publish: () => Effect.void } as unknown as Live["Service"]),
-          Layer.succeed(Gitea)({
+          forge.gitea({
             head: () => Effect.sync(() => head),
           } as unknown as Gitea["Service"]),
           Layer.succeed(Projects)({

@@ -4,12 +4,12 @@ import * as Effect from "effect/Effect";
 import type * as HttpClientError from "effect/http/HttpClientError";
 import * as Layer from "effect/Layer";
 import { vi } from "vite-plus/test";
-import { Gitea } from "#/controller/Gitea.ts";
 import { RunsCore } from "#/controller/Runs.ts";
 import * as Statuses from "#/controller/Statuses.ts";
 import type { JobResult, PlannedStep } from "#/Protocol.ts";
 import { drive, step, unused } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";
+import * as forge from "./forge.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -21,7 +21,7 @@ describe("the status outbox", () => {
         const sent: Array<{ readonly at: number; readonly status: string }> = [];
         let refused = false;
 
-        const gitea = Layer.succeed(Gitea)({
+        const gitea = forge.gitea({
           status: (_repo, _sha, status) =>
             Effect.suspend(() => {
               const at = Date.now();
@@ -45,7 +45,7 @@ describe("the status outbox", () => {
           comment: unused,
           repos: unused,
           hasFile: unused,
-          fullName: unused,
+          repo: unused,
           pull: unused,
           mergePull: unused,
           openPulls: unused,

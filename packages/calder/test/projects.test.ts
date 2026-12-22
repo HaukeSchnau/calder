@@ -3,9 +3,11 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
-import { Gitea } from "#/controller/Gitea.ts";
+import type { GiteaRepo } from "#/controller/Forge.ts";
+import type { Found } from "#/controller/Gitea.ts";
 import * as Projects from "#/controller/Projects.ts";
 import { config } from "./config.ts";
+import * as forge from "./forge.ts";
 import { insertRun, layer } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -13,28 +15,28 @@ vi.mock("@effect/sql-sqlite-bun", () => ({}));
 const unused = () => Effect.die("unused");
 
 /** Gitea where `files` lists the `repo@ref:path` that exist, and `repos` the owner's repositories. */
-const gitea = (
-  files: ReadonlyArray<string>,
-  repos: ReadonlyArray<{ readonly repo: string; readonly defaultBranch: string }> = [],
-) =>
-  Layer.succeed(Gitea)({
-    status: unused,
-    head: unused,
-    pullTitle: unused,
-    comment: unused,
-    repos: () => Effect.succeed(repos),
-    hasFile: (repo, ref, path) => Effect.succeed(files.includes(`${repo}@${ref}:${path}`)),
-    fullName: (repo) => Effect.succeed(repo),
-    pull: unused,
-    mergePull: unused,
-    openPulls: unused,
-    closedPulls: unused,
-  });
+const gitea = (files: ReadonlyArray<string>, repos: ReadonlyArray<Found> = []) =>
+  forge.gitea(
+    {
+      status: unused,
+      head: unused,
+      pullTitle: unused,
+      comment: unused,
+      repos: () => Effect.succeed(repos),
+      hasFile: (repo, ref, path) => Effect.succeed(files.includes(`${repo}@${ref}:${path}`)),
+      repo: (repo) =>
+        Effect.succeed(
+          repos.find((r) => r.repo === repo) ?? { repo: repo as GiteaRepo, defaultBranch: "main" },
+        ),
+      pull: unused,
+      mergePull: unused,
+      openPulls: unused,
+      closedPulls: unused,
+    },
+    { owners: ["schnau"] },
+  );
 
-const projects = (
-  files: ReadonlyArray<string>,
-  repos?: ReadonlyArray<{ readonly repo: string; readonly defaultBranch: string }>,
-) =>
+const projects = (files: ReadonlyArray<string>, repos?: ReadonlyArray<Found>) =>
   Projects.layer.pipe(
     Layer.provide([
       gitea(files, repos),
@@ -106,7 +108,9 @@ describe("Projects", () => {
 
           return [
             yield* p.byRepo("schnau/pushed", { sha: "abc" }),
-            yield* p.byRepo("schnau/default", { defaultBranch: "trunk" }),
+            yield* p.byRepo("schnau/default", {
+              found: { repo: "schnau/default", name: "default", defaultBranch: "trunk" },
+            }),
             yield* p.byRepo("schnau/none", { sha: "abc" }),
             yield* p.byRepo("other/pushed", { sha: "abc" }),
           ].map((project) => project?.name);

@@ -22,7 +22,7 @@ import { Comments } from "#/controller/Comments.ts";
 import type { Config } from "#/controller/Config.ts";
 import type { Gate } from "#/controller/Gate.ts";
 import { Estimates } from "#/controller/Estimates.ts";
-import { Gitea } from "#/controller/Gitea.ts";
+import type { Gitea } from "#/controller/Gitea.ts";
 import * as HostsService from "#/controller/Hosts.ts";
 import { Hosts } from "#/controller/Hosts.ts";
 import { type Adopted, Jobs } from "#/controller/Jobs.ts";
@@ -60,6 +60,7 @@ import {
   type Pool,
 } from "#/Protocol.ts";
 import { config } from "./config.ts";
+import * as forge from "./forge.ts";
 import { insertRun, insertStep, layer as sqlite } from "./sqlite.ts";
 
 export const unused = () => Effect.die(new Error("not used by these tests"));
@@ -868,7 +869,7 @@ export const drive = ({
         logs: unused,
         trace: unused,
       }),
-      Layer.succeed(Gitea)({
+      forge.gitea({
         status: (_repo, _sha, status) => {
           const record = Effect.sync(() => {
             statuses.set(status.context, `${status.state}: ${status.description}`);
@@ -887,7 +888,7 @@ export const drive = ({
         comment: unused,
         repos: unused,
         hasFile: unused,
-        fullName: unused,
+        repo: unused,
         pull: unused,
         mergePull: unused,
         openPulls: unused,

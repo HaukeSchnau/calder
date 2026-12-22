@@ -8,6 +8,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { readlinkSync } from "node:fs";
 import * as Exec from "#/Exec.ts";
+import { Hosting, type Repo } from "./Forge.ts";
 import { Gitea } from "./Gitea.ts";
 import { Config } from "./Config.ts";
 import { Jobs } from "./Jobs.ts";
@@ -91,7 +92,7 @@ interface Row {
 /** A request whose pull request is green but behind its base. */
 interface Stale {
   readonly row: Row;
-  readonly repo: string;
+  readonly repo: Repo;
   readonly head: TrainHead;
   /** The pull request's head branch. */
   readonly branch: string;
@@ -120,6 +121,7 @@ const toRequest = (row: Row): MergeRequest => ({
 export const layer = Layer.effect(Merges)(
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const hosting = yield* Hosting;
     const gitea = yield* Gitea;
     const mirror = yield* Mirror;
     const projects = yield* Projects;
@@ -221,7 +223,7 @@ export const layer = Layer.effect(Merges)(
         }
 
         yield* mirror.fetch(row.project).pipe(Effect.ignore);
-        const base = yield* gitea.head(repo, pull.base);
+        const base = yield* hosting.head(repo, pull.base);
 
         // A train landed it: Gitea closes it on its own (autodetect_manual_merge), and merging it again would
         // only add an empty merge and a run.
@@ -458,7 +460,7 @@ export const layer = Layer.effect(Merges)(
             yield* gitea.comment(repo, row.pr, `Calder didn't merge this: ${message}`, null);
           });
 
-        const base = yield* gitea.head(repo, row.base);
+        const base = yield* hosting.head(repo, row.base);
         // The base may have moved since the tick fetched, such as by a merge of this tick's.
         yield* mirror.fetch(row.project).pipe(Effect.orDie);
 
@@ -554,9 +556,9 @@ export const layer = Layer.effect(Merges)(
      * Whether a train is still what it merged: the base is where it started or at one of its merges, and its
      * members still to land are open on the base at the heads it merged.
      */
-    const current = (repo: string, base: string, train: Train) =>
+    const current = (repo: Repo, base: string, train: Train) =>
       Effect.gen(function* () {
-        const landed = landedOf(train, yield* gitea.head(repo, base));
+        const landed = landedOf(train, yield* hosting.head(repo, base));
 
         if (landed === null) return false;
         const rest = train.heads.slice(landed);
@@ -594,7 +596,7 @@ export const layer = Layer.effect(Merges)(
      * reruns one that failed for its hosts. Returns the train that holds the base, one whose run is pending,
      * or null.
      */
-    const stepTrain = (project: string, repo: string, base: string) =>
+    const stepTrain = (project: string, repo: Repo, base: string) =>
       Effect.gen(function* () {
         const train = yield* lastTrain(project, base);
 
@@ -638,7 +640,7 @@ export const layer = Layer.effect(Merges)(
           Effect.catch((e) => Effect.succeed(e)),
         );
 
-        if (refused !== null && (yield* gitea.head(repo, base)) === train.base) {
+        if (refused !== null && (yield* hosting.head(repo, base)) === train.base) {
           yield* Effect.logWarning(
             `pushing train ${train.id} to ${project}'s ${base} failed, so its requests merge one at a time`,
             refused,
@@ -727,14 +729,14 @@ export const layer = Layer.effect(Merges)(
      * Returns that train, how many of its members landed on its own chain, null when the base moved
      * elsewhere, and those that wait, or null when there is no such train.
      */
-    const bisecting = (project: string, repo: string, base: string, stale: ReadonlyArray<Stale>) =>
+    const bisecting = (project: string, repo: Repo, base: string, stale: ReadonlyArray<Stale>) =>
       Effect.gen(function* () {
         const failed = yield* lastTrain(project, base, { failed: true });
 
         // One that failed for its hosts runs again whole (`stepTrain`) until its tries are up.
         if (failed === null || ((yield* forHosts(failed)) && (yield* triesOf(project, failed)) < 3))
           return null;
-        const head = yield* gitea.head(repo, base);
+        const head = yield* hosting.head(repo, base);
         const landed = landedOf(failed, head);
         const rest: Array<{ readonly member: TrainMember; readonly stale: Stale }> = [];
 
@@ -768,7 +770,7 @@ export const layer = Layer.effect(Merges)(
       Effect.gen(function* () {
         const { repo } = stale[0]!;
         const last = yield* lastTrain(project, base);
-        const baseSha = yield* gitea.head(repo, base);
+        const baseSha = yield* hosting.head(repo, base);
         yield* mirror.fetch(project).pipe(Effect.orDie);
 
         const built = yield* mirror
@@ -1003,7 +1005,7 @@ export const layer = Layer.effect(Merges)(
             before.aside === pull.sha &&
             before.base === pull.base
           ) {
-            const head = yield* gitea.head(repo, pull.base);
+            const head = yield* hosting.head(repo, pull.base);
             yield* mirror.fetch(project).pipe(Effect.ignore);
 
             // A check that can't run queues it, and the queue's own merge decides.

@@ -26,7 +26,7 @@ import { Cache } from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
 import * as Fleet from "#/controller/Fleet.ts";
 import * as Gate from "#/controller/Gate.ts";
-import { Gitea } from "#/controller/Gitea.ts";
+import type { Gitea } from "#/controller/Gitea.ts";
 import { Jobs, layer as jobs, neverStarted } from "#/controller/Jobs.ts";
 import * as Leases from "#/controller/Leases.ts";
 import { Live } from "#/controller/Live.ts";
@@ -43,6 +43,7 @@ import {
 } from "#/Protocol.ts";
 import { reconnecting } from "#/worker/Client.ts";
 import { config } from "./config.ts";
+import * as forge from "./forge.ts";
 import { noEstimates, noHosts, noReports, step } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";
 
@@ -221,7 +222,7 @@ const controllers = (
                   deployTargets: unused,
                 } as unknown as Fleet.Fleet["Service"]),
                 Layer.succeed(Live)({ publish: () => Effect.void } as unknown as Live["Service"]),
-                Layer.succeed(Gitea)({
+                forge.gitea({
                   head: () => Effect.succeed("rev-10"),
                 } as unknown as Gitea["Service"]),
                 Layer.succeed(Projects)({

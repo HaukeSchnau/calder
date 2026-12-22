@@ -9,7 +9,7 @@ import { Agents } from "./Agents.ts";
 import { Config } from "./Config.ts";
 import { Delivery } from "./Delivery.ts";
 import * as Fleet from "./Fleet.ts";
-import { Gitea } from "./Gitea.ts";
+import { Hosting } from "./Forge.ts";
 import * as Hosts from "./Hosts.ts";
 import { type ActiveJob, Jobs, unitOf } from "./Jobs.ts";
 import { Leases } from "./Leases.ts";
@@ -76,7 +76,7 @@ export const handlers = UiRpcs.toLayer(
     const agents = yield* Agents;
     const leases = yield* Leases;
     const fleet = yield* Fleet.Fleet;
-    const gitea = yield* Gitea;
+    const hosting = yield* Hosting;
     const runs = yield* Runs;
     const merges = yield* Merges;
     const enrolled = yield* Projects;
@@ -577,7 +577,7 @@ export const handlers = UiRpcs.toLayer(
           }
 
           const target = schedule === undefined ? (branch ?? p.defaultBranch) : p.defaultBranch;
-          const sha = yield* gitea.head(p.repo, target);
+          const sha = yield* hosting.head(p.repo, target);
 
           const event: Domain.Event =
             schedule !== undefined

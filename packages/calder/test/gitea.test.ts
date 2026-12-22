@@ -9,7 +9,9 @@ import * as HttpClient from "effect/http/HttpClient";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import { Hosting } from "#/controller/Forge.ts";
 import { Gitea, layer } from "#/controller/Gitea.ts";
+import * as Forge from "#/controller/gitea/Forge.ts";
 import { config } from "./config.ts";
 
 /** A Gitea that answers edits with `status` and posts with a new comment, recording each request. */
@@ -150,6 +152,73 @@ describe("a write to a renamed repository", () => {
       ]);
       expect(logged).toHaveLength(1);
     }).pipe(Effect.scoped),
+  );
+});
+
+describe("the repositories Gitea offers Calder", () => {
+  /** Gitea with `schnau/new`, which it redirects `schnau/old` to, and the requests it got. */
+  const world = Effect.gen(function* () {
+    const requests: Array<string> = [];
+
+    const client = HttpClient.make((request) =>
+      Effect.sync(() => {
+        const path = request.url.replace("http://gitea.test/api/v1", "");
+        requests.push(path);
+
+        // The client follows the redirect, so it sees the new name's answer.
+        return HttpClientResponse.fromWeb(
+          request,
+          /^\/repos\/schnau\/(old|new)$/i.test(path)
+            ? new Response(
+                JSON.stringify({
+                  full_name: "schnau/new",
+                  default_branch: "trunk",
+                  archived: false,
+                  empty: false,
+                }),
+              )
+            : new Response(JSON.stringify({ message: "not found" }), { status: 404 }),
+        );
+      }),
+    );
+
+    const settings = config({ owners: ["schnau"] });
+
+    const hosting = yield* Effect.provide(
+      Effect.service(Hosting),
+      Forge.hosting.pipe(
+        Layer.provide(layer),
+        Layer.provide(Layer.mergeAll(settings, Layer.succeed(HttpClient.HttpClient)(client))),
+      ),
+    );
+
+    return { hosting, requests };
+  });
+
+  it.effect("are its owners' under the name they have now", () =>
+    Effect.gen(function* () {
+      const { hosting } = yield* world;
+
+      const offered = { repo: "schnau/new", name: "new", defaultBranch: "trunk" };
+      expect(yield* hosting.offered("schnau/new")).toEqual(offered);
+      expect(yield* hosting.offered("schnau/New")).toEqual(offered);
+      expect(yield* hosting.offered("schnau/old")).toBeUndefined();
+      expect(yield* hosting.offered("schnau/gone")).toBeUndefined();
+      expect(yield* hosting.nameNow("schnau/old")).toBe("schnau/new");
+      expect(yield* Effect.exit(hosting.nameNow("schnau/gone"))).toMatchObject({
+        _tag: "Failure",
+      });
+    }),
+  );
+
+  // Gitea's system webhook tells of every repository, also those of owners Calder doesn't serve.
+  it.effect("cost no request when another owner's", () =>
+    Effect.gen(function* () {
+      const { hosting, requests } = yield* world;
+      expect(yield* hosting.offered("stranger/new")).toBeUndefined();
+      expect(yield* hosting.offered("")).toBeUndefined();
+      expect(requests).toEqual([]);
+    }),
   );
 });
 

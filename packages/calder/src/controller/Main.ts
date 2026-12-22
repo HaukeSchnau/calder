@@ -12,6 +12,7 @@ import * as Delivery from "./Delivery.ts";
 import * as Egress from "./Egress.ts";
 import * as Fleet from "./Fleet.ts";
 import * as Gitea from "./Gitea.ts";
+import * as Forge from "./gitea/Forge.ts";
 import * as Health from "./Health.ts";
 import * as Hosts from "./Hosts.ts";
 import * as Http from "./Http.ts";
@@ -49,7 +50,8 @@ export const layer = (configPath: string) => {
     jobs,
   ).pipe(Layer.provideMerge(config), Layer.provideMerge(platform));
 
-  const projects = named("Projects", Projects.layer).pipe(Layer.provideMerge(base));
+  const hosting = named("Hosting", Forge.hosting).pipe(Layer.provideMerge(base));
+  const projects = named("Projects", Projects.layer).pipe(Layer.provideMerge(hosting));
 
   const fleet = Layer.mergeAll(
     named("Cache", Cache.layer),

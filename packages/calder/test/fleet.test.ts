@@ -9,6 +9,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Exec from "#/Exec.ts";
 import * as Fleet from "#/controller/Fleet.ts";
 import * as Telemetry from "#/controller/Telemetry.ts";
+import type { Project } from "#/controller/Projects.ts";
 import { config } from "./config.ts";
 
 describe("Fleet", () => {
@@ -66,7 +67,7 @@ describe("Fleet", () => {
           ),
         );
 
-        const project = {
+        const project: Project = {
           name: "calder",
           repo: "schnau/calder",
           defaultBranch: "main",
@@ -118,7 +119,7 @@ describe("Fleet", () => {
         ),
       );
 
-      const project = {
+      const project: Project = {
         name: "calder",
         repo: "schnau/calder",
         defaultBranch: "main",
