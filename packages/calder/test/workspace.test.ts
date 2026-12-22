@@ -22,7 +22,7 @@ const noProcesses = ChildProcessSpawner.make(() =>
   Effect.die(new Error("no processes in this test")),
 );
 
-const open = (root: string, deps: string) =>
+const open = (root: string, deps: string | null) =>
   Workspace.open(root, deps).pipe(
     Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noProcesses),
   );
@@ -73,7 +73,7 @@ describe("Workspace", () => {
 
         rmSync(root, { recursive: true });
         symlinkSync(outside, root);
-        yield* open(root, "a");
+        yield* open(root, null);
         expect(lstatSync(root).isDirectory()).toBe(true);
         expect(readdirSync(outside)).toEqual(["keep"]);
       }),

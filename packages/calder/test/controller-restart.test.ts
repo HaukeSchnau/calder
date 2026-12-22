@@ -471,7 +471,9 @@ describe("a controller restart", () => {
 
       const reattached = yield* after.jobs
         .reattach(srv2, (event) =>
-          Effect.sync(() => void (event._tag === "Log" && logged.push(event.text))),
+          Effect.sync(() => {
+            if (event._tag === "Log") logged.push(event.text);
+          }),
         )
         .pipe(Effect.forkChild);
 

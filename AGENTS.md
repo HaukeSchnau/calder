@@ -26,9 +26,8 @@ The README explains how Calder works. These are the traps agents walked into any
 ## Dependencies
 
 - Vite+ bundles Vite and Vitest, so `vite` and `vitest` follow its release (the catalog and `overrides` in
-  `package.json`): the UI's build, `@effect/vitest` and `vp` resolve the same copies. The overrides hold
-  `vitest` and `@vitest/*` at 5.1.2, a patch past Vite+ 1.8.0's, because 5.1.1's forks pool fails under Bun
-  (oven-sh/bun#33593). They go when Vite+ brings 5.1.2 (1.9.0).
+  `package.json`): the UI's build, `@effect/vitest` and `vp` resolve the same copies. The Vitest override keeps
+  `@effect/vitest` on the version bundled with Vite+.
 - The tests run on Node and on Bun (`bun run test`, and `test` and `test-bun` in CI). The Bun pass runs
   `bun --bun node_modules/.bin/vp`, not `bun --bun vp`: through `bun run`, Bun puts itself on PATH as
   `node`, and std's scripts, which run `node -e` in projects' shells, then run on Bun. Bun as `node` drops

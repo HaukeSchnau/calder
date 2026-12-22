@@ -24,7 +24,9 @@ const memory = () => {
         holders.set(project, { ...holder, project, fence: f });
       }),
     released: (project, job) =>
-      Effect.sync(() => void (holders.get(project)?.job === job && holders.delete(project))),
+      Effect.sync(() => {
+        if (holders.get(project)?.job === job) holders.delete(project);
+      }),
     kept: () => Effect.void,
   };
 

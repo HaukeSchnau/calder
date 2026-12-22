@@ -951,7 +951,7 @@ function fitValue(root) {
   redrawOnWidth(it.dwg, draw);
 }
 
-function fitServices(root, pinout) {
+function fitServices(root) {
   const it = fitItem(root, {
     letter: "B",
     title: "The services a rule supplies",
@@ -1043,7 +1043,6 @@ function fitServices(root, pinout) {
 
   draw();
   redrawOnWidth(it.dwg, draw);
-  void pinout;
 }
 
 function fitGrants(root) {

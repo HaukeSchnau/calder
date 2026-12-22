@@ -594,7 +594,13 @@ describe("host promotions", () => {
       Effect.gen(function* () {
         const { promote, generation } = yield* reconcilers();
         let pins = 0;
-        const pin = () => Effect.sync(() => void pins++);
+
+        const pin = () =>
+          Effect.sync(() => {
+            pins++;
+
+            return undefined;
+          });
 
         const newer = yield* generation(5);
         expect(yield* promote(4, { pin })).toEqual({
@@ -613,7 +619,13 @@ describe("host promotions", () => {
       Effect.gen(function* () {
         const { sql, asked, promote } = yield* reconcilers();
         let pins = 0;
-        const pin = () => Effect.sync(() => void pins++);
+
+        const pin = () =>
+          Effect.sync(() => {
+            pins++;
+
+            return undefined;
+          });
 
         expect(
           yield* promote(1, { stale: Effect.succeed("main moved on to 666666666666"), pin }),
@@ -1059,9 +1071,9 @@ describe("host promotions", () => {
         let followed = 0;
 
         yield* restart([{ id: "placed-unheard", spec: older }], () =>
-          Effect.sync(() => void followed++).pipe(
-            Effect.as<JobResult>({ _tag: "Lost", message: "the agent has no such worker" }),
-          ),
+          Effect.sync(() => {
+            followed++;
+          }).pipe(Effect.as<JobResult>({ _tag: "Lost", message: "the agent has no such worker" })),
         );
 
         expect(abandoned).toEqual(["placed-unheard"]);
