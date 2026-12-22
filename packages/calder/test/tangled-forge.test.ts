@@ -1,10 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
-import { Hosting, Pulls } from "#/controller/Forge.ts";
+import { Hosting, NoBranch, Pulls, type TangledRepo } from "#/controller/Forge.ts";
 import * as Forges from "#/controller/Forges.ts";
 import { Gitea } from "#/controller/Gitea.ts";
 import { Mirror } from "#/controller/Mirror.ts";
@@ -81,6 +82,27 @@ describe("the knot's own answers about Satori", () => {
       expect(yield* (yield* Hosting).offered(nobody)).toBeUndefined();
     }).pipe(Effect.provide(forge(knots.make()))),
   );
+});
+
+describe("a branch's head", () => {
+  it.effect("is told apart from a branch, a repository and a knot that isn't there", () => {
+    const knot = knots.make();
+
+    return Effect.gen(function* () {
+      const hosting = yield* Hosting;
+
+      const why = (repo: TangledRepo, branch: string) =>
+        Effect.map(Effect.sandbox(hosting.head(repo, branch)).pipe(Effect.flip), Cause.squash);
+
+      expect(yield* why(satori, "gone")).toBeInstanceOf(NoBranch);
+      expect(yield* why("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "main")).not.toBeInstanceOf(NoBranch);
+
+      knot.answers.find((a) => a.params.collection === "org.tangled.git.refs")!.status = 503;
+      const asking = yield* Effect.forkChild(why(satori, "gone"));
+      yield* TestClock.adjust("6 minutes");
+      expect(yield* Fiber.join(asking)).not.toBeInstanceOf(NoBranch);
+    }).pipe(Effect.provide(forge(knot)));
+  });
 });
 
 describe("a repository Calder may make a project of", () => {

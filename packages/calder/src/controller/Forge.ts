@@ -32,6 +32,11 @@ export interface Remote {
   readonly refs: ReadonlyArray<string>;
 }
 
+/** The forge has the repository, but no such branch in it. */
+export class NoBranch extends Schema.TaggedError<NoBranch>("calder/NoBranch")("NoBranch", {
+  message: Schema.String,
+}) {}
+
 /**
  * Repositories and git. Each call asks the forge now, retries while it doesn't answer, for up to 5 minutes, and
  * then dies.
@@ -45,6 +50,7 @@ export class Hosting extends Context.Service<
     readonly offered: (repo: string) => Effect.Effect<Found | undefined>;
     /** What the forge calls the repository now, which differs from `repo` once it was renamed or transferred. */
     readonly nameNow: (repo: Repo) => Effect.Effect<Repo>;
+    /** The branch's tip. Dies with the defect `NoBranch` where that is why. */
     readonly head: (repo: Repo, branch: string) => Effect.Effect<string>;
     /** Whether a revision or branch carries `.calder/ci.ts`, for a repository that may have no mirror yet. */
     readonly carriesPipeline: (repo: Repo, ref: string) => Effect.Effect<boolean>;

@@ -76,7 +76,7 @@ const transient = {
 };
 
 /** Gitea has nothing there, or nothing it shows the bot. */
-const missing = (error: unknown) =>
+export const missing = (error: unknown) =>
   HttpClientError.isHttpClientError(error) &&
   error.reason._tag === "StatusCodeError" &&
   error.reason.response.status === 404;

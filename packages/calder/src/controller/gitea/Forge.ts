@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as HttpClientError from "effect/http/HttpClientError";
 import { Config } from "#/controller/Config.ts";
-import { Hosting, Moved, Pulls } from "#/controller/Forge.ts";
+import { Hosting, Moved, NoBranch, Pulls } from "#/controller/Forge.ts";
 import * as Gitea from "#/controller/Gitea.ts";
 
 const found = ({ repo, defaultBranch }: Gitea.Found) => ({
@@ -55,7 +55,21 @@ export const hosting = Layer.effect(Hosting)(
               )
             : Effect.succeed(now.repo),
         ),
-      head: (repo, branch) => gitea.head(repo, branch),
+      head: (repo, branch) =>
+        gitea.head(repo, branch).pipe(
+          Effect.catchDefect((defect) =>
+            Gitea.missing(defect)
+              ? // Gitea answers the same for a repository it doesn't have, or doesn't show the bot.
+                Effect.flatMap(gitea.repo(repo), (now) =>
+                  Effect.die(
+                    now === undefined
+                      ? defect
+                      : NoBranch.make({ message: `${repo} has no branch ${branch}` }),
+                  ),
+                )
+              : Effect.die(defect),
+          ),
+        ),
       carriesPipeline: (repo, ref) => gitea.hasFile(repo, ref, ".calder/ci.ts"),
       remote: (repo) =>
         Effect.succeed({
