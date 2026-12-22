@@ -1204,7 +1204,9 @@ a new push does. Meanwhile the request doesn't hold its base, so other requests 
 conflicts with is dropped: `calder merge` lists it as `dropped`, with the files, and one comment on the pull
 request says so. A push to it queues it again. Asked to merge it again at the same head, Calder checks the
 conflict anew and keeps it dropped while the base still conflicts in one of those files. A merge Gitea refuses
-ends the request with a comment. `calder merge` on a pull request Calder dropped, set aside or refused queues
+ends the request with a comment. So does a change of the pull request's base, which whoever opened it may make
+without write access: Calder merges only into the base it had when the merge was requested. `calder merge` on a
+pull request Calder dropped, set aside or refused queues
 it again and first says what Calder said then; asked again for one that waits, it keeps its place and what
 Calder said of it. A pull request from a fork is refused at once. How a request ends reaches its pull request:
 Calder comments when it drops, sets aside or refuses it, or when an error ends it, and the pull request reads

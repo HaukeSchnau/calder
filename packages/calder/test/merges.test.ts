@@ -57,6 +57,8 @@ const setup = (
     readonly forks?: ReadonlyArray<number>;
     /** Pull requests their forge doesn't offer Calder. */
     readonly unoffered?: ReadonlyArray<number>;
+    /** What happens when the queue reads the base's head, which it does after the pull request. */
+    readonly onBaseRead?: () => void;
     /** Reading the base's head dies, as a bug or a long Gitea outage makes it. */
     readonly baseDies?: boolean;
     /** Gitea refuses every merge with this message. */
@@ -303,7 +305,11 @@ const setup = (
             head: () =>
               options.baseDies === true
                 ? Effect.die(new Error("reading main failed"))
-                : Effect.sync(() => state.base),
+                : Effect.sync(() => {
+                    options.onBaseRead?.();
+
+                    return state.base;
+                  }),
             mergePull: (_repo, pr) =>
               options.mergeRefused === undefined
                 ? Effect.sync(() => void merged.push(pr))
@@ -1148,20 +1154,71 @@ describe("the merge queue", () => {
     }).pipe(Effect.provide(sqlite)),
   );
 
-  it.effect("forgets why a request was dropped or set aside once it is retargeted", () =>
+  it.effect("ends a request once its pull request has another base, whatever it waited for", () =>
     Effect.gen(function* () {
-      const { sql, layer } = yield* setup({ contained: false, retargeted: [1, 2] });
+      const { sql, merged, generated, comments, layer } = yield* setup({ retargeted: [1, 2, 3] });
+
+      for (const pr of [1, 2, 3])
+        yield* insertRun(`app-${pr}`, { at: pr, status: "passed", sha: `sha-${pr}` });
+      yield* sql`update runs set pr = substr(id, 5)`;
       yield* sql`insert into merges (project, pr, base, status, message, requested_at, aside, conflicts)
-        values ('app', 1, 'main', 'dropped', 'merging main conflicts in a', 1, 'sha-1', '["a"]'),
-          ('app', 2, 'main', 'waiting', 'set aside: merged into main alone', 2, 'sha-2', null)`;
-      yield* Effect.gen(function* () {
-        yield* Merges;
+        values ('app', 1, 'main', 'waiting', null, 1, null, null),
+          ('app', 2, 'main', 'dropped', 'merging main conflicts in a', 2, 'sha-2', '["a"]'),
+          ('app', 3, 'main', 'waiting', 'set aside: merged into main alone', 3, 'sha-3', null)`;
+
+      const again = yield* Effect.gen(function* () {
+        const queue = yield* Merges;
         yield* TestClock.adjust("1 second");
+        expect((yield* queue.list("app")).map((r) => r.status)).toEqual([
+          "failed",
+          "failed",
+          "failed",
+        ]);
+        yield* TestClock.adjust("60 seconds");
+        expect(merged).toEqual([]);
+
+        const again = yield* queue.request("app", 1);
+        yield* TestClock.adjust("30 seconds");
+
+        return again;
       }).pipe(Effect.provide(layer));
 
-      expect(yield* sql`select base, status, message, aside from merges order by pr`).toEqual([
-        { base: "release", status: "waiting", message: null, aside: null },
-        { base: "release", status: "waiting", message: null, aside: null },
+      const why = (pr: number) =>
+        `its base changed from main to release since it was requested; \`calder merge app ${pr}\` merges it into release`;
+
+      expect(comments).toEqual(
+        [1, 2, 3].map((pr) => `#${pr}: Calder didn't merge this: ${why(pr)}`),
+      );
+      expect(generated).toEqual([]);
+      // Asked again, it merges into the base it has then.
+      expect(again).toMatchObject({ status: "waiting", refused: why(1) });
+      expect(merged).toEqual([1]);
+      expect(yield* sql`select base, status from merges where pr = 1`).toEqual([
+        { base: "release", status: "merged" },
+      ]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("merges nothing when the base changes between the queue's look and Gitea's merge", () =>
+    Effect.gen(function* () {
+      const retargeted: Array<number> = [];
+
+      const { sql, merged, layer } = yield* setup({
+        retargeted,
+        onBaseRead: () => retargeted.push(1),
+      });
+
+      yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+      yield* sql`update runs set pr = 1`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at) values ('app', 1, 'main', 'waiting', null, 1)`;
+      yield* Effect.gen(function* () {
+        yield* Merges;
+        yield* TestClock.adjust("31 seconds");
+      }).pipe(Effect.provide(layer));
+
+      expect(merged).toEqual([]);
+      expect(yield* sql`select base, status from merges`).toEqual([
+        { base: "main", status: "failed" },
       ]);
     }).pipe(Effect.provide(sqlite)),
   );
@@ -1271,26 +1328,9 @@ describe("the merge queue", () => {
         yield* TestClock.adjust("30 seconds");
       }).pipe(Effect.provide(layer));
       expect(pushed).not.toContain("train-1 refs/heads/main");
-      expect(yield* sql`select base from merges where pr = 2`).toEqual([{ base: "release" }]);
-    }).pipe(Effect.provide(sqlite)),
-  );
-
-  it.effect("moves a retargeted pull request's request to its new base", () =>
-    Effect.gen(function* () {
-      const { sql, generated, layer } = yield* setup({ contained: false, retargeted: [1] });
-      yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
-      yield* sql`update runs set pr = 1`;
-      yield* sql`insert into merges (project, pr, base, status, message, requested_at) values ('app', 1, 'main', 'waiting', null, 1)`;
-      yield* Effect.gen(function* () {
-        yield* Merges;
-        yield* TestClock.adjust("1 second");
-      }).pipe(Effect.provide(layer));
-
-      expect(yield* sql`select base, status from merges where pr = 1`).toEqual([
-        { base: "release", status: "waiting" },
+      expect(yield* sql`select base, status from merges where pr = 2`).toEqual([
+        { base: "main", status: "failed" },
       ]);
-      // Nothing merged into the old base meanwhile.
-      expect(generated).toEqual([]);
     }).pipe(Effect.provide(sqlite)),
   );
 
