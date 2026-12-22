@@ -210,8 +210,8 @@ describe("outputs on the two listeners", () => {
         expect(signedIn.headers.get("location")).toBe(`https://ci.test${path}?v=1`);
 
         for (const response of [yield* ask(null), yield* ask({ user: "other" })]) {
-          expect(response.status).toBe(302);
-          expect(response.headers.get("location")).toMatch(/^\/app\/auth\/sign-in\?next=/);
+          expect(response.status).toBe(401);
+          expect(yield* Effect.promise(() => response.text())).toContain("/app/auth/sign-in?next=");
         }
 
         yield* Effect.promise(() => Promise.all([internal.dispose(), web.dispose()]));

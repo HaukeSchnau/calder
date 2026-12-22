@@ -57,14 +57,16 @@ export const ConfigSchema = Schema.Struct({
   publicUrl: Schema.String,
   /**
    * The UI for people beyond the private network: served at the path of `publicUrl` on a listener of its
-   * own for a proxy to expose, to the Gitea users in `users` once they signed in through the OAuth2
-   * application `oauth`, whose redirect URI is `<publicUrl>/auth/callback`. Null without one.
+   * own for a proxy to expose. `publicUrl` has to be an https URL the account server can fetch, or
+   * `http://127.0.0.1:<port>/<path>` to try it on one machine. Null without one.
    */
   web: Schema.NullOr(
     Schema.Struct({
       listen: Schema.Struct({ host: Schema.String, port: Schema.Number }),
-      oauth: Schema.Struct({ clientId: Schema.String, clientSecretFile: Schema.String }),
-      users: Schema.Array(Schema.String),
+      /** The URL of the AT Protocol account server (PDS) where people sign in. */
+      pds: Schema.String,
+      /** The DIDs of the accounts that may open the UI. */
+      users: Schema.Array(Schema.TemplateLiteral(["did:", Schema.String])),
     }),
   ).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
   stateDir: Schema.String,
