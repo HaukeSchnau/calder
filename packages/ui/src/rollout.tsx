@@ -29,7 +29,7 @@ import {
 import { statusClass } from "./overview.tsx";
 import { Waterfall } from "./panel.tsx";
 import { href } from "./route.ts";
-import { Check, Fail, Loaded, Ring, Stopped, Swatch, Waiting, useNow } from "./ui.tsx";
+import { Check, Fail, failureText, Loaded, Ring, Stopped, Swatch, Waiting, useNow } from "./ui.tsx";
 
 export function RolloutPage({ id }: { readonly id: string }) {
   const result = useAtomValue(runAtom(id));
@@ -478,9 +478,11 @@ function DeployLog({ runId, step }: { readonly runId: string; readonly step: Dom
         <p className="empty">
           {AsyncResult.isInitial(result)
             ? "Loading the deploy log"
-            : follow
-              ? `Waiting for ${step.name} to start.`
-              : "No log lines."}
+            : AsyncResult.isFailure(result)
+              ? failureText(result.cause, "the deploy log")
+              : follow
+                ? `Waiting for ${step.name} to start.`
+                : "No log lines."}
         </p>
       </>
     );

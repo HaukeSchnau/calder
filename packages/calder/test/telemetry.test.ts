@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as HttpClient from "effect/http/HttpClient";
@@ -67,8 +68,10 @@ const logTwice = (statuses: Array<number>) =>
     return otlp.answered;
   });
 
-/** A collector and hub that keep what was sent to them and answer the hub's paths with `answers`. */
-const fake = (answers: Record<string, unknown>) => {
+/**
+ * A collector and hub that keep what was sent to them and answer the hub's paths with `answers`, and `headers`.
+ */
+const fake = (answers: Record<string, unknown>, headers: Record<string, string> = {}) => {
   const requests: Array<{ readonly url: string; readonly body: unknown }> = [];
 
   const client = HttpClient.make((request) =>
@@ -88,7 +91,7 @@ const fake = (answers: Record<string, unknown>) => {
         request,
         answer === undefined
           ? new Response(null, { status: url.pathname.startsWith("/v1/") ? 200 : 404 })
-          : Response.json(answer),
+          : Response.json(answer, { headers }),
       );
     }),
   );
@@ -216,7 +219,8 @@ describe("Telemetry", () => {
       }).pipe(Effect.provide(hub.layer));
 
       expect(hub.requests[0]?.url).toBe("/api/logs?run=fleet-7&step=build");
-      expect(logs).toEqual([
+      expect(logs.start).toBe(0);
+      expect(logs.lines).toEqual([
         {
           step: "build",
           shard: null,
@@ -255,6 +259,59 @@ describe("Telemetry", () => {
         },
       ]);
       expect(missing).toEqual([]);
+    }),
+  );
+
+  const line = (body: string) => ({ timestamp: 1, severity: "INFO", body, attributes: {} });
+
+  it.effect(
+    "asks for a page of a log, and takes the whole log from a hub that knows no pages",
+    () =>
+      Effect.gen(function* () {
+        const read = Effect.gen(function* () {
+          const { start, lines } = yield* (yield* Telemetry.Telemetry).logs({
+            run: "fleet-7",
+            step: "build",
+            limit: 2,
+            before: 9,
+          });
+
+          return [start, lines.map((l) => l.text)];
+        });
+
+        const paging = fake({ "/api/logs": [line("h"), line("i")] }, { "x-log-start": "7" });
+        expect(yield* read.pipe(Effect.provide(paging.layer))).toEqual([7, ["h", "i"]]);
+        expect(paging.requests[0]?.url).toBe("/api/logs?run=fleet-7&step=build&limit=2&before=9");
+
+        const whole = fake({ "/api/logs": [line("a"), line("b"), line("c")] });
+        expect(yield* read.pipe(Effect.provide(whole.layer))).toEqual([0, ["a", "b", "c"]]);
+      }),
+  );
+
+  it.effect("fails with why when the hub refuses, or doesn't answer in 15 seconds", () =>
+    Effect.gen(function* () {
+      const read = Effect.gen(function* () {
+        const reading = yield* Effect.forkChild(
+          Effect.flip((yield* Telemetry.Telemetry).logs({ run: "fleet-7" })),
+        );
+
+        yield* TestClock.adjust("15 seconds");
+
+        return (yield* Fiber.join(reading)).message;
+      });
+
+      expect(yield* read.pipe(Effect.provide(fake({}).layer))).toContain("404");
+
+      const silent = Telemetry.layer.pipe(
+        Layer.provide([
+          config({
+            telemetry: { otlp: null, logs: "http://hub.test", traces: null, private: false },
+          }),
+          Layer.succeed(HttpClient.HttpClient)(HttpClient.make(() => Effect.never)),
+        ]),
+      );
+
+      expect(yield* read.pipe(Effect.provide(silent))).toContain("15 s");
     }),
   );
 

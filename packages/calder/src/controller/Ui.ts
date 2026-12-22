@@ -466,19 +466,37 @@ export const handlers = UiRpcs.toLayer(
               step === undefined ? null : (yield* db(Rows.loadStep(runId, step)))?.started_at;
 
             const kept = live.lines(runId, step);
+            const most = Math.max(0, limit ?? 5000);
 
-            const all =
+            const stored = (page: { readonly limit?: number; readonly before?: number }) =>
+              telemetry.logs({ run: runId, ...(step === undefined ? {} : { step }), ...page });
+
+            // Telling which of Live's lines storage has already takes the whole log, so a page is enough only
+            // while Live has no lines of it.
+            const read = Effect.gen(function* () {
+              const page =
+                kept.length > 0
+                  ? undefined
+                  : yield* stored({ limit: most, ...(before === undefined ? {} : { before }) });
+
+              const { start, lines } =
+                page === undefined || live.lines(runId, step).length > 0 ? yield* stored({}) : page;
+
+              return { first: start, all: combine(live.lines(runId, step), lines) };
+            });
+
+            // `first` is the index of the first of `all`.
+            const { first, all } =
               step !== undefined && kept.length > 0 && (started ?? 0) >= live.since
-                ? kept
-                : yield* telemetry
-                    .logs({ run: runId, ...(step === undefined ? {} : { step }) })
-                    .pipe(Effect.map((stored) => combine(live.lines(runId, step), stored)));
+                ? { first: 0, all: kept }
+                : yield* read;
 
-            const end = Math.min(before ?? all.length, all.length);
-            const start = Math.max(0, end - (limit ?? 5000));
+            const total = first + all.length;
+            const end = Math.max(first, Math.min(before ?? total, total));
+            const start = Math.max(first, end - most);
 
             const page = all
-              .slice(start, end)
+              .slice(start - first, end - first)
               .map((line, i): Domain.LogEntry => ({ ...line, index: start + i }));
 
             const following =
@@ -488,7 +506,7 @@ export const handlers = UiRpcs.toLayer(
               follow === true && before === undefined && following
                 ? live.follow(runId, step).pipe(
                     Stream.mapAccum(
-                      () => all.length,
+                      () => total,
                       (index, line) => [index + 1, [{ ...line, index }]] as const,
                     ),
                   )
