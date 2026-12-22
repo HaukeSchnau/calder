@@ -1131,17 +1131,33 @@ Only one of the controllers that serve a repository may have the account: each s
 Tangled reads checks from Calder instead of being sent them. The controller answers on a third listener,
 `tangled.listen`, for a proxy to expose at the spindle's host, and serves nothing else there:
 
-| Request                                    | Answer                                                                                         |
-| ------------------------------------------ | ---------------------------------------------------------------------------------------------- |
-| `GET /.well-known/did.json`                | The spindle's DID document                                                                     |
-| `POST /xrpc/org.tangled.event.notifyEvent` | Asks the knot what changed now, at most once a second. Calder doesn't read what the call says. |
-| `GET /xrpc/org.tangled.ci.queryPipelines`  | The newest runs of a repository's pushes and pull requests, or of up to 250 commits            |
-| `GET /xrpc/org.tangled.ci.getPipeline`     | One of those runs                                                                              |
+| Request                                           | Answer                                                                                        |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `GET /.well-known/did.json`                       | The spindle's DID document                                                                    |
+| `POST /xrpc/org.tangled.event.notifyEvent`        | Asks the knot what changed now, at most once a second. Calder doesn't read what the call says |
+| `POST /xrpc/org.tangled.space.notifyWrite`        | The same, for a write to a private repository                                                 |
+| `POST /xrpc/org.tangled.space.notifySpaceDeleted` | The same, for its deletion                                                                    |
+| `POST /xrpc/org.tangled.ci.declareRepo`           | The same, for a private repository whose owner chose Calder in the web app                    |
+| `GET /xrpc/org.tangled.ci.queryPipelines`         | The newest runs of a repository's pushes and pull requests, or of up to 250 commits           |
+| `GET /xrpc/org.tangled.ci.getPipeline`            | One of those runs                                                                             |
 
-Anyone may call these, without credentials. A run shows as a pipeline with the run itself as the workflow `calder`
-and its steps after it, by name, status and time. A failure says only where Calder's log is, behind the sign-in at
-`publicUrl`. A repository that is private, unknown or not Calder's gets the same answer, and so does a run from
-before the project had this repository. Requests read the journal one at a time, and past 32 waiting they get a 503.
+Anyone may call these. A run shows as a pipeline with the run itself as the workflow `calder` and its steps after
+it, by name, status and time. A failure says only where Calder's log is, behind the sign-in at `publicUrl`. A run
+from before the project had this repository isn't there. Requests read the journal and check tokens one at a time,
+and past 32 waiting they get a 503.
+
+A private repository's runs go to its members alone. The web app asks the knot for a token
+(`org.tangled.repo.mintToken`), which the knot signs for whoever may read the repository, for one method and a
+minute at most. Calder takes each token once, and then asks the knot whether that member still is one. Everyone
+else gets the answer an unknown repository gets: without a token, or with one that expired, was used before, or is
+for another spindle, method or repository. Calder makes the same requests and waits as long for both, namely for
+the knot's next list of public repositories, a second or so.
+
+- **A collaborator who is removed** gets nothing from their next request on.
+- **A repository that becomes public** is public from the next request on, with the runs since then. The earlier
+  ones stay its members', since they may name branches that were deleted while it was private.
+- **What Calder keeps:** the knot's public key for 5 minutes, and its account's tokens to read with for 40 seconds.
+  The knot checks at each read whether the account still may.
 
 ## Projects and history
 

@@ -2,7 +2,9 @@ import { describe, expect, it } from "@effect/vitest";
 import type { Domain } from "@calder-ci/api";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 import { Closes } from "#/controller/Closes.ts";
@@ -177,6 +179,17 @@ describe("a private repository", () => {
     return knot;
   };
 
+  /** Until when each project's repository was private. */
+  const notes = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    const rows = yield* sql<{
+      until: number | null;
+    }>`select private_until as until from project_repos`;
+
+    return rows.map(({ until }) => until);
+  });
+
   it.effect("runs its pushes and pull requests as Calder's account, and gets its rounds", () =>
     Effect.gen(function* () {
       const knot = hidden();
@@ -201,6 +214,34 @@ describe("a private repository", () => {
       const watch = yield* follow(hidden());
       expect(yield* watch.poll).toEqual([]);
       expect(yield* watch.projects).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect("hides its runs from before it became public, and only once", () =>
+    Effect.gen(function* () {
+      const knot = hidden();
+      const watch = yield* follow(knot, knots.withBot);
+      yield* watch.poll;
+      expect(yield* notes).toEqual([Number.MAX_SAFE_INTEGER]);
+
+      const before = Date.now();
+      knot.publishes(satori);
+      yield* watch.poll;
+      const [until] = yield* notes;
+      expect(until).toBeGreaterThanOrEqual(before);
+      expect(until).toBeLessThanOrEqual(Date.now());
+
+      knot.pushes(satori, "main", sha("b"));
+      expect(yield* watch.poll).toEqual(["satori: push main at bbbb"]);
+      expect(yield* notes).toEqual([until]);
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect("that was always public hides nothing", () =>
+    Effect.gen(function* () {
+      const watch = yield* follow(served(), knots.withBot);
+      yield* watch.poll;
+      expect(yield* notes).toEqual([null]);
     }).pipe(Effect.scoped, Effect.provide(database)),
   );
 
@@ -279,18 +320,30 @@ describe("rings", () => {
     }).pipe(Effect.scoped, Effect.provide(database)),
   );
 
-  it.effect("tell a repository that the knot lists to Calder's account from a public one", () =>
+  it.effect("end when the knot answered after they came, or didn't for 3 seconds", () =>
     Effect.gen(function* () {
       const knot = knots.make();
       knot.hides(satori);
       const watch = yield* watching(knot, knots.withBot);
       yield* TestClock.adjust(0);
+      // The knot listed it to Calder's account, and to nobody else.
       expect(knot.asked).toContain("org.tangled.space.listSpaces");
       expect(watch.isPublic(satori)).toBe(false);
+      yield* TestClock.adjust("5 seconds");
 
       knot.publishes(satori);
-      yield* TestClock.adjust("10 seconds");
+      const asking = yield* Effect.forkChild(watch.fresh);
+      yield* TestClock.adjust(0);
+      yield* Fiber.join(asking);
       expect(watch.isPublic(satori)).toBe(true);
+
+      const list = knot.answers.find((a) => a.method === "com.atproto.sync.listRepos")!;
+      Object.assign(list, { status: 502 });
+      const waiting = yield* Effect.forkChild(watch.fresh);
+      yield* TestClock.adjust("2 seconds");
+      expect(waiting.pollUnsafe()).toBeUndefined();
+      yield* TestClock.adjust("1 second");
+      yield* Fiber.join(waiting);
     }).pipe(Effect.scoped, Effect.provide(database)),
   );
 });

@@ -9,6 +9,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import type { Repo } from "#/controller/Forge.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
+import * as Knot from "#/controller/tangled/Knot.ts";
 import * as Spindle from "#/controller/tangled/Spindle.ts";
 import { Watch } from "#/controller/tangled/Watch.ts";
 import { config } from "./config.ts";
@@ -19,7 +20,7 @@ import { insertRun, insertStep, layer as database } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
-const { satori, main, round, tangled } = knots;
+const { satori, hauke, stranger, org, main, round, tangled } = knots;
 const validator = new Lexicons(lexicons as unknown as Array<LexiconDoc>);
 const hidden = "did:plc:hiddenhiddenhiddenhidden";
 const unknown = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
@@ -32,83 +33,101 @@ const project = (name: string, repo: Repo): Project => ({
   secrets: {},
 });
 
-/** The public listener over a journal in which Calder has Satori, a private repository and one of Gitea's. */
-const open = Effect.gen(function* () {
-  const sql = yield* SqlClient.SqlClient;
-  const rung: Array<string> = [];
+/**
+ * The public listener over a journal in which Calder has Satori, a private repository of the same members and one
+ * of Gitea's. `waits` counts how often it waited for the knot's next list of public repositories.
+ */
+const openWith = (account: Parameters<typeof config>[0]) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rung: Array<string> = [];
+    const waits: Array<string> = [];
+    const listed = new Set<string>([satori]);
+    const knot = knots.make();
+    knot.fork(hidden, org);
+    knot.hides(hidden);
 
-  for (const [name, repo] of [
-    ["satori", "schnau/Satori"],
-    ["satori", satori],
-    ["hidden", hidden],
-    ["gitea", "schnau/gitea"],
-  ])
-    yield* sql`insert into project_repos (project, repo, since) values (${name}, ${repo}, ${repo === satori ? 100 : 0})`;
+    for (const [name, repo] of [
+      ["satori", "schnau/Satori"],
+      ["satori", satori],
+      ["hidden", hidden],
+      ["gitea", "schnau/gitea"],
+    ])
+      yield* sql`insert into project_repos (project, repo, since, private_until) values (${name}, ${repo},
+      ${repo === satori ? 100 : 0}, ${repo === hidden ? Number.MAX_SAFE_INTEGER : null})`;
 
-  const { handler, dispose } = HttpRouter.toWebHandler(
-    Spindle.routes.pipe(
-      Layer.provide([
-        config({ tangled, publicUrl: "https://calder.test/app/" }),
-        Layer.succeed(SqlClient.SqlClient)(sql),
-        Layer.succeed(Projects)({
-          all: () => [
-            project("satori", satori),
-            project("hidden", hidden),
-            project("gitea", "schnau/gitea"),
-          ],
-        } as unknown as Projects["Service"]),
-        Layer.succeed(Watch)({
-          ring: Effect.sync(() => void rung.push("ring")),
-          isPublic: (repo) => repo === satori,
-        }),
-      ]),
-    ),
-    { disableLogger: true },
-  );
-
-  yield* Effect.addFinalizer(() => Effect.promise(dispose));
-
-  const ask = (path: string, init?: RequestInit) =>
-    Effect.promise(async () => {
-      const response = await handler(new Request(`https://calder.test${path}`, init));
-      const text = await response.text();
-
-      return { status: response.status, headers: response.headers, text };
-    });
-
-  /** The answer of an XRPC query, which its lexicon has to allow. */
-  const xrpc = (method: string, params: Readonly<Record<string, string | ReadonlyArray<string>>>) =>
-    Effect.gen(function* () {
-      const search = new URLSearchParams(
-        Object.entries(params).flatMap(([key, value]) =>
-          [value].flat().map((v): [string, string] => [key, v]),
-        ),
-      );
-
-      const { status, text } = yield* ask(`/xrpc/${method}?${search}`);
-      const body = JSON.parse(text) as unknown;
-
-      if (status === 200) validator.assertValidXrpcOutput(method, body);
-      else {
-        const { errors } = validator.getDefOrThrow(method, ["query"]) as {
-          errors: Array<{ name: string }>;
-        };
-
-        expect(errors.map((e) => e.name)).toContain((body as { error: string }).error);
-      }
-
-      return { status, body };
-    });
-
-  const list = (params: Readonly<Record<string, string | ReadonlyArray<string>>> = {}) =>
-    Effect.map(
-      xrpc("org.tangled.ci.queryPipelines", { repo: satori, ...params }),
-      ({ body }) =>
-        body as { readonly total: number; readonly pipelines: ReadonlyArray<Spindle.Pipeline> },
+    const { handler, dispose } = HttpRouter.toWebHandler(
+      Spindle.routes.pipe(
+        Layer.provide(Layer.fresh(Knot.layer)),
+        Layer.provide([
+          config({ ...account, publicUrl: "https://calder.test/app/" }),
+          knot.client,
+          Layer.succeed(SqlClient.SqlClient)(sql),
+          Layer.succeed(Projects)({
+            all: () => [
+              project("satori", satori),
+              project("hidden", hidden),
+              project("gitea", "schnau/gitea"),
+            ],
+          } as unknown as Projects["Service"]),
+          Layer.succeed(Watch)({
+            ring: Effect.sync(() => void rung.push("ring")),
+            fresh: Effect.sync(() => void waits.push("wait")),
+            isPublic: (repo) => listed.has(repo),
+          }),
+        ]),
+      ),
+      { disableLogger: true },
     );
 
-  return { ask, xrpc, list, rung };
-});
+    yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+    const ask = (path: string, init?: RequestInit) =>
+      Effect.promise(async () => {
+        const response = await handler(new Request(`https://calder.test${path}`, init));
+        const text = await response.text();
+
+        return { status: response.status, headers: response.headers, text };
+      });
+
+    /** The answer of an XRPC query, which its lexicon has to allow. */
+    const xrpc = (
+      method: string,
+      params: Readonly<Record<string, string | ReadonlyArray<string>>>,
+    ) =>
+      Effect.gen(function* () {
+        const search = new URLSearchParams(
+          Object.entries(params).flatMap(([key, value]) =>
+            [value].flat().map((v): [string, string] => [key, v]),
+          ),
+        );
+
+        const { status, text } = yield* ask(`/xrpc/${method}?${search}`);
+        const body = JSON.parse(text) as unknown;
+
+        if (status === 200) validator.assertValidXrpcOutput(method, body);
+        else {
+          const { errors } = validator.getDefOrThrow(method, ["query"]) as {
+            errors: Array<{ name: string }>;
+          };
+
+          expect(errors.map((e) => e.name)).toContain((body as { error: string }).error);
+        }
+
+        return { status, body };
+      });
+
+    const list = (params: Readonly<Record<string, string | ReadonlyArray<string>>> = {}) =>
+      Effect.map(
+        xrpc("org.tangled.ci.queryPipelines", { repo: satori, ...params }),
+        ({ body }) =>
+          body as { readonly total: number; readonly pipelines: ReadonlyArray<Spindle.Pipeline> },
+      );
+
+    return { ask, xrpc, list, rung, waits, knot, listed };
+  });
+
+const open = openWith(knots.withBot);
 
 const pullRequest = (head = "topic") =>
   JSON.stringify({ _tag: "PullRequest", number: 2, base: "main", head });
@@ -319,6 +338,228 @@ describe("what a stranger learns", () => {
   );
 });
 
+describe("a private repository", () => {
+  const query = "org.tangled.ci.queryPipelines";
+  const get = "org.tangled.ci.getPipeline";
+
+  const token = (
+    claims: { readonly repo?: string; readonly method?: string; readonly by?: string } = {},
+    changes?: Parameters<typeof knots.memberToken>[1],
+  ) =>
+    Effect.promise(() =>
+      knots.memberToken({ repo: hidden, method: query, by: hauke, ...claims }, changes),
+    );
+
+  const bearer = (token: string) => ({ headers: { authorization: `Bearer ${token}` } });
+  const seconds = () => Math.floor(Date.now() / 1000);
+
+  const setup = Effect.gen(function* () {
+    const opened = yield* open;
+    yield* insertRun("hidden-1", { at: 100, sha: main });
+    yield* insertStep("hidden-1", "secret-step");
+
+    return opened;
+  });
+
+  it.effect.each<[string, string]>([
+    ["the owner", org],
+    ["a collaborator", hauke],
+  ])("shows its runs to %s with the knot's token", ([, by]) =>
+    Effect.gen(function* () {
+      const { ask, waits } = yield* setup;
+      const listed = yield* ask(`/xrpc/${query}?repo=${hidden}`, bearer(yield* token({ by })));
+      const body = JSON.parse(listed.text) as { pipelines: Array<Spindle.Pipeline> };
+      validator.assertValidXrpcOutput(query, body);
+      expect(body.pipelines.map(statuses)).toEqual([["calder success", "secret-step success"]]);
+      expect(listed.headers.get("cache-control")).toBe("no-store");
+
+      const one = yield* ask(
+        `/xrpc/${get}?repo=${hidden}&pipeline=hidden-1`,
+        bearer(yield* token({ by, method: get })),
+      );
+
+      expect(JSON.parse(one.text)).toMatchObject({ id: "hidden-1", repo: hidden });
+      expect(waits).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  /** What each refused caller sends for `repo`. */
+  const refused: Record<string, (repo: string) => Effect.Effect<RequestInit>> = {
+    "without a token": () => Effect.succeed({}),
+    "with something else than a token": () => Effect.succeed(bearer("a.b.c")),
+    "with a password": () => Effect.succeed({ headers: { authorization: "Basic YTpi" } }),
+    "with an account's own token, which the knot didn't make": (repo) =>
+      Effect.map(
+        token({ repo }, { claims: { iss: stranger, act: undefined }, key: knots.otherKeypair }),
+        bearer,
+      ),
+    "with a token that somebody else signed": (repo) =>
+      Effect.map(token({ repo }, { key: knots.otherKeypair }), bearer),
+    "with an unsigned token": (repo) =>
+      Effect.map(token({ repo }, { header: { alg: "none" } }), (t) =>
+        bearer(t.slice(0, t.lastIndexOf(".") + 1)),
+      ),
+    "with one of the knot's links": (repo) =>
+      Effect.map(token({ repo }, { header: { typ: "tangled-link+jwt" } }), bearer),
+    "with an expired token": (repo) =>
+      Effect.map(token({ repo }, { claims: { exp: seconds() - 1 } }), bearer),
+    "with a token from before the controller started": (repo) =>
+      Effect.map(token({ repo }, { claims: { iat: seconds() - 30 } }), bearer),
+    "with a token for another spindle": (repo) =>
+      Effect.map(token({ repo }, { claims: { aud: "did:web:spindle.test" } }), bearer),
+    "with a token for another method": (repo) => Effect.map(token({ repo, method: get }), bearer),
+    "with a token for another repository": () => Effect.map(token({ repo: satori }), bearer),
+    "with a token that names nobody": (repo) =>
+      Effect.map(token({ repo }, { claims: { act: undefined } }), bearer),
+  };
+
+  it.effect.each(Object.entries(refused))(
+    "looks like an unknown one to a caller %s, also in what Calder does to answer",
+    ([, request]) =>
+      Effect.gen(function* () {
+        const { ask, waits, knot } = yield* setup;
+        // The knot's key is known from here on.
+        yield* ask(`/xrpc/${query}?repo=${hidden}`, bearer(yield* token()));
+
+        const answer = (repo: string) =>
+          Effect.gen(function* () {
+            knot.asked.splice(0);
+            waits.splice(0);
+
+            const { status, text, headers } = yield* ask(
+              `/xrpc/${query}?repo=${repo}&commits=${main}`,
+              yield* request(repo),
+            );
+
+            return {
+              status,
+              text,
+              headers: [...headers],
+              asked: [...knot.asked],
+              waits: [...waits],
+            };
+          });
+
+        const known = yield* answer(hidden);
+        expect(known).toEqual(yield* answer(unknown));
+        expect(known).toMatchObject({ status: 404, asked: [], waits: ["wait"] });
+        expect(known.text).toBe(
+          `{"error":"RepoNotFound","message":"Calder has no runs of this repository"}`,
+        );
+      }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect("takes each token once, also when it comes twice at once", () =>
+    Effect.gen(function* () {
+      const { ask } = yield* setup;
+      const path = `/xrpc/${query}?repo=${hidden}`;
+      const unknownAnswer = yield* ask(`/xrpc/${query}?repo=${unknown}`);
+      const once = bearer(yield* token());
+
+      const answers = yield* Effect.all([ask(path, once), ask(path, once), ask(path, once)], {
+        concurrency: "unbounded",
+      });
+
+      expect(answers.map(({ status }) => status).toSorted()).toEqual([200, 404, 404]);
+      const again = yield* ask(path, once);
+      expect([again.status, again.text]).toEqual([unknownAnswer.status, unknownAnswer.text]);
+      expect((yield* ask(path, bearer(yield* token()))).status).toBe(200);
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect("is gone for a collaborator from the next request after the owner removes them", () =>
+    Effect.gen(function* () {
+      const { ask, knot } = yield* setup;
+      const path = `/xrpc/${query}?repo=${hidden}`;
+      const [before, after] = [yield* token(), yield* token()];
+      expect((yield* ask(path, bearer(before))).status).toBe(200);
+      knot.removes(hidden, hauke);
+      const { status, text } = yield* ask(path, bearer(after));
+      const nobody = yield* ask(`/xrpc/${query}?repo=${unknown}`);
+      expect([status, text]).toEqual([nobody.status, nobody.text]);
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect("shows no member anything while the knot doesn't say who is one", () =>
+    Effect.gen(function* () {
+      const { ask, knot } = yield* setup;
+
+      const manifest = knot.answers.find(
+        (a) => a.params.repo === hidden && a.params.collection === "org.tangled.repo.manifest",
+      )!;
+
+      Object.assign(manifest, { status: 400, body: { error: "Forbidden" } });
+      const { status } = yield* ask(`/xrpc/${query}?repo=${hidden}`, bearer(yield* token()));
+      expect(status).toBe(404);
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.live("holds up no public one while the knot doesn't give out its key", () =>
+    Effect.gen(function* () {
+      const { ask, knot } = yield* setup;
+      knot.failing.set("did.json", "down");
+
+      const path = `/xrpc/${query}?repo=${hidden}`;
+      const asking = yield* Effect.forkChild(ask(path, bearer(yield* token())));
+      yield* Effect.sleep("50 millis");
+      expect((yield* ask(`/xrpc/${query}?repo=${satori}`)).status).toBe(200);
+      knot.failing.clear();
+      expect((yield* Fiber.join(asking)).status).toBe(200);
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect("shows everyone only the runs from since it is public, and members all of them", () =>
+    Effect.gen(function* () {
+      const { ask, knot, listed } = yield* setup;
+      const sql = yield* SqlClient.SqlClient;
+      yield* insertRun("hidden-2", { at: 300, sha: main });
+      knot.publishes(hidden);
+      listed.add(hidden);
+      yield* sql`update project_repos set private_until = 200 where repo = ${hidden}`;
+
+      const ids = (init: RequestInit) =>
+        Effect.map(ask(`/xrpc/${query}?repo=${hidden}`, init), ({ text }) =>
+          (JSON.parse(text) as { pipelines: Array<Spindle.Pipeline> }).pipelines.map((p) => p.id),
+        );
+
+      expect(yield* ids({})).toEqual(["hidden-2"]);
+      expect(yield* ids(bearer("a.b.c"))).toEqual(["hidden-2"]);
+      expect(yield* ids(bearer(yield* token()))).toEqual(["hidden-2", "hidden-1"]);
+      const old = yield* ask(`/xrpc/${get}?repo=${hidden}&pipeline=hidden-1`);
+      expect(old.status).toBe(404);
+      expect(old.text).toContain("PipelineNotFound");
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect("is an unknown one to its members too while Calder has no account", () =>
+    Effect.gen(function* () {
+      const { ask } = yield* openWith({ tangled });
+      yield* insertRun("hidden-1", { at: 100, sha: main });
+      const { status } = yield* ask(`/xrpc/${query}?repo=${hidden}`, bearer(yield* token()));
+      expect(status).toBe(404);
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect("lets the web app's pages send a token from the browser", () =>
+    Effect.gen(function* () {
+      const { ask } = yield* setup;
+
+      const { status, headers } = yield* ask(`/xrpc/${query}?repo=${hidden}`, {
+        method: "OPTIONS",
+        headers: {
+          origin: "https://tangled.test",
+          "access-control-request-method": "GET",
+          "access-control-request-headers": "authorization",
+        },
+      });
+
+      expect(status).toBe(204);
+      expect(headers.get("access-control-allow-origin")).toBe("*");
+      expect(headers.get("access-control-allow-headers")).toContain("authorization");
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+});
+
 describe("a request that asks for too much", () => {
   it.effect.each([
     { limit: "0" },
@@ -400,6 +641,26 @@ describe("the knot's side", () => {
           },
         ],
       });
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect.each([
+    "org.tangled.space.notifyWrite",
+    "org.tangled.space.notifySpaceDeleted",
+    "org.tangled.ci.declareRepo",
+  ])("only rings with %s, and tells every caller the same", (method) =>
+    Effect.gen(function* () {
+      const { ask, rung } = yield* open;
+
+      const answers = yield* Effect.forEach(
+        [{ space: hidden, repo: hidden }, { space: unknown, repo: unknown }, "nonsense"],
+        (body) => ask(`/xrpc/${method}`, { method: "POST", body: JSON.stringify(body) }),
+      );
+
+      expect(new Set(answers.map(({ status, text }) => `${status} ${text}`))).toEqual(
+        new Set(["200 "]),
+      );
+      expect(rung).toHaveLength(3);
     }).pipe(Effect.scoped, Effect.provide(database)),
   );
 
