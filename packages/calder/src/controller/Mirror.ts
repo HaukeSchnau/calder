@@ -86,6 +86,13 @@ export class Mirror extends Context.Service<
     readonly flake: (project: string, sha: string) => string;
     /** Every fetched project's mirror by the URLs a flake input may name its repository with. */
     readonly byUrl: () => Record<string, string>;
+    /** A commit that merges `head` into `base`, which `head` contains, so that its files are `head`'s. */
+    readonly join: (
+      project: string,
+      base: string,
+      head: string,
+      message: string,
+    ) => Effect.Effect<string, Exec.ExecError>;
     /**
      * Merges `theirs` into `ours` as a commit with `message`, or says why not. With `generation`, the merge
      * makes the files the repository generates: first each `regenerated` command whose files conflict, then
@@ -779,6 +786,8 @@ export const layer = Layer.effect(Mirror)(
 
           return dir;
         }),
+      join: (project, base, head, message) =>
+        commitTree(project, `${head}^{tree}`, [base, head], message),
       merge,
       conflicts: (project, ours, theirs) =>
         Effect.map(mergeTree(project, ours, theirs), (m) => (m.clean ? null : m.conflicted)),
@@ -819,7 +828,7 @@ export const layer = Layer.effect(Mirror)(
           return { base: base ?? sha, heads: heads.toReversed() };
         }),
       push: (project, sha, ref, options) =>
-        Effect.flatMap(remoteOf(project), ({ url, env }) =>
+        Effect.flatMap(hosting.push(projects.get(project)!.repo), ({ url, env }) =>
           git(
             project,
             [

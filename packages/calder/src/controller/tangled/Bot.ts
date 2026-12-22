@@ -89,7 +89,31 @@ export const make = (
         Versioned,
       ).pipe(Xrpc.whileBusy);
 
+    /** How the knot refuses to write a record, or a comment on one, that changed since it was read. */
+    const changed = (e: Xrpc.Refused | Xrpc.Unanswered) =>
+      e._tag === "XrpcRefused" && ["InvalidSwap", "InvalidRequest", "Conflict"].includes(e.error);
+
     return {
+      /** A token to push to the repository with. */
+      gitToken: (repo: string) => Xrpc.patiently(token(repo, "org.tangled.git.receivePack")),
+      /** Marks an open pull request as merged. */
+      complete: (repo: string, number: number) =>
+        Effect.gen(function* () {
+          const { cid, value } = yield* record(repo, tickets, String(number));
+
+          if (value.state !== "open") return;
+          yield* write(
+            repo,
+            "com.atproto.repo.putRecord",
+            {
+              collection: tickets,
+              rkey: String(number),
+              record: { ...value, state: "completed" },
+              swapRecord: cid,
+            },
+            Written,
+          );
+        }).pipe(Effect.retry({ times: 2, while: changed })),
       /**
        * Submits a round of a pull request: `head`, which is on the repository's own `branch`, since `base`.
        * Not repeated when the knot doesn't answer, as it would take the same round again as a new one.
@@ -169,14 +193,7 @@ export const make = (
           );
 
           return uri.slice(uri.lastIndexOf("/") + 1);
-        }).pipe(
-          // How the knot refuses an edit, or a new comment, of a record that changed since it was read.
-          Effect.retry({
-            times: 2,
-            while: (e) =>
-              e._tag === "XrpcRefused" && ["InvalidSwap", "InvalidRequest"].includes(e.error),
-          }),
-        ),
+        }).pipe(Effect.retry({ times: 2, while: changed })),
     };
   });
 

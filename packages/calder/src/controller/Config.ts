@@ -96,9 +96,9 @@ export const ConfigSchema = Schema.Struct({
       /** DIDs of the accounts whose repositories are enrolled when they carry `.calder/ci.ts`, like `owners`. */
       owners: Schema.Array(Schema.String),
       /**
-       * Calder's account, a collaborator of those repositories, which comments on their pull requests and
-       * submits a round when a branch moves. Of the controllers that serve a repository, only one may have
-       * it, or each submits every round. Null for a controller that only reads.
+       * Calder's account, a collaborator of those repositories, which comments on their pull requests,
+       * submits a round when a branch moves, and merges. Of the controllers that serve a repository, only
+       * one may have it, or each submits every round. Null for a controller that only reads.
        */
       bot: Schema.NullOr(
         Schema.Struct({

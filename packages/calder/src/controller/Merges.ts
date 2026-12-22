@@ -8,7 +8,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { readlinkSync } from "node:fs";
 import * as Exec from "#/Exec.ts";
-import { Hosting, type Pull, Pulls, type Repo } from "./Forge.ts";
+import { Hosting, isTangled, type Pull, Pulls, type Repo } from "./Forge.ts";
 import { Config } from "./Config.ts";
 import { Jobs } from "./Jobs.ts";
 import {
@@ -158,6 +158,28 @@ export const layer = Layer.effect(Merges)(
         Effect.orElseSucceed(() => false),
       );
 
+    /** Tells a pull request that its merge failed, and why where a comment may (Pulls `comment`). */
+    const tellFailed = (repo: Repo, pr: number, message: string) =>
+      pulls.comment(
+        repo,
+        pr,
+        `Calder didn't merge this: ${isTangled(repo) ? "Calder's app says why" : message}`,
+        null,
+      );
+
+    /**
+     * Ends the request of a pull request that landed, once its forge says so too. Until then the request
+     * stays, and the next tick finds the head in the base and asks again.
+     */
+    const landed = (row: Row, repo: Repo, pull: Pull) =>
+      pulls.landed(repo, pull).pipe(
+        Effect.andThen(settle(row, "merged", null)),
+        Effect.catchDefect((defect) =>
+          Effect.logWarning(`marking ${row.project}#${row.pr} merged failed`, defect),
+        ),
+        Effect.as(null),
+      );
+
     /**
      * Moves one request forward. Returns the base branch it holds while its update's run is pending, with
      * that run, so later requests for it wait, or the pull request when it is green but behind its base.
@@ -203,7 +225,7 @@ export const layer = Layer.effect(Merges)(
         const fail = (message: string) =>
           Effect.gen(function* () {
             yield* settle(row, "failed", message);
-            yield* pulls.comment(repo, row.pr, `Calder didn't merge this: ${message}`, null);
+            yield* tellFailed(repo, row.pr, message);
 
             return null;
           });
@@ -231,10 +253,9 @@ export const layer = Layer.effect(Merges)(
         yield* mirror.fetch(row.project).pipe(Effect.ignore);
         const base = yield* hosting.head(repo, pull.base);
 
-        // A train landed it: Gitea closes it on its own (autodetect_manual_merge), and merging it again would
-        // only add an empty merge and a run.
-        if (yield* contains(row.project, pull.sha, base))
-          return yield* settle(row, "merged", null).pipe(Effect.as(null));
+        // A train landed it, or a controller that stopped before it could say so. Merging it again would only
+        // add an empty merge and a run.
+        if (yield* contains(row.project, pull.sha, base)) return yield* landed(row, repo, pull);
 
         // A head without a pipeline gets no run, so it would wait for one without a word. The mirror must
         // have the head, since it says the same of a commit it doesn't have.
@@ -276,15 +297,13 @@ export const layer = Layer.effect(Merges)(
 
         if (pending) return row.status === "updating" ? { holds, run: run?.id ?? null } : null;
 
-        const merged = yield* pulls.land(repo, pull).pipe(
-          Effect.as(null),
-          Effect.catch((message) => Effect.succeed(message)),
-        );
+        const merged = yield* pulls
+          .land(repo, pull)
+          .pipe(Effect.catch((refused) => Effect.succeed({ refused })));
 
-        if (merged !== null) return yield* fail(merged);
-        yield* settle(row, "merged", null);
+        if (typeof merged === "object") return yield* fail(merged.refused);
 
-        return null;
+        return merged ? yield* landed(row, repo, pull) : null;
       });
 
     /**
@@ -463,7 +482,7 @@ export const layer = Layer.effect(Merges)(
         const fail = (message: string) =>
           Effect.gen(function* () {
             yield* settle(row, "failed", message);
-            yield* pulls.comment(repo, row.pr, `Calder didn't merge this: ${message}`, null);
+            yield* tellFailed(repo, row.pr, message);
           });
 
         const base = yield* hosting.head(repo, row.base);
@@ -572,7 +591,11 @@ export const layer = Layer.effect(Merges)(
         return (
           rest.length > 0 &&
           (yield* Effect.forEach(rest, (h) => pulls.get(repo, h.pr))).every(
-            (pull, i) => pull.state === "open" && pull.base === base && pull.sha === rest[i]!.sha,
+            (pull, i) =>
+              pull.state === "open" &&
+              pull.base === base &&
+              pull.sha === rest[i]!.sha &&
+              barred(pull) === undefined,
           )
         );
       });
@@ -950,11 +973,9 @@ export const layer = Layer.effect(Merges)(
 
               // The forge may be what failed.
               if (repo !== undefined)
-                yield* pulls
-                  .comment(repo, row.pr, `Calder didn't merge this: ${message}`, null)
-                  .pipe(
-                    Effect.catchCause((cause) => Effect.logWarning("commenting failed", cause)),
-                  );
+                yield* tellFailed(repo, row.pr, message).pipe(
+                  Effect.catchCause((cause) => Effect.logWarning("commenting failed", cause)),
+                );
 
               return null;
             }),

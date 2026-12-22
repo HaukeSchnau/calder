@@ -107,9 +107,10 @@ export const make = () => {
   let count = 0;
   /**
    * How the next request of a method fails: the server is too busy to take it, or stops answering before or
-   * after it did what was asked, or somebody else changed every ticket and comment just before.
+   * after it did what was asked, or somebody else changed every ticket and comment just before. With
+   * `down` every one fails until a test clears it.
    */
-  const failing = new Map<string, "busy" | "before" | "after" | "changed">();
+  const failing = new Map<string, "busy" | "before" | "after" | "changed" | "down">();
 
   const find = (method: string, params: Answer["params"]) =>
     answers.find(
@@ -233,7 +234,11 @@ export const make = () => {
 
     if (body.swapRecord !== found.cid) throw new Refusal(409, "InvalidSwap");
     Object.assign(found, { cid, value: body.record! });
-    wrote.push(`edit of ${body.rkey}: ${body.record!.body!.text}`);
+    wrote.push(
+      body.collection === collections.ticket
+        ? `#${body.rkey} ${String(body.record!.state)}`
+        : `edit of ${body.rkey}: ${body.record!.body!.text}`,
+    );
     moved(satori);
 
     return { uri: found.uri, cid };
@@ -285,6 +290,15 @@ export const make = () => {
     comments,
     failing,
     logins: () => logins,
+    /** The state of one of Satori's tickets. */
+    state: (number: number) => written(collections.ticket, String(number)).value.state,
+    tip: (branch: string) =>
+      new RegExp(`^(\\w+) refs/heads/${branch}$`, "m").exec(
+        Buffer.from(
+          (self(satori, collections.refs).value.refs as { $bytes: string }).$bytes,
+          "base64",
+        ).toString(),
+      )?.[1],
     /** Ends Calder's sessions at the PDS, as their two hours do. */
     expire: () => sessions.clear(),
     /** Changes a repository's settings, such as its spindle. */
@@ -340,7 +354,8 @@ export const make = () => {
 
           if (answer !== undefined) return respond(answer.status, answer.body);
           const when = failing.get(method);
-          failing.delete(method);
+
+          if (when !== "down") failing.delete(method);
 
           if (when === "busy") return respond(429, { error: "RateLimitExceeded" });
 
@@ -348,7 +363,8 @@ export const make = () => {
             for (const e of [...list(satori, collections.ticket), ...comments])
               e.cid = `cid-${++count}`;
 
-          if (when === "before") return respond(502, { error: "UpstreamFailure" });
+          if (when === "before" || when === "down")
+            return respond(502, { error: "UpstreamFailure" });
 
           const body =
             request.body._tag === "Uint8Array"

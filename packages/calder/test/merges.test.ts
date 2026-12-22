@@ -176,6 +176,7 @@ const setup = (
             hasPipeline: (_project, sha) =>
               Effect.succeed(!(options.noPipeline ?? []).some((pr) => sha === `sha-${pr}`)),
             mergeBase: unused,
+            join: unused,
             pipelineTree: unused,
             commit: () => Effect.succeed({} as never),
             between: unused,

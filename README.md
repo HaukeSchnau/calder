@@ -1116,10 +1116,15 @@ collaborator. Its app password signs in at its PDS, which mints a token of a min
 - comments on pull requests, and edits its comments in place;
 - submits a round when a push moves the branch of an open pull request. Calder's own round counts as a
   collaborator's, so only a pull request whose newest round is one already gets it, and only for a branch of the
-  repository itself. A stranger's pull request stays a stranger's, also when it names the repository's branch.
+  repository itself. A stranger's pull request stays a stranger's, also when it names the repository's branch;
+- merges, alone or in a train (`calder merge`). Calder makes the merge commit in its mirror, pushes it to the base
+  only while that is where it was, and then marks the pull request's ticket `completed`. When the controller stops
+  in between, the queue finds the head in the base after the restart and marks the ticket then.
+
+Comments on Tangled say which step or merge failed and not why, since anyone can read them, and the message may name
+a private host.
 
 Only one of the controllers that serve a repository may have the account: each submits every round it finds missing.
-Calder doesn't merge on Tangled yet.
 
 Tangled reads checks from Calder instead of being sent them. The controller answers on a third listener,
 `tangled.listen`, for a proxy to expose at the spindle's host, and serves nothing else there:

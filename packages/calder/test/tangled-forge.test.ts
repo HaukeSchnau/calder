@@ -7,12 +7,20 @@ import * as TestClock from "effect/testing/TestClock";
 import { Hosting, Pulls } from "#/controller/Forge.ts";
 import * as Forges from "#/controller/Forges.ts";
 import { Gitea } from "#/controller/Gitea.ts";
+import { Mirror } from "#/controller/Mirror.ts";
+import { Projects } from "#/controller/Projects.ts";
 import * as Tangled from "#/controller/tangled/Forge.ts";
 import * as Knot from "#/controller/tangled/Knot.ts";
 import { config } from "./config.ts";
 import * as knots from "./knot.ts";
 
 const { satori, org, hauke, stranger, main, round, tangled } = knots;
+
+/** Only a merge needs the mirror and the project (tangled-merges.test.ts). */
+const unusedGit = Layer.mergeAll(
+  Layer.succeed(Mirror)({} as unknown as Mirror["Service"]),
+  Layer.succeed(Projects)({} as unknown as Projects["Service"]),
+);
 
 const forge = (
   knot: ReturnType<typeof knots.make>,
@@ -21,7 +29,7 @@ const forge = (
   Layer.fresh(
     Layer.mergeAll(Tangled.hosting, Tangled.pulls).pipe(
       Layer.provideMerge(Knot.layer),
-      Layer.provide([config(options), knot.client]),
+      Layer.provide([config(options), knot.client, unusedGit]),
     ),
   );
 
@@ -368,7 +376,7 @@ describe("both forges", () => {
   const both = (knot: ReturnType<typeof knots.make>, options: Parameters<typeof config>[0]) =>
     Layer.fresh(
       Layer.mergeAll(Forges.hosting, Forges.pulls).pipe(
-        Layer.provide([config({ owners: ["schnau"], ...options }), gitea, knot.client]),
+        Layer.provide([config({ owners: ["schnau"], ...options }), gitea, knot.client, unusedGit]),
       ),
     );
 

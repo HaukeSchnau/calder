@@ -2,6 +2,8 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { Config } from "#/controller/Config.ts";
 import { type Found, Hosting, isTangled, type Pull, Pulls } from "#/controller/Forge.ts";
+import { Mirror } from "#/controller/Mirror.ts";
+import { Projects } from "#/controller/Projects.ts";
 import { Knot, type Refs, type Ticket } from "./Knot.ts";
 
 /**
@@ -53,6 +55,12 @@ const trustedOf = (knot: Knot["Service"], repo: string) =>
         : Effect.succeed(new Set([manifest.owner, ...collaborators])),
     ),
   );
+
+/** Calder's account on the knot, for what it writes to the repository. */
+const botOf = (knot: Knot["Service"], repo: string) =>
+  knot.bot === null
+    ? Effect.die(new Error(`Calder has no account to write to ${repo} with`))
+    : Effect.succeed(knot.bot);
 
 const refsOf = (knot: Knot["Service"], repo: string) =>
   knot.refs(repo).pipe(
@@ -150,6 +158,20 @@ export const hosting = Layer.effect(Hosting)(
             ),
           ],
         })),
+      push: (repo) =>
+        botOf(knot, repo).pipe(
+          Effect.flatMap((bot) => bot.gitToken(repo)),
+          Effect.orDie,
+          Effect.map((token) => ({
+            url: `${base}/${repo}`,
+            env: {
+              GIT_CONFIG_COUNT: "1",
+              GIT_CONFIG_KEY_0: "http.extraHeader",
+              GIT_CONFIG_VALUE_0: `Authorization: Bearer ${token}`,
+              GIT_TERMINAL_PROMPT: "0",
+            },
+          })),
+        ),
       urls: (repo) => [`${base}/${repo}`],
     };
   }),
@@ -158,18 +180,23 @@ export const hosting = Layer.effect(Hosting)(
 export const pulls = Layer.effect(Pulls)(
   Effect.gen(function* () {
     const knot = yield* Knot;
+    const mirror = yield* Mirror;
+    const projects = yield* Projects;
+
+    const get = (repo: string, number: number) =>
+      Effect.flatMap(pullsOf(knot, repo), (all) => {
+        const found = all.find(({ pull }) => pull.number === number);
+
+        return found === undefined
+          ? Effect.die(new Error(`${repo} has no pull request #${number}`))
+          : Effect.succeed(found.pull);
+      });
+
     /** When Calder first saw each closed pull request closed, by repository and number. */
     const closed = new Map<string, number>();
 
     return {
-      get: (repo, number) =>
-        Effect.flatMap(pullsOf(knot, repo), (all) => {
-          const found = all.find(({ pull }) => pull.number === number);
-
-          return found === undefined
-            ? Effect.die(new Error(`${repo} has no pull request #${number}`))
-            : Effect.succeed(found.pull);
-        }),
+      get,
       open: (repo) =>
         Effect.map(pullsOf(knot, repo), (all) =>
           all.flatMap(({ pull }) => (pull.state === "open" ? [pull] : [])),
@@ -217,10 +244,62 @@ export const pulls = Layer.effect(Pulls)(
             .toSorted((a, b) => b.closedAt - a.closedAt);
         }),
       comment: (repo, number, markdown, existing) =>
-        knot.bot === null
-          ? Effect.die(new Error(`Calder has no account to comment on ${repo} with`))
-          : knot.bot.comment(repo, number, markdown, existing).pipe(Effect.orDie),
-      land: () => Effect.fail("Calder can't merge on Tangled yet"),
+        botOf(knot, repo).pipe(
+          Effect.flatMap((bot) => bot.comment(repo, number, markdown, existing)),
+          Effect.orDie,
+        ),
+      land: (repo, pull) =>
+        Effect.gen(function* () {
+          const project = projects.all().find((p) => p.repo === repo);
+
+          if (project === undefined)
+            return yield* Effect.die(new Error(`no project has the repository ${repo}`));
+          const tip = Effect.map(refsOf(knot, repo), ({ branches }) => branches.get(pull.base));
+          const base = yield* tip;
+          const now = yield* get(repo, pull.number);
+
+          // The push below only checks the base, so this is the last look at who submitted what.
+          if (
+            base === undefined ||
+            now.state !== "open" ||
+            !now.offered ||
+            now.base !== pull.base ||
+            now.sha !== pull.sha ||
+            !(yield* mirror.contains(project.name, pull.sha, base))
+          )
+            return false;
+
+          const merge = yield* mirror
+            .join(
+              project.name,
+              base,
+              pull.sha,
+              `Merge pull request '${pull.title}' (#${pull.number}) from ${pull.head} into ${pull.base}`,
+            )
+            .pipe(Effect.orDie);
+
+          const refused = yield* mirror
+            .push(project.name, merge, `refs/heads/${pull.base}`, { lease: base })
+            .pipe(
+              Effect.as(null),
+              Effect.catch((e) => Effect.succeed(e.message)),
+            );
+
+          if (refused === null) return true;
+
+          // The base moved, or is this merge already and only the answer got lost.
+          if ((yield* tip) !== base) return false;
+
+          return yield* Effect.fail(`pushing the merge failed: ${refused}`);
+        }),
+      landed: (repo, pull) =>
+        Effect.gen(function* () {
+          const bot = yield* botOf(knot, repo);
+
+          // What was pushed since didn't land, and its pull request stays open for it.
+          if ((yield* get(repo, pull.number)).sha === pull.sha)
+            yield* bot.complete(repo, pull.number);
+        }).pipe(Effect.orDie),
     };
   }),
 );

@@ -400,7 +400,7 @@ in
                 }
               );
               default = null;
-              description = "Calder's account, a collaborator of the repositories, with which it comments on pull requests and submits a round when a branch moves. Only one controller may have it. Null for a controller that only reads the knot and serves its checks.";
+              description = "Calder's account, a collaborator of the repositories, with which it comments on pull requests, submits a round when a branch moves, and merges. Only one controller may have it. Null for a controller that only reads the knot and serves its checks.";
             };
           };
         }
