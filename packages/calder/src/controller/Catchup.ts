@@ -2,8 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
 import { Closes } from "./Closes.ts";
-import { Hosting } from "./Forge.ts";
-import { Gitea } from "./Gitea.ts";
+import { Hosting, Pulls } from "./Forge.ts";
 import { Mirror } from "./Mirror.ts";
 import { Projects } from "./Projects.ts";
 import { type RunInput, Runs } from "./Workflow.ts";
@@ -18,7 +17,7 @@ import { type RunInput, Runs } from "./Workflow.ts";
 export const make = Effect.gen(function* () {
   const projects = yield* Projects;
   const hosting = yield* Hosting;
-  const gitea = yield* Gitea;
+  const pulls = yield* Pulls;
   const mirror = yield* Mirror;
   const runs = yield* Runs;
   const closes = yield* Closes;
@@ -61,7 +60,7 @@ export const make = Effect.gen(function* () {
             sha: head,
           });
 
-          for (const pull of yield* gitea.openPulls(project.repo)) {
+          for (const pull of yield* pulls.open(project.repo)) {
             yield* ensure(project.name, pull.sha, {
               project: project.name,
               event: {

@@ -4,12 +4,10 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
-import * as HttpClientError from "effect/http/HttpClientError";
 import * as SqlClient from "effect/sql/SqlClient";
 import { span } from "#/Cli.ts";
 import { Config } from "./Config.ts";
-import { Hosting } from "./Forge.ts";
-import { Gitea } from "./Gitea.ts";
+import { Hosting, Moved, Pulls } from "./Forge.ts";
 import { Mirror } from "./Mirror.ts";
 import { type Project, Projects } from "./Projects.ts";
 import type * as Rows from "./Rows.ts";
@@ -214,7 +212,7 @@ export const tick = (now: number, looked: Set<string> = new Set()) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const config = yield* Config;
-    const gitea = yield* Gitea;
+    const pulls = yield* Pulls;
     const mirror = yield* Mirror;
     const projects = yield* Projects;
 
@@ -260,24 +258,15 @@ export const tick = (now: number, looked: Set<string> = new Set()) =>
               `**Merged, not shipped yet.** ${link(run.id)} of this merge on \`${project.defaultBranch}\` ${failure(run, steps)}.\n\n` +
               "Calder edits this comment once a run that includes this merge passes.";
 
-            const id = yield* gitea.comment(project.repo, pr, body, null);
+            const id = yield* pulls.comment(project.repo, pr, body, null);
             yield* sql`insert into shipments (project, sha, pr, run_id, comment_id) values (${project.name}, ${run.sha}, ${pr}, ${run.id}, ${id})
               on conflict do nothing`;
           }).pipe(
             Effect.catchCause((cause) =>
               Effect.gen(function* () {
-                // Gitea moved the repository for good, as the comment's POST says (Gitea.ts `movedTo`):
-                // asking again each minute changes nothing. Another failure, such as Gitea being down, or
-                // a proxy's temporary redirect, asks again.
-                const error = Cause.squash(cause);
-
-                if (
-                  HttpClientError.isHttpClientError(error) &&
-                  error.reason._tag === "StatusCodeError" &&
-                  error.reason.request.method === "POST" &&
-                  (error.reason.response.status === 301 || error.reason.response.status === 308)
-                )
-                  looked.add(run.id);
+                // Asking a repository that moved for good again each minute changes nothing. Another failure,
+                // such as the forge being down, asks again.
+                if (Cause.squash(cause) instanceof Moved) looked.add(run.id);
                 yield* Effect.logWarning(`telling the pull request of ${run.id} failed`, cause);
               }),
             ),
@@ -290,8 +279,8 @@ export const tick = (now: number, looked: Set<string> = new Set()) =>
           sha: string;
           pr: number;
           run_id: string;
-          comment_id: number;
-        }>`select sha, pr, run_id, comment_id
+          comment_id: string;
+        }>`select sha, pr, run_id, cast(comment_id as text) as comment_id
           from shipments where project = ${project.name} and shipped_run is null`;
 
         for (const row of open) {
@@ -310,7 +299,7 @@ export const tick = (now: number, looked: Set<string> = new Set()) =>
                   ? ""
                   : `, ${span(passed.finished_at - failedRun.finished_at)} after ${link(row.run_id)} failed`;
 
-            yield* gitea.comment(
+            yield* pulls.comment(
               project.repo,
               row.pr,
               `**Shipped.** ${link(passed.id)} passed with this merge${after}.`,
@@ -345,7 +334,7 @@ export class Delivery extends Context.Service<
 export const layer = Layer.effect(Delivery)(
   Effect.gen(function* () {
     const context = yield* Effect.context<
-      SqlClient.SqlClient | Config | Hosting | Gitea | Mirror | Projects | Runs
+      SqlClient.SqlClient | Config | Hosting | Pulls | Mirror | Projects | Runs
     >();
 
     const projects = yield* Projects;

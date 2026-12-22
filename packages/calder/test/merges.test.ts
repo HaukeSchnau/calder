@@ -57,6 +57,8 @@ const setup = (
     readonly forks?: ReadonlyArray<number>;
     /** Reading the base's head dies, as a bug or a long Gitea outage makes it. */
     readonly baseDies?: boolean;
+    /** Gitea refuses every merge with this message. */
+    readonly mergeRefused?: string;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -285,8 +287,9 @@ const setup = (
           forge.gitea({
             pull: (_repo, pr) =>
               Effect.succeed({
-                open: !merged.includes(pr),
-                merged: merged.includes(pr),
+                number: pr,
+                title: "title",
+                state: merged.includes(pr) ? "merged" : "open",
                 sha: state.heads[pr] ?? `sha-${pr}`,
                 head: `pr-${pr}`,
                 base: (options.retargeted ?? []).includes(pr) ? "release" : "main",
@@ -296,11 +299,13 @@ const setup = (
               options.baseDies === true
                 ? Effect.die(new Error("reading main failed"))
                 : Effect.sync(() => state.base),
-            mergePull: (_repo, pr) => Effect.sync(() => void merged.push(pr)),
+            mergePull: (_repo, pr) =>
+              options.mergeRefused === undefined
+                ? Effect.sync(() => void merged.push(pr))
+                : Effect.fail(options.mergeRefused),
             comment: (_repo, pr, body) =>
               Effect.sync(() => comments.push(`#${pr}: ${body}`)).pipe(Effect.as(1)),
             status: unused,
-            pullTitle: unused,
             repos: unused,
             hasFile: unused,
             repo: unused,
@@ -429,6 +434,25 @@ describe("the merge queue", () => {
       }).pipe(Effect.provide(layer));
 
       expect(refused.reason).toBe("Calder merges pull requests from this repository only");
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.live("ends a request whose merge Gitea refuses with a comment that says why", () =>
+    Effect.gen(function* () {
+      const { sql, comments, layer } = yield* setup({ mergeRefused: "not allowed" });
+      yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+      yield* sql`update runs set pr = 1`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at) values ('app', 1, 'main', 'waiting', null, 1)`;
+      yield* Effect.gen(function* () {
+        yield* Merges;
+        yield* Effect.sleep("200 millis");
+      }).pipe(Effect.provide(layer));
+      expect(comments).toEqual([
+        "#1: Calder didn't merge this: Gitea refused the merge: not allowed",
+      ]);
+      expect(yield* sql`select status, message from merges`).toEqual([
+        { status: "failed", message: "Gitea refused the merge: not allowed" },
+      ]);
     }).pipe(Effect.provide(sqlite)),
   );
 

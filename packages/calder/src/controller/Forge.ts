@@ -1,5 +1,6 @@
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
 // What Calder needs of the forge that holds a project's repository.
 
@@ -50,3 +51,57 @@ export class Hosting extends Context.Service<
     readonly urls: (repo: Repo) => ReadonlyArray<string>;
   }
 >()("calder/controller/Hosting") {}
+
+/** A pull request's code. */
+export interface PullHead {
+  /** The forge's own number, counted per repository. */
+  readonly number: number;
+  readonly base: string;
+  /** The branch that holds the head, or `refs/pull/<n>/head` when no branch does (Trust.ts `head`). */
+  readonly head: string;
+  /** The head commit. A push to the branch shows here at once, which the merge queue counts on. */
+  readonly sha: string;
+  /** The head lives in another repository. */
+  readonly fork: boolean;
+}
+
+export interface Pull extends PullHead {
+  readonly title: string;
+  readonly state: "open" | "closed" | "merged";
+}
+
+/** A pull request's closing, merged or not, at `closedAt` in milliseconds. */
+export interface Closing {
+  readonly number: number;
+  readonly base: string;
+  readonly head: string;
+  readonly closedAt: number;
+}
+
+/** The forge moved the repository for good, so asking again changes nothing. */
+export class Moved extends Schema.TaggedError<Moved>("calder/Moved")("Moved", {
+  message: Schema.String,
+}) {}
+
+/** Pull requests. Calls fail as `Hosting`'s do, `comment` with the defect `Moved` where that is why. */
+export class Pulls extends Context.Service<
+  Pulls,
+  {
+    readonly get: (repo: Repo, number: number) => Effect.Effect<Pull>;
+    readonly open: (repo: Repo) => Effect.Effect<ReadonlyArray<PullHead>>;
+    /** Those closed or merged at or after `since`, the latest closing first. */
+    readonly closedSince: (repo: Repo, since: number) => Effect.Effect<ReadonlyArray<Closing>>;
+    /** Posts a comment, or edits `existing`, or posts a new one when `existing` is gone. Returns its id. */
+    readonly comment: (
+      repo: Repo,
+      number: number,
+      markdown: string,
+      existing: string | null,
+    ) => Effect.Effect<string>;
+    /**
+     * Merges an open pull request that contains its base, with a merge commit, if its head is still `pull.sha`.
+     * Fails with why it was refused, for people.
+     */
+    readonly land: (repo: Repo, pull: Pull) => Effect.Effect<void, string>;
+  }
+>()("calder/controller/Pulls") {}

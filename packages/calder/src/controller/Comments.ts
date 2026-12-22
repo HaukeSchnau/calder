@@ -6,7 +6,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import { took } from "#/Cli.ts";
 import { Config } from "./Config.ts";
-import { Gitea } from "./Gitea.ts";
+import { Pulls } from "./Forge.ts";
 import { Projects } from "./Projects.ts";
 import * as Rows from "./Rows.ts";
 
@@ -141,7 +141,7 @@ const own = "";
 export const layer = Layer.effect(Comments)(
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const gitea = yield* Gitea;
+    const pulls = yield* Pulls;
     const config = yield* Config;
     const projects = yield* Projects;
 
@@ -207,11 +207,11 @@ export const layer = Layer.effect(Comments)(
 
         const existing = yield* db(
           sql<{
-            comment_id: number;
-          }>`select comment_id from comments where project = ${project} and pr = ${pr} and step = ${own}`,
+            comment_id: string;
+          }>`select cast(comment_id as text) as comment_id from comments where project = ${project} and pr = ${pr} and step = ${own}`,
         );
 
-        const id = yield* gitea.comment(repo, pr, body, existing[0]?.comment_id ?? null);
+        const id = yield* pulls.comment(repo, pr, body, existing[0]?.comment_id ?? null);
         yield* db(sql`insert into comments (project, pr, step, comment_id) values (${project}, ${pr}, ${own}, ${id})
         on conflict (project, pr, step) do update set comment_id = ${id}`);
         shown.set(key, body);

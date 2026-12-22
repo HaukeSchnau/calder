@@ -50,7 +50,6 @@ const world = Effect.gen(function* () {
             repos: () => Effect.succeed([]),
             hasFile: () => Effect.succeed(true),
             status: unused,
-            pullTitle: unused,
             comment: unused,
             pull: unused,
             mergePull: unused,

@@ -26,8 +26,7 @@ import { Comments } from "./Comments.ts";
 import { Config } from "./Config.ts";
 import { Estimates } from "./Estimates.ts";
 import * as Fleet from "./Fleet.ts";
-import { Hosting } from "./Forge.ts";
-import { Gitea } from "./Gitea.ts";
+import { Hosting, type Pull, Pulls } from "./Forge.ts";
 import { type ActiveJob, Jobs, notStarted, workersGroup } from "./Jobs.ts";
 import { Leases } from "./Leases.ts";
 import { Live } from "./Live.ts";
@@ -89,11 +88,11 @@ export const deployRefusal = (
 /** Why a preview of `revision` no longer deploys: its pull request closed, or moved on to another head. */
 export const pullRequestStale = (
   number: number,
-  pull: { readonly open: boolean; readonly merged: boolean; readonly sha: string },
+  pull: Pick<Pull, "state" | "sha">,
   revision: string,
 ) =>
-  !pull.open
-    ? `pull request #${number} is ${pull.merged ? "merged" : "closed"}`
+  pull.state !== "open"
+    ? `pull request #${number} is ${pull.state}`
     : pull.sha !== revision
       ? `pull request #${number} moved on to ${pull.sha.slice(0, 12)}`
       : undefined;
@@ -137,7 +136,7 @@ export const handlers = WorkerRpcs.toLayer(
     const live = yield* Live;
     const estimates = yield* Estimates;
     const hosting = yield* Hosting;
-    const gitea = yield* Gitea;
+    const pulls = yield* Pulls;
     const sql = yield* SqlClient.SqlClient;
     const projects = yield* Projects;
     const cache = yield* Cache.Cache;
@@ -472,8 +471,8 @@ export const handlers = WorkerRpcs.toLayer(
                           : `${current.branch} moved on to ${head.slice(0, 12)}`,
                       ),
                     )
-                : gitea
-                    .pull(repo, current.pullRequest)
+                : pulls
+                    .get(repo, current.pullRequest)
                     .pipe(
                       Effect.map((pull) =>
                         pullRequestStale(current.pullRequest, pull, run.revision),

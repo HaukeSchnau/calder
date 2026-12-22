@@ -1,7 +1,9 @@
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as HttpClientError from "effect/http/HttpClientError";
 import { Config } from "#/controller/Config.ts";
-import { Hosting } from "#/controller/Forge.ts";
+import { Hosting, Moved, Pulls } from "#/controller/Forge.ts";
 import * as Gitea from "#/controller/Gitea.ts";
 
 const found = ({ repo, defaultBranch }: Gitea.Found) => ({
@@ -62,6 +64,40 @@ export const hosting = Layer.effect(Hosting)(
           ],
         }),
       urls: (repo) => urls(config.gitea.url, repo),
+    };
+  }),
+);
+
+/** Gitea answers a POST at a renamed repository's old name so. A temporary redirect is a proxy's, and passes. */
+const movedForGood = (error: unknown) =>
+  HttpClientError.isHttpClientError(error) &&
+  error.reason._tag === "StatusCodeError" &&
+  error.reason.request.method === "POST" &&
+  (error.reason.response.status === 301 || error.reason.response.status === 308);
+
+export const pulls = Layer.effect(Pulls)(
+  Effect.gen(function* () {
+    const gitea = yield* Gitea.Gitea;
+
+    return {
+      get: (repo, number) => gitea.pull(repo, number),
+      open: (repo) => gitea.openPulls(repo),
+      closedSince: (repo, since) => gitea.closedPulls(repo, since),
+      comment: (repo, number, markdown, existing) =>
+        gitea.comment(repo, number, markdown, existing === null ? null : Number(existing)).pipe(
+          Effect.map(String),
+          Effect.catchCause((cause) => {
+            const error = Cause.squash(cause);
+
+            return movedForGood(error)
+              ? Effect.die(Moved.make({ message: (error as Error).message }))
+              : Effect.failCause(cause);
+          }),
+        ),
+      land: (repo, pull) =>
+        gitea
+          .mergePull(repo, pull.number, pull.sha)
+          .pipe(Effect.mapError((message) => `Gitea refused the merge: ${message}`)),
     };
   }),
 );

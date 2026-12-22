@@ -80,7 +80,6 @@ const setup = (accept: (body: string) => Effect.Effect<void> = () => Effect.void
                 ),
               status: unused,
               head: unused,
-              pullTitle: unused,
               repos: unused,
               hasFile: unused,
               repo: unused,

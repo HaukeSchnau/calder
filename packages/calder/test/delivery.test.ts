@@ -7,7 +7,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import { backoff, converge, mergedPull, tick } from "#/controller/Delivery.ts";
-import { Gitea } from "#/controller/Gitea.ts";
+import type { Gitea } from "#/controller/Gitea.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
 import { Runs } from "#/controller/Workflow.ts";
@@ -247,8 +247,8 @@ describe("delivery", () => {
           planned: true,
         });
         const looked = new Set<string>();
-        yield* Effect.provideService(tick(10, looked), Gitea, refusing);
-        yield* Effect.provideService(tick(20, looked), Gitea, refusing);
+        yield* Effect.provide(tick(10, looked), forge.gitea(refusing));
+        yield* Effect.provide(tick(20, looked), forge.gitea(refusing));
         expect(tried).toBe(tries);
       }).pipe(Effect.provide(Layer.merge(layer, services)));
     },

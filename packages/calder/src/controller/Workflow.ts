@@ -12,8 +12,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Config } from "./Config.ts";
 import * as Counters from "./Counters.ts";
-import { Hosting } from "./Forge.ts";
-import { Gitea } from "./Gitea.ts";
+import { Hosting, Pulls } from "./Forge.ts";
 import { Live } from "./Live.ts";
 import { Mirror } from "./Mirror.ts";
 import { type Project, Projects } from "./Projects.ts";
@@ -101,7 +100,7 @@ export const layer = Layer.effect(Runs)(
     const core = yield* RunsCore;
     const mirror = yield* Mirror;
     const hosting = yield* Hosting;
-    const gitea = yield* Gitea;
+    const pulls = yield* Pulls;
     const live = yield* Live;
     const projects = yield* Projects;
     const config = yield* Config;
@@ -507,7 +506,15 @@ export const layer = Layer.effect(Runs)(
         const pr =
           event._tag === "PullRequest" || event._tag === "PullRequestClosed" ? event.number : null;
 
-        const title = pr === null ? null : yield* gitea.pullTitle(project.repo, pr);
+        // A run doesn't need its title, so a forge that can't say it doesn't keep it from starting.
+        const title =
+          pr === null
+            ? null
+            : yield* pulls.get(project.repo, pr).pipe(
+                Effect.map((pull): string | null => pull.title),
+                Effect.catchDefect(() => Effect.succeed(null)),
+              );
+
         const number = yield* db(Counters.next(`run:${input.project}`));
         const id = `${input.project}-${number}`;
         const now = Date.now();

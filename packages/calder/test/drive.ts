@@ -884,12 +884,20 @@ export const drive = ({
           Effect.suspend(() =>
             unanswered-- > 0 ? Effect.die(new Error("Gitea is down")) : Effect.succeed(main.head),
           ),
-        pullTitle: () => Effect.succeed("title"),
         comment: unused,
         repos: unused,
         hasFile: unused,
         repo: unused,
-        pull: unused,
+        pull: (_repo, number) =>
+          Effect.succeed({
+            number,
+            title: "title",
+            state: "open",
+            base: "main",
+            head: "feature",
+            sha: "head",
+            fork: false,
+          }),
         mergePull: unused,
         openPulls: unused,
         closedPulls: unused,

@@ -20,7 +20,6 @@ const gitea = (files: ReadonlyArray<string>, repos: ReadonlyArray<Found> = []) =
     {
       status: unused,
       head: unused,
-      pullTitle: unused,
       comment: unused,
       repos: () => Effect.succeed(repos),
       hasFile: (repo, ref, path) => Effect.succeed(files.includes(`${repo}@${ref}:${path}`)),
