@@ -1,9 +1,12 @@
+import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { Config } from "#/controller/Config.ts";
 import { isTangled, type TangledRepo } from "#/controller/Forge.ts";
 import * as Bot from "./Bot.ts";
@@ -15,7 +18,6 @@ const Oid = Schema.String.check(Schema.isPattern(/^(?:[0-9a-f]{40}|[0-9a-f]{64})
 const ManifestRecord = Schema.Struct({
   declaration: Schema.Struct({ owner: Schema.String, name: Schema.String }),
   spindle: Schema.optional(Schema.String),
-  visibility: Schema.optional(Schema.String),
 });
 
 const RefsRecord = Schema.Struct({
@@ -38,6 +40,14 @@ const PatchRecord = Schema.Struct({
   createdAt: Schema.String,
   "x-tngl-editor": Schema.optional(Schema.String),
 });
+
+/** A repository as the knot lists it. */
+export interface Listed {
+  /** Its revision, which any push and any record moves. */
+  readonly rev: string;
+  /** The knot shows it to its members only. One that isn't private never becomes it again. */
+  readonly isPrivate: boolean;
+}
 
 /** A repository as it describes itself (`org.tangled.repo.manifest`). */
 export interface Manifest {
@@ -76,14 +86,15 @@ export interface Ticket {
 }
 
 /**
- * The knot. Calder reads it without credentials, so public repositories only: the knot answers for a private
- * one as for none. A read it doesn't answer is tried again for up to 5 minutes, and then dies.
+ * The knot. Calder reads public repositories without credentials, and private ones with its account's, if it has
+ * one that is their member: to anyone else the knot answers for a private one as for none. A read it doesn't
+ * answer is tried again for up to 5 minutes, and then dies.
  */
 export class Knot extends Context.Service<
   Knot,
   {
-    /** The revision of every public repository, which any push and any record moves. */
-    readonly revisions: Effect.Effect<ReadonlyMap<TangledRepo, string>>;
+    /** Every public repository, and the private ones that Calder's account is a member of. */
+    readonly repos: Effect.Effect<ReadonlyMap<TangledRepo, Listed>>;
     readonly manifest: (repo: string) => Effect.Effect<Manifest | undefined>;
     /** Undefined for a repository without commits. */
     readonly refs: (repo: string) => Effect.Effect<Refs | undefined>;
@@ -93,6 +104,8 @@ export class Knot extends Context.Service<
     /** When a pull request's ticket was last changed. */
     readonly changedAt: (repo: string, number: number) => Effect.Effect<number>;
     readonly hasFile: (repo: string, ref: string, path: string) => Effect.Effect<boolean>;
+    /** A token for git to fetch a private repository with. Undefined for a public one, which needs none. */
+    readonly fetchToken: (repo: string) => Effect.Effect<string | undefined>;
     /** What Calder's account does there. Null without one, and then Calder only reads. */
     readonly bot: Bot.Bot | null;
   }
@@ -106,6 +119,11 @@ const collections = {
   patch: "org.tangled.review.patch",
 };
 
+/** The knot's DID document. */
+const Identity = Schema.Struct({ id: Schema.String });
+
+const spaces = "org.tangled.space.listSpaces";
+
 const keyOf = (uri: string) => uri.slice(uri.lastIndexOf("/") + 1);
 
 export const layer = Layer.effect(Knot)(
@@ -116,11 +134,57 @@ export const layer = Layer.effect(Knot)(
     const http = yield* HttpClient.HttpClient;
     const base = tangled.knot.replace(/\/$/, "");
 
+    const bot =
+      tangled.bot === null || botPassword === null
+        ? null
+        : yield* Bot.make(http, { knot: base, ...tangled.bot, password: botPassword });
+
+    const identities = yield* Cache.makeWith(
+      () =>
+        http
+          .get(`${base}/.well-known/did.json`)
+          .pipe(
+            Effect.flatMap(HttpClientResponse.filterStatusOk),
+            Effect.flatMap(HttpClientResponse.schemaBodyJson(Identity)),
+            Effect.timeout("10 seconds"),
+            Effect.orDie,
+          ),
+      { capacity: 1, timeToLive: (exit) => (Exit.isSuccess(exit) ? "5 minutes" : 0) },
+    );
+
+    const identity = Cache.get(identities, "knot");
+
+    type Params = Readonly<Record<string, string | number | undefined>>;
+
+    /** The private repositories that Calder's account read so far. */
+    const hidden = new Set<string>();
+
+    /** Reads from a repository, as anyone, or with Calder's account where the knot tells anyone there is none. */
     const get = <A>(
+      repo: string,
       method: string,
-      params: Record<string, string | number | undefined>,
+      params: Params,
       schema: Schema.Decoder<A>,
-    ) => Xrpc.patiently(Xrpc.call(http, base, method, { params }, schema));
+    ): Effect.Effect<A, Xrpc.Refused> => {
+      const asAnyone = Xrpc.patiently(Xrpc.call(http, base, method, { params }, schema));
+
+      if (bot === null) return asAnyone;
+
+      const asBot = Xrpc.patiently(
+        Effect.flatMap(bot.readToken(repo, method), (token) =>
+          Xrpc.call(http, base, method, { params, token }, schema),
+        ),
+      );
+
+      return hidden.has(repo)
+        ? asBot
+        : asAnyone.pipe(
+            Effect.catchIf(
+              (e) => e.error === "RepoNotFound",
+              () => Effect.tap(asBot, () => Effect.sync(() => hidden.add(repo))),
+            ),
+          );
+    };
 
     /** What `effect` reads, or undefined where the knot has none, or none that it shows Calder. */
     const orNone = <A>(effect: Effect.Effect<A, Xrpc.Refused>, ...none: ReadonlyArray<string>) =>
@@ -136,6 +200,7 @@ export const layer = Layer.effect(Knot)(
     const record = <A>(repo: string, collection: string, schema: Schema.Decoder<A>) =>
       orNone(
         get(
+          repo,
           "com.atproto.repo.getRecord",
           { repo, collection, rkey: "self" },
           Schema.Struct({ value: schema }),
@@ -144,11 +209,9 @@ export const layer = Layer.effect(Knot)(
         "RecordNotFound",
       );
 
-    /** Every page of a list. */
-    const pages = <A, P extends { readonly cursor?: string | null | undefined }>(
-      method: string,
-      params: Record<string, string | number>,
-      page: Schema.Decoder<P>,
+    /** Every page of a list, each of which `ask` gets. */
+    const pages = <A, P extends { readonly cursor?: string | null | undefined }, E>(
+      ask: (cursor: string | undefined) => Effect.Effect<P, E>,
       items: (page: P) => ReadonlyArray<A>,
     ) =>
       Effect.gen(function* () {
@@ -156,13 +219,86 @@ export const layer = Layer.effect(Knot)(
         let cursor: string | undefined;
 
         do {
-          const next: P = yield* get(method, { ...params, cursor }, page).pipe(Effect.orDie);
+          const next = yield* ask(cursor);
           all.push(...items(next));
           cursor = next.cursor ?? undefined;
         } while (cursor !== undefined);
 
         return all;
-      });
+      }).pipe(Effect.orDie);
+
+    const listed = (
+      repos: ReadonlyArray<{ readonly did: string; readonly rev: string }>,
+      isPrivate: boolean,
+    ) =>
+      repos.flatMap(({ did, rev }) => (isTangled(did) ? [[did, { rev, isPrivate }] as const] : []));
+
+    const publicRepos = pages(
+      (cursor) =>
+        Xrpc.patiently(
+          Xrpc.call(
+            http,
+            base,
+            "com.atproto.sync.listRepos",
+            { params: { limit: 1000, cursor } },
+            Schema.Struct({
+              repos: Schema.Array(Schema.Struct({ did: Schema.String, rev: Schema.String })),
+              cursor: Schema.optional(Schema.String),
+            }),
+          ),
+        ),
+      ({ repos }) => listed(repos, false),
+    );
+
+    /** The private repositories as last listed, and whether the last try to list them failed. */
+    let privateRepos: ReadonlyArray<readonly [TangledRepo, Listed]> = [];
+    let failed = false;
+
+    /** Lists the private repositories again. While that fails, the public ones go on without it. */
+    const listPrivate = (bot: Bot.Bot) =>
+      pages(
+        (cursor) =>
+          Effect.gen(function* () {
+            const { id } = yield* identity;
+            const token = yield* bot.token(id, spaces);
+
+            return yield* Xrpc.call(
+              http,
+              base,
+              spaces,
+              { params: { limit: 1000, cursor }, token },
+              Schema.Struct({
+                // One without commits has no revision.
+                spaces: Schema.Array(
+                  Schema.Struct({ uri: Schema.String, rev: Schema.optional(Schema.String) }),
+                ),
+                cursor: Schema.optional(Schema.String),
+              }),
+            );
+          }),
+        (page) =>
+          listed(
+            page.spaces.map(({ uri, rev }) => ({ did: uri, rev: rev ?? "" })),
+            true,
+          ),
+      ).pipe(
+        Effect.timeout("5 seconds"),
+        Effect.matchCauseEffect({
+          onSuccess: (all) =>
+            Effect.sync(() => {
+              privateRepos = all;
+              failed = false;
+            }),
+          onFailure: (cause) => {
+            const again = failed;
+            failed = true;
+
+            return again
+              ? Effect.void
+              : Effect.logWarning("listing the knot's private repositories failed", cause);
+          },
+        }),
+      );
 
     const Records = Schema.Struct({
       records: Schema.Array(Schema.Struct({ uri: Schema.String, value: Schema.Unknown })),
@@ -176,39 +312,41 @@ export const layer = Layer.effect(Knot)(
     const records = <A>(repo: string, collection: string, schema: Schema.Decoder<A>) => {
       const decode = Schema.decodeUnknownOption(schema);
 
-      return pages("com.atproto.repo.listRecords", { repo, collection, limit: 100 }, Records, (p) =>
-        p.records.flatMap(({ uri, value }) =>
-          Option.match(decode(value), {
-            onNone: () => [],
-            onSome: (value) => [{ key: keyOf(uri), value }],
-          }),
-        ),
+      return pages(
+        (cursor) =>
+          get(
+            repo,
+            "com.atproto.repo.listRecords",
+            { repo, collection, limit: 100, cursor },
+            Records,
+          ),
+        (p) =>
+          p.records.flatMap(({ uri, value }) =>
+            Option.match(decode(value), {
+              onNone: () => [],
+              onSome: (value) => [{ key: keyOf(uri), value }],
+            }),
+          ),
       );
     };
 
+    const manifest = (repo: string) =>
+      record(repo, collections.manifest, ManifestRecord).pipe(
+        Effect.map((m) =>
+          m === undefined
+            ? undefined
+            : { owner: m.declaration.owner, name: m.declaration.name, spindle: m.spindle },
+        ),
+      );
+
     return {
-      revisions: pages(
-        "com.atproto.sync.listRepos",
-        { limit: 1000 },
-        Schema.Struct({
-          repos: Schema.Array(Schema.Struct({ did: Schema.String, rev: Schema.String })),
-          cursor: Schema.optional(Schema.String),
-        }),
-        (p) => p.repos,
-      ).pipe(
-        Effect.map(
-          (repos) =>
-            new Map(repos.flatMap(({ did, rev }) => (isTangled(did) ? [[did, rev] as const] : []))),
-        ),
+      repos: Effect.all([publicRepos, bot === null ? Effect.void : listPrivate(bot)], {
+        concurrency: 2,
+      }).pipe(
+        // One that became public meanwhile is in both, and is public.
+        Effect.map(([all]) => new Map([...privateRepos, ...all])),
       ),
-      manifest: (repo) =>
-        record(repo, collections.manifest, ManifestRecord).pipe(
-          Effect.map((m) =>
-            m === undefined || m.visibility === "private"
-              ? undefined
-              : { owner: m.declaration.owner, name: m.declaration.name, spindle: m.spindle },
-          ),
-        ),
+      manifest,
       refs: (repo) =>
         record(repo, collections.refs, RefsRecord).pipe(
           Effect.map((r) =>
@@ -272,6 +410,7 @@ export const layer = Layer.effect(Knot)(
         }),
       changedAt: (repo, number) =>
         get(
+          repo,
           "org.tangled.repo.listRecordVersions",
           { uri: `at://${repo}/${collections.ticket}/${number}`, order: "desc", limit: 1 },
           Schema.Struct({
@@ -283,17 +422,18 @@ export const layer = Layer.effect(Knot)(
         ),
       hasFile: (repo, ref, path) =>
         orNone(
-          get("org.tangled.git.getEntry", { repo, ref, path }, Schema.Unknown).pipe(
+          get(repo, "org.tangled.git.getEntry", { repo, ref, path }, Schema.Unknown).pipe(
             Effect.as(true),
           ),
           "RepoNotFound",
           "RefNotFound",
           "EntryNotFound",
         ).pipe(Effect.map((has) => has === true)),
-      bot:
-        tangled.bot === null || botPassword === null
-          ? null
-          : yield* Bot.make(http, { knot: base, ...tangled.bot, password: botPassword }),
+      fetchToken: (repo) =>
+        bot !== null && hidden.has(repo)
+          ? Xrpc.patiently(bot.token(repo, "org.tangled.git.uploadPack")).pipe(Effect.orDie)
+          : Effect.undefined,
+      bot,
     };
   }),
 );

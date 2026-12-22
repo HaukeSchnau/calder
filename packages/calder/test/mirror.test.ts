@@ -4,6 +4,7 @@ import * as BunPath from "@effect/platform-bun/BunPath";
 import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -19,9 +20,12 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
+import { Hosting } from "#/controller/Forge.ts";
 import * as GiteaForge from "#/controller/gitea/Forge.ts";
 import * as Mirror from "#/controller/Mirror.ts";
 import { Projects } from "#/controller/Projects.ts";
@@ -209,6 +213,78 @@ describe("Mirror", () => {
       expect(
         git("--git-dir", join(state, "mirrors", "app.git"), "rev-parse", "refs/calder/check/x"),
       ).toBe(checked);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.live.each<["did:plc:app" | "schnau/app", string]>([
+    ["did:plc:app", "again, with a new token, while a knot answers that it is busy"],
+    ["schnau/app", "once from Gitea"],
+  ])("fetches %s %s", ([repo]) =>
+    Effect.gen(function* () {
+      const state = mkdtempSync(join(tmpdir(), "calder-state-"));
+      const forge = mkdtempSync(join(tmpdir(), "calder-forge-"));
+
+      const git = (...args: ReadonlyArray<string>) =>
+        execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+          encoding: "utf8",
+        }).trim();
+
+      git("init", "-q", "-b", "main", forge);
+      git("-C", forge, "commit", "-q", "--allow-empty", "-m", "base");
+      git("-C", forge, "update-server-info");
+      const tokens = new Set<string | undefined>();
+
+      // Git's plain HTTP protocol: the repository's files, but not to the first token.
+      const server = createServer((request, response) => {
+        tokens.add(request.headers.authorization);
+        const file = join(forge, ".git", new URL(request.url!, "http://forge").pathname);
+
+        if (tokens.size === 1) response.writeHead(503).end("repository index is warming");
+        else if (existsSync(file)) response.end(readFileSync(file));
+        else response.writeHead(404).end();
+      });
+
+      yield* Effect.promise(() => new Promise<void>((done) => server.listen(0, "127.0.0.1", done)));
+      const { port } = server.address() as AddressInfo;
+      let minted = 0;
+
+      const hosting = Layer.succeed(Hosting)({
+        remote: () =>
+          Effect.sync(() => ({
+            url: `http://127.0.0.1:${port}/`,
+            env: {
+              GIT_CONFIG_COUNT: "1",
+              GIT_CONFIG_KEY_0: "http.extraHeader",
+              GIT_CONFIG_VALUE_0: `Authorization: Bearer ${++minted}`,
+            },
+            refs: ["+refs/heads/*:refs/heads/*"],
+          })),
+      } as unknown as Hosting["Service"]);
+
+      const projects = Layer.succeed(Projects)({
+        get: (name) => ({ name, repo, defaultBranch: "main", targets: null, secrets: {} }),
+        all: () => [],
+        byRepo: () => Effect.die("unused"),
+        moved: () => Effect.die("unused"),
+      });
+
+      const processes = BunChildProcessSpawner.layer.pipe(
+        Layer.provide([BunFileSystem.layer, BunPath.layer]),
+      );
+
+      const fetched = yield* Effect.flatMap(Mirror.Mirror, (mirror) => mirror.fetch("app")).pipe(
+        Effect.provide(
+          Mirror.layer.pipe(
+            Layer.provide([config({ stateDir: state }), hosting, projects, processes]),
+          ),
+        ),
+        Effect.exit,
+        Effect.ensuring(Effect.sync(() => server.close())),
+      );
+
+      expect([Exit.isSuccess(fetched), tokens.size]).toEqual(
+        repo === "schnau/app" ? [false, 1] : [true, 2],
+      );
     }).pipe(Effect.provide(sqlite)),
   );
 

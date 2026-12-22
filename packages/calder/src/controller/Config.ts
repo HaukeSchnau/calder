@@ -81,7 +81,7 @@ export const ConfigSchema = Schema.Struct({
     tokenFile: Schema.String,
     webhookSecretFile: Schema.String,
   }),
-  /** The Tangled knot whose public repositories Calder runs beside Gitea's. Null without one. */
+  /** The Tangled knot whose repositories Calder runs beside Gitea's. Null without one. */
   tangled: Schema.NullOr(
     Schema.Struct({
       /** Its URL, such as `https://knot.example`. */
@@ -96,9 +96,9 @@ export const ConfigSchema = Schema.Struct({
       /** DIDs of the accounts whose repositories are enrolled when they carry `.calder/ci.ts`, like `owners`. */
       owners: Schema.Array(Schema.String),
       /**
-       * Calder's account, a collaborator of those repositories, which comments on their pull requests,
-       * submits a round when a branch moves, and merges. Of the controllers that serve a repository, only
-       * one may have it, or each submits every round. Null for a controller that only reads.
+       * Calder's account, a collaborator of those repositories, which reads the private ones, comments on pull
+       * requests, submits a round when a branch moves, and merges. Of the controllers that serve a repository, only
+       * one may have it, or each submits every round. Null for a controller that only reads public ones.
        */
       bot: Schema.NullOr(
         Schema.Struct({

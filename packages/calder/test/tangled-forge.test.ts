@@ -43,7 +43,7 @@ describe("the knot's own answers about Satori", () => {
       const hosting = yield* Hosting;
       const pulls = yield* Pulls;
 
-      expect([...(yield* knot.revisions).keys()]).toEqual(["did:web:knot.schnau.dev", satori]);
+      expect([...(yield* knot.repos).keys()]).toEqual(["did:web:knot.schnau.dev", satori]);
       expect(yield* knot.manifest(satori)).toEqual({
         owner: org,
         name: "Satori",
@@ -100,6 +100,71 @@ describe("a repository Calder may make a project of", () => {
       expect(yield* hosting.offered(fork)).toBeUndefined();
       expect(yield* hosting.offered("schnau/Satori")).toBeUndefined();
     }).pipe(Effect.provide(forge(knot)));
+  });
+});
+
+describe("a private repository", () => {
+  const hidden = () => {
+    const knot = knots.make();
+    knot.settle(satori, { spindle: tangled.spindle });
+    knot.hides(satori);
+
+    return knot;
+  };
+
+  it.effect("is offered and fetched as Calder's account", () => {
+    const knot = hidden();
+
+    return Effect.gen(function* () {
+      const hosting = yield* Hosting;
+      expect(yield* hosting.repos).toEqual([
+        { repo: satori, name: "Satori", defaultBranch: "main" },
+      ]);
+
+      const { url, env } = yield* hosting.remote(satori);
+      expect(url).toBe(`https://knot.test/${satori}`);
+      expect(env).toMatchObject({
+        GIT_CONFIG_KEY_0: "http.extraHeader",
+        GIT_CONFIG_VALUE_0: expect.stringMatching(
+          `^Authorization: Bearer ${satori} org.tangled.git.uploadPack `,
+        ),
+      });
+    }).pipe(Effect.provide(forge(knot, knots.withBot)));
+  });
+
+  it.effect("is not there without the account", () =>
+    Effect.gen(function* () {
+      const hosting = yield* Hosting;
+      expect(yield* hosting.repos).toEqual([]);
+      expect(yield* hosting.offered(satori)).toBeUndefined();
+    }).pipe(Effect.provide(forge(hidden()))),
+  );
+
+  it.effect("reuses a token for reads, and no longer than the PDS made it for", () => {
+    const knot = hidden();
+    const minted = () => knot.asked.filter((a) => a.endsWith("getServiceAuth")).length;
+
+    return Effect.gen(function* () {
+      const { manifest } = yield* Knot.Knot;
+      yield* manifest(satori);
+      yield* manifest(satori);
+      expect(minted()).toBe(1);
+      yield* TestClock.adjust("41 seconds");
+      yield* manifest(satori);
+      expect(minted()).toBe(2);
+    }).pipe(Effect.provide(forge(knot, knots.withBot)));
+  });
+});
+
+describe("a public repository", () => {
+  it.effect("is read and fetched without the account, also by a controller that has it", () => {
+    const knot = knots.make();
+
+    return Effect.gen(function* () {
+      const { env } = yield* (yield* Hosting).remote(satori);
+      expect(env).toEqual({ GIT_TERMINAL_PROMPT: "0" });
+      expect(knot.logins()).toBe(0);
+    }).pipe(Effect.provide(forge(knot, knots.withBot)));
   });
 });
 

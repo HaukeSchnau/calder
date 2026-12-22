@@ -31,8 +31,8 @@ export const make = Effect.gen(function* () {
   const projects = yield* Projects;
   const intake = yield* Intake;
   const mirror = yield* Mirror;
-  /** Every repository the knot listed, and it lists public ones only. */
-  const listed = new Set<string>();
+  /** Every repository the knot ever listed as public. */
+  const open = new Set<string>();
   /** The revision each repository was last looked at. */
   const known = new Map<TangledRepo, string>();
   /** The repositories being looked at, one look at a time each. */
@@ -107,16 +107,16 @@ export const make = Effect.gen(function* () {
 
   /** Looks at each repository whose revision moved, in the background. */
   const poll = Effect.gen(function* () {
-    for (const [repo, revision] of yield* knot.revisions) {
-      listed.add(repo);
+    for (const [repo, { rev, isPrivate }] of yield* knot.repos) {
+      if (!isPrivate) open.add(repo);
 
-      if (known.get(repo) === revision || looking.has(repo)) continue;
+      if (known.get(repo) === rev || looking.has(repo)) continue;
       looking.add(repo);
       yield* slots
         .withPermits(1)(look(repo))
         .pipe(
           // Only a look that worked counts, so the next poll repeats one that didn't.
-          Effect.andThen(Effect.sync(() => known.set(repo, revision))),
+          Effect.andThen(Effect.sync(() => known.set(repo, rev))),
           Effect.catchCause((cause) => Effect.logWarning(`looking at ${repo} failed`, cause)),
           Effect.ensuring(Effect.sync(() => looking.delete(repo))),
           Effect.forkScoped,
@@ -124,7 +124,7 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  return { poll, isPublic: (repo: string) => listed.has(repo) };
+  return { poll, isPublic: (repo: string) => open.has(repo) };
 });
 
 export const layer = Layer.effect(Watch)(

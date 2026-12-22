@@ -1,6 +1,7 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -25,7 +26,7 @@ import { link } from "#/Gen.ts";
 import type { Regenerated } from "#/Protocol.ts";
 import * as Repo from "#/worker/Repo.ts";
 import { Config } from "./Config.ts";
-import { Hosting, type Repo as ForgeRepo } from "./Forge.ts";
+import { Hosting, isTangled, type Repo as ForgeRepo } from "./Forge.ts";
 import { Projects } from "./Projects.ts";
 
 export class NoPipeline extends Schema.TaggedError<NoPipeline>("calder/NoPipeline")("NoPipeline", {
@@ -294,6 +295,25 @@ export const layer = Layer.effect(Mirror)(
         Effect.orElseSucceed(() => false),
       );
 
+    /**
+     * Repeats what git asks of a project's forge while a knot has no time for it, for up to a minute: it limits
+     * its callers, and after a push it first reads the repository again.
+     */
+    const whileBusy =
+      (project: string) =>
+      <A>(effect: Effect.Effect<A, Exec.ExecError>) =>
+        effect.pipe(
+          Effect.retry({
+            while: (e) =>
+              e._tag === "CommandFailed" &&
+              isTangled(projects.get(project)!.repo) &&
+              /returned error: (429|503)/.test(e.stderr),
+            schedule: Schedule.exponential("500 millis").pipe(
+              Schedule.upTo({ duration: "1 minute" }),
+            ),
+          }),
+        );
+
     const ensure = (project: string) =>
       Effect.gen(function* () {
         const dir = path(project);
@@ -313,8 +333,12 @@ export const layer = Layer.effect(Mirror)(
         .withPermits(1)(
           Effect.gen(function* () {
             yield* ensure(project);
-            const { url, env, refs } = yield* remoteOf(project);
-            yield* git(project, ["fetch", "-q", "--prune", "--no-tags", url, ...refs], env);
+            yield* remoteOf(project).pipe(
+              Effect.flatMap(({ url, env, refs }) =>
+                git(project, ["fetch", "-q", "--prune", "--no-tags", url, ...refs], env),
+              ),
+              whileBusy(project),
+            );
             // Nix reads the flake's HEAD even for a pinned rev, and warns when it names no branch.
             yield* git(project, [
               "symbolic-ref",
@@ -843,7 +867,7 @@ export const layer = Layer.effect(Mirror)(
             ],
             env,
           ),
-        ).pipe(Effect.asVoid),
+        ).pipe(whileBusy(project), Effect.asVoid),
       flake: (project, sha) => `git+file://${path(project)}?rev=${sha}`,
       byUrl: () => {
         const mirrored = projects

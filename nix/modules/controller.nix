@@ -363,7 +363,7 @@ in
             knot = lib.mkOption {
               type = lib.types.str;
               example = "https://knot.example.org";
-              description = "The Tangled knot whose public repositories Calder runs.";
+              description = "The Tangled knot whose repositories Calder runs: the public ones, and with `bot` the private ones it is a collaborator of.";
             };
             spindle = lib.mkOption {
               type = lib.types.str;
