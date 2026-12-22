@@ -4,11 +4,10 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
-import * as HttpClientError from "effect/http/HttpClientError";
 import * as SqlClient from "effect/sql/SqlClient";
 import { span } from "#/Cli.ts";
 import { Config } from "./Config.ts";
-import { Gitea } from "./Gitea.ts";
+import { Hosting, Moved, Pulls } from "./Forge.ts";
 import { Mirror } from "./Mirror.ts";
 import { type Project, Projects } from "./Projects.ts";
 import type * as Rows from "./Rows.ts";
@@ -76,7 +75,7 @@ export const backoff = (attempt: number) =>
 export const converge = (project: Project, now: number) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const gitea = yield* Gitea;
+    const hosting = yield* Hosting;
     const mirror = yield* Mirror;
     const runs = yield* Runs;
     const pushes = sql`project = ${project.name} and branch = ${project.defaultBranch} and trust = 'trusted' and event like ${'{"_tag":"Push"%'}`;
@@ -104,7 +103,7 @@ export const converge = (project: Project, now: number) =>
     }>`select id from runs where ${pushes} and planned_at is not null order by created_at desc limit 1`;
 
     if (planned === undefined || !(yield* critical(planned.id))) return null;
-    const head = yield* gitea.head(project.repo, project.defaultBranch);
+    const head = yield* hosting.head(project.repo, project.defaultBranch);
     const deployed = yield* deployedRun(project);
 
     const delivery = {
@@ -183,6 +182,26 @@ export const converge = (project: Project, now: number) =>
   });
 
 /**
+ * The pull request a commit of the default branch merged, null for a direct push. Its second parent is the head
+ * that landed, alone or as a train's last member, and that head had a pull request's run.
+ */
+const mergedBy = (project: string, sha: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const mirror = yield* Mirror;
+    const [, head] = yield* mirror.parents(project, sha);
+
+    if (head === undefined) return null;
+
+    const [run] = yield* sql<{
+      pr: number;
+    }>`select pr from runs where project = ${project} and sha = ${head}
+      and json_extract(event, '$._tag') = 'PullRequest' order by created_at desc limit 1`;
+
+    return run?.pr ?? null;
+  });
+
+/**
  * Comments on a merged pull request whose run on the default branch failed, so "merged" doesn't read as
  * "shipped", and edits the comment once a run that includes the merge passes.
  */
@@ -190,7 +209,7 @@ export const tick = (now: number, looked: Set<string> = new Set()) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const config = yield* Config;
-    const gitea = yield* Gitea;
+    const pulls = yield* Pulls;
     const mirror = yield* Mirror;
     const projects = yield* Projects;
 
@@ -218,7 +237,7 @@ export const tick = (now: number, looked: Set<string> = new Set()) =>
           if (looked.has(run.id)) continue;
           yield* Effect.gen(function* () {
             if (yield* shipped(run.sha)) return;
-            const pr = yield* gitea.mergedPull(project.repo, run.sha);
+            const pr = yield* mergedBy(project.name, run.sha);
 
             if (pr === null) {
               looked.add(run.id);
@@ -236,7 +255,7 @@ export const tick = (now: number, looked: Set<string> = new Set()) =>
               `**Merged, not shipped yet.** ${link(run.id)} of this merge on \`${project.defaultBranch}\` ${failure(run, steps)}.\n\n` +
               "Calder edits this comment once a run that includes this merge passes.";
 
-            const id = yield* gitea.comment(project.repo, pr, body, null);
+            const id = yield* pulls.comment(project, pr, body, null);
             yield* sql`insert into shipments (project, sha, pr, run_id, comment_id) values (${project.name}, ${run.sha}, ${pr}, ${run.id}, ${id})
               on conflict do nothing`;
           }).pipe(
@@ -247,13 +266,7 @@ export const tick = (now: number, looked: Set<string> = new Set()) =>
                 // a proxy's temporary redirect, asks again.
                 const error = Cause.squash(cause);
 
-                if (
-                  HttpClientError.isHttpClientError(error) &&
-                  error.reason._tag === "StatusCodeError" &&
-                  error.reason.request.method === "POST" &&
-                  (error.reason.response.status === 301 || error.reason.response.status === 308)
-                )
-                  looked.add(run.id);
+                if (error instanceof Moved) looked.add(run.id);
                 yield* Effect.logWarning(`telling the pull request of ${run.id} failed`, cause);
               }),
             ),
@@ -266,7 +279,7 @@ export const tick = (now: number, looked: Set<string> = new Set()) =>
           sha: string;
           pr: number;
           run_id: string;
-          comment_id: number;
+          comment_id: string;
         }>`select sha, pr, run_id, comment_id
           from shipments where project = ${project.name} and shipped_run is null`;
 
@@ -286,8 +299,8 @@ export const tick = (now: number, looked: Set<string> = new Set()) =>
                   ? ""
                   : `, ${span(passed.finished_at - failedRun.finished_at)} after ${link(row.run_id)} failed`;
 
-            yield* gitea.comment(
-              project.repo,
+            yield* pulls.comment(
+              project,
               row.pr,
               `**Shipped.** ${link(passed.id)} passed with this merge${after}.`,
               row.comment_id,
@@ -321,7 +334,7 @@ export class Delivery extends Context.Service<
 export const layer = Layer.effect(Delivery)(
   Effect.gen(function* () {
     const context = yield* Effect.context<
-      SqlClient.SqlClient | Config | Gitea | Mirror | Projects | Runs
+      SqlClient.SqlClient | Config | Hosting | Pulls | Mirror | Projects | Runs
     >();
 
     const projects = yield* Projects;

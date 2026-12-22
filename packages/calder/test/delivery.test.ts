@@ -1,24 +1,38 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as forge from "./forge.ts";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import { backoff, converge, tick } from "#/controller/Delivery.ts";
-import { Gitea } from "#/controller/Gitea.ts";
+import type { Gitea } from "#/controller/Gitea.ts";
 import { Mirror } from "#/controller/Mirror.ts";
-import { Projects } from "#/controller/Projects.ts";
+import { type Project, Projects } from "#/controller/Projects.ts";
 import { Runs } from "#/controller/Workflow.ts";
 import { config } from "./config.ts";
 import { insertRun, insertStep, layer } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
-const project = { name: "p", repo: "o/p", defaultBranch: "main", targets: null, secrets: {} };
+const project: Project = {
+  name: "p",
+  repo: "o/p",
+  defaultBranch: "main",
+  targets: null,
+  secrets: {},
+};
 
-/** Gitea where merge `m1` is pull request 7, and a mirror whose history is m1 <- m2. */
+/** The run of pull request 7's head, which m1 and m2 merge in `fakes`' mirror. */
+const pull7 = Effect.gen(function* () {
+  const event = '{"_tag":"PullRequest","number":7,"base":"main","head":"f"}';
+  yield* insertRun("p-0", { at: 0, sha: "h7", trust: "pr", event });
+  yield* (yield* SqlClient.SqlClient)`update runs set pr = 7 where id = 'p-0'`;
+});
+
+/** A mirror whose history is m1 <- m2, where m1 merges pull request 7, and the comments Calder makes. */
 const fakes = (options: { readonly giteaDown?: { count: number } } = {}) => {
   const comments: Array<{ pr: number; body: string; existing: number | null }> = [];
   const reruns: Array<string> = [];
@@ -40,20 +54,20 @@ const fakes = (options: { readonly giteaDown?: { count: number } } = {}) => {
           return { id: `${id}-again` };
         }),
     } as unknown as Runs["Service"]),
-    Layer.succeed(Gitea)({
+    forge.gitea({
       head: () => Effect.succeed("m2"),
-      mergedPull: (_repo: string, sha: string) =>
-        options.giteaDown !== undefined && options.giteaDown.count-- > 0
-          ? Effect.fail(new Error("502"))
-          : Effect.succeed(sha === "m1" ? 7 : null),
       comment: (_repo: string, pr: number, body: string, existing: number | null) =>
         Effect.sync(() => {
+          if (options.giteaDown !== undefined && options.giteaDown.count-- > 0)
+            throw new Error("502");
           comments.push({ pr, body, existing });
 
           return existing ?? 100;
         }),
     } as unknown as Gitea["Service"]),
     Layer.succeed(Mirror)({
+      parents: (_project: string, sha: string) =>
+        Effect.succeed(sha === "direct" ? ["m0"] : ["m0", "h7"]),
       between: (_project: string, from: string, to: string) =>
         Effect.succeed(
           history
@@ -78,6 +92,7 @@ describe("delivery", () => {
       const { comments, services } = fakes();
 
       return Effect.gen(function* () {
+        yield* pull7;
         yield* insertRun("p-1", {
           at: 1,
           branch: "main",
@@ -167,10 +182,11 @@ describe("delivery", () => {
     }).pipe(Effect.provide(Layer.merge(layer, services)));
   });
 
-  it.effect("asks again after Gitea failed to answer which pull request a merge was", () => {
+  it.effect("asks again after Gitea failed to take a comment", () => {
     const { comments, services } = fakes({ giteaDown: { count: 1 } });
 
     return Effect.gen(function* () {
+      yield* pull7;
       yield* insertRun("p-1", {
         at: 1,
         branch: "main",
@@ -202,7 +218,6 @@ describe("delivery", () => {
 
       // As a renamed repository answers: hummel's comments failed every minute for days.
       const refusing = {
-        mergedPull: () => Effect.succeed(7),
         comment: () =>
           Effect.suspend(() => {
             tried++;
@@ -219,6 +234,7 @@ describe("delivery", () => {
       } as unknown as Gitea["Service"];
 
       return Effect.gen(function* () {
+        yield* pull7;
         yield* insertRun("p-1", {
           at: 1,
           branch: "main",
@@ -227,8 +243,8 @@ describe("delivery", () => {
           planned: true,
         });
         const looked = new Set<string>();
-        yield* Effect.provideService(tick(10, looked), Gitea, refusing);
-        yield* Effect.provideService(tick(20, looked), Gitea, refusing);
+        yield* Effect.provide(tick(10, looked), forge.gitea(refusing));
+        yield* Effect.provide(tick(20, looked), forge.gitea(refusing));
         expect(tried).toBe(tries);
       }).pipe(Effect.provide(Layer.merge(layer, services)));
     },
@@ -364,6 +380,7 @@ describe("converge", () => {
       const { comments, services } = fakes();
 
       return Effect.gen(function* () {
+        yield* pull7;
         yield* insertRun("p-1", {
           at: 1,
           branch: "main",
@@ -372,15 +389,17 @@ describe("converge", () => {
           planned: true,
         });
         yield* insertStep("p-1", "deploy", { status: "failed" });
-        yield* Effect.provideService(tick(10), Gitea, {
-          mergedPull: () => Effect.succeed(7),
-          comment: (_repo: string, pr: number, body: string, existing: number | null) =>
-            Effect.sync(() => {
-              comments.push({ pr, body, existing });
+        yield* Effect.provide(
+          tick(10),
+          forge.gitea({
+            comment: (_repo: string, pr: number, body: string, existing: number | null) =>
+              Effect.sync(() => {
+                comments.push({ pr, body, existing });
 
-              return existing ?? 100;
-            }),
-        } as unknown as Gitea["Service"]);
+                return existing ?? 100;
+              }),
+          } as unknown as Gitea["Service"]),
+        );
         const sql = yield* SqlClient.SqlClient;
         yield* sql`update runs set status = 'passed', finished_at = 20, retries = 1 where id = 'p-1'`;
         yield* tick(30);

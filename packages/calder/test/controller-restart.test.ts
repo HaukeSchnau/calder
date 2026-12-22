@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as forge from "./forge.ts";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
@@ -26,7 +27,7 @@ import { Cache } from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
 import * as Fleet from "#/controller/Fleet.ts";
 import * as Gate from "#/controller/Gate.ts";
-import { Gitea } from "#/controller/Gitea.ts";
+import type { Gitea } from "#/controller/Gitea.ts";
 import { Jobs, layer as jobs, neverStarted } from "#/controller/Jobs.ts";
 import * as Leases from "#/controller/Leases.ts";
 import { Live } from "#/controller/Live.ts";
@@ -221,7 +222,7 @@ const controllers = (
                   deployTargets: unused,
                 } as unknown as Fleet.Fleet["Service"]),
                 Layer.succeed(Live)({ publish: () => Effect.void } as unknown as Live["Service"]),
-                Layer.succeed(Gitea)({
+                forge.gitea({
                   head: () => Effect.succeed("rev-10"),
                 } as unknown as Gitea["Service"]),
                 Layer.succeed(Projects)({

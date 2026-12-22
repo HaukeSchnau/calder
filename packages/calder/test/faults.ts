@@ -12,6 +12,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
+import * as forge from "./forge.ts";
 import * as PlatformError from "effect/PlatformError";
 import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
@@ -42,7 +43,6 @@ import * as Cache from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
 import { migrations } from "#/controller/Db.ts";
 import { Fleet } from "#/controller/Fleet.ts";
-import { Gitea } from "#/controller/Gitea.ts";
 import { type ActiveJob, type Adopted, Jobs } from "#/controller/Jobs.ts";
 import * as Leases from "#/controller/Leases.ts";
 import { Live } from "#/controller/Live.ts";
@@ -1194,6 +1194,9 @@ export const simulate = (scenario: Scenario) =>
           moved: unused,
         }),
         Layer.succeed(Mirror)({
+          parents: unused,
+          join: unused,
+          mergeBase: unused,
           path: () => "/mirror",
           fetch: () => Effect.void,
           hasPipeline: () => Effect.succeed(true),
@@ -1226,7 +1229,7 @@ export const simulate = (scenario: Scenario) =>
           logs: unused,
           trace: unused,
         }),
-        Layer.succeed(Gitea)({
+        forge.gitea({
           status: (_repo, _sha, status) =>
             alive(
               Effect.suspend(() => {

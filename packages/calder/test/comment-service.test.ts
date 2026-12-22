@@ -2,11 +2,11 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as forge from "./forge.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import { Comments, layer as comments } from "#/controller/Comments.ts";
-import { Gitea } from "#/controller/Gitea.ts";
-import { Projects } from "#/controller/Projects.ts";
+import { type Project, Projects } from "#/controller/Projects.ts";
 import { config } from "./config.ts";
 import { unused } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";
@@ -51,7 +51,7 @@ const setup = (accept: (body: string) => Effect.Effect<void> = () => Effect.void
     values ('app-2', 'lint', 'task', 'running', ${JSON.stringify(spec)}, 0, 's', 3)`;
     const posted: Array<string> = [];
 
-    const project = {
+    const project: Project = {
       name: "app",
       repo: "o/app",
       defaultBranch: "main",
@@ -72,7 +72,7 @@ const setup = (accept: (body: string) => Effect.Effect<void> = () => Effect.void
               byRepo: unused,
               moved: unused,
             }),
-            Layer.succeed(Gitea)({
+            forge.gitea({
               comment: (_repo, _pr, body) =>
                 Effect.andThen(
                   accept(body),

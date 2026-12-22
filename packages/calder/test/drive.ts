@@ -5,6 +5,9 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as forge from "./forge.ts";
+import type { Hosting, Pulls } from "#/controller/Forge.ts";
+import type { Gitea } from "#/controller/Gitea.ts";
 import * as PlatformError from "effect/PlatformError";
 import * as Schedule from "effect/Schedule";
 import * as Sink from "effect/Sink";
@@ -22,7 +25,6 @@ import { Comments } from "#/controller/Comments.ts";
 import type { Config } from "#/controller/Config.ts";
 import type { Gate } from "#/controller/Gate.ts";
 import { Estimates } from "#/controller/Estimates.ts";
-import { Gitea } from "#/controller/Gitea.ts";
 import * as HostsService from "#/controller/Hosts.ts";
 import { Hosts } from "#/controller/Hosts.ts";
 import { type Adopted, Jobs } from "#/controller/Jobs.ts";
@@ -145,8 +147,8 @@ export interface Drive {
   /** The project is gone from Calder's projects, as Projects `moved` drops one, while its run is unfinished. */
   readonly gone?: boolean;
   /**
-   * The default branch a trusted run's fresh plan job finds once it asked the forge for the branch's required
-   * checks, before it waits for a plan slot, as when the controller learned the project's anew meanwhile.
+   * The default branch a trusted run's fresh plan job finds once it has the
+   * pipeline, before it waits for a plan slot, as when the controller learned the project's anew meanwhile.
    */
   readonly defaultBranchLater?: string;
   /** What `nix-store --query --requisites` answers; any other query of the store finds nothing. */
@@ -167,6 +169,8 @@ export interface Drive {
     | Mirror
     | Projects
     | Gitea
+    | Hosting
+    | Pulls
   >;
   /**
    * Gitea's head of the default branch, with the commits it descends from as the mirror knows them once it
@@ -825,6 +829,9 @@ export const drive = ({
         moved: unused,
       }),
       Layer.succeed(Mirror)({
+        parents: unused,
+        join: unused,
+        mergeBase: unused,
         path: () => "/mirror",
         fetch: () => Effect.sync(() => void (fetched = true)),
         hasPipeline: () => Effect.succeed(true),
@@ -844,7 +851,12 @@ export const drive = ({
             revision === main.head &&
               (commit === revision || (fetched && main.ancestors.includes(commit))),
           ),
-        pipelineDir: () => Effect.succeed("/calder"),
+        pipelineDir: () =>
+          Effect.sync(() => {
+            if (defaultBranchLater !== undefined) project.defaultBranch = defaultBranchLater;
+
+            return "/calder";
+          }),
         flake: () => "git+file:///mirror",
         byUrl: () => ({ "ssh://git@gitea.test/schnau/lib.git": "/state/mirrors/lib.git" }),
         train: unused,
@@ -861,7 +873,7 @@ export const drive = ({
         logs: unused,
         trace: unused,
       }),
-      Layer.succeed(Gitea)({
+      forge.gitea({
         status: (_repo, _sha, status) => {
           const record = Effect.sync(() => {
             statuses.set(status.context, `${status.state}: ${status.description}`);
@@ -872,12 +884,7 @@ export const drive = ({
 
           return delay === undefined ? record : Effect.sleep(delay).pipe(Effect.andThen(record));
         },
-        requiredChecks: () =>
-          Effect.sync(() => {
-            if (defaultBranchLater !== undefined) project.defaultBranch = defaultBranchLater;
-
-            return [];
-          }),
+        requiredChecks: unused,
         head: () =>
           Effect.suspend(() =>
             unanswered-- > 0 ? Effect.die(new Error("Gitea is down")) : Effect.succeed(main.head),

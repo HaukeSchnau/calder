@@ -12,7 +12,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Config } from "./Config.ts";
 import * as Counters from "./Counters.ts";
-import { Gitea } from "./Gitea.ts";
+import { Hosting, Pulls } from "./Forge.ts";
 import { Live } from "./Live.ts";
 import { Mirror } from "./Mirror.ts";
 import { type Project, Projects } from "./Projects.ts";
@@ -99,7 +99,8 @@ export const layer = Layer.effect(Runs)(
     const sql = yield* SqlClient.SqlClient;
     const core = yield* RunsCore;
     const mirror = yield* Mirror;
-    const gitea = yield* Gitea;
+    const hosting = yield* Hosting;
+    const pulls = yield* Pulls;
     const live = yield* Live;
     const projects = yield* Projects;
     const config = yield* Config;
@@ -364,7 +365,7 @@ export const layer = Layer.effect(Runs)(
         // A ref, or in a SHA-1 repository a longer name of hex digits, could name another commit by the time
         // the run plans than the one checked here; git reads 40 hex digits as a commit, never as a ref.
         if (!/^[0-9a-f]{40}$/.test(sha)) return `${sha} is no full commit id`;
-        const head = yield* gitea.head(project.repo, project.defaultBranch);
+        const head = yield* hosting.head(project.repo, project.defaultBranch);
         const contains = mirror.contains(project.name, head, sha);
 
         const on =
@@ -505,7 +506,14 @@ export const layer = Layer.effect(Runs)(
         const pr =
           event._tag === "PullRequest" || event._tag === "PullRequestClosed" ? event.number : null;
 
-        const title = pr === null ? null : yield* gitea.pullTitle(project.repo, pr);
+        const title =
+          pr === null
+            ? null
+            : yield* pulls.get(project, pr).pipe(
+                Effect.map((pull) => pull.title),
+                Effect.catchDefect(() => Effect.succeed(null)),
+              );
+
         const number = yield* db(Counters.next(`run:${input.project}`));
         const id = `${input.project}-${number}`;
         const now = Date.now();

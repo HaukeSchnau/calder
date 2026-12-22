@@ -1,3 +1,4 @@
+import type { Project } from "#/controller/Projects.ts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -66,7 +67,7 @@ describe("Fleet", () => {
           ),
         );
 
-        const project = {
+        const project: Project = {
           name: "calder",
           repo: "schnau/calder",
           defaultBranch: "main",
@@ -118,7 +119,7 @@ describe("Fleet", () => {
         ),
       );
 
-      const project = {
+      const project: Project = {
         name: "calder",
         repo: "schnau/calder",
         defaultBranch: "main",

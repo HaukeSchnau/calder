@@ -1,9 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as forge from "./forge.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
-import { Gitea } from "#/controller/Gitea.ts";
 import * as Projects from "#/controller/Projects.ts";
 import { config } from "./config.ts";
 import { insertRun, layer } from "./sqlite.ts";
@@ -17,21 +17,24 @@ const gitea = (
   files: ReadonlyArray<string>,
   repos: ReadonlyArray<{ readonly repo: string; readonly defaultBranch: string }> = [],
 ) =>
-  Layer.succeed(Gitea)({
-    status: unused,
-    requiredChecks: unused,
-    head: unused,
-    pullTitle: unused,
-    comment: unused,
-    repos: () => Effect.succeed(repos),
-    hasFile: (repo, ref, path) => Effect.succeed(files.includes(`${repo}@${ref}:${path}`)),
-    fullName: (repo) => Effect.succeed(repo),
-    pull: unused,
-    mergedPull: unused,
-    mergePull: unused,
-    openPulls: unused,
-    closedPulls: unused,
-  });
+  forge.gitea(
+    {
+      status: unused,
+      requiredChecks: unused,
+      head: unused,
+      pullTitle: unused,
+      comment: unused,
+      repos: () => Effect.succeed(repos),
+      hasFile: (repo, ref, path) => Effect.succeed(files.includes(`${repo}@${ref}:${path}`)),
+      fullName: (repo) => Effect.succeed(repo),
+      pull: unused,
+      mergedPull: unused,
+      mergePull: unused,
+      openPulls: unused,
+      closedPulls: unused,
+    },
+    { owners: ["schnau"] },
+  );
 
 const projects = (
   files: ReadonlyArray<string>,
@@ -108,7 +111,14 @@ describe("Projects", () => {
 
           return [
             yield* p.byRepo("schnau/pushed", { sha: "abc" }),
-            yield* p.byRepo("schnau/default", { defaultBranch: "trunk" }),
+            yield* p.byRepo("schnau/default", {
+              found: {
+                repo: "schnau/default",
+                name: "default",
+                defaultBranch: "trunk",
+                offered: true,
+              },
+            }),
             yield* p.byRepo("schnau/none", { sha: "abc" }),
             yield* p.byRepo("other/pushed", { sha: "abc" }),
           ].map((project) => project?.name);

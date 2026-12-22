@@ -3,8 +3,8 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import type * as HttpClientError from "effect/http/HttpClientError";
 import * as Layer from "effect/Layer";
+import * as forge from "./forge.ts";
 import { vi } from "vite-plus/test";
-import { Gitea } from "#/controller/Gitea.ts";
 import { RunsCore } from "#/controller/Runs.ts";
 import * as Statuses from "#/controller/Statuses.ts";
 import type { JobResult, PlannedStep } from "#/Protocol.ts";
@@ -21,7 +21,7 @@ describe("the status outbox", () => {
         const sent: Array<{ readonly at: number; readonly status: string }> = [];
         let refused = false;
 
-        const gitea = Layer.succeed(Gitea)({
+        const gitea = forge.gitea({
           status: (_repo, _sha, status) =>
             Effect.suspend(() => {
               const at = Date.now();

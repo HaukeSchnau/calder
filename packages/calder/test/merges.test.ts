@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as forge from "./forge.ts";
 import * as PlatformError from "effect/PlatformError";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -13,12 +14,11 @@ import { mkdtempSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
-import { Gitea } from "#/controller/Gitea.ts";
 import { Jobs } from "#/controller/Jobs.ts";
 import { layer as merges, Merges } from "#/controller/Merges.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import type { JobResult } from "#/Protocol.ts";
-import { Projects } from "#/controller/Projects.ts";
+import { type Project, Projects } from "#/controller/Projects.ts";
 import { Runs } from "#/controller/Workflow.ts";
 import { config } from "./config.ts";
 import { unused } from "./drive.ts";
@@ -87,7 +87,7 @@ const setup = (
       { base: string; heads: ReadonlyArray<{ pr: number; sha: string; tip: string }> }
     >();
 
-    const project = {
+    const project: Project = {
       name: "app",
       repo: "o/app",
       defaultBranch: "main",
@@ -167,6 +167,9 @@ const setup = (
             moved: unused,
           }),
           Layer.succeed(Mirror)({
+            parents: unused,
+            join: unused,
+            mergeBase: unused,
             path: () => "/mirror",
             fetch: () => Effect.void,
             hasPipeline: (_project, sha) =>
@@ -282,7 +285,7 @@ const setup = (
             audit: unused,
             local: (_claim, effect) => effect,
           }),
-          Layer.succeed(Gitea)({
+          forge.gitea({
             pull: (_repo, pr) =>
               Effect.succeed({
                 open: !merged.includes(pr),

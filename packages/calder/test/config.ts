@@ -15,6 +15,7 @@ export const config = (overrides: Partial<Config["Service"]> = {}) =>
     workerCommand: [],
     system: "x86_64-linux",
     gitea: { url: "http://gitea.test", tokenFile: "", webhookSecretFile: "" },
+    tangled: null,
     promotion: { tokenFile: "" },
     cache: { url: "http://cache.test", publish: null },
     host: "test",

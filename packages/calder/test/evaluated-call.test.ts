@@ -2,13 +2,14 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as forge from "./forge.ts";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as RpcTest from "effect/rpc/RpcTest";
 import { vi } from "vite-plus/test";
 import { Cache } from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
 import * as Fleet from "#/controller/Fleet.ts";
-import { Gitea } from "#/controller/Gitea.ts";
+import type { Gitea } from "#/controller/Gitea.ts";
 import { type ActiveJob, Jobs } from "#/controller/Jobs.ts";
 import * as Leases from "#/controller/Leases.ts";
 import { Live } from "#/controller/Live.ts";
@@ -44,7 +45,7 @@ const call = (spec: Partial<Extract<Job, { _tag: "Step" }>>, builds: EvaluatedBu
       Layer.succeed(Leases.Leases)({} as unknown as Leases.Leases["Service"]),
       Layer.succeed(Fleet.Fleet)({} as unknown as Fleet.Fleet["Service"]),
       Layer.succeed(Live)({} as unknown as Live["Service"]),
-      Layer.succeed(Gitea)({} as unknown as Gitea["Service"]),
+      forge.gitea({} as unknown as Gitea["Service"]),
       Layer.succeed(Projects)({} as unknown as Projects["Service"]),
       Layer.succeed(Cache)({} as unknown as Cache["Service"]),
       Layer.succeed(Comments)({} as unknown as Comments["Service"]),

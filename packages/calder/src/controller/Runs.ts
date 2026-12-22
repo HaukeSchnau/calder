@@ -52,7 +52,8 @@ import * as Each from "./Each.ts";
 import * as Estimates from "./Estimates.ts";
 import * as Gate from "./Gate.ts";
 import * as InFlight from "./InFlight.ts";
-import { Gitea, type StatusState } from "./Gitea.ts";
+import { Hosting, isTangled } from "./Forge.ts";
+import type { StatusState } from "./Gitea.ts";
 import * as Hosts from "./Hosts.ts";
 import { type Pool, Jobs, notStarted, type Usage } from "./Jobs.ts";
 import { Live } from "./Live.ts";
@@ -315,7 +316,7 @@ export const layerCore = Layer.effectContext(
     const jobs = yield* Jobs;
     const agents = yield* Agents;
     const mirror = yield* Mirror;
-    const gitea = yield* Gitea;
+    const hosting = yield* Hosting;
     const statuses = yield* Statuses;
     const live = yield* Live;
     const telemetry = yield* Telemetry.Telemetry;
@@ -725,12 +726,13 @@ export const layerCore = Layer.effectContext(
 
     /**
      * Sends Gitea a status of the run's commit, without waiting for it (Statuses.ts). A run whose project is
-     * gone, which the driver cancels and finishes, has no repository to send it to.
+     * gone, which the driver cancels and finishes, has no repository to send it to, and Tangled reads the
+     * journal instead (tangled/Spindle.ts).
      */
     const status = (run: Rows.RunRow, context: string, state: StatusState, description: string) => {
       const project = projects.get(run.project);
 
-      return project === undefined
+      return project === undefined || isTangled(project.repo)
         ? Effect.void
         : statuses.post(project.repo, run.sha, {
             context,
@@ -1035,15 +1037,10 @@ export const layerCore = Layer.effectContext(
           }
         }
 
-        const required =
-          taken === undefined && run.trust === "trusted" && run.branch !== null
-            ? yield* gitea.requiredChecks(repoOf(run.project), run.branch)
-            : [];
-
         const job: Job = {
           _tag: "Plan",
           run: runInfo(run, pipelineDir.dir),
-          requiredChecks: required,
+          requiredChecks: [],
           earlier: handed,
         };
 
@@ -4570,7 +4567,7 @@ export const layerCore = Layer.effectContext(
           const stale =
             branch === null
               ? Effect.undefined
-              : gitea
+              : hosting
                   .head(repoOf(run.project), branch)
                   .pipe(
                     Effect.map((head) =>
@@ -6159,7 +6156,7 @@ export const layerCore = Layer.effectContext(
 
             if (p === undefined) return [];
             const branch = p.defaultBranch;
-            const sha = yield* gitea.head(p.repo, branch);
+            const sha = yield* hosting.head(p.repo, branch);
             yield* mirror.fetch(project);
             const dir = yield* mirror.pipelineDir(project, sha);
             const short = `${project}@${sha.slice(0, 12)}`;

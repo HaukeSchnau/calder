@@ -24,6 +24,7 @@ import * as Exec from "#/Exec.ts";
 import { link } from "#/Gen.ts";
 import type { Regenerated } from "#/Protocol.ts";
 import { Config } from "./Config.ts";
+import { Hosting } from "./Forge.ts";
 import { Projects } from "./Projects.ts";
 
 export class NoPipeline extends Schema.TaggedError<NoPipeline>("calder/NoPipeline")("NoPipeline", {
@@ -51,6 +52,27 @@ export class Mirror extends Context.Service<
     readonly fetch: (project: string) => Effect.Effect<void, Exec.ExecError>;
     readonly hasPipeline: (project: string, sha: string) => Effect.Effect<boolean>;
     readonly commit: (project: string, sha: string) => Effect.Effect<CommitInfo, Exec.ExecError>;
+    /** A commit's parents, in order. */
+    readonly parents: (
+      project: string,
+      sha: string,
+    ) => Effect.Effect<ReadonlyArray<string>, Exec.ExecError>;
+    /**
+     * A merge commit of `head` into `base`, which `head` contains, so it holds `head`'s tree as its run checked
+     * it.
+     */
+    readonly join: (
+      project: string,
+      base: string,
+      head: string,
+      message: string,
+    ) => Effect.Effect<string, Exec.ExecError>;
+    /** The commit `a` and `b` last had in common. */
+    readonly mergeBase: (
+      project: string,
+      a: string,
+      b: string,
+    ) => Effect.Effect<string, Exec.ExecError>;
     /** The first-parent commits from `from` (excluded) to `to`, newest first, with when each was made. */
     readonly between: (
       project: string,
@@ -187,13 +209,6 @@ export interface TrainMember extends TrainHead {
 
 const trainMerge = /^Merge #(\d+) \(([0-9a-f]{40})\) in a train on ([0-9a-f]{40})$/;
 
-/** The URLs a flake input names a repository of the forge with: `git+ssh` and `git+https`. */
-export const urls = (forge: string, repo: string) => {
-  const base = forge.replace(/\/$/, "");
-
-  return [`ssh://git@${new URL(base).host}/${repo}.git`, `${base}/${repo}.git`];
-};
-
 const groupReadable = (dir: string) => {
   chmodSync(dir, 0o2750);
 
@@ -237,6 +252,7 @@ export const layer = Layer.effect(Mirror)(
     const config = yield* Config;
     const spawner = yield* Exec.SpawnerTag;
     const projects = yield* Projects;
+    const hosting = yield* Hosting;
     const sql = yield* SqlClient.SqlClient;
     const locks = new Map<string, Semaphore.Semaphore>();
 
@@ -252,13 +268,6 @@ export const layer = Layer.effect(Mirror)(
     };
 
     const path = (project: string) => join(config.stateDir, "mirrors", `${project}.git`);
-
-    const auth = {
-      GIT_CONFIG_COUNT: "1",
-      GIT_CONFIG_KEY_0: "http.extraHeader",
-      GIT_CONFIG_VALUE_0: `Authorization: token ${config.giteaToken}`,
-      GIT_TERMINAL_PROMPT: "0",
-    };
 
     // A train's merges read no global or system git config, whose merge drivers or merge.renormalize
     // (which aborts merge-tree in a bare repository) would make them depend on the host.
@@ -295,13 +304,6 @@ export const layer = Layer.effect(Mirror)(
         if (existsSync(join(dir, "HEAD"))) return;
         mkdirSync(dir, { recursive: true });
         yield* git(project, ["init", "-q", "--bare"]);
-        const repo = projects.get(project)!.repo;
-        yield* git(project, [
-          "remote",
-          "add",
-          "origin",
-          `${config.gitea.url.replace(/\/$/, "")}/${repo}.git`,
-        ]);
         yield* git(project, ["config", "core.sharedRepository", "group"]);
         yield* git(project, ["config", "uploadpack.allowAnySHA1InWant", "true"]);
         yield* git(project, ["config", "gc.auto", "0"]);
@@ -312,21 +314,18 @@ export const layer = Layer.effect(Mirror)(
         .withPermits(1)(
           Effect.gen(function* () {
             yield* ensure(project);
-            yield* git(
-              project,
-              [
-                "fetch",
-                "-q",
-                "--prune",
-                "--no-tags",
-                "origin",
-                "+refs/heads/*:refs/heads/*",
-                "+refs/pull/*/head:refs/pull/*/head",
-                // What `calder check` pushed (Check.ts `gitRef`).
-                "+refs/calder/check/*:refs/calder/check/*",
-              ],
-              auth,
-            );
+            const from = yield* hosting.remote(projects.get(project)!.repo, "read");
+
+            const take = (refspecs: ReadonlyArray<string>) =>
+              git(
+                project,
+                ["fetch", "-q", "--prune", "--no-tags", from.url, ...refspecs],
+                from.env,
+              );
+
+            yield* take(from.refs);
+
+            if (from.commits.length > 0) yield* take(from.commits);
             // Nix reads the flake's HEAD even for a pinned rev, and warns when it names no branch.
             yield* git(project, [
               "symbolic-ref",
@@ -839,19 +838,34 @@ export const layer = Layer.effect(Mirror)(
 
           return { base: base ?? sha, heads: heads.toReversed() };
         }),
+      parents: (project, sha) =>
+        git(project, ["rev-parse", `${sha}^@`]).pipe(
+          Effect.map((out) => out.split("\n").filter(Boolean)),
+        ),
+      join: (project, base, head, message) =>
+        git(project, ["rev-parse", `${head}^{tree}`]).pipe(
+          Effect.flatMap((tree) => commitTree(project, tree.trim(), [base, head], message)),
+        ),
+      mergeBase: (project, a, b) =>
+        git(project, ["merge-base", a, b]).pipe(Effect.map((out) => out.trim())),
       push: (project, sha, ref, options) =>
-        git(
-          project,
-          [
-            "push",
-            "-q",
-            ...(options?.force === true ? ["--force"] : []),
-            ...(options?.lease === undefined ? [] : [`--force-with-lease=${ref}:${options.lease}`]),
-            "origin",
-            `${sha}:${ref}`,
-          ],
-          auth,
-        ).pipe(Effect.asVoid),
+        Effect.gen(function* () {
+          const to = yield* hosting.remote(projects.get(project)!.repo, "write");
+          yield* git(
+            project,
+            [
+              "push",
+              "-q",
+              ...(options?.force === true ? ["--force"] : []),
+              ...(options?.lease === undefined
+                ? []
+                : [`--force-with-lease=${ref}:${options.lease}`]),
+              to.url,
+              `${sha}:${ref}`,
+            ],
+            to.env,
+          );
+        }),
       flake: (project, sha) => `git+file://${path(project)}?rev=${sha}`,
       byUrl: () =>
         Object.fromEntries(
@@ -859,7 +873,7 @@ export const layer = Layer.effect(Mirror)(
             .all()
             .filter((project) => existsSync(join(path(project.name), "HEAD")))
             .flatMap((project) =>
-              urls(config.gitea.url, project.repo).map((url) => [url, path(project.name)]),
+              hosting.urls(project.repo).map((url) => [url, path(project.name)]),
             ),
         ),
     };

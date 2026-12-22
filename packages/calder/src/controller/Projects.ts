@@ -3,12 +3,11 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Config } from "./Config.ts";
-import { Gitea } from "./Gitea.ts";
+import { type Found, Hosting, isRepo, type Repo } from "./Forge.ts";
 
 export interface Project {
   readonly name: string;
-  /** Gitea `owner/name`. */
-  readonly repo: string;
+  readonly repo: Repo;
   readonly defaultBranch: string;
   /** Promotion endpoints, when configured; otherwise Calder asks the fleet which hosts run the app. */
   readonly targets: ReadonlyArray<string> | null;
@@ -35,13 +34,12 @@ export class Projects extends Context.Service<
     readonly get: (name: string) => Project | undefined;
     readonly all: () => ReadonlyArray<Project>;
     /**
-     * The project of a repository. One of an allowed owner is enrolled when the revision `sha` or its
-     * default branch carries `.calder/ci.ts`. Its default branch is `defaultBranch`, from Gitea's list of the
-     * owner's repositories, or Gitea's answer.
+     * The project of a repository. One its forge offers is enrolled when the revision `sha` or its default
+     * branch carries `.calder/ci.ts`. `found` is what the forge says of it, where that is known already.
      */
     readonly byRepo: (
-      repo: string,
-      at?: { readonly sha?: string | undefined; readonly defaultBranch?: string | undefined },
+      repo: Repo,
+      at?: { readonly sha?: string | undefined; readonly found?: Found | undefined },
     ) => Effect.Effect<Project | undefined>;
     /**
      * A project whose repository Gitea now calls `to`, after a rename or a transfer. Gitea redirects the old
@@ -49,14 +47,14 @@ export class Projects extends Context.Service<
      * being a project once none of its runs is unfinished, and its runs stay for retention to prune like any
      * other. Returns false for one the configuration declares, which stays a project and is logged once.
      */
-    readonly moved: (project: Project, to: string) => Effect.Effect<boolean>;
+    readonly moved: (project: Project, to: Repo) => Effect.Effect<boolean>;
   }
 >()("calder/controller/Projects") {}
 
 export const layer = Layer.effect(Projects)(
   Effect.gen(function* () {
     const config = yield* Config;
-    const gitea = yield* Gitea;
+    const hosting = yield* Hosting;
     const sql = yield* SqlClient.SqlClient;
     const projects = new Map<string, Project>();
     const add = (project: Project) => projects.set(project.name, project);
@@ -68,13 +66,14 @@ export const layer = Layer.effect(Projects)(
     }>`select * from projects`.pipe(Effect.orDie);
 
     for (const row of stored)
-      add({
-        name: row.name,
-        repo: row.repo,
-        defaultBranch: row.default_branch,
-        targets: null,
-        secrets: {},
-      });
+      if (isRepo(row.repo))
+        add({
+          name: row.name,
+          repo: row.repo,
+          defaultBranch: row.default_branch,
+          targets: null,
+          secrets: {},
+        });
     const branchFromRepo = new Set<string>();
 
     for (const [name, p] of Object.entries(config.projects)) {
@@ -92,8 +91,6 @@ export const layer = Layer.effect(Projects)(
       });
     }
 
-    const hasPipeline = (repo: string, ref: string) => gitea.hasFile(repo, ref, ".calder/ci.ts");
-
     const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
     const find = (repo: string) => [...projects.values()].find((p) => same(p.repo, repo));
 
@@ -102,30 +99,23 @@ export const layer = Layer.effect(Projects)(
         const known = find(repo);
 
         if (known !== undefined) return known;
-        const [owner, name] = repo.split("/");
+        const found = at.found ?? (yield* hosting.describe(repo));
 
-        if (owner === undefined || name === undefined || !config.owners.includes(owner))
-          return undefined;
+        if (found === undefined || !found.offered || !same(found.repo, repo)) return undefined;
 
         const project: Project = {
-          name: name.toLowerCase(),
+          name: found.name.toLowerCase(),
           repo,
-          defaultBranch:
-            at.defaultBranch ??
-            (yield* gitea.repos(owner)).find((r) => r.repo.toLowerCase() === repo.toLowerCase())
-              ?.defaultBranch ??
-            "main",
+          defaultBranch: found.defaultBranch,
           targets: null,
           secrets: {},
         };
 
         const carries =
-          (at.sha !== undefined && (yield* hasPipeline(repo, at.sha))) ||
-          (yield* hasPipeline(repo, project.defaultBranch));
+          (at.sha !== undefined && (yield* hosting.carriesPipeline(repo, at.sha))) ||
+          (yield* hosting.carriesPipeline(repo, project.defaultBranch));
 
         if (!carries) return undefined;
-
-        if (!same(yield* gitea.fullName(repo), repo)) return undefined;
 
         // Another event of the repository may have enrolled it meanwhile, or another repository has the name:
         // only the insert that took it enrolls it.
@@ -150,7 +140,7 @@ export const layer = Layer.effect(Projects)(
     /** Drops an enrolled project that never ran and whose default branch carries no ci.ts. */
     const forget = (project: Project) =>
       Effect.gen(function* () {
-        if (yield* hasPipeline(project.repo, project.defaultBranch)) return;
+        if (yield* hosting.carriesPipeline(project.repo, project.defaultBranch)) return;
 
         // Only while no run exists, decided in one statement, and the map follows the row.
         const gone = yield* Effect.uninterruptible(
@@ -206,39 +196,35 @@ export const layer = Layer.effect(Projects)(
       });
 
     // Webhooks enroll a repository on its next push; this finds the ones that carry ci.ts already.
-    const scan = Effect.forEach(
-      config.owners,
-      (owner) =>
-        gitea.repos(owner).pipe(
-          Effect.flatMap(
-            Effect.forEach(
-              ({ repo, defaultBranch }) => {
-                const known = find(repo);
+    const scan = hosting.repos.pipe(
+      Effect.flatMap(
+        Effect.forEach(
+          (found) => {
+            const { repo, defaultBranch } = found;
+            const known = find(repo);
 
-                if (known === undefined) return byRepo(repo, { defaultBranch });
+            if (known === undefined) return byRepo(repo, { found });
 
-                if (branchFromRepo.has(known.name)) add({ ...known, defaultBranch });
+            if (branchFromRepo.has(known.name)) add({ ...known, defaultBranch });
 
-                // One that enrolled itself kept the default branch its first webhook named, before Calder
-                // asked Gitea, and whose runs are the default branch's is Gitea's to say.
-                if (
-                  config.projects[known.name] === undefined &&
-                  known.defaultBranch !== defaultBranch
-                ) {
-                  add({ ...known, defaultBranch });
+            // One that enrolled itself kept the default branch its first webhook named, before Calder
+            // asked Gitea, and whose runs are the default branch's is Gitea's to say.
+            if (
+              config.projects[known.name] === undefined &&
+              known.defaultBranch !== defaultBranch
+            ) {
+              add({ ...known, defaultBranch });
 
-                  return sql`update projects set default_branch = ${defaultBranch} where name = ${known.name}`.pipe(
-                    Effect.orDie,
-                  );
-                }
+              return sql`update projects set default_branch = ${defaultBranch} where name = ${known.name}`.pipe(
+                Effect.orDie,
+              );
+            }
 
-                return Effect.void;
-              },
-              { concurrency: 4, discard: true },
-            ),
-          ),
+            return Effect.void;
+          },
+          { concurrency: 4, discard: true },
         ),
-      { discard: true },
+      ),
     );
 
     const enrolled = stored.flatMap((row) =>

@@ -5,6 +5,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Fake from "./forge.ts";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
 import { execFileSync } from "node:child_process";
@@ -112,7 +113,9 @@ const sweptOnce = (state: string) =>
 
     yield* Effect.asVoid(Mirror.Mirror).pipe(
       Effect.provide(
-        Mirror.layer.pipe(Layer.provide([config({ stateDir: state }), projects, spawner])),
+        Mirror.layer.pipe(
+          Layer.provide([config({ stateDir: state }), Fake.gitea({} as never), projects, spawner]),
+        ),
       ),
     );
   });
@@ -194,6 +197,9 @@ describe("Mirror", () => {
             Layer.provide([
               config({
                 stateDir: state,
+                gitea: { url: `file://${forge}`, tokenFile: "", webhookSecretFile: "" },
+              }),
+              Fake.gitea({} as never, {
                 gitea: { url: `file://${forge}`, tokenFile: "", webhookSecretFile: "" },
               }),
               projects,
@@ -311,6 +317,9 @@ describe("Mirror", () => {
               Layer.provide([
                 config({
                   stateDir: state,
+                  gitea: { url: `file://${forge}`, tokenFile: "", webhookSecretFile: "" },
+                }),
+                Fake.gitea({} as never, {
                   gitea: { url: `file://${forge}`, tokenFile: "", webhookSecretFile: "" },
                 }),
                 projects,
@@ -542,6 +551,9 @@ describe("Mirror", () => {
                   stateDir: state,
                   gitea: { url: `file://${forge}`, tokenFile: "", webhookSecretFile: "" },
                 }),
+                Fake.gitea({} as never, {
+                  gitea: { url: `file://${forge}`, tokenFile: "", webhookSecretFile: "" },
+                }),
                 projects,
                 processes,
               ]),
@@ -710,6 +722,9 @@ describe("Mirror", () => {
                   stateDir: state,
                   gitea: { url: `file://${forge}`, tokenFile: "", webhookSecretFile: "" },
                 }),
+                Fake.gitea({} as never, {
+                  gitea: { url: `file://${forge}`, tokenFile: "", webhookSecretFile: "" },
+                }),
                 projects,
                 processes,
               ]),
@@ -797,7 +812,10 @@ describe("flake inputs", () => {
       ...process.env,
       ...Repo.insteadOf(
         Object.fromEntries(
-          Mirror.urls("https://git.example.org/", "schnau/Studienbuch").map((url) => [url, mirror]),
+          [
+            "ssh://git@git.example.org/schnau/Studienbuch.git",
+            "https://git.example.org/schnau/Studienbuch.git",
+          ].map((url) => [url, mirror]),
         ),
       ),
       GIT_SSH_COMMAND: "false",

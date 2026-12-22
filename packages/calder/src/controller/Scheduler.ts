@@ -5,7 +5,7 @@ import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Agents } from "./Agents.ts";
-import { Gitea } from "./Gitea.ts";
+import { Hosting } from "./Forge.ts";
 import { type Project, Projects } from "./Projects.ts";
 import * as Rows from "./Rows.ts";
 import { Runs } from "./Workflow.ts";
@@ -29,7 +29,7 @@ interface Schedule {
  */
 export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
-  const gitea = yield* Gitea;
+  const hosting = yield* Hosting;
   const runs = yield* Runs;
   const projects = yield* Projects;
   const agents = yield* Agents;
@@ -76,7 +76,7 @@ export const make = Effect.gen(function* () {
   const start = (schedule: Schedule) =>
     Effect.gen(function* () {
       const { project } = schedule;
-      const sha = yield* gitea.head(project.repo, project.defaultBranch);
+      const sha = yield* hosting.head(project.repo, project.defaultBranch);
 
       const unfinished = yield* sql<{ id: string; status: string; same: number }>`select id, status,
           json_extract(event, '$._tag') = 'Schedule' and json_extract(event, '$.cron') = ${schedule.text} as same

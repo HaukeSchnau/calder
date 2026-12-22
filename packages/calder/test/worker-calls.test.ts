@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as forge from "./forge.ts";
 import * as Semaphore from "effect/Semaphore";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as RpcClient from "effect/rpc/RpcClient";
@@ -15,7 +16,7 @@ import { vi } from "vite-plus/test";
 import { Cache } from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
 import { Fleet } from "#/controller/Fleet.ts";
-import { Gitea } from "#/controller/Gitea.ts";
+import type { Gitea } from "#/controller/Gitea.ts";
 import { type ActiveJob, Jobs, notStarted } from "#/controller/Jobs.ts";
 import { Leases } from "#/controller/Leases.ts";
 import { Live } from "#/controller/Live.ts";
@@ -71,7 +72,7 @@ describe("the worker server", () => {
         Layer.succeed(Fleet)({} as unknown as Fleet["Service"]),
         Layer.succeed(Live)({ publish: () => Effect.void } as unknown as Live["Service"]),
         // Gitea answers the worker's ask for its branch's head only once the publish died.
-        Layer.succeed(Gitea)({ head: () => Deferred.await(head) } as unknown as Gitea["Service"]),
+        forge.gitea({ head: () => Deferred.await(head) } as unknown as Gitea["Service"]),
         Layer.succeed(Projects)({
           get: () => ({
             name: "fleet",
@@ -138,7 +139,7 @@ describe("the worker server", () => {
           Layer.succeed(Leases)({} as unknown as Leases["Service"]),
           Layer.succeed(Fleet)({} as unknown as Fleet["Service"]),
           Layer.succeed(Live)({ publish: () => Effect.void } as unknown as Live["Service"]),
-          Layer.succeed(Gitea)({} as unknown as Gitea["Service"]),
+          forge.gitea({} as unknown as Gitea["Service"]),
           Layer.succeed(Projects)({} as unknown as Projects["Service"]),
           // Nothing publishes: its system is in the cache already.
           Layer.succeed(Cache)({} as unknown as Cache["Service"]),

@@ -1,10 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as forge from "./forge.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import * as Agents from "#/controller/Agents.ts";
-import { Gitea } from "#/controller/Gitea.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
 import * as Scheduler from "#/controller/Scheduler.ts";
 import { type RunInput, Runs } from "#/controller/Workflow.ts";
@@ -91,7 +91,7 @@ const scheduler = (
           audit: unused,
           local: (_claim, effect) => effect,
         }),
-        Layer.succeed(Gitea)({
+        forge.gitea({
           head: () =>
             options.failing === true && answers++ === 0
               ? Effect.die(new Error("Gitea is away"))

@@ -1,11 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as forge from "./forge.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
-import * as Catchup from "#/controller/Catchup.ts";
 import { Closes } from "#/controller/Closes.ts";
-import { Gitea } from "#/controller/Gitea.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import * as Projects from "#/controller/Projects.ts";
 import * as Rows from "#/controller/Rows.ts";
@@ -37,22 +36,28 @@ const world = Effect.gen(function* () {
       Layer.mergeAll(
         Layer.succeed(SqlClient.SqlClient)(sql),
         config({ owners: ["schnau"], projects: { declared: { repo: "schnau/declared" } } }),
-        Layer.succeed(Gitea)({
-          fullName: (repo) => Effect.succeed(names[repo] ?? repo),
-          head: () => Effect.succeed("head"),
-          openPulls: () => Effect.succeed([]),
-          repos: () => Effect.succeed([]),
-          hasFile: () => Effect.succeed(true),
-          status: unused,
-          requiredChecks: unused,
-          pullTitle: unused,
-          comment: unused,
-          pull: unused,
-          mergedPull: unused,
-          mergePull: unused,
-          closedPulls: unused,
-        }),
+        forge.gitea(
+          {
+            fullName: (repo) => Effect.succeed(names[repo] ?? repo),
+            head: () => Effect.succeed("head"),
+            openPulls: () => Effect.succeed([]),
+            repos: () => Effect.succeed([]),
+            hasFile: () => Effect.succeed(true),
+            status: unused,
+            requiredChecks: unused,
+            pullTitle: unused,
+            comment: unused,
+            pull: unused,
+            mergedPull: unused,
+            mergePull: unused,
+            closedPulls: unused,
+          },
+          { owners: ["schnau"] },
+        ),
         Layer.succeed(Mirror)({
+          parents: unused,
+          join: unused,
+          mergeBase: unused,
           path: () => "/mirror",
           fetch: () => Effect.void,
           hasPipeline: () => Effect.succeed(true),
@@ -103,7 +108,7 @@ describe("a project whose repository Gitea renamed", () => {
 
         const projects = yield* Effect.gen(function* () {
           const projects = yield* Projects.Projects;
-          const sweep = yield* Catchup.make;
+          const sweep = yield* forge.catchUp;
           // Enrolled after the controller started, and renamed since.
           yield* projects.byRepo("schnau/late", { sha: "abc" });
           names["schnau/late"] = "schnau/later";

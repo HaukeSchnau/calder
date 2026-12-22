@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
-import { type Closing, Gitea } from "./Gitea.ts";
+import { type Closing, Hosting, Pulls } from "./Forge.ts";
 import { Mirror } from "./Mirror.ts";
 import type { Project } from "./Projects.ts";
 import { Runs } from "./Workflow.ts";
@@ -31,7 +31,8 @@ export class Closes extends Context.Service<
 export const layer = Layer.effect(Closes)(
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const gitea = yield* Gitea;
+    const hosting = yield* Hosting;
+    const pulls = yield* Pulls;
     const mirror = yield* Mirror;
     const runs = yield* Runs;
     // One closing at a time, so the webhook and the catch-up never both find the same one unhandled.
@@ -68,7 +69,7 @@ export const layer = Layer.effect(Closes)(
           discard: true,
         });
         // `On.pullRequestClosed` rules run the base branch's head, trusted unless a bot pushes it (Trust.ts).
-        const sha = yield* gitea.head(project.repo, closing.base);
+        const sha = yield* hosting.head(project.repo, closing.base);
         yield* mirror.fetch(project.name);
 
         if (!(yield* mirror.hasPipeline(project.name, sha))) {
@@ -122,7 +123,7 @@ export const layer = Layer.effect(Closes)(
       close: (project, closing) => handle(project, closing, Effect.succeed(true)),
       catchUp: (project) =>
         Effect.gen(function* () {
-          const closings = yield* gitea.closedPulls(project.repo, Date.now() - lookback);
+          const closings = yield* pulls.closedSince(project, Date.now() - lookback);
           yield* Effect.forEach(
             closings,
             (closing) =>

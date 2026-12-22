@@ -4,6 +4,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as forge from "./forge.ts";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
@@ -11,7 +12,6 @@ import { Agents } from "#/controller/Agents.ts";
 import { Delivery } from "#/controller/Delivery.ts";
 import * as Estimates from "#/controller/Estimates.ts";
 import * as Fleet from "#/controller/Fleet.ts";
-import { Gitea } from "#/controller/Gitea.ts";
 import { Jobs } from "#/controller/Jobs.ts";
 import { Leases } from "#/controller/Leases.ts";
 import { Live } from "#/controller/Live.ts";
@@ -67,7 +67,7 @@ describe("calder audit", () => {
           Layer.succeed(Agents)({} as never),
           Layer.succeed(Leases)({} as never),
           Layer.succeed(Fleet.Fleet)({} as never),
-          Layer.succeed(Gitea)({} as never),
+          forge.gitea({} as never),
           Layer.succeed(Runs)({
             create: unused,
             ensure: unused,

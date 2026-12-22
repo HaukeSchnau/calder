@@ -2,18 +2,18 @@ import { describe, expect, it } from "@effect/vitest";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as forge from "./forge.ts";
 import * as Schedule from "effect/Schedule";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as SqlClient from "effect/sql/SqlClient";
 import { createHmac } from "node:crypto";
 import { vi } from "vite-plus/test";
-import * as Catchup from "#/controller/Catchup.ts";
 import { Closes, layer as closes } from "#/controller/Closes.ts";
-import { Gitea } from "#/controller/Gitea.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
-import * as Webhook from "#/controller/Webhook.ts";
+import * as Webhook from "#/controller/gitea/Webhook.ts";
 import { type RunInput, Runs } from "#/controller/Workflow.ts";
+import { layer as intake } from "#/controller/Intake.ts";
 import { config } from "./config.ts";
 import { unused } from "./drive.ts";
 import { insertRun, layer as sqlite } from "./sqlite.ts";
@@ -75,6 +75,9 @@ const world = (pulls: ReadonlyArray<Pull>, headDelay: Duration.Input = 0) =>
             moved: unused,
           }),
           Layer.succeed(Mirror)({
+            parents: unused,
+            join: unused,
+            mergeBase: unused,
             path: () => "/mirror",
             fetch: () => Effect.void,
             hasPipeline: () => Effect.succeed(true),
@@ -100,7 +103,7 @@ const world = (pulls: ReadonlyArray<Pull>, headDelay: Duration.Input = 0) =>
             audit: unused,
             local: (_claim, effect) => effect,
           }),
-          Layer.succeed(Gitea)({
+          forge.gitea({
             head: () => Effect.succeed("main-sha").pipe(Effect.delay(headDelay)),
             openPulls: () =>
               Effect.succeed(
@@ -173,7 +176,7 @@ const webhook = (pull: Pull) => {
         body,
       }),
     ),
-  );
+  ).pipe(Effect.provide(intake));
 };
 
 /** Gitea's `closed_at` has whole seconds. */
@@ -193,7 +196,7 @@ describe("a closed pull request", () => {
 
         yield* ran("app-1", 121);
         yield* Effect.gen(function* () {
-          const sweep = yield* Catchup.make;
+          const sweep = yield* forge.catchUp;
           yield* sweep;
           expect(closed()).toEqual(["#121 m1/icons-stickers@main-sha"]);
           yield* sweep;
@@ -217,7 +220,7 @@ describe("a closed pull request", () => {
         const { closed, cancelled, started, layer } = yield* world([pull]);
         yield* ran("app-1", 122, "running");
         yield* Effect.gen(function* () {
-          const sweep = yield* Catchup.make;
+          const sweep = yield* forge.catchUp;
           yield* webhook(pull);
           // The webhook starts the run in the background.
           yield* Effect.sync(() => started.length).pipe(
@@ -280,7 +283,7 @@ describe("a closed pull request", () => {
         yield* ran("app-1", 121);
         yield* closedRun("app-2", 121, merged + 500);
         yield* Effect.gen(function* () {
-          yield* yield* Catchup.make;
+          yield* yield* forge.catchUp;
         }).pipe(Effect.provide(layer));
         expect(closed()).toEqual([]);
       }).pipe(Effect.provide(sqlite)),
@@ -295,7 +298,7 @@ describe("a closed pull request", () => {
       ]);
 
       yield* Effect.gen(function* () {
-        yield* yield* Catchup.make;
+        yield* yield* forge.catchUp;
         expect(closed()).toEqual([]);
         yield* (yield* Closes).close(project, closing);
       }).pipe(Effect.provide(layer));

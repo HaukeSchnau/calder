@@ -26,7 +26,7 @@ import { Comments } from "./Comments.ts";
 import { Config } from "./Config.ts";
 import { Estimates } from "./Estimates.ts";
 import * as Fleet from "./Fleet.ts";
-import { Gitea } from "./Gitea.ts";
+import { Hosting, type Pull, Pulls } from "./Forge.ts";
 import { type ActiveJob, Jobs, notStarted, workersGroup } from "./Jobs.ts";
 import { Leases } from "./Leases.ts";
 import { Live } from "./Live.ts";
@@ -88,11 +88,11 @@ export const deployRefusal = (
 /** Why a preview of `revision` no longer deploys: its pull request closed, or moved on to another head. */
 export const pullRequestStale = (
   number: number,
-  pull: { readonly open: boolean; readonly merged: boolean; readonly sha: string },
+  pull: Pick<Pull, "state" | "sha">,
   revision: string,
 ) =>
-  !pull.open
-    ? `pull request #${number} is ${pull.merged ? "merged" : "closed"}`
+  pull.state !== "open"
+    ? `pull request #${number} is ${pull.state}`
     : pull.sha !== revision
       ? `pull request #${number} moved on to ${pull.sha.slice(0, 12)}`
       : undefined;
@@ -135,7 +135,8 @@ export const handlers = WorkerRpcs.toLayer(
     const fleet = yield* Fleet.Fleet;
     const live = yield* Live;
     const estimates = yield* Estimates;
-    const gitea = yield* Gitea;
+    const hosting = yield* Hosting;
+    const pulls = yield* Pulls;
     const sql = yield* SqlClient.SqlClient;
     const projects = yield* Projects;
     const cache = yield* Cache.Cache;
@@ -317,7 +318,7 @@ export const handlers = WorkerRpcs.toLayer(
         Effect.gen(function* () {
           const active = yield* trusted(job, token);
 
-          return yield* gitea.head(projects.get(runOf(active).project)!.repo, branch);
+          return yield* hosting.head(projects.get(runOf(active).project)!.repo, branch);
         }),
       cachePublish: ({ job, token, path, artifact, system }) =>
         Effect.gen(function* () {
@@ -452,15 +453,15 @@ export const handlers = WorkerRpcs.toLayer(
           const lease = row === undefined ? undefined : Rows.spec(row).task?.lease;
           const task = Rows.leased(row === undefined ? undefined : Rows.spec(row).task);
           const { key, current } = leaseOf(run, lease);
-          const repo = projects.get(project)!.repo;
+          const at = projects.get(project)!;
 
           // Why the run no longer deploys what it was for; Leases treats a slow or failing Gitea as current.
           const stale =
             current === null
               ? undefined
               : "branch" in current
-                ? gitea
-                    .head(repo, current.branch)
+                ? hosting
+                    .head(at.repo, current.branch)
                     .pipe(
                       Effect.map((head) =>
                         head === run.revision
@@ -468,8 +469,8 @@ export const handlers = WorkerRpcs.toLayer(
                           : `${current.branch} moved on to ${head.slice(0, 12)}`,
                       ),
                     )
-                : gitea
-                    .pull(repo, current.pullRequest)
+                : pulls
+                    .get(at, current.pullRequest)
                     .pipe(
                       Effect.map((pull) =>
                         pullRequestStale(current.pullRequest, pull, run.revision),

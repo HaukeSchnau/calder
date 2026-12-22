@@ -3,11 +3,12 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { readFileSync } from "node:fs";
+import { RepoSchema } from "./Forge.ts";
 
 /** Overrides for a project; every repository of an allowed owner is a project without any. */
 export const ProjectConfig = Schema.Struct({
-  /** Gitea `owner/name`. */
-  repo: Schema.String,
+  /** Gitea's `owner/name`, or the DID of a repository on the knot. */
+  repo: RepoSchema,
   defaultBranch: Schema.optional(Schema.String),
   /** Promotion endpoints in deploy order, instead of asking the fleet which hosts run the app. */
   targets: Schema.optional(Schema.Array(Schema.String)),
@@ -78,6 +79,23 @@ export const ConfigSchema = Schema.Struct({
     tokenFile: Schema.String,
     webhookSecretFile: Schema.String,
   }),
+  /** The knot whose repositories Calder serves as their spindle, beside Gitea's. Null without one. */
+  tangled: Schema.NullOr(
+    Schema.Struct({
+      /** Calder's DID as a spindle, a `did:web`, which a repository's manifest names to be served. */
+      spindle: Schema.String,
+      /** Where the public routes listen (tangled/Spindle.ts), for a proxy to expose at the DID's host. */
+      listen: Schema.Struct({ host: Schema.String, port: Schema.Number }),
+      knot: Schema.String,
+      /** The knot's URLs that flake inputs name repositories with, `<url>/<did>` each. */
+      remotes: Schema.Array(Schema.String),
+      pds: Schema.String,
+      /** The bot, a collaborator on every repository, which Calder reads, pushes and comments as. */
+      bot: Schema.Struct({ did: Schema.String, appPasswordFile: Schema.String }),
+      /** DIDs whose repositories Calder enrolls. */
+      owners: Schema.Array(Schema.String),
+    }),
+  ).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
   promotion: Schema.Struct({ tokenFile: Schema.String }),
   /**
    * The key of the fleet's placement tokens. A project's token, HMAC-SHA256(key, project), is its

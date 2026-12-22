@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as forge from "./forge.ts";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -11,7 +12,7 @@ import { vi } from "vite-plus/test";
 import { Cache } from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
 import * as Fleet from "#/controller/Fleet.ts";
-import { Gitea } from "#/controller/Gitea.ts";
+import type { Gitea } from "#/controller/Gitea.ts";
 import { type ActiveJob, Jobs } from "#/controller/Jobs.ts";
 import * as Leases from "#/controller/Leases.ts";
 import { Live } from "#/controller/Live.ts";
@@ -130,7 +131,7 @@ describe("a task with a named lease", () => {
             deployTargets: unused,
           } as unknown as Fleet.Fleet["Service"]),
           Layer.succeed(Live)({ publish: () => Effect.void } as unknown as Live["Service"]),
-          Layer.succeed(Gitea)({
+          forge.gitea({
             head: () => Effect.sync(() => head),
           } as unknown as Gitea["Service"]),
           Layer.succeed(Projects)({

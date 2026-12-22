@@ -11,7 +11,7 @@ import { Agents } from "#/controller/Agents.ts";
 import { Delivery } from "#/controller/Delivery.ts";
 import * as Estimates from "#/controller/Estimates.ts";
 import * as Fleet from "#/controller/Fleet.ts";
-import { Gitea } from "#/controller/Gitea.ts";
+import { Hosting } from "#/controller/Forge.ts";
 import { Jobs } from "#/controller/Jobs.ts";
 import { Leases } from "#/controller/Leases.ts";
 import * as Live from "#/controller/Live.ts";
@@ -68,7 +68,7 @@ const read = (
         Layer.succeed(SqlClient.SqlClient)(sql),
         Layer.succeed(Live.Live)(live),
         Layer.succeed(Telemetry.Telemetry)(telemetry),
-        ...[Jobs, Agents, Leases, Fleet.Fleet, Gitea, Runs, Merges, Projects, Delivery].map((s) =>
+        ...[Jobs, Agents, Leases, Fleet.Fleet, Hosting, Runs, Merges, Projects, Delivery].map((s) =>
           Layer.succeed(s as never)({} as never),
         ),
         Layer.succeed(Estimates.Estimates)({} as never),

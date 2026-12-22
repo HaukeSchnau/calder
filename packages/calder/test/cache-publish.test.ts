@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as forge from "./forge.ts";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Sink from "effect/Sink";
@@ -20,7 +21,7 @@ import { vi } from "vite-plus/test";
 import { Cache } from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
 import * as Fleet from "#/controller/Fleet.ts";
-import { Gitea } from "#/controller/Gitea.ts";
+import type { Gitea } from "#/controller/Gitea.ts";
 import { type ActiveJob, Jobs } from "#/controller/Jobs.ts";
 import * as Leases from "#/controller/Leases.ts";
 import { Live } from "#/controller/Live.ts";
@@ -142,7 +143,7 @@ const publish = (fetch: "substitutes" | "fails" | "stalls") =>
       Layer.succeed(Leases.Leases)({} as unknown as Leases.Leases["Service"]),
       Layer.succeed(Fleet.Fleet)({ deployTargets: unused } as unknown as Fleet.Fleet["Service"]),
       Layer.succeed(Live)({ publish: () => Effect.void } as unknown as Live["Service"]),
-      Layer.succeed(Gitea)({} as unknown as Gitea["Service"]),
+      forge.gitea({} as unknown as Gitea["Service"]),
       Layer.succeed(Projects)({} as unknown as Projects["Service"]),
       Layer.succeed(Cache)({
         has: (path) => Effect.succeed(published.includes(path)),
