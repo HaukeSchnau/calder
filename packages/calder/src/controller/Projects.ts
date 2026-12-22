@@ -111,7 +111,7 @@ export const layer = Layer.effect(Projects)(
           repo: Repo;
         }>`select id, repo from project_repos where project = ${project.name} order by id desc limit 1`;
 
-        const note = sql`insert into project_repos (project, repo) values (${project.name}, ${project.repo})`;
+        const note = sql`insert into project_repos (project, repo, since) values (${project.name}, ${project.repo}, ${Date.now()})`;
 
         if (last === undefined) yield* note;
         else if (!same(last.repo, project.repo)) {

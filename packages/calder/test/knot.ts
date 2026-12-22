@@ -26,6 +26,7 @@ export const round = "2356d43a05f3bd6dacefaf849544abec871f5d58";
 export const tangled: NonNullable<ConfigShape["tangled"]> = {
   knot: "https://knot.test",
   spindle: "did:web:calder.test",
+  listen: { host: "127.0.0.1", port: 0 },
   owners: [org],
 };
 

@@ -88,6 +88,11 @@ export const ConfigSchema = Schema.Struct({
       knot: Schema.String,
       /** Calder's DID as a spindle, `did:web:<host>`, which a repository names in its settings to be enrolled. */
       spindle: Schema.String,
+      /**
+       * Where the knot and Tangled's web app reach Calder (tangled/Spindle.ts), for a proxy to expose at the
+       * host of `spindle`: `/.well-known/did.json` and `/xrpc/`. Anyone may call what it serves.
+       */
+      listen: Schema.Struct({ host: Schema.String, port: Schema.Number }),
       /** DIDs of the accounts whose repositories are enrolled when they carry `.calder/ci.ts`, like `owners`. */
       owners: Schema.Array(Schema.String),
     }),

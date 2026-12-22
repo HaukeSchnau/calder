@@ -1,10 +1,13 @@
 import { describe, expect, it } from "@effect/vitest";
 import type { Domain } from "@calder-ci/api";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 import { Closes } from "#/controller/Closes.ts";
 import type { ProjectConfig } from "#/controller/Config.ts";
+import { Hosting } from "#/controller/Forge.ts";
 import * as Intake from "#/controller/Intake.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import * as Projects from "#/controller/Projects.ts";
@@ -73,7 +76,7 @@ const follow = (
       ),
     );
 
-    const poll = yield* Watch.make.pipe(Effect.provide(services));
+    const { poll } = yield* Watch.make.pipe(Effect.provide(services));
     const settled = Effect.yieldNow.pipe(Effect.repeat({ times: 200 }));
     // The startup scan enrolls what already carries a pipeline.
     yield* settled;
@@ -161,6 +164,50 @@ describe("following the knot", () => {
       Object.assign(refs, { status, body });
       expect(yield* watch.poll).toEqual([`satori: push main at ${main.slice(0, 4)}`]);
     }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+});
+
+describe("rings", () => {
+  it.effect("make one poll a second at most, however many come", () =>
+    Effect.gen(function* () {
+      const knot = knots.make();
+      const polls = () => knot.asked.filter((a) => a === "com.atproto.sync.listRepos").length;
+
+      const watch = yield* Layer.build(
+        Watch.layer.pipe(
+          Layer.provide([
+            Layer.succeed(Hosting)({
+              offered: () => Effect.undefined,
+            } as unknown as Hosting["Service"]),
+            Layer.succeed(Projects.Projects)({
+              all: () => [],
+            } as unknown as Projects.Projects["Service"]),
+            Layer.succeed(Intake.Intake)({} as unknown as Intake.Intake["Service"]),
+            config({ tangled }),
+            knot.client,
+          ]),
+        ),
+      ).pipe(Effect.map(Context.get(Watch.Watch)));
+
+      expect(watch.isPublic(satori)).toBe(false);
+      yield* TestClock.adjust(0);
+      expect(polls()).toBe(1);
+      expect(watch.isPublic(satori)).toBe(true);
+      expect(watch.isPublic(fork)).toBe(false);
+
+      // Without a ring, the next poll comes 10 seconds later.
+      yield* TestClock.adjust("9 seconds");
+      expect(polls()).toBe(1);
+      yield* TestClock.adjust("1 second");
+      expect(polls()).toBe(2);
+
+      for (let tenth = 0; tenth < 50; tenth++) {
+        yield* Effect.replicateEffect(watch.ring, 20, { discard: true });
+        yield* TestClock.adjust("100 millis");
+      }
+
+      expect(polls()).toBe(2 + 5);
+    }).pipe(Effect.scoped),
   );
 });
 

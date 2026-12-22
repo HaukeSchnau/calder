@@ -1086,7 +1086,7 @@ list optional endpoints last.
 
 ## Two addresses
 
-The controller listens twice. `listen` is for the private network: Gitea's webhook, agents and their
+The controller listens twice, and a third time with a Tangled knot (below). `listen` is for the private network: Gitea's webhook, agents and their
 workers (who fetch revisions at `url`), the CLI and the UI at `/`, none of it behind a sign-in. `web`
 is the UI for everyone else, at the path of `publicUrl` (`/app`), for a proxy to expose: it serves only
 the UI, its RPC and task outputs, and only to the Gitea users in `web.users` once they signed in
@@ -1109,6 +1109,21 @@ the repository's owner or a collaborator submitted its newest round, and doesn't
 collaborator's pull request from a fork, or without a source branch, runs like a fork's. While the repository has
 the source branch, the pull request's head is that branch's tip, also before a round says so. Calder doesn't
 comment or merge on Tangled yet.
+
+Tangled reads checks from Calder instead of being sent them. The controller answers on a third listener,
+`tangled.listen`, for a proxy to expose at the spindle's host, and serves nothing else there:
+
+| Request                                    | Answer                                                                                         |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| `GET /.well-known/did.json`                | The spindle's DID document                                                                     |
+| `POST /xrpc/org.tangled.event.notifyEvent` | Asks the knot what changed now, at most once a second. Calder doesn't read what the call says. |
+| `GET /xrpc/org.tangled.ci.queryPipelines`  | The newest runs of a repository's pushes and pull requests, or of up to 250 commits            |
+| `GET /xrpc/org.tangled.ci.getPipeline`     | One of those runs                                                                              |
+
+Anyone may call these, without credentials. A run shows as a pipeline with the run itself as the workflow `calder`
+and its steps after it, by name, status and time. A failure says only where Calder's log is, behind the sign-in at
+`publicUrl`. A repository that is private, unknown or not Calder's gets the same answer, and so does a run from
+before the project had this repository. Requests read the journal one at a time, and past 32 waiting they get a 503.
 
 ## Projects and history
 

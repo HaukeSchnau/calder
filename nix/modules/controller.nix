@@ -86,6 +86,17 @@ let
         tokenFile = "${credentials}/gitea-token";
         webhookSecretFile = "${credentials}/webhook-secret";
       };
+      tangled =
+        if cfg.tangled == null then
+          null
+        else
+          {
+            inherit (cfg.tangled) knot spindle owners;
+            listen = {
+              host = "127.0.0.1";
+              inherit (cfg.tangled) port;
+            };
+          };
       promotion.tokenFile = "${credentials}/promotion-token";
       placementKeyFile = if cfg.placementKeyFile == null then null else "${credentials}/placement-key";
       agents = {
@@ -196,7 +207,7 @@ let
     options = {
       repo = lib.mkOption {
         type = lib.types.str;
-        description = "Gitea repository as owner/name.";
+        description = "Gitea repository as owner/name, or the DID of a repository on `tangled.knot`.";
       };
       defaultBranch = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -335,6 +346,35 @@ in
         type = lib.types.str;
         description = "File with the HMAC secret of Gitea's system webhook.";
       };
+    };
+
+    tangled = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.submodule {
+          options = {
+            knot = lib.mkOption {
+              type = lib.types.str;
+              example = "https://knot.example.org";
+              description = "The Tangled knot whose public repositories Calder runs.";
+            };
+            spindle = lib.mkOption {
+              type = lib.types.str;
+              example = "did:web:calder.example.org";
+              description = "Calder's DID as a spindle, which repositories name in their pipeline settings.";
+            };
+            port = lib.mkOption {
+              type = lib.types.port;
+              description = "The port, on 127.0.0.1, of what the knot and Tangled's web app ask of Calder. A proxy on this host exposes `/.well-known/did.json` and `/xrpc/` of the spindle's host to the internet with it. Anyone may call it: it serves public repositories' checks, read only.";
+            };
+            owners = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              description = "DIDs of the accounts whose repositories become projects once they name the spindle and carry .calder/ci.ts.";
+            };
+          };
+        }
+      );
+      default = null;
+      description = "The Tangled knot that Calder serves beside Gitea. Null for none.";
     };
 
     promotionTokenFile = lib.mkOption {

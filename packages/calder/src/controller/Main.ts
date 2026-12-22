@@ -27,7 +27,7 @@ import * as Runs from "./Runs.ts";
 import * as Scheduler from "./Scheduler.ts";
 import * as Statuses from "./Statuses.ts";
 import { named, reportWhileStopping } from "./Stopping.ts";
-import * as Watch from "./tangled/Watch.ts";
+import * as Spindle from "./tangled/Spindle.ts";
 import * as Telemetry from "./Telemetry.ts";
 import * as Web from "./Web.ts";
 import * as WorkerServer from "./WorkerServer.ts";
@@ -81,7 +81,7 @@ export const layer = (configPath: string) => {
     named("Egress", Egress.layer),
     named("Scheduler", Scheduler.layer),
     named("Catchup", Catchup.layer),
-    named("Watch", Watch.layer),
+    named("Spindle", Spindle.layer),
     named("Http", Http.layer),
     named("Web", Web.layer),
     named("Health", Health.layer),

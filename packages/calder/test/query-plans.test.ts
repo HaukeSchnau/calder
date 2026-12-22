@@ -81,4 +81,35 @@ describe("query plans", () => {
         expect(durations.join("\n")).toContain("COVERING INDEX file_results_file");
       }).pipe(Effect.provide(layer)),
   );
+
+  it.effect(
+    "what anyone on the internet may ask about checks reads runs and steps from indexes",
+    () =>
+      Effect.gen(function* () {
+        const since = `project = 'p' and json_extract(event, '$._tag') in ('Push', 'PullRequest')
+        and created_at >= (select since from project_repos where project = 'p' and repo = 'r' order by id desc limit 1)`;
+
+        const newest = yield* plan(
+          `select id from runs where ${since} order by created_at desc limit 250`,
+        );
+
+        expect(newest.join("\n")).toContain(
+          "USING INDEX runs_project (project=? AND created_at>?)",
+        );
+        expect(newest.join("\n")).not.toContain("TEMP B-TREE FOR ORDER BY");
+
+        const commits = yield* plan(`select id from runs where ${since} and sha in ('a', 'b')
+        order by row_number() over (partition by sha order by created_at desc), created_at desc limit 250`);
+
+        expect(commits.join("\n")).toContain(
+          "USING INDEX runs_sha (project=? AND sha=? AND created_at>?)",
+        );
+
+        const steps = yield* plan(
+          "select run_id, name, status from steps where run_id in ('a', 'b') and kind != 'output' limit 10000",
+        );
+
+        expect(steps.join("\n")).toContain("COVERING INDEX steps_outcomes");
+      }).pipe(Effect.provide(layer)),
+  );
 });

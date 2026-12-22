@@ -531,6 +531,13 @@ export const migrations = {
     // is of the newest. Projects from before get theirs as this version starts, and an older one ignores it.
     yield* sql`create table project_repos (id integer primary key autoincrement, project text not null, repo text not null)`;
   }),
+  "0048_checks": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // When each project got its repository (Projects `settled`): Tangled shows a repository's runs to anyone, and
+    // the project's earlier ones are of another's code (tangled/Spindle.ts). Null for those from before.
+    yield* sql`alter table project_repos add column since integer`;
+    yield* sql`create index runs_sha on runs (project, sha, created_at desc)`;
+  }),
 };
 
 /**
