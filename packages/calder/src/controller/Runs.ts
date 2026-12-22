@@ -2336,7 +2336,27 @@ export const layerCore = Layer.effectContext(
         // lines then leave the build's live log finished.
         const evaluating = options.evaluates === true || options.evaluation === true;
         const runs = evaluating ? stepRuns(run.id, row.name) : undefined;
-        const onEvent = heard(run, row, options.shard, collect, runs);
+        const hear = heard(run, row, options.shard, collect, runs);
+        let nix: string | undefined;
+
+        const onEvent = (event: JobEvent) =>
+          event._tag === "Nix" ? Effect.sync(() => void (nix = event.version)) : hear(event);
+
+        /** Keeps the Nix version the job said it ran with, as its agent's or, without one, this host's. */
+        const ranOn = (agent: string | undefined) =>
+          Effect.suspend(() => {
+            if (nix === undefined) return Effect.void;
+
+            if (agent === undefined) {
+              ranHere = nix;
+
+              return Effect.void;
+            }
+
+            return db(sql`insert into agent_nix (agent, version) values (${agent}, ${nix})
+              on conflict (agent) do update set version = excluded.version`);
+          });
+
         const deploys = Rows.deploys(Rows.spec(row));
         // The point of no return of a deploy's latest new job. An adopted job has none: its worker may have
         // passed it before the restart, so it finishes.
@@ -2431,10 +2451,12 @@ export const layerCore = Layer.effectContext(
                   return yield* fresh;
                 }
 
+                yield* ranOn(adopted.placement?.agent);
+
                 if (adopted.placement !== null && done.result._tag === "Passed")
                   yield* options.prepared?.(adopted.placement.agent) ?? Effect.void;
 
-                return { ...done, startedAt: adopted.startedAt, pool: adopted.pool };
+                return { ...done, startedAt: adopted.startedAt, pool: adopted.pool, nix };
               });
 
         const pool = options.pool ?? poolOf(run);
@@ -2513,10 +2535,12 @@ export const layerCore = Layer.effectContext(
               ...(timeout === undefined ? {} : { timeout }),
             });
 
+            yield* ranOn(agent);
+
             if (agent !== undefined && done.result._tag === "Passed")
               yield* options.prepared?.(agent) ?? Effect.void;
 
-            return { ...done, startedAt, pool };
+            return { ...done, startedAt, pool, nix };
           }),
         );
 
@@ -2568,6 +2592,7 @@ export const layerCore = Layer.effectContext(
           id: "",
           startedAt: null,
           pool,
+          nix: undefined,
         };
 
         const cancelled = Deferred.await(cancelSignal(run.id)).pipe(
@@ -2810,6 +2835,12 @@ export const layerCore = Layer.effectContext(
       Effect.orElseSucceed(() => null),
       Effect.cached,
     );
+
+    /**
+     * The Nix version this host's last task ran with, once one did: a host switch gives new jobs its Nix
+     * before the controller restarts onto it, and `nixHere` keeps the old one until then.
+     */
+    let ranHere: string | undefined;
 
     type Evaluated = Extract<JobResult, { _tag: "Evaluated" }>;
 
@@ -5029,10 +5060,46 @@ export const layerCore = Layer.effectContext(
     type TestRow = Extract<JobEvent, { _tag: "Tests" }>["results"][number];
 
     /**
+     * The Nix versions of the hosts that may run the task now: this one's, and what the last task on each
+     * connected agent said. While no such agent is connected, as after a restart or while the tower sleeps,
+     * every agent's last version counts, so waiting for one reruns nothing.
+     */
+    const nixVersions = (run: Rows.RunRow, task: TaskSpec) =>
+      Effect.gen(function* () {
+        const foreign = task.platform !== null && task.platform !== config.system;
+        const to = foreign ? [task.platform!] : [config.system, ...(task.systems ?? [])];
+
+        const able = agents
+          .usage()
+          .filter((a) => (a.connected || a.graced) && kin(a, poolOf(run), to))
+          .map((a) => a.name);
+
+        const theirs =
+          !foreign && task.offload === false
+            ? []
+            : yield* db(sql<{ version: string }>`select distinct version from agent_nix
+                ${able.length === 0 ? sql`` : sql`where ${sql.in("agent", able)}`}`);
+
+        const here =
+          foreign || task.agentsOnly === true ? undefined : (ranHere ?? (yield* nixHere)?.nix);
+
+        return [
+          ...new Set([...theirs.map((t) => t.version), ...(here === undefined ? [] : [here])]),
+        ].toSorted();
+      });
+
+    /** What a file that may call the host's Nix is recorded under: its key and the version it ran with. */
+    const nixKey = (key: string, version: string) => sha256({ key, nix: version });
+
+    /**
      * A task with `each`: where the run may reuse the task, files whose key passed before don't run,
      * except `always` files. The rest run in up to `shards` jobs split by their recorded durations; files
      * that fail run once more, and a pass then counts as flaky. A nightly run without reuse checks that
      * the keys still cover what files read.
+     *
+     * A file that may call the host's Nix (`nix`) is recorded under the version it ran with, and a result
+     * under any version of `nixVersions` counts. So while a Nix upgrade reaches one host after another,
+     * nothing runs again because the hosts differ, and each file runs once more after the last old one.
      */
     const eachTask = (
       run: Rows.RunRow,
@@ -5057,7 +5124,14 @@ export const layerCore = Layer.effectContext(
           ]),
         );
 
-        const key = sha256([...keys.values()]);
+        const callsNix = new Set(each.filter((e) => e.nix === true).map((e) => keys.get(e.file)!));
+
+        // The step's key names the versions too, or a break by an upgrade would look like a flaky task.
+        const key = sha256([
+          ...keys.values(),
+          ...(callsNix.size === 0 ? [] : yield* nixVersions(run, task)),
+        ]);
+
         yield* db(
           sql`update steps set key = ${key} where run_id = ${run.id} and name = ${row.name}`,
         );
@@ -5076,15 +5150,30 @@ export const layerCore = Layer.effectContext(
 
         const look = (wanted: ReadonlyArray<string>) =>
           Effect.gen(function* () {
-            for (let i = 0; i < wanted.length; i += 400) {
+            // Read anew: a file waited for may have run where nothing had said the version yet.
+            const versions = wanted.some((k) => callsNix.has(k))
+              ? yield* nixVersions(run, task)
+              : [];
+
+            const recorded = new Map(
+              wanted.flatMap((k) =>
+                callsNix.has(k)
+                  ? versions.map((v) => [nixKey(k, v), k] as const)
+                  : [[k, k] as const],
+              ),
+            );
+
+            const names = [...recorded.keys()];
+
+            for (let i = 0; i < names.length; i += 400) {
               const hits = yield* db(sql<{
                 key: string;
                 run_id: string;
               }>`select key, run_id from file_results
-              where ${sql.in("key", wanted.slice(i, i + 400))} and status in ('passed', 'flaky')
+              where ${sql.in("key", names.slice(i, i + 400))} and status in ('passed', 'flaky')
                 and ${sql.in("provenance", takes)}`);
 
-              for (const hit of hits) passed.set(hit.key, hit.run_id);
+              for (const hit of hits) passed.set(recorded.get(hit.key)!, hit.run_id);
             }
           });
 
@@ -5277,6 +5366,8 @@ export const layerCore = Layer.effectContext(
           first.filter((d) => !stopped(d.r)).flatMap((d) => [...outcomes(d)]),
         );
 
+        const ranWith = new Map(first.flatMap((d) => d.files.map((f) => [f, d.r.nix] as const)));
+
         const failing = [...results].filter(([, o]) => o.status === "failed").map(([file]) => file);
         let retry: (typeof first)[number] | undefined;
         const interrupted = first.some((d) => stopped(d.r));
@@ -5290,8 +5381,10 @@ export const layerCore = Layer.effectContext(
           );
 
           for (const [file, o] of stopped(retry.r) ? [] : outcomes(retry)) {
-            if (o.status === "passed" || o.status === "flaky")
+            if (o.status === "passed" || o.status === "flaky") {
               results.set(file, { ...o, status: "flaky" });
+              ranWith.set(file, retry.r.nix);
+            }
           }
         }
 
@@ -5299,6 +5392,14 @@ export const layerCore = Layer.effectContext(
 
         const now = Date.now();
         const known = [...results].filter(([, o]) => o.status !== "unknown");
+
+        // A worker from before the upgrade to this Calder says no version: no lookup takes its result.
+        const recordedAs = (file: string) => {
+          const k = keys.get(file)!;
+
+          return callsNix.has(k) ? nixKey(k, ranWith.get(file) ?? "unknown") : k;
+        };
+
         yield* db(
           Rows.inChunks(known, (chunk) =>
             sql.withTransaction(
@@ -5307,7 +5408,7 @@ export const layerCore = Layer.effectContext(
                 ([file, o]) =>
                   sql`insert into file_results (key, project, step, file, run_id, trust, status, duration_ms, created_at, job,
               provenance)
-            values (${keys.get(file)!}, ${run.project}, ${row.name}, ${file}, ${run.id}, ${run.trust},
+            values (${recordedAs(file)}, ${run.project}, ${row.name}, ${file}, ${run.id}, ${run.trust},
               ${o.status}, ${o.ms}, ${now}, ${jobOf.get(file) ?? null}, ${poolOf(run)})`,
                 { discard: true },
               ),

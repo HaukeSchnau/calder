@@ -375,7 +375,8 @@ export const portable = (
 
 /**
  * A key for every file of a task's `each`: the task's own key base (with its setup's key), the file,
- * everything it imports and its package's data files.
+ * everything it imports and its package's data files. `nix` marks a file that may call the host's Nix, itself
+ * or through what it imports: which host runs it, the plan can't know (Runs.ts `eachTask`).
  */
 const eachKeys = (repo: RepoAt, written: Files.Files, keyBase: string) =>
   Effect.gen(function* () {
@@ -420,6 +421,7 @@ const eachKeys = (repo: RepoAt, written: Files.Files, keyBase: string) =>
         data: dataKey(graph.packageOf(file)),
       }),
       always: graph.always(file),
+      ...(closures[i]!.some(graph.nix) ? { nix: true } : {}),
     }));
   });
 

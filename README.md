@@ -143,6 +143,10 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   `outputs` again, files of tasks with `each` included. A task with `reuse: "never"` runs every time,
   for checks of the machine rather than the code. When a task's outcome differs from an earlier one
   with the same key, the UI and `calder status` flag it: the key misses an input, or the task is flaky.
+  A file of a task with `each` that names a Nix command, or imports a repository file that does, may call its
+  host's Nix, which its key can't cover. Its result counts only while a host that may run the task has the
+  Nix version it ran with, by what the last task on each connected agent said. After a Nix upgrade such files run once
+  more, once no such host has the old version; other files and tasks without `each` keep their results.
   The paths a task names in `outputs` go to the Nix store, also when the task fails, and the UI and
   `calder status` link to them; a failed task's outputs are never reused. The controller serves them at
   `/outputs/<run>/<step>/<output>/` of its private `url` only; the web app on the public listener sends

@@ -253,7 +253,9 @@ export const handlers = WorkerRpcs.toLayer(
 
                 // What the step's outcome reads of them, such as which of an `each` task's files failed, the
                 // controller that adopts the worker replays.
-                const kept = events.filter((e) => e._tag === "Tests" || e._tag === "Attempt");
+                const kept = events.filter(
+                  (e) => e._tag === "Tests" || e._tag === "Attempt" || e._tag === "Nix",
+                );
 
                 if (active.persisted && kept.length > 0)
                   yield* db(
