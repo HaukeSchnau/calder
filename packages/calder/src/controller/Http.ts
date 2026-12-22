@@ -15,7 +15,7 @@ import * as Idle from "./Idle.ts";
 import * as Outputs from "./Outputs.ts";
 import * as Remote from "./Remote.ts";
 import * as Ui from "./Ui.ts";
-import * as Webhook from "./Webhook.ts";
+import * as Webhook from "./gitea/Webhook.ts";
 import * as WorkerServer from "./WorkerServer.ts";
 
 /**

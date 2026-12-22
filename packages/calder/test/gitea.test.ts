@@ -116,6 +116,7 @@ describe("a pull request as Gitea answers for it", () => {
         head: "feature",
         sha: "head",
         fork: false,
+        offered: true,
       });
       expect((yield* read({})).state).toBe("closed");
       expect((yield* read({ merged: true })).state).toBe("merged");

@@ -63,6 +63,11 @@ export interface PullHead {
   readonly sha: string;
   /** The head lives in another repository. */
   readonly fork: boolean;
+  /**
+   * Whether Calder may run it and merge it. Gitea's all are. On Tangled, where anyone may submit a round, one
+   * isn't whose newest round neither the owner nor a collaborator submitted.
+   */
+  readonly offered: boolean;
 }
 
 export interface Pull extends PullHead {

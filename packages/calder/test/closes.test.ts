@@ -11,7 +11,8 @@ import * as Catchup from "#/controller/Catchup.ts";
 import { Closes, layer as closes } from "#/controller/Closes.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
-import * as Webhook from "#/controller/Webhook.ts";
+import * as Webhook from "#/controller/gitea/Webhook.ts";
+import * as Intake from "#/controller/Intake.ts";
 import { type RunInput, Runs } from "#/controller/Workflow.ts";
 import { config } from "./config.ts";
 import * as forge from "./forge.ts";
@@ -63,7 +64,8 @@ const world = (pulls: ReadonlyArray<Pull>, headDelay: Duration.Input = 0) =>
     const started: Array<RunInput> = [];
     const cancelled: Array<string> = [];
 
-    const layer = closes.pipe(
+    const layer = Intake.layer.pipe(
+      Layer.provideMerge(closes),
       Layer.provideMerge(
         Layer.mergeAll(
           Layer.succeed(SqlClient.SqlClient)(sql),
@@ -112,6 +114,7 @@ const world = (pulls: ReadonlyArray<Pull>, headDelay: Duration.Input = 0) =>
                     head: p.head,
                     sha: `sha-${p.number}`,
                     fork: false,
+                    offered: true,
                   })),
               ),
             closedPulls: (_repo, since) =>

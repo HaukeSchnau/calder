@@ -17,7 +17,8 @@ import { vi } from "vite-plus/test";
 import { Closes } from "#/controller/Closes.ts";
 import { Runs } from "#/controller/Workflow.ts";
 import * as Rows from "#/controller/Rows.ts";
-import * as Webhook from "#/controller/Webhook.ts";
+import * as Webhook from "#/controller/gitea/Webhook.ts";
+import * as Intake from "#/controller/Intake.ts";
 import type { Job, PlannedStep } from "#/Protocol.ts";
 import * as Main from "#/worker/Main.ts";
 import { drive, step, unused } from "./drive.ts";
@@ -70,7 +71,10 @@ const hook = (event: "push" | "pull_request", payload: object) => {
         body,
       }),
     ),
-  ).pipe(Effect.provideService(Closes, { close: unused, catchUp: unused }));
+  ).pipe(
+    Effect.provide(Intake.layer),
+    Effect.provideService(Closes, { close: unused, catchUp: unused }),
+  );
 };
 
 /** The revision the webhooks of these tests are of. */

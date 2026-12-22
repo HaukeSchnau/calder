@@ -8,7 +8,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { readlinkSync } from "node:fs";
 import * as Exec from "#/Exec.ts";
-import { Hosting, Pulls, type Repo } from "./Forge.ts";
+import { Hosting, type Pull, Pulls, type Repo } from "./Forge.ts";
 import { Config } from "./Config.ts";
 import { Jobs } from "./Jobs.ts";
 import {
@@ -103,7 +103,13 @@ type Hold =
   | { readonly _tag: "Train"; readonly run: string; readonly prs: ReadonlyArray<number> }
   | { readonly _tag: "Update"; readonly pr: number; readonly run: string | null };
 
-const fromFork = "Calder merges pull requests from this repository only";
+/** Why Calder merges none of a pull request's heads, if it doesn't. */
+const barred = (pull: Pull) =>
+  pull.fork
+    ? "Calder merges pull requests from this repository only"
+    : pull.offered
+      ? undefined
+      : "neither the repository's owner nor a collaborator submitted it";
 
 /** What a request dropped for a conflict says, and its pull request's comment. */
 export const dropped = (base: string, conflicts: ReadonlyArray<string>) =>
@@ -170,7 +176,9 @@ export const layer = Layer.effect(Merges)(
         if (pull.state !== "open")
           return yield* settle(row, pull.state, null).pipe(Effect.as(null));
 
-        if (pull.fork) return yield* settle(row, "failed", fromFork).pipe(Effect.as(null));
+        const bar = barred(pull);
+
+        if (bar !== undefined) return yield* settle(row, "failed", bar).pipe(Effect.as(null));
 
         // A retargeted pull request merges into its new base, from the next tick on.
         if (pull.base !== row.base) {
@@ -989,7 +997,9 @@ export const layer = Layer.effect(Merges)(
           if (pull.state !== "open")
             return yield* MergeRefused.make({ reason: `pull request #${pr} is ${pull.state}` });
 
-          if (pull.fork) return yield* MergeRefused.make({ reason: fromFork });
+          const bar = barred(pull);
+
+          if (bar !== undefined) return yield* MergeRefused.make({ reason: bar });
 
           const before = (yield* db(
             sql<Row>`select * from merges where project = ${project} and pr = ${pr}`,
