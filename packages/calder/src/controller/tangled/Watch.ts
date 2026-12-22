@@ -5,7 +5,9 @@ import * as Queue from "effect/Queue";
 import * as Semaphore from "effect/Semaphore";
 import { Hosting, type TangledRepo } from "#/controller/Forge.ts";
 import { Intake } from "#/controller/Intake.ts";
-import { Projects } from "#/controller/Projects.ts";
+import { Mirror } from "#/controller/Mirror.ts";
+import { type Project, Projects } from "#/controller/Projects.ts";
+import { behind } from "./Forge.ts";
 import * as Knot from "./Knot.ts";
 
 export class Watch extends Context.Service<
@@ -28,6 +30,7 @@ export const make = Effect.gen(function* () {
   const hosting = yield* Hosting;
   const projects = yield* Projects;
   const intake = yield* Intake;
+  const mirror = yield* Mirror;
   /** Every repository the knot listed, and it lists public ones only. */
   const listed = new Set<string>();
   /** The revision each repository was last looked at. */
@@ -37,6 +40,40 @@ export const make = Effect.gen(function* () {
   /** Each project's branches as of its last look. */
   const tips = new Map<TangledRepo, ReadonlyMap<string, string>>();
   const slots = yield* Semaphore.make(4);
+
+  /**
+   * Submits a round of each pull request whose branch moved, so that Tangled shows what was pushed. One the
+   * knot refuses, such as of a branch that moved on, waits for the repository's next change.
+   */
+  const submitRounds = (project: Project) =>
+    Effect.gen(function* () {
+      if (knot.bot === null) return;
+      const pulls = yield* behind(knot, project.repo);
+
+      if (pulls.length === 0) return;
+      yield* mirror.fetch(project.name);
+
+      for (const pull of pulls) {
+        const round = `a round of ${project.name}#${pull.number} at ${pull.sha.slice(0, 12)}`;
+        const base = yield* mirror.mergeBase(project.name, pull.base, pull.sha);
+
+        if (base === null) {
+          yield* Effect.logWarning(
+            `${round} has no base on ${pull.base}, so it waits for the next change`,
+          );
+          continue;
+        }
+
+        yield* knot.bot
+          .submit(project.repo, pull.number, { base, head: pull.sha, branch: pull.head })
+          .pipe(
+            Effect.andThen(Effect.logInfo(`submitted ${round}`)),
+            Effect.catchTags({
+              XrpcRefused: (e) => Effect.logWarning(`the knot refused ${round}`, e),
+            }),
+          );
+      }
+    });
 
   const look = (repo: TangledRepo) =>
     Effect.gen(function* () {
@@ -62,7 +99,10 @@ export const make = Effect.gen(function* () {
       tips.set(repo, refs.branches);
       const project = yield* projects.byRepo(repo, { found });
 
-      if (project !== undefined) yield* intake.sweep(project);
+      if (project === undefined) return;
+      yield* intake.sweep(project);
+      // Last, so that no run waits for it.
+      yield* submitRounds(project);
     });
 
   /** Looks at each repository whose revision moved, in the background. */

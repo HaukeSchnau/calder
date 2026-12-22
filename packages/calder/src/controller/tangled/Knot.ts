@@ -2,12 +2,12 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
-import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { Config } from "#/controller/Config.ts";
 import { isTangled, type TangledRepo } from "#/controller/Forge.ts";
+import * as Bot from "./Bot.ts";
+import * as Xrpc from "./Xrpc.ts";
 
 /** A commit id, which goes into refspecs, so nothing else may pass for one. */
 const Oid = Schema.String.check(Schema.isPattern(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/));
@@ -38,19 +38,6 @@ const PatchRecord = Schema.Struct({
   createdAt: Schema.String,
   "x-tngl-editor": Schema.optional(Schema.String),
 });
-
-const Refusal = Schema.Struct({ error: Schema.String });
-
-/** The knot refused a request, with the name its lexicon gives the error. */
-class Refused extends Schema.TaggedError<Refused>("calder/KnotRefused")("KnotRefused", {
-  error: Schema.String,
-  message: Schema.String,
-}) {}
-
-/** The knot didn't answer, or not now: it was down, still reading its repositories, or limiting its callers. */
-class Unanswered extends Schema.TaggedError<Unanswered>("calder/KnotUnanswered")("KnotUnanswered", {
-  message: Schema.String,
-}) {}
 
 /** A repository as it describes itself (`org.tangled.repo.manifest`). */
 export interface Manifest {
@@ -89,8 +76,8 @@ export interface Ticket {
 }
 
 /**
- * What Calder reads of the knot, without credentials, so public repositories only: the knot answers for a
- * private one as for none. A request it doesn't answer is tried again for up to 5 minutes, and then dies.
+ * The knot. Calder reads it without credentials, so public repositories only: the knot answers for a private
+ * one as for none. A read it doesn't answer is tried again for up to 5 minutes, and then dies.
  */
 export class Knot extends Context.Service<
   Knot,
@@ -106,13 +93,10 @@ export class Knot extends Context.Service<
     /** When a pull request's ticket was last changed. */
     readonly changedAt: (repo: string, number: number) => Effect.Effect<number>;
     readonly hasFile: (repo: string, ref: string, path: string) => Effect.Effect<boolean>;
+    /** What Calder's account does there. Null without one, and then Calder only reads. */
+    readonly bot: Bot.Bot | null;
   }
 >()("calder/controller/tangled/Knot") {}
-
-const patience = Schedule.min([
-  Schedule.exponential("1 second"),
-  Schedule.spaced("30 seconds"),
-]).pipe(Schedule.upTo({ duration: "5 minutes" }));
 
 const collections = {
   manifest: "org.tangled.repo.manifest",
@@ -126,7 +110,7 @@ const keyOf = (uri: string) => uri.slice(uri.lastIndexOf("/") + 1);
 
 export const layer = Layer.effect(Knot)(
   Effect.gen(function* () {
-    const { tangled } = yield* Config;
+    const { tangled, botPassword } = yield* Config;
 
     if (tangled === null) return yield* Effect.die(new Error("no knot is configured"));
     const http = yield* HttpClient.HttpClient;
@@ -134,34 +118,12 @@ export const layer = Layer.effect(Knot)(
 
     const get = <A>(
       method: string,
-      urlParams: Record<string, string | number | undefined>,
+      params: Record<string, string | number | undefined>,
       schema: Schema.Decoder<A>,
-    ) =>
-      http.get(`${base}/xrpc/${method}`, { urlParams }).pipe(
-        Effect.timeout("30 seconds"),
-        Effect.mapError((e) => Unanswered.make({ message: `${method}: ${e.message}` })),
-        Effect.filterOrFail(
-          ({ status }) => status < 500 && status !== 429,
-          ({ status }) => Unanswered.make({ message: `${method}: the knot answered ${status}` }),
-        ),
-        Effect.retry(patience),
-        Effect.orDie,
-        Effect.flatMap((response) =>
-          response.status === 200
-            ? HttpClientResponse.schemaBodyJson(schema)(response).pipe(Effect.orDie)
-            : HttpClientResponse.schemaBodyJson(Refusal)(response).pipe(
-                Effect.orDie,
-                Effect.flatMap(({ error }) =>
-                  Effect.fail(
-                    Refused.make({ error, message: `${method}: the knot answered ${error}` }),
-                  ),
-                ),
-              ),
-        ),
-      );
+    ) => Xrpc.patiently(Xrpc.call(http, base, method, { params }, schema));
 
     /** What `effect` reads, or undefined where the knot has none, or none that it shows Calder. */
-    const orNone = <A>(effect: Effect.Effect<A, Refused>, ...none: ReadonlyArray<string>) =>
+    const orNone = <A>(effect: Effect.Effect<A, Xrpc.Refused>, ...none: ReadonlyArray<string>) =>
       effect.pipe(
         Effect.map((a): A | undefined => a),
         Effect.catchIf(
@@ -328,6 +290,10 @@ export const layer = Layer.effect(Knot)(
           "RefNotFound",
           "EntryNotFound",
         ).pipe(Effect.map((has) => has === true)),
+      bot:
+        tangled.bot === null || botPassword === null
+          ? null
+          : yield* Bot.make(http, { knot: base, ...tangled.bot, password: botPassword }),
     };
   }),
 );

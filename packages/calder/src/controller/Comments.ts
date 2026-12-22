@@ -6,7 +6,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import { took } from "#/Cli.ts";
 import { Config } from "./Config.ts";
-import { Pulls } from "./Forge.ts";
+import { isTangled, Pulls } from "./Forge.ts";
 import { Projects } from "./Projects.ts";
 import * as Rows from "./Rows.ts";
 
@@ -191,7 +191,7 @@ export const layer = Layer.effect(Comments)(
 
         const body = render({
           run: run!,
-          steps,
+          steps: isTangled(repo) ? steps.map((s) => ({ ...s, error: null })) : steps,
           notes: notes.map((n) => ({
             step: n.step,
             run: { id: n.run_id, number: Rows.runNumber(n.run_id) },
@@ -208,7 +208,7 @@ export const layer = Layer.effect(Comments)(
         const existing = yield* db(
           sql<{
             comment_id: string;
-          }>`select cast(comment_id as text) as comment_id from comments where project = ${project} and pr = ${pr} and step = ${own}`,
+          }>`select comment_id from comments where project = ${project} and pr = ${pr} and step = ${own}`,
         );
 
         const id = yield* pulls.comment(repo, pr, body, existing[0]?.comment_id ?? null);

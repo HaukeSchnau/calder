@@ -96,6 +96,14 @@ let
               host = "127.0.0.1";
               inherit (cfg.tangled) port;
             };
+            bot =
+              if cfg.tangled.bot == null then
+                null
+              else
+                {
+                  inherit (cfg.tangled.bot) pds account;
+                  passwordFile = "${credentials}/tangled-bot-password";
+                };
           };
       promotion.tokenFile = "${credentials}/promotion-token";
       placementKeyFile = if cfg.placementKeyFile == null then null else "${credentials}/placement-key";
@@ -369,6 +377,30 @@ in
             owners = lib.mkOption {
               type = lib.types.listOf lib.types.str;
               description = "DIDs of the accounts whose repositories become projects once they name the spindle and carry .calder/ci.ts.";
+            };
+            bot = lib.mkOption {
+              type = lib.types.nullOr (
+                lib.types.submodule {
+                  options = {
+                    pds = lib.mkOption {
+                      type = lib.types.str;
+                      example = "https://pds.example.org";
+                      description = "The PDS of the account.";
+                    };
+                    account = lib.mkOption {
+                      type = lib.types.str;
+                      example = "calder.example.org";
+                      description = "The account's handle or DID.";
+                    };
+                    passwordFile = lib.mkOption {
+                      type = lib.types.str;
+                      description = "File with an app password of the account.";
+                    };
+                  };
+                }
+              );
+              default = null;
+              description = "Calder's account, a collaborator of the repositories, with which it comments on pull requests and submits a round when a branch moves. Only one controller may have it. Null for a controller that only reads the knot and serves its checks.";
             };
           };
         }
@@ -681,6 +713,9 @@ in
           ++ lib.optionals (cfg.agentKeyFile != null) [ "agent-key:${cfg.agentKeyFile}" ]
           ++ lib.optionals (cfg.placementKeyFile != null) [
             "placement-key:${cfg.placementKeyFile}"
+          ]
+          ++ lib.optionals (cfg.tangled != null && cfg.tangled.bot != null) [
+            "tangled-bot-password:${cfg.tangled.bot.passwordFile}"
           ]
           ++ map (secret: "${credentialName secret}:${cfg.secretFiles.${secret}}") projectSecrets;
         };

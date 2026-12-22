@@ -95,6 +95,21 @@ export const ConfigSchema = Schema.Struct({
       listen: Schema.Struct({ host: Schema.String, port: Schema.Number }),
       /** DIDs of the accounts whose repositories are enrolled when they carry `.calder/ci.ts`, like `owners`. */
       owners: Schema.Array(Schema.String),
+      /**
+       * Calder's account, a collaborator of those repositories, which comments on their pull requests and
+       * submits a round when a branch moves. Of the controllers that serve a repository, only one may have
+       * it, or each submits every round. Null for a controller that only reads.
+       */
+      bot: Schema.NullOr(
+        Schema.Struct({
+          /** The URL of its PDS. */
+          pds: Schema.String,
+          /** Its handle or DID. */
+          account: Schema.String,
+          /** The file with an app password of it. */
+          passwordFile: Schema.String,
+        }),
+      ).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
     }),
   ).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
   promotion: Schema.Struct({ tokenFile: Schema.String }),
@@ -229,6 +244,7 @@ export class Config extends Context.Service<
     readonly webhookSecret: string;
     readonly promotionToken: string;
     readonly placementKey: string | null;
+    readonly botPassword: string | null;
   }
 >()("calder/controller/Config") {}
 
@@ -250,6 +266,7 @@ export const fromFile = (path: string) =>
           config.placementKeyFile === null || config.placementKeyFile === undefined
             ? null
             : readSecret(config.placementKeyFile),
+        botPassword: config.tangled?.bot ? readSecret(config.tangled.bot.passwordFile) : null,
       };
     }),
   );

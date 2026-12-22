@@ -5,6 +5,7 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import { Comments, layer as comments } from "#/controller/Comments.ts";
+import type { Repo } from "#/controller/Forge.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
 import { config } from "./config.ts";
 import * as forge from "./forge.ts";
@@ -17,7 +18,10 @@ vi.mock("@effect/sql-sqlite-bun", () => ({}));
  * Comments with a Gitea that records each comment it gets, once `accept` lets it, and two runs of pull
  * request 5.
  */
-const setup = (accept: (body: string) => Effect.Effect<void> = () => Effect.void) =>
+const setup = (
+  accept: (body: string) => Effect.Effect<void> = () => Effect.void,
+  repo: Repo = "o/app",
+) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
 
@@ -53,7 +57,7 @@ const setup = (accept: (body: string) => Effect.Effect<void> = () => Effect.void
 
     const project: Project = {
       name: "app",
-      repo: "o/app",
+      repo,
       defaultBranch: "main",
       targets: null,
       secrets: {},
@@ -130,6 +134,25 @@ describe("Calder's comment on a pull request", () => {
         yield* later;
         expect(posted).toHaveLength(2);
         expect(posted[1]).toContain("| lint | passed |");
+      }).pipe(Effect.provide(sqlite)),
+    { timeout: 30_000 },
+  );
+
+  it.live.each([
+    { repo: "o/app" as const, said: "| lint | failed: ssh tower.private refused |" },
+    { repo: "did:plc:app" as const, said: "| lint | failed |" },
+  ])(
+    "says why a step failed only where not everybody reads it: $repo",
+    ({ repo, said }) =>
+      Effect.gen(function* () {
+        const { sql, service, posted } = yield* setup(undefined, repo);
+        yield* sql`update steps set status = 'failed', finished_at = 9, error_tag = 'TaskFailed',
+          error_message = 'ssh tower.private refused' where run_id = 'app-2' and name = 'lint'`;
+        yield* sql`update runs set status = 'failed', finished_at = 9 where id = 'app-2'`;
+        yield* service.note("app-2", "preview-url", "Preview: https://pr-5.example");
+        yield* later;
+        expect(posted).toHaveLength(1);
+        expect(posted[0]).toContain(said);
       }).pipe(Effect.provide(sqlite)),
     { timeout: 30_000 },
   );

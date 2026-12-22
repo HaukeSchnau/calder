@@ -70,6 +70,12 @@ export class Mirror extends Context.Service<
       revision: string,
       commit: string,
     ) => Effect.Effect<boolean>;
+    /** The newest commit that a branch and `revision` both descend from, null when there is none. */
+    readonly mergeBase: (
+      project: string,
+      branch: string,
+      revision: string,
+    ) => Effect.Effect<string | null>;
     /** The tree id of a revision's `.calder/`, null without one. */
     readonly pipelineTree: (project: string, sha: string) => Effect.Effect<string | null>;
     /** Extracts `.calder/` of a revision and links its `node_modules` to Calder's SDK. */
@@ -744,6 +750,11 @@ export const layer = Layer.effect(Mirror)(
         git(project, ["merge-base", "--is-ancestor", commit, revision]).pipe(
           Effect.as(true),
           Effect.orElseSucceed(() => false),
+        ),
+      mergeBase: (project, branch, revision) =>
+        git(project, ["merge-base", `refs/heads/${branch}`, revision]).pipe(
+          Effect.map((out) => out.trim()),
+          Effect.orElseSucceed(() => null),
         ),
       pipelineDir: (project, sha) =>
         Effect.gen(function* () {

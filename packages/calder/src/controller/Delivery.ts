@@ -7,7 +7,7 @@ import * as Schedule from "effect/Schedule";
 import * as SqlClient from "effect/sql/SqlClient";
 import { span } from "#/Cli.ts";
 import { Config } from "./Config.ts";
-import { Hosting, Moved, Pulls } from "./Forge.ts";
+import { Hosting, isTangled, Moved, Pulls } from "./Forge.ts";
 import { Mirror } from "./Mirror.ts";
 import { type Project, Projects } from "./Projects.ts";
 import type * as Rows from "./Rows.ts";
@@ -254,8 +254,15 @@ export const tick = (now: number, looked: Set<string> = new Set()) =>
             }>`select name, error_message from steps
               where run_id = ${run.id} and status in ('failed', 'died') order by position`;
 
+            const said = isTangled(project.repo)
+              ? failure(
+                  { error: null },
+                  steps.map((s) => ({ ...s, error_message: null })),
+                )
+              : failure(run, steps);
+
             const body =
-              `**Merged, not shipped yet.** ${link(run.id)} of this merge on \`${project.defaultBranch}\` ${failure(run, steps)}.\n\n` +
+              `**Merged, not shipped yet.** ${link(run.id)} of this merge on \`${project.defaultBranch}\` ${said}.\n\n` +
               "Calder edits this comment once a run that includes this merge passes.";
 
             const id = yield* pulls.comment(project.repo, pr, body, null);
@@ -280,7 +287,7 @@ export const tick = (now: number, looked: Set<string> = new Set()) =>
           pr: number;
           run_id: string;
           comment_id: string;
-        }>`select sha, pr, run_id, cast(comment_id as text) as comment_id
+        }>`select sha, pr, run_id, comment_id
           from shipments where project = ${project.name} and shipped_run is null`;
 
         for (const row of open) {

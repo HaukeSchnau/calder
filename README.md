@@ -1107,8 +1107,19 @@ Every 10 seconds the controller asks the knot for its repositories' revisions, w
 and looks at those that changed. Anyone may open a pull request on a public repository. Calder runs one only while
 the repository's owner or a collaborator submitted its newest round, and doesn't even fetch another's code. A
 collaborator's pull request from a fork, or without a source branch, runs like a fork's. While the repository has
-the source branch, the pull request's head is that branch's tip, also before a round says so. Calder doesn't
-comment or merge on Tangled yet.
+the source branch, the pull request's head is that branch's tip, also before a round says so.
+
+Calder writes to the knot with an account of its own, `tangled.bot`, which the repositories' owner makes a
+collaborator. Its app password signs in at its PDS, which mints a token of a minute for each request. Without
+`tangled.bot` Calder only reads and serves checks. With it, Calder
+
+- comments on pull requests, and edits its comments in place;
+- submits a round when a push moves the branch of an open pull request. Calder's own round counts as a
+  collaborator's, so only a pull request whose newest round is one already gets it, and only for a branch of the
+  repository itself. A stranger's pull request stays a stranger's, also when it names the repository's branch.
+
+Only one of the controllers that serve a repository may have the account: each submits every round it finds missing.
+Calder doesn't merge on Tangled yet.
 
 Tangled reads checks from Calder instead of being sent them. The controller answers on a third listener,
 `tangled.listen`, for a proxy to expose at the spindle's host, and serves nothing else there:

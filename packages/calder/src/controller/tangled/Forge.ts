@@ -72,6 +72,21 @@ const pullsOf = (knot: Knot["Service"], repo: string) =>
     ),
   );
 
+/**
+ * The pull requests that Calder's account submits a round of, since a push moved their branch past the newest
+ * one. Its rounds count as trusted (`isOffered`), so they must bring in no code that wasn't: only a branch of
+ * the repository itself, which none but the owner and collaborators push, and only while a pull request is
+ * theirs already. One a stranger submitted stays the stranger's, whatever branch it names.
+ */
+export const behind = (knot: Knot["Service"], repo: string) =>
+  Effect.map(pullsOf(knot, repo), (all) =>
+    all.flatMap(({ ticket, pull }) =>
+      pull.state === "open" && pull.offered && !pull.fork && pull.sha !== ticket.rounds.at(-1)?.head
+        ? [pull]
+        : [],
+    ),
+  );
+
 export const hosting = Layer.effect(Hosting)(
   Effect.gen(function* () {
     const { tangled } = yield* Config;
@@ -201,7 +216,10 @@ export const pulls = Layer.effect(Pulls)(
             .filter(({ closedAt }) => closedAt >= since)
             .toSorted((a, b) => b.closedAt - a.closedAt);
         }),
-      comment: (repo) => Effect.die(new Error(`Calder can't comment on ${repo} yet`)),
+      comment: (repo, number, markdown, existing) =>
+        knot.bot === null
+          ? Effect.die(new Error(`Calder has no account to comment on ${repo} with`))
+          : knot.bot.comment(repo, number, markdown, existing).pipe(Effect.orDie),
       land: () => Effect.fail("Calder can't merge on Tangled yet"),
     };
   }),

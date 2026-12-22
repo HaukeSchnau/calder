@@ -52,6 +52,32 @@ describe("migrations", () => {
     ),
   );
 
+  it.effect("0049 keeps each comment's id as text, which the version before can still use", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* migrate("0048_checks");
+      yield* sql`insert into comments (project, pr, step, comment_id) values ('p', 7, '', 70)`;
+      yield* sql`insert into shipments (project, sha, pr, run_id, comment_id, shipped_run) values ('p', 'a', 7, 'r', 71, null)`;
+      yield* migrate("0049_comment_ids");
+      yield* sql`insert into comments (project, pr, step, comment_id) values ('p', 8, '', '3n57a62i75622')`;
+
+      const ids = (table: string) =>
+        sql.unsafe(
+          `select pr, comment_id, cast(comment_id as text) as before from ${table} order by pr`,
+        );
+
+      expect(yield* ids("comments")).toEqual([
+        { pr: 7, comment_id: "70", before: "70" },
+        { pr: 8, comment_id: "3n57a62i75622", before: "3n57a62i75622" },
+      ]);
+      expect(yield* ids("shipments")).toEqual([{ pr: 7, comment_id: "71", before: "71" }]);
+    }).pipe(
+      Effect.provide(
+        Layer.effect(SqlClient.SqlClient)(client).pipe(Layer.provide(Reactivity.layer)),
+      ),
+    ),
+  );
+
   it.effect("0028 counts every pull request's closings up to the newest run as handled", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
