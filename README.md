@@ -1102,6 +1102,13 @@ A repository of one of the controller's `owners` becomes a project once a push, 
 brings `.calder/ci.ts`, or once its default branch carries it. At startup the controller forgets enrolled projects
 that never ran and whose default branch has no `ci.ts`, and then removes their mirrors.
 
+A project keeps its name, runs and history when `projects.<name>.repo` in the controller's config names another
+repository. The new repository counts its pull requests from 1 again, so as it starts the controller forgets what
+it kept of the old one's: their comments, merge requests and handled closings. It keeps them when Gitea only
+renamed the repository. Flake inputs that still name the old repository come from the project's mirror, and the
+old repository becomes no project of its own. Change `repo` while the project's merge queue is empty and none of
+its pull requests' runs is unfinished.
+
 Finished runs keep their steps, shards and test results for `retention.days` in the controller's config (30 by
 default). After that those go, and so do results Calder won't reuse. A result stays while it is the newest for its
 key or a run inside the window reused it, and its run keeps a row without its plan. The newest run of each branch

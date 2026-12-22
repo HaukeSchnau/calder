@@ -8,6 +8,8 @@ import { type Found, Hosting, type Repo } from "./Forge.ts";
 export interface Project {
   readonly name: string;
   readonly repo: Repo;
+  /** The repositories it had before this one, whose URLs flake inputs may still name. */
+  readonly earlier?: ReadonlyArray<Repo>;
   readonly defaultBranch: string;
   /** Promotion endpoints, when configured; otherwise Calder asks the fleet which hosts run the app. */
   readonly targets: ReadonlyArray<string> | null;
@@ -51,6 +53,9 @@ export class Projects extends Context.Service<
   }
 >()("calder/controller/Projects") {}
 
+/** What Calder keeps per pull request, by its number, which each repository counts from 1. */
+const perPull = ["comments", "pr_notes", "merges", "shipments", "pull_closes"];
+
 export const layer = Layer.effect(Projects)(
   Effect.gen(function* () {
     const config = yield* Config;
@@ -93,16 +98,68 @@ export const layer = Layer.effect(Projects)(
     const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
     const find = (repo: string) => [...projects.values()].find((p) => same(p.repo, repo));
 
+    /**
+     * The project with its earlier repositories. Where its repository is another than the last one it had,
+     * what Calder kept of that one's pull requests goes, once. One that its forge only renamed is the same
+     * still. A forge that doesn't say so counts as another: a merge request kept wrongly could merge the new
+     * repository's pull request of that number, and one dropped wrongly is asked for again.
+     */
+    const settled = (project: Project) =>
+      Effect.gen(function* () {
+        const [last] = yield* sql<{
+          id: number;
+          repo: Repo;
+        }>`select id, repo from project_repos where project = ${project.name} order by id desc limit 1`;
+
+        const note = sql`insert into project_repos (project, repo) values (${project.name}, ${project.repo})`;
+
+        if (last === undefined) yield* note;
+        else if (!same(last.repo, project.repo)) {
+          const renamed = yield* hosting.nameNow(last.repo).pipe(
+            Effect.map((name) => same(name, project.repo)),
+            Effect.timeout("30 seconds"),
+            Effect.catchCause(() => Effect.succeed(false)),
+          );
+
+          if (renamed)
+            yield* sql`update project_repos set repo = ${project.repo} where id = ${last.id}`;
+          else {
+            yield* sql.withTransaction(
+              Effect.gen(function* () {
+                for (const table of perPull)
+                  yield* sql`delete from ${sql(table)} where project = ${project.name}`;
+                yield* note;
+              }),
+            );
+            yield* Effect.logInfo(
+              `${project.name} moved from ${last.repo} to ${project.repo}, so Calder forgot the old pull requests' comments and merge requests`,
+            );
+          }
+        }
+
+        const earlier = yield* sql<{
+          repo: Repo;
+        }>`select distinct repo from project_repos where project = ${project.name} and lower(repo) != lower(${project.repo})`;
+
+        return { ...project, earlier: earlier.map((row) => row.repo) };
+      }).pipe(Effect.orDie);
+
+    for (const project of projects.values()) add(yield* settled(project));
+
     const byRepo: Projects["Service"]["byRepo"] = (repo, at = {}) =>
       Effect.gen(function* () {
         const known = find(repo);
 
         if (known !== undefined) return known;
+
+        // One a project moved away from holds an old copy of its code, not another project.
+        if ([...projects.values()].some((p) => p.earlier?.some((r) => same(r, repo)) === true))
+          return undefined;
         const found = at.found ?? (yield* hosting.offered(repo));
 
         if (found === undefined) return undefined;
 
-        const project: Project = {
+        const enrolling: Project = {
           name: found.name.toLowerCase(),
           repo: found.repo,
           defaultBranch: found.defaultBranch,
@@ -118,7 +175,8 @@ export const layer = Layer.effect(Projects)(
 
         // Another event of the repository may have enrolled it meanwhile, or another repository has the name:
         // only the insert that took it enrolls it.
-        if (projects.has(project.name)) return find(repo);
+        if (projects.has(enrolling.name)) return find(repo);
+        const project = yield* settled(enrolling);
 
         // The row and the map change together, also when the caller goes away meanwhile.
         const enrolled = yield* Effect.uninterruptible(
