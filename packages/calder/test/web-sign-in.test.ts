@@ -177,6 +177,7 @@ const open = (origin = "https://calder.test") => {
         status: response.status,
         location: response.headers.get("location") ?? "",
         cookies,
+        clears: response.headers.get("clear-site-data"),
         text: await response.text(),
       };
     };
@@ -223,7 +224,11 @@ describe("signing in with an AT Protocol account", () => {
     expect((await get("/app/runs")).text).toBe("the app");
     expect(app.servers.live).toEqual(new Set());
 
-    expect(await get("/app/auth/sign-out")).toMatchObject({ status: 302, location: "/" });
+    expect(await get("/app/auth/sign-out")).toMatchObject({
+      status: 302,
+      location: "/",
+      clears: '"cache"',
+    });
     expect((await get("/app/runs")).status).toBe(401);
   });
 

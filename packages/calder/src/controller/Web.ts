@@ -6,14 +6,13 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
-import * as HttpStaticServer from "effect/http/HttpStaticServer";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Config } from "./Config.ts";
-import { serve } from "./Http.ts";
+import { pages, serve } from "./Http.ts";
 import * as SignIn from "./SignIn.ts";
 import * as Ui from "./Ui.ts";
 
@@ -298,7 +297,11 @@ export const signIn = (options: {
         HttpRouter.add(
           "GET",
           `${prefix}/auth/sign-out`,
-          HttpServerResponse.redirect("/").pipe(clear(sessionCookie, prefix)),
+          // The browser may hold the page from a controller that let it (Http.ts `pages`), and would show that.
+          HttpServerResponse.redirect("/").pipe(
+            clear(sessionCookie, prefix),
+            HttpServerResponse.setHeader("clear-site-data", '"cache"'),
+          ),
         ),
       );
     }),
@@ -335,9 +338,7 @@ export const layer = Layer.unwrap(
       signIn({ app, prefix, key: sessionKey(config.stateDir), pds: web.pds, users: web.users }),
       outputs(prefix, config.url),
       rpc,
-      config.ui === null
-        ? Layer.empty
-        : HttpStaticServer.layer({ root: config.ui, spa: true, prefix }),
+      config.ui === null ? Layer.empty : pages(config.ui, prefix),
     );
 
     return serve(

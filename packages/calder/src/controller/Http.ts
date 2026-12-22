@@ -3,8 +3,10 @@ import { UiRpcs } from "@calder-ci/api";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Headers from "effect/http/Headers";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerRespondable from "effect/http/HttpServerRespondable";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpStaticServer from "effect/http/HttpStaticServer";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
@@ -55,7 +57,7 @@ export const layer = Layer.unwrap(
       rpc,
       agents,
       workers,
-      config.ui === null ? Layer.empty : HttpStaticServer.layer({ root: config.ui, spa: true }),
+      config.ui === null ? Layer.empty : pages(config.ui, "/"),
     );
 
     return serve(
@@ -72,6 +74,40 @@ export const layer = Layer.unwrap(
     );
   }),
 );
+
+/**
+ * The UI, built in `root`, under `prefix`. Browsers keep what is in `assets/`, whose names carry their content's
+ * hash, and never the page. Store files are all from 1970, and from that Last-Modified browsers would show the
+ * page for years without asking, also to someone who signed out. Asking wouldn't do either: every build's page has
+ * the same size, and so the same ETag.
+ */
+export const pages = (root: string, prefix: `/${string}`) =>
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      const router = yield* HttpRouter.HttpRouter;
+
+      const file = (yield* HttpStaticServer.make({ root, spa: true })).pipe(
+        Effect.catch(HttpServerRespondable.toResponse),
+      );
+
+      yield* router.prefixed(prefix).add("GET", "/*", (request) =>
+        request.url.startsWith("/assets/")
+          ? file
+          : file.pipe(
+              Effect.provideService(
+                HttpServerRequest.HttpServerRequest,
+                request.modify({
+                  headers: Headers.removeMany(request.headers, [
+                    "if-none-match",
+                    "if-modified-since",
+                  ]),
+                }),
+              ),
+              Effect.map(HttpServerResponse.setHeader("cache-control", "no-store")),
+            ),
+      );
+    }),
+  );
 
 /**
  * Serves `routes` on `server`. A stop closes the WebSockets first, which never end on their own and held
