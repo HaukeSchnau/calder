@@ -6,8 +6,11 @@ import { readFileSync } from "node:fs";
 
 /** Overrides for a project; every repository of an allowed owner is a project without any. */
 export const ProjectConfig = Schema.Struct({
-  /** Gitea `owner/name`. */
-  repo: Schema.TemplateLiteral([Schema.String, "/", Schema.String]),
+  /** Gitea's `owner/name`, or the DID of a repository on the knot (`tangled`). */
+  repo: Schema.Union([
+    Schema.TemplateLiteral(["did:", Schema.String]),
+    Schema.TemplateLiteral([Schema.String, "/", Schema.String]),
+  ]),
   defaultBranch: Schema.optional(Schema.String),
   /** Promotion endpoints in deploy order, instead of asking the fleet which hosts run the app. */
   targets: Schema.optional(Schema.Array(Schema.String)),
@@ -78,6 +81,17 @@ export const ConfigSchema = Schema.Struct({
     tokenFile: Schema.String,
     webhookSecretFile: Schema.String,
   }),
+  /** The Tangled knot whose public repositories Calder runs beside Gitea's. Null without one. */
+  tangled: Schema.NullOr(
+    Schema.Struct({
+      /** Its URL, such as `https://knot.example`. */
+      knot: Schema.String,
+      /** Calder's DID as a spindle, `did:web:<host>`, which a repository names in its settings to be enrolled. */
+      spindle: Schema.String,
+      /** DIDs of the accounts whose repositories are enrolled when they carry `.calder/ci.ts`, like `owners`. */
+      owners: Schema.Array(Schema.String),
+    }),
+  ).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
   promotion: Schema.Struct({ tokenFile: Schema.String }),
   /**
    * The key of the fleet's placement tokens. A project's token, HMAC-SHA256(key, project), is its

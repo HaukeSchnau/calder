@@ -52,7 +52,7 @@ import * as Each from "./Each.ts";
 import * as Estimates from "./Estimates.ts";
 import * as Gate from "./Gate.ts";
 import * as InFlight from "./InFlight.ts";
-import { Hosting } from "./Forge.ts";
+import { Hosting, isTangled } from "./Forge.ts";
 import type { StatusState } from "./Gitea.ts";
 import * as Hosts from "./Hosts.ts";
 import { type Pool, Jobs, notStarted, type Usage } from "./Jobs.ts";
@@ -726,12 +726,12 @@ export const layerCore = Layer.effectContext(
 
     /**
      * Sends Gitea a status of the run's commit, without waiting for it (Statuses.ts). A run whose project is
-     * gone, which the driver cancels and finishes, has no repository to send it to.
+     * gone, which the driver cancels and finishes, has no repository to send it to, and Tangled takes none.
      */
     const status = (run: Rows.RunRow, context: string, state: StatusState, description: string) => {
       const project = projects.get(run.project);
 
-      return project === undefined
+      return project === undefined || isTangled(project.repo)
         ? Effect.void
         : statuses.post(project.repo, run.sha, {
             context,

@@ -1096,6 +1096,20 @@ last 30 days and are signed with a key the controller keeps in its state directo
 `/` and the app at `/app/`, and agents and the CLI use `https://ci.schnau.dev` on the Tailnet
 (`$CALDER_URL`).
 
+## Tangled
+
+With `tangled` in its config, the controller also runs the public repositories of one Tangled knot, which
+projects name by their DID. A repository of one of `tangled.owners` becomes a project once it names
+`tangled.spindle` as its spindle and carries `.calder/ci.ts`. A project of the same name keeps its name, its
+secrets and its deploys; `projects.<name>.repo` is the way to move it.
+
+Every 10 seconds the controller asks the knot for its repositories' revisions, which any push or record moves,
+and looks at those that changed. Anyone may open a pull request on a public repository. Calder runs one only while
+the repository's owner or a collaborator submitted its newest round, and doesn't even fetch another's code. A
+collaborator's pull request from a fork, or without a source branch, runs like a fork's. While the repository has
+the source branch, the pull request's head is that branch's tip, also before a round says so. Calder doesn't
+comment or merge on Tangled yet.
+
 ## Projects and history
 
 A repository of one of the controller's `owners` becomes a project once a push, a pull request or `calder check`
