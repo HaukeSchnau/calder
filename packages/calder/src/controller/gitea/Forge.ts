@@ -100,10 +100,16 @@ export const pulls = Layer.effect(Pulls)(
           }),
         ),
       land: (repo, pull) =>
-        gitea.mergePull(repo, pull.number, pull.sha).pipe(
-          Effect.as(true),
-          Effect.mapError((message) => `Gitea refused the merge: ${message}`),
-        ),
+        Effect.gen(function* () {
+          // Gitea checks the head as it merges, but takes whatever base the pull request has by then.
+          if ((yield* gitea.pull(repo, pull.number)).base !== pull.base) return false;
+
+          yield* gitea
+            .mergePull(repo, pull.number, pull.sha)
+            .pipe(Effect.mapError((message) => `Gitea refused the merge: ${message}`));
+
+          return true;
+        }),
       landed: () => Effect.void,
     };
   }),

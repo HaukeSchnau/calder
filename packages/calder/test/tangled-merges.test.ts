@@ -442,6 +442,31 @@ describe("a stranger", () => {
       }).pipe(Effect.provide(sqlite)),
   );
 
+  it.effect("who opened the ticket can't send its merge to another base", () =>
+    Effect.gen(function* () {
+      const { knot, start, statuses, tick } = yield* setup;
+      const sql = yield* SqlClient.SqlClient;
+      knot.pushes(satori, "release", main);
+      yield* controller(
+        Effect.gen(function* () {
+          const queue = yield* yield* start;
+          yield* sql`update runs set status = 'running' where pr = 2`;
+          yield* queue.request("satori", 2);
+          yield* tick;
+          knot.opens(2, { targetBranch: "release" });
+          yield* sql`update runs set status = 'passed' where pr = 2`;
+          yield* tick;
+          yield* tick;
+        }),
+      );
+      expect([knot.tip("main"), knot.tip("release")]).toEqual([main, main]);
+      expect(yield* statuses).toEqual(["#2 failed"]);
+      expect(knot.wrote).toEqual([
+        "comment on #2: Calder didn't merge this: Calder's app says why",
+      ]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
   it.effect("who submits a round after the request stops the merge, a train's too", () =>
     Effect.gen(function* () {
       const { knot, start, tick, commit } = yield* setup;

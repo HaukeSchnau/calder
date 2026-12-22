@@ -51,7 +51,8 @@ export interface MergeRequest {
  * none of them merges in between and makes it stale. A failed run keeps the request, with one comment on the
  * pull request, until a rerun of it or the run of a new push passes. A head that conflicts with its base is
  * dropped, with one comment naming the files, until a push moves it, or `calder merge` finds the conflict
- * gone. A refused merge ends the request with a comment. Any other error, such as a branch or repository
+ * gone. A refused merge ends the request with a comment, and so does a change of the pull request's base: it
+ * merges only into the one it had when it was requested. Any other error, such as a branch or repository
  * that is gone, ends only that request, with a comment, and the queue goes on.
  */
 export class MergeRefused extends Schema.TaggedError<MergeRefused>("calder/MergeRefused")(
@@ -74,7 +75,7 @@ export class Merges extends Context.Service<
 interface Row {
   readonly project: string;
   readonly pr: number;
-  /** The base branch when the merge was requested. */
+  /** The base branch when the merge was requested, and the only one Calder merges it into. */
   readonly base: string;
   readonly status: MergeStatus;
   readonly message: string | null;
@@ -202,15 +203,19 @@ export const layer = Layer.effect(Merges)(
 
         if (bar !== undefined) return yield* settle(row, "failed", bar).pipe(Effect.as(null));
 
-        // A retargeted pull request merges into its new base, from the next tick on.
-        if (pull.base !== row.base) {
-          yield* db(sql`update merges set base = ${pull.base}, aside = null, conflicts = null,
-            status = case when status = 'dropped' then 'waiting' else status end,
-            message = case when aside is not null then null else message end
-          where project = ${row.project} and pr = ${row.pr} and status in ('waiting', 'updating', 'dropped')`);
+        const fail = (message: string) =>
+          Effect.gen(function* () {
+            yield* settle(row, "failed", message);
+            yield* tellFailed(repo, row.pr, message);
 
-          return null;
-        }
+            return null;
+          });
+
+        // Whoever opened a pull request may change its base, also without write access to the repository.
+        if (pull.base !== row.base)
+          return yield* fail(
+            `its base changed from ${row.base} to ${pull.base} since it was requested; \`calder merge ${row.project} ${row.pr}\` merges it into ${pull.base}`,
+          );
 
         if (row.aside === pull.sha) return null;
 
@@ -221,14 +226,6 @@ export const layer = Layer.effect(Merges)(
             message = case when status = 'dropped' then null else message end
           where project = ${row.project} and pr = ${row.pr}`);
         const holds = `${row.project}/${pull.base}`;
-
-        const fail = (message: string) =>
-          Effect.gen(function* () {
-            yield* settle(row, "failed", message);
-            yield* tellFailed(repo, row.pr, message);
-
-            return null;
-          });
 
         const runs = yield* db(sql<{ id: string; status: string }>`select id, status from runs
         where project = ${row.project} and pr = ${row.pr} and sha = ${pull.sha} order by created_at desc limit 1`);
