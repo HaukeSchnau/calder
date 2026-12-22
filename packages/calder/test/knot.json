@@ -1,0 +1,273 @@
+[
+  {
+    "method": "com.atproto.sync.listRepos",
+    "params": {
+      "limit": "1000"
+    },
+    "status": 200,
+    "body": {
+      "repos": [
+        {
+          "active": true,
+          "did": "did:web:knot.schnau.dev",
+          "head": "bafyreihy3o4jjemewb4sdhmhx7phtubzd6v3psrjny7b46ihzvxl5ztvoy",
+          "rev": "3n54sg5qwqi22"
+        },
+        {
+          "active": true,
+          "did": "did:plc:bbfob23g4aqt7fujg3ns2pd3",
+          "head": "bafyreifmpn5nohs5hnjfh73dh3fpy4ox3kxl3nffhuepj43b2xzmj6vetm",
+          "rev": "3n57a62i75622"
+        }
+      ]
+    }
+  },
+  {
+    "method": "com.atproto.repo.getRecord",
+    "params": {
+      "repo": "did:plc:bbfob23g4aqt7fujg3ns2pd3",
+      "collection": "org.tangled.repo.manifest",
+      "rkey": "self"
+    },
+    "status": 200,
+    "body": {
+      "cid": "bafyreidvyl43fmolb2bjts2j2a4lau7ubfzygmten4fqlbfuipfpisgtz4",
+      "uri": "at://did:plc:bbfob23g4aqt7fujg3ns2pd3/org.tangled.repo.manifest/self",
+      "value": {
+        "$type": "org.tangled.repo.manifest",
+        "contributionPolicy": "anyone",
+        "createdAt": "2026-12-20T22:27:22Z",
+        "declaration": {
+          "$type": "org.tangled.repo.manifest#declaration",
+          "name": "Satori",
+          "owner": "did:plc:ag65w6c6swluvb6vz6glno6s"
+        },
+        "x-tngl-editor": "did:plc:ag65w6c6swluvb6vz6glno6s"
+      }
+    }
+  },
+  {
+    "method": "com.atproto.repo.getRecord",
+    "params": {
+      "repo": "did:plc:bbfob23g4aqt7fujg3ns2pd3",
+      "collection": "org.tangled.git.refs",
+      "rkey": "self"
+    },
+    "status": 200,
+    "body": {
+      "cid": "bafyreifp4k2j5ntu24ne76g357txtsyegokxilv5usjd25l6kiop5e5wfi",
+      "uri": "at://did:plc:bbfob23g4aqt7fujg3ns2pd3/org.tangled.git.refs/self",
+      "value": {
+        "$type": "org.tangled.git.refs",
+        "defaultBranch": "main",
+        "refs": {
+          "$bytes": "YWFmZjI4ZTU2NTc5YzA0OTVmYTRlYzJhOGZkZDBjZDEwM2YzMWFkNSByZWZzL2hlYWRzL21haW4K"
+        }
+      }
+    }
+  },
+  {
+    "method": "com.atproto.repo.getRecord",
+    "params": {
+      "repo": "did:web:knot.schnau.dev",
+      "collection": "org.tangled.repo.manifest",
+      "rkey": "self"
+    },
+    "status": 400,
+    "body": {
+      "error": "RecordNotFound",
+      "message": "couldn't locate record: at://did:web:knot.schnau.dev/org.tangled.repo.manifest/self"
+    }
+  },
+  {
+    "method": "com.atproto.repo.getRecord",
+    "params": {
+      "repo": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+      "collection": "org.tangled.repo.manifest",
+      "rkey": "self"
+    },
+    "status": 400,
+    "body": {
+      "error": "RepoNotFound",
+      "message": "couldn't find repo: did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  {
+    "method": "com.atproto.repo.listRecords",
+    "params": {
+      "repo": "did:plc:bbfob23g4aqt7fujg3ns2pd3",
+      "collection": "org.tangled.graph.collaborator",
+      "limit": "100"
+    },
+    "status": 200,
+    "body": {
+      "cursor": null,
+      "records": [
+        {
+          "cid": "bafyreidqsnae227fypxdglzo3hxyd5e4t6wyizlloghya6kky7rl2pwbda",
+          "uri": "at://did:plc:bbfob23g4aqt7fujg3ns2pd3/org.tangled.graph.collaborator/did:plc:553qyb4jeg5lt32uhtrhngwi",
+          "value": {
+            "$type": "org.tangled.graph.collaborator",
+            "createdAt": "2026-12-20T22:30:59Z"
+          }
+        },
+        {
+          "cid": "bafyreigqiev6ksznnvhe5o2sufvgclzpnathwtjjd7suacnmim2zrumwbe",
+          "uri": "at://did:plc:bbfob23g4aqt7fujg3ns2pd3/org.tangled.graph.collaborator/did:plc:pess6j637ul5lal3i2lkeob2",
+          "value": {
+            "$type": "org.tangled.graph.collaborator",
+            "createdAt": "2026-12-20T22:27:25Z"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "method": "com.atproto.repo.listRecords",
+    "params": {
+      "repo": "did:plc:bbfob23g4aqt7fujg3ns2pd3",
+      "collection": "org.tangled.track.ticket",
+      "limit": "100"
+    },
+    "status": 200,
+    "body": {
+      "cursor": null,
+      "records": [
+        {
+          "cid": "bafyreibzqntrxwfm6xkaoelevof6rfhjxmevh3sdrac3ta6fltxzjjxisa",
+          "uri": "at://did:plc:bbfob23g4aqt7fujg3ns2pd3/org.tangled.track.ticket/1",
+          "value": {
+            "$type": "org.tangled.track.ticket",
+            "body": {
+              "$type": "org.tangled.markup.markdown",
+              "text": "Checks that a pull request opens and closes through tangled.schnau.dev. Not for merge: Gitea stays Satori's origin."
+            },
+            "createdAt": "2026-12-20T22:36:06Z",
+            "state": "closed",
+            "targetBranch": "main",
+            "title": {
+              "$type": "org.tangled.markup.markdown#inline",
+              "text": "docs: say where the mirror lives (PR check, not for merge)"
+            },
+            "x-tngl-editor": "did:plc:pess6j637ul5lal3i2lkeob2"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "method": "com.atproto.repo.listRecords",
+    "params": {
+      "repo": "did:plc:bbfob23g4aqt7fujg3ns2pd3",
+      "collection": "org.tangled.review.patch",
+      "limit": "100"
+    },
+    "status": 200,
+    "body": {
+      "cursor": null,
+      "records": [
+        {
+          "cid": "bafyreicy2tnhcau4d7graf33dycdtkh6ldl4vb23sm75bn4emk7h3knu6e",
+          "uri": "at://did:plc:bbfob23g4aqt7fujg3ns2pd3/org.tangled.review.patch/bafyreicy2tnhcau4d7graf33dycdtkh6ldl4vb23sm75bn4emk7h3knu6e",
+          "value": {
+            "$type": "org.tangled.review.patch",
+            "base": {
+              "$type": "org.tangled.git.oid",
+              "oid": "aaff28e56579c0495fa4ec2a8fdd0cd103f31ad5"
+            },
+            "createdAt": "2026-12-20T22:36:06Z",
+            "head": {
+              "$type": "org.tangled.git.oid",
+              "oid": "2356d43a05f3bd6dacefaf849544abec871f5d58"
+            },
+            "source": {
+              "$type": "org.tangled.review.patch#source",
+              "branch": "pr-check",
+              "repo": "did:plc:bbfob23g4aqt7fujg3ns2pd3"
+            },
+            "ticket": "1",
+            "x-tngl-editor": "did:plc:pess6j637ul5lal3i2lkeob2"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "method": "org.tangled.repo.listRecordVersions",
+    "params": {
+      "uri": "at://did:plc:bbfob23g4aqt7fujg3ns2pd3/org.tangled.track.ticket/1",
+      "order": "desc",
+      "limit": "1"
+    },
+    "status": 200,
+    "body": {
+      "uri": "at://did:plc:bbfob23g4aqt7fujg3ns2pd3/org.tangled.track.ticket/1",
+      "cursor": "1",
+      "total": 2,
+      "versions": [
+        {
+          "cid": "bafyreibzqntrxwfm6xkaoelevof6rfhjxmevh3sdrac3ta6fltxzjjxisa",
+          "changeId": "ef03af4e947eb86d3d692bec5019a43708e08f54",
+          "editor": "did:plc:pess6j637ul5lal3i2lkeob2",
+          "createdAt": "2026-12-20T22:37:05.000000Z"
+        }
+      ]
+    }
+  },
+  {
+    "method": "org.tangled.git.getEntry",
+    "params": {
+      "repo": "did:plc:bbfob23g4aqt7fujg3ns2pd3",
+      "ref": "main",
+      "path": "README.md"
+    },
+    "status": 200,
+    "body": {
+      "name": "README.md",
+      "mode": "0100644",
+      "oid": "330dc9ce0bee2577901ce7f78ade4b82545feba6",
+      "size": 9,
+      "lastCommit": {
+        "hash": "aaff28e56579c0495fa4ec2a8fdd0cd103f31ad5",
+        "author": {
+          "name": "Hauke Schnau",
+          "email": "hauke@schnau.dev",
+          "when": "2026-08-28T18:24:47+02:00"
+        },
+        "committer": {
+          "name": "Hauke Schnau",
+          "email": "hauke@schnau.dev",
+          "when": "2026-08-28T18:25:05+02:00"
+        },
+        "message": "chore: initialize Satori repository\n",
+        "tree": "9b4ff6f2ca73ca5c9deec8cedd2bc842f9f0ee45"
+      }
+    }
+  },
+  {
+    "method": "org.tangled.git.getEntry",
+    "params": {
+      "repo": "did:plc:bbfob23g4aqt7fujg3ns2pd3",
+      "ref": "main",
+      "path": ".calder/ci.ts"
+    },
+    "status": 404,
+    "body": {
+      "error": "EntryNotFound",
+      "message": "entry not found at specified path"
+    }
+  },
+  {
+    "method": "org.tangled.git.getEntry",
+    "params": {
+      "repo": "did:plc:bbfob23g4aqt7fujg3ns2pd3",
+      "ref": "gone",
+      "path": ".calder/ci.ts"
+    },
+    "status": 404,
+    "body": {
+      "error": "RefNotFound",
+      "message": "git reference not found"
+    }
+  }
+]

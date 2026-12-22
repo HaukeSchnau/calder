@@ -11,8 +11,8 @@ import * as Db from "./Db.ts";
 import * as Delivery from "./Delivery.ts";
 import * as Egress from "./Egress.ts";
 import * as Fleet from "./Fleet.ts";
+import * as Forges from "./Forges.ts";
 import * as Gitea from "./Gitea.ts";
-import * as Forge from "./gitea/Forge.ts";
 import * as Health from "./Health.ts";
 import * as Hosts from "./Hosts.ts";
 import * as Http from "./Http.ts";
@@ -27,6 +27,7 @@ import * as Runs from "./Runs.ts";
 import * as Scheduler from "./Scheduler.ts";
 import * as Statuses from "./Statuses.ts";
 import { named, reportWhileStopping } from "./Stopping.ts";
+import * as Watch from "./tangled/Watch.ts";
 import * as Telemetry from "./Telemetry.ts";
 import * as Web from "./Web.ts";
 import * as WorkerServer from "./WorkerServer.ts";
@@ -51,7 +52,7 @@ export const layer = (configPath: string) => {
     jobs,
   ).pipe(Layer.provideMerge(config), Layer.provideMerge(platform));
 
-  const forge = Layer.mergeAll(named("Hosting", Forge.hosting), named("Pulls", Forge.pulls)).pipe(
+  const forge = Layer.mergeAll(named("Hosting", Forges.hosting), named("Pulls", Forges.pulls)).pipe(
     Layer.provideMerge(base),
   );
 
@@ -80,6 +81,7 @@ export const layer = (configPath: string) => {
     named("Egress", Egress.layer),
     named("Scheduler", Scheduler.layer),
     named("Catchup", Catchup.layer),
+    named("Watch", Watch.layer),
     named("Http", Http.layer),
     named("Web", Web.layer),
     named("Health", Health.layer),

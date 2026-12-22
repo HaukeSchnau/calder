@@ -13,6 +13,8 @@ export type TangledRepo = `did:${string}`;
 /** A repository at its forge, as `projects.repo` and the configuration write it: it says itself whose it is. */
 export type Repo = GiteaRepo | TangledRepo;
 
+export const isTangled = (repo: string): repo is TangledRepo => repo.startsWith("did:");
+
 /** A repository as its forge has it now. */
 export interface Found {
   readonly repo: Repo;

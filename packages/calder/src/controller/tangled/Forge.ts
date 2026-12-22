@@ -1,0 +1,208 @@
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { Config } from "#/controller/Config.ts";
+import { type Found, Hosting, isTangled, type Pull, Pulls } from "#/controller/Forge.ts";
+import { Knot, type Refs, type Ticket } from "./Knot.ts";
+
+/**
+ * Whether Calder may run a pull request: the repository's owner or a collaborator (`trusted`) submitted its
+ * newest round. The knot is public, so anyone with an account may submit one. It dates rounds to the second,
+ * so where several share the newest one's, all of them have to be theirs.
+ */
+const isOffered = (ticket: Ticket, trusted: ReadonlySet<string>) =>
+  ticket.rounds
+    .filter((round) => round.at === ticket.rounds.at(-1)?.at)
+    .every((round) => round.by !== undefined && trusted.has(round.by));
+
+/**
+ * A ticket as Calder's pull request. While the repository has the branch it comes from, its head is that
+ * branch's tip: a push moves the branch, and a round only once someone submits one. A fork's branch may be
+ * named like one of the repository's, so only the repository's own counts.
+ */
+export const pullOf = (
+  repo: string,
+  ticket: Ticket,
+  refs: Refs,
+  trusted: ReadonlySet<string>,
+): Pull => {
+  const round = ticket.rounds.at(-1)!;
+  const own = round.source?.repo === repo;
+  const tip = own ? refs.branches.get(round.source.branch) : undefined;
+
+  return {
+    number: ticket.number,
+    title: ticket.title,
+    state: ticket.state === "completed" ? "merged" : ticket.state,
+    base: ticket.targetBranch,
+    head: own && tip !== undefined ? round.source.branch : `refs/pull/${ticket.number}/head`,
+    sha: tip ?? round.head,
+    fork: !own,
+    offered: isOffered(ticket, trusted),
+  };
+};
+
+const gone = (repo: string) =>
+  Effect.die(new Error(`the knot has no repository ${repo}, or shows it to Calder no more`));
+
+/** The repository's owner and collaborators. */
+const trustedOf = (knot: Knot["Service"], repo: string) =>
+  Effect.all([knot.manifest(repo), knot.collaborators(repo)], { concurrency: 2 }).pipe(
+    Effect.flatMap(([manifest, collaborators]) =>
+      manifest === undefined
+        ? gone(repo)
+        : Effect.succeed(new Set([manifest.owner, ...collaborators])),
+    ),
+  );
+
+const refsOf = (knot: Knot["Service"], repo: string) =>
+  knot.refs(repo).pipe(
+    Effect.filterOrElse(
+      (refs) => refs !== undefined,
+      () => gone(repo),
+    ),
+  );
+
+/** Every pull request the repository ever had, each with its ticket. */
+const pullsOf = (knot: Knot["Service"], repo: string) =>
+  Effect.all([knot.tickets(repo), refsOf(knot, repo), trustedOf(knot, repo)], {
+    concurrency: "unbounded",
+  }).pipe(
+    Effect.map(([tickets, refs, trusted]) =>
+      tickets.map((ticket) => ({ ticket, trusted, pull: pullOf(repo, ticket, refs, trusted) })),
+    ),
+  );
+
+export const hosting = Layer.effect(Hosting)(
+  Effect.gen(function* () {
+    const { tangled } = yield* Config;
+
+    if (tangled === null) return yield* Effect.die(new Error("no knot is configured"));
+    const knot = yield* Knot;
+    const base = tangled.knot.replace(/\/$/, "");
+
+    const offered = (repo: string): Effect.Effect<Found | undefined> =>
+      Effect.gen(function* () {
+        if (!isTangled(repo)) return undefined;
+        const manifest = yield* knot.manifest(repo);
+
+        // Anyone may fork a repository or name one like it, and may name Calder as its spindle.
+        if (
+          manifest === undefined ||
+          manifest.spindle !== tangled.spindle ||
+          !tangled.owners.includes(manifest.owner)
+        )
+          return undefined;
+        const refs = yield* knot.refs(repo);
+
+        return refs === undefined
+          ? undefined
+          : { repo, name: manifest.name, defaultBranch: refs.defaultBranch };
+      });
+
+    return {
+      repos: knot.revisions.pipe(
+        Effect.flatMap((revisions) =>
+          Effect.forEach(revisions.keys(), offered, { concurrency: 4 }),
+        ),
+        Effect.map((all) => all.filter((found) => found !== undefined)),
+      ),
+      offered,
+      // Its DID stays whatever it is called and whoever owns it.
+      nameNow: (repo) => Effect.succeed(repo),
+      head: (repo, branch) =>
+        Effect.flatMap(refsOf(knot, repo), ({ branches }) => {
+          const tip = branches.get(branch);
+
+          return tip === undefined
+            ? Effect.die(new Error(`${repo} has no branch ${branch}`))
+            : Effect.succeed(tip);
+        }),
+      carriesPipeline: (repo, ref) => knot.hasFile(repo, ref, ".calder/ci.ts"),
+      remote: (repo) =>
+        Effect.map(pullsOf(knot, repo), (all) => ({
+          url: `${base}/${repo}`,
+          env: { GIT_TERMINAL_PROMPT: "0" },
+          refs: [
+            "+refs/heads/*:refs/heads/*",
+            // What `calder check` pushed (Check.ts `gitRef`).
+            "+refs/calder/check/*:refs/calder/check/*",
+            // The knot has no refs for pull requests' heads, but gives out their commits by id. The branches
+            // bring the rest, and code Calder won't run it doesn't fetch.
+            ...all.flatMap(({ pull }) =>
+              pull.state === "open" && pull.offered && pull.head.startsWith("refs/")
+                ? [`+${pull.sha}:${pull.head}`]
+                : [],
+            ),
+          ],
+        })),
+      urls: (repo) => [`${base}/${repo}`],
+    };
+  }),
+);
+
+export const pulls = Layer.effect(Pulls)(
+  Effect.gen(function* () {
+    const knot = yield* Knot;
+    /** When Calder first saw each closed pull request closed, by repository and number. */
+    const closed = new Map<string, number>();
+
+    return {
+      get: (repo, number) =>
+        Effect.flatMap(pullsOf(knot, repo), (all) => {
+          const found = all.find(({ pull }) => pull.number === number);
+
+          return found === undefined
+            ? Effect.die(new Error(`${repo} has no pull request #${number}`))
+            : Effect.succeed(found.pull);
+        }),
+      open: (repo) =>
+        Effect.map(pullsOf(knot, repo), (all) =>
+          all.flatMap(({ pull }) => (pull.state === "open" ? [pull] : [])),
+        ),
+      closedSince: (repo, since) =>
+        Effect.gen(function* () {
+          const all = yield* pullsOf(knot, repo);
+
+          const closings = yield* Effect.forEach(
+            // One that no trusted account ever submitted a round to never ran, so its closing starts nothing,
+            // and asking when it closed would let strangers make Calder ask as often as they like.
+            all.filter(({ ticket, trusted }) =>
+              ticket.rounds.some(({ by }) => by !== undefined && trusted.has(by)),
+            ),
+            ({ ticket, pull }) =>
+              Effect.gen(function* () {
+                const key = `${repo}#${pull.number}`;
+
+                if (pull.state === "open") {
+                  closed.delete(key);
+
+                  return [];
+                }
+
+                // The knot says when a ticket last changed, which a label on a closed one moves too. The first
+                // answer is the closing's, or after a restart the last change's, whose run is then one more.
+                const closedAt = closed.get(key) ?? (yield* knot.changedAt(repo, pull.number));
+                closed.set(key, closedAt);
+
+                return [
+                  {
+                    number: pull.number,
+                    base: pull.base,
+                    head: ticket.rounds.at(-1)?.source?.branch ?? pull.head,
+                    closedAt,
+                  },
+                ];
+              }),
+            { concurrency: 4 },
+          );
+
+          return closings
+            .flat()
+            .filter(({ closedAt }) => closedAt >= since)
+            .toSorted((a, b) => b.closedAt - a.closedAt);
+        }),
+      comment: (repo) => Effect.die(new Error(`Calder can't comment on ${repo} yet`)),
+      land: () => Effect.fail("Calder can't merge on Tangled yet"),
+    };
+  }),
+);
