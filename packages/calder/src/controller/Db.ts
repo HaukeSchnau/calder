@@ -538,6 +538,20 @@ export const migrations = {
     yield* sql`alter table project_repos add column since integer`;
     yield* sql`create index runs_sha on runs (project, sha, created_at desc)`;
   }),
+  "0049_comment_ids": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Tangled's comment ids are text. SQLite changes no column's type in place, so each table is made anew.
+    yield* sql`create table comments_new (project text not null, pr integer not null, step text not null, comment_id text not null, primary key (project, pr, step))`;
+    yield* sql`insert into comments_new (project, pr, step, comment_id) select project, pr, step, comment_id from comments`;
+    yield* sql`drop table comments`;
+    yield* sql`alter table comments_new rename to comments`;
+    yield* sql`create table shipments_new (project text not null, sha text not null, pr integer not null, run_id text not null,
+      comment_id text not null, shipped_run text, primary key (project, sha))`;
+    yield* sql`insert into shipments_new (project, sha, pr, run_id, comment_id, shipped_run)
+      select project, sha, pr, run_id, comment_id, shipped_run from shipments`;
+    yield* sql`drop table shipments`;
+    yield* sql`alter table shipments_new rename to shipments`;
+  }),
 };
 
 /**

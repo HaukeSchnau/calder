@@ -98,7 +98,11 @@ export class Pulls extends Context.Service<
     readonly open: (repo: Repo) => Effect.Effect<ReadonlyArray<PullHead>>;
     /** Those closed or merged at or after `since`, the latest closing first. */
     readonly closedSince: (repo: Repo, since: number) => Effect.Effect<ReadonlyArray<Closing>>;
-    /** Posts a comment, or edits `existing`, or posts a new one when `existing` is gone. Returns its id. */
+    /**
+     * Posts a comment, or edits `existing`, or posts a new one when `existing` is gone. Returns its id. On
+     * Tangled anyone may read it, and every version it had, so there it quotes no failure: the message may
+     * name a private host.
+     */
     readonly comment: (
       repo: Repo,
       number: number,

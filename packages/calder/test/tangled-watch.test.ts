@@ -6,8 +6,7 @@ import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 import { Closes } from "#/controller/Closes.ts";
-import type { ProjectConfig } from "#/controller/Config.ts";
-import { Hosting } from "#/controller/Forge.ts";
+import { Hosting, Pulls } from "#/controller/Forge.ts";
 import * as Intake from "#/controller/Intake.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import * as Projects from "#/controller/Projects.ts";
@@ -29,10 +28,7 @@ const sha = (digit: string) => digit.repeat(40);
  * The watch over a knot, with Calder's own projects, intake and Tangled adapter, git and the runs faked: every
  * revision has a pipeline, and `started` lists the runs that asked for one.
  */
-const follow = (
-  knot: ReturnType<typeof knots.make>,
-  projects: Readonly<Record<string, ProjectConfig>> = {},
-) =>
+const follow = (knot: ReturnType<typeof knots.make>, options: Parameters<typeof config>[0] = {}) =>
   Effect.gen(function* () {
     const started: Array<string> = [];
 
@@ -61,18 +57,21 @@ const follow = (
 
     const services = yield* Layer.build(
       Intake.layer.pipe(
-        Layer.provide([
+        Layer.provideMerge(
           Layer.succeed(Mirror)({
             fetch: () => Effect.void,
             hasPipeline: () => Effect.succeed(true),
+            mergeBase: () => Effect.succeed(main),
           } as unknown as Mirror["Service"]),
+        ),
+        Layer.provide([
           Layer.succeed(Runs)({ ensure } as unknown as Runs["Service"]),
           Layer.succeed(Closes)({ close: () => Effect.void, catchUp: () => Effect.void }),
         ]),
         Layer.provideMerge(Projects.layer),
         Layer.provideMerge(Layer.fresh(Layer.mergeAll(Tangled.hosting, Tangled.pulls))),
         Layer.provideMerge(Layer.fresh(Knot.layer)),
-        Layer.provide([config({ tangled, projects }), knot.client]),
+        Layer.provide([config({ tangled, ...options }), knot.client]),
       ),
     );
 
@@ -83,16 +82,17 @@ const follow = (
 
     return {
       started,
+      pulls: Effect.provide(Pulls, services),
       projects: Effect.map(Effect.provide(Projects.Projects, services), (p) =>
         p.all().map(({ name, repo }) => `${name} ${repo}`),
       ),
-      /** The runs that one poll starts. */
+      /** The runs that one poll starts, sorted, since those of one look start at once. */
       poll: Effect.gen(function* () {
         const before = started.length;
         yield* poll;
         yield* settled;
 
-        return started.slice(before);
+        return started.slice(before).toSorted();
       }),
     };
   });
@@ -183,6 +183,7 @@ describe("rings", () => {
               all: () => [],
             } as unknown as Projects.Projects["Service"]),
             Layer.succeed(Intake.Intake)({} as unknown as Intake.Intake["Service"]),
+            Layer.succeed(Mirror)({} as unknown as Mirror["Service"]),
             config({ tangled }),
             knot.client,
           ]),
@@ -253,10 +254,165 @@ describe("a stranger", () => {
   );
 });
 
+describe("rounds of Calder's account", () => {
+  const topic = { repo: satori, branch: "topic" };
+
+  /** Satori with a pull request #2 of the branch `topic`, whose newest round is at its tip, `a`. */
+  const proposed = (by: string = hauke) => {
+    const knot = served();
+    knot.pushes(satori, "topic", sha("a"));
+    knot.opens(2);
+    knot.submits(by, 2, { head: sha("a"), source: topic });
+
+    return knot;
+  };
+
+  it.effect(
+    "follow each push to a pull request's branch, once, and start no run of their own",
+    () =>
+      Effect.gen(function* () {
+        const knot = proposed();
+        const watch = yield* follow(knot, knots.withBot);
+        yield* watch.poll;
+        expect(knot.wrote).toEqual([]);
+
+        knot.pushes(satori, "topic", sha("b"));
+        expect(yield* watch.poll).toEqual(["satori: #2 at bbbb", "satori: push topic at bbbb"]);
+        expect(knot.wrote).toEqual(["round of #2: aaff..bbbb"]);
+        // The round moves the repository's revision too.
+        expect(yield* watch.poll).toEqual([]);
+        expect(knot.wrote).toHaveLength(1);
+
+        // The newest round is Calder's own now, which counts as trusted.
+        knot.pushes(satori, "topic", sha("c"));
+        expect(yield* watch.poll).toEqual(["satori: #2 at cccc", "satori: push topic at cccc"]);
+        expect(knot.wrote.slice(1)).toEqual(["round of #2: aaff..cccc"]);
+      }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect("come for a push that the controller missed", () =>
+    Effect.gen(function* () {
+      const knot = proposed();
+      knot.pushes(satori, "topic", sha("b"));
+      const watch = yield* follow(knot, knots.withBot);
+      yield* watch.poll;
+      expect(knot.wrote).toEqual(["round of #2: aaff..bbbb"]);
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect(
+    "never make a stranger's pull request trusted, though it names the repository's branch",
+    () =>
+      Effect.gen(function* () {
+        const knot = proposed(stranger);
+        const watch = yield* follow(knot, knots.withBot);
+        yield* watch.poll;
+        knot.pushes(satori, "topic", sha("b"));
+        expect(yield* watch.poll).toEqual(["satori: push topic at bbbb"]);
+        expect(knot.wrote).toEqual([]);
+        expect(yield* (yield* watch.pulls).get(satori, 2)).toMatchObject({ offered: false });
+      }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect("stop once a stranger submitted a round on top of a collaborator's", () =>
+    Effect.gen(function* () {
+      const knot = proposed();
+      const watch = yield* follow(knot, knots.withBot);
+      yield* watch.poll;
+      knot.submits(stranger, 2, { head: sha("a"), source: topic, seconds: 61 });
+      knot.pushes(satori, "topic", sha("b"));
+      expect(yield* watch.poll).toEqual(["satori: push topic at bbbb"]);
+      expect(knot.wrote).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect(
+    "bring in no fork's code, whoever submitted it, and leave closed pull requests alone",
+    () =>
+      Effect.gen(function* () {
+        const knot = served();
+        knot.pushes(satori, "topic", sha("a"));
+        const watch = yield* follow(knot, knots.withBot);
+        yield* watch.poll;
+
+        knot.opens(2);
+        knot.submits(hauke, 2, { head: sha("c"), source: { repo: fork, branch: "topic" } });
+        knot.opens(3);
+        knot.submits(hauke, 3, { head: sha("d") });
+        knot.opens(4, { state: "closed" });
+        knot.submits(hauke, 4, { head: sha("e"), source: topic });
+        // Its branch is gone.
+        knot.opens(5);
+        knot.submits(hauke, 5, { head: sha("f"), source: { repo: satori, branch: "gone" } });
+        yield* watch.poll;
+        expect(knot.wrote).toEqual([]);
+      }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect.each(["before", "after"] as const)(
+    "are submitted once when the knot stops answering %s it took one",
+    (when) =>
+      Effect.gen(function* () {
+        const knot = proposed();
+        const watch = yield* follow(knot, knots.withBot);
+        yield* watch.poll;
+        knot.failing.set("org.tangled.review.submitPatch", when);
+        knot.pushes(satori, "topic", sha("b"));
+        expect(yield* watch.poll).toEqual(["satori: #2 at bbbb", "satori: push topic at bbbb"]);
+        yield* watch.poll;
+        yield* watch.poll;
+        expect(knot.wrote).toEqual(["round of #2: aaff..bbbb"]);
+      }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect("wait while the knot limits its callers", () =>
+    Effect.gen(function* () {
+      const knot = proposed();
+      const watch = yield* follow(knot, knots.withBot);
+      yield* watch.poll;
+      knot.failing.set("org.tangled.review.submitPatch", "busy");
+      knot.pushes(satori, "topic", sha("b"));
+      yield* watch.poll;
+      expect(knot.wrote).toEqual([]);
+      yield* TestClock.adjust("1 second");
+      expect(knot.wrote).toEqual(["round of #2: aaff..bbbb"]);
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect("wait for the next change when the knot refuses one, and hold up no run", () =>
+    Effect.gen(function* () {
+      const knot = proposed();
+      const watch = yield* follow(knot, { ...knots.withBot, botPassword: "wrong" });
+      yield* watch.poll;
+      knot.pushes(satori, "topic", sha("b"));
+      expect(yield* watch.poll).toEqual(["satori: #2 at bbbb", "satori: push topic at bbbb"]);
+      const logins = knot.logins();
+      yield* watch.poll;
+      expect(knot.logins()).toBe(logins);
+      expect(knot.wrote).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect("need the account: without it Calder runs the same and writes nothing", () =>
+    Effect.gen(function* () {
+      const knot = proposed();
+      const watch = yield* follow(knot);
+      yield* watch.poll;
+      knot.pushes(satori, "topic", sha("b"));
+      expect(yield* watch.poll).toEqual(["satori: #2 at bbbb", "satori: push topic at bbbb"]);
+      expect(knot.wrote).toEqual([]);
+      expect(knot.logins()).toBe(0);
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+});
+
 describe("a repository named like a project of Gitea's", () => {
   it.effect("takes nothing over: neither the project nor its secrets", () =>
     Effect.gen(function* () {
-      const watch = yield* follow(served(), { satori: { repo: "o/satori", secrets: { a: "a" } } });
+      const watch = yield* follow(served(), {
+        projects: { satori: { repo: "o/satori", secrets: { a: "a" } } },
+      });
+
       expect(yield* watch.poll).toEqual([]);
       expect(yield* watch.projects).toEqual(["satori o/satori"]);
     }).pipe(Effect.scoped, Effect.provide(database)),

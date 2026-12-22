@@ -32,5 +32,6 @@ export const config = (overrides: Partial<Config["Service"]> = {}) =>
     webhookSecret: "",
     promotionToken: "",
     placementKey: null,
+    botPassword: null,
     ...overrides,
   });

@@ -14,11 +14,14 @@ import * as knots from "./knot.ts";
 
 const { satori, org, hauke, stranger, main, round, tangled } = knots;
 
-const forge = (knot: ReturnType<typeof knots.make>) =>
+const forge = (
+  knot: ReturnType<typeof knots.make>,
+  options: Parameters<typeof config>[0] = { tangled },
+) =>
   Layer.fresh(
     Layer.mergeAll(Tangled.hosting, Tangled.pulls).pipe(
       Layer.provideMerge(Knot.layer),
-      Layer.provide([config({ tangled }), knot.client]),
+      Layer.provide([config(options), knot.client]),
     ),
   );
 
@@ -254,6 +257,70 @@ describe("closed pull requests", () => {
       expect(closings.map(({ number }) => number)).toEqual([1]);
       expect(knot.asked.filter((a) => a.includes("listRecordVersions"))).toHaveLength(1);
     }).pipe(Effect.provide(forge(knot)));
+  });
+});
+
+describe("comments of Calder's account", () => {
+  it.effect("are edited in place, and posted anew once someone deleted one", () => {
+    const knot = knots.make();
+
+    return Effect.gen(function* () {
+      const pulls = yield* Pulls;
+      const id = yield* pulls.comment(satori, 1, "one", null);
+      expect(yield* pulls.comment(satori, 1, "two", id)).toBe(id);
+      expect(knot.comments).toHaveLength(1);
+      expect(knot.comments[0]!.value).toMatchObject({
+        subject: { uri: `at://${satori}/org.tangled.track.ticket/1` },
+        body: { $type: "org.tangled.markup.markdown", text: "two" },
+      });
+
+      knot.comments.splice(0);
+      const other = yield* pulls.comment(satori, 1, "three", id);
+      expect(other).not.toBe(id);
+      expect(knot.wrote).toEqual([
+        "comment on #1: one",
+        `edit of ${id}: two`,
+        "comment on #1: three",
+      ]);
+      expect(knot.logins()).toBe(1);
+    }).pipe(Effect.provide(forge(knot, knots.withBot)));
+  });
+
+  it.effect("sign in again once the session ended", () => {
+    const knot = knots.make();
+
+    return Effect.gen(function* () {
+      const pulls = yield* Pulls;
+      const id = yield* pulls.comment(satori, 1, "one", null);
+      knot.expire();
+      yield* pulls.comment(satori, 1, "two", id);
+      expect(knot.wrote).toEqual(["comment on #1: one", `edit of ${id}: two`]);
+      expect(knot.logins()).toBe(2);
+    }).pipe(Effect.provide(forge(knot, knots.withBot)));
+  });
+
+  it.effect("are written again when the ticket or the comment changed since Calder read it", () => {
+    const knot = knots.make();
+
+    return Effect.gen(function* () {
+      const pulls = yield* Pulls;
+      knot.failing.set("com.atproto.repo.createRecord", "changed");
+      const id = yield* pulls.comment(satori, 1, "one", null);
+      knot.failing.set("com.atproto.repo.putRecord", "changed");
+      yield* pulls.comment(satori, 1, "two", id);
+      expect(knot.wrote).toEqual(["comment on #1: one", `edit of ${id}: two`]);
+    }).pipe(Effect.provide(forge(knot, knots.withBot)));
+  });
+
+  it.effect("aren't posted twice when the knot took one without answering", () => {
+    const knot = knots.make();
+    knot.failing.set("com.atproto.repo.createRecord", "after");
+
+    return Effect.gen(function* () {
+      const exit = yield* Effect.exit((yield* Pulls).comment(satori, 1, "one", null));
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect(knot.wrote).toEqual(["comment on #1: one"]);
+    }).pipe(Effect.provide(forge(knot, knots.withBot)));
   });
 });
 

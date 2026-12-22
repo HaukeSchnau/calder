@@ -19,6 +19,11 @@ export const org = "did:plc:ag65w6c6swluvb6vz6glno6s";
 export const hauke = "did:plc:pess6j637ul5lal3i2lkeob2";
 export const stranger = "did:plc:strangerstrangerstranger";
 
+/** Calder's account, a collaborator on Satori too, and its PDS, which `make` answers for beside the knot. */
+export const bot = "did:plc:553qyb4jeg5lt32uhtrhngwi";
+const pds = "https://pds.test";
+const password = "app-password";
+
 /** What Satori's `main` and pull request #1's only round are at. */
 export const main = "aaff28e56579c0495fa4ec2a8fdd0cd103f31ad5";
 export const round = "2356d43a05f3bd6dacefaf849544abec871f5d58";
@@ -28,10 +33,18 @@ export const tangled: NonNullable<ConfigShape["tangled"]> = {
   spindle: "did:web:calder.test",
   listen: { host: "127.0.0.1", port: 0 },
   owners: [org],
+  bot: null,
+};
+
+/** The configuration of a controller that has Calder's account. */
+export const withBot = {
+  tangled: { ...tangled, bot: { pds, account: "calder.test", passwordFile: "" } },
+  botPassword: password,
 };
 
 interface Entry {
   uri: string;
+  cid?: string;
   value: Record<string, unknown>;
 }
 
@@ -47,11 +60,56 @@ const collections = {
   refs: "org.tangled.git.refs",
   ticket: "org.tangled.track.ticket",
   patch: "org.tangled.review.patch",
+  comment: "org.tangled.feed.comment",
 };
+
+/** What Calder sends in a procedure's body, all of it optional, since the fake answers for every method. */
+interface Sent {
+  readonly password?: string;
+  readonly repo?: string;
+  readonly collection?: string;
+  readonly rkey?: string;
+  readonly swapRecord?: string;
+  readonly record?: Record<string, unknown> & {
+    readonly subject?: { readonly uri: string; readonly cid: string };
+    readonly body?: { readonly text: string };
+  };
+  readonly patch?: {
+    readonly ticket: string;
+    readonly base: { readonly oid: string };
+    readonly head: { readonly oid: string };
+    readonly sourceRepo: string;
+    readonly sourceBranch: string;
+  };
+}
+
+/** Why the knot or the PDS answers a request with an error. */
+class Refusal extends Error {
+  readonly status: number;
+  readonly error: string;
+
+  constructor(status: number, error: string) {
+    super(error);
+    this.status = status;
+    this.error = error;
+  }
+}
 
 export const make = () => {
   const answers: Array<Answer> = structuredClone(recorded);
   const asked: Array<string> = [];
+  /** What Calder's account wrote, as `<method> <what>`. */
+  const wrote: Array<string> = [];
+  const comments: Array<Entry & { cid: string }> = [];
+  const sessions = new Set<string>();
+  const tokens = new Set<string>();
+  let logins = 0;
+  let count = 0;
+  /**
+   * How the next request of a method fails: the server is too busy to take it, or stops answering before or
+   * after it did what was asked, or somebody else changed every ticket and comment just before.
+   */
+  const failing = new Map<string, "busy" | "before" | "after" | "changed">();
 
   const find = (method: string, params: Answer["params"]) =>
     answers.find(
@@ -95,10 +153,140 @@ export const make = () => {
     moved(repo);
   };
 
+  const submits = (
+    by: string,
+    number: number,
+    patch: {
+      readonly head: string;
+      readonly source?: { readonly repo: string; readonly branch: string };
+      readonly seconds?: number;
+    },
+  ) => {
+    const patches = list(satori, collections.patch);
+    const { source: _, ...value } = patches[0]!.value;
+
+    patches.push({
+      uri: `at://${satori}/${collections.patch}/${patch.head}`,
+      value: {
+        ...value,
+        ticket: String(number),
+        head: { $type: "org.tangled.git.oid", oid: patch.head },
+        ...(patch.source === undefined ? {} : { source: patch.source }),
+        createdAt: new Date(
+          Date.parse(value.createdAt as string) + (patch.seconds ?? 60) * 1000,
+        ).toISOString(),
+        "x-tngl-editor": by,
+      },
+    });
+    moved(satori);
+  };
+
+  /** The knot's tickets and comments, which are read and written by their key. */
+  const written = (collection: string, rkey: string) => {
+    const uri = `at://${satori}/${collection}/${rkey}`;
+    const all = collection === collections.ticket ? list(satori, collection) : comments;
+    const found = all.find((e) => e.uri === uri);
+
+    if (found === undefined) throw new Refusal(400, "RecordNotFound");
+    found.cid ??= `cid-${++count}`;
+
+    return found as Entry & { cid: string };
+  };
+
+  /** What a write does, once its token is checked. */
+  const write = (method: string, body: Sent): Record<string, unknown> => {
+    if (method === "org.tangled.review.submitPatch") {
+      const { ticket, base, head, sourceRepo, sourceBranch } = body.patch!;
+      const { value } = self(satori, collections.refs);
+      const refs = Buffer.from((value.refs as { $bytes: string }).$bytes, "base64").toString();
+
+      // The knot checks that a head it is told a branch of its own for is on that branch.
+      if (!refs.includes(`${head.oid} refs/heads/${sourceBranch}\n`))
+        throw new Refusal(400, "InvalidRequest");
+      submits(bot, Number(ticket), {
+        head: head.oid,
+        source: { repo: sourceRepo, branch: sourceBranch },
+        seconds: 1000 + ++count,
+      });
+      wrote.push(`round of #${ticket}: ${base.oid.slice(0, 4)}..${head.oid.slice(0, 4)}`);
+
+      return { uri: `at://${satori}/${collections.patch}/x`, cid: "x" };
+    }
+
+    const cid = `cid-${++count}`;
+
+    if (method === "com.atproto.repo.createRecord") {
+      const record = body.record!;
+      const subject = record.subject!;
+      const ticket = written(collections.ticket, subject.uri.split("/").at(-1)!);
+
+      if (subject.cid !== ticket.cid) throw new Refusal(400, "InvalidRequest");
+      const uri = `at://${satori}/${collections.comment}/3mcomment${count}`;
+      comments.push({ uri, cid, value: record });
+      wrote.push(`comment on #${ticket.uri.split("/").at(-1)}: ${record.body!.text}`);
+      moved(satori);
+
+      return { uri, cid };
+    }
+
+    const found = written(body.collection!, body.rkey!);
+
+    if (body.swapRecord !== found.cid) throw new Refusal(409, "InvalidSwap");
+    Object.assign(found, { cid, value: body.record! });
+    wrote.push(`edit of ${body.rkey}: ${body.record!.body!.text}`);
+    moved(satori);
+
+    return { uri: found.uri, cid };
+  };
+
+  /** Answers for the PDS, and for the knot what nothing was recorded for. */
+  const serve = (
+    method: string,
+    params: Answer["params"],
+    body: Sent | undefined,
+    token: string | undefined,
+  ): Record<string, unknown> => {
+    switch (method) {
+      case "com.atproto.server.createSession": {
+        logins++;
+
+        if (body?.password !== password) throw new Refusal(401, "AuthenticationRequired");
+        const accessJwt = `session-${logins}`;
+        sessions.add(accessJwt);
+
+        return { accessJwt, refreshJwt: "", handle: "calder.test", did: bot };
+      }
+
+      case "com.atproto.server.getServiceAuth": {
+        if (!sessions.has(token ?? "")) throw new Refusal(400, "ExpiredToken");
+        const minted = `${params.aud} ${params.lxm} ${++count}`;
+        tokens.add(minted);
+
+        return { token: minted };
+      }
+
+      case "com.atproto.repo.getRecord":
+        return written(params.collection!, params.rkey!) as unknown as Record<string, unknown>;
+
+      default:
+        // The knot takes a token once, for its repository and method.
+        if (!tokens.delete(token ?? "") || !token!.startsWith(`${body?.repo} ${method} `))
+          throw new Refusal(401, "AuthenticationRequired");
+
+        return write(method, body!);
+    }
+  };
+
   return {
     /** Each request, as `<method> <repo or uri>`. */
     asked,
     answers,
+    wrote,
+    comments,
+    failing,
+    logins: () => logins,
+    /** Ends Calder's sessions at the PDS, as their two hours do. */
+    expire: () => sessions.clear(),
     /** Changes a repository's settings, such as its spindle. */
     settle: (repo: string, settings: Readonly<Record<string, unknown>>) => {
       Object.assign(self(repo, collections.manifest).value, settings);
@@ -134,33 +322,7 @@ export const make = () => {
       moved(satori);
     },
     /** `by` submits a round to Satori's pull request `number`, `seconds` after #1's recorded round. */
-    submits: (
-      by: string,
-      number: number,
-      patch: {
-        readonly head: string;
-        readonly source?: { readonly repo: string; readonly branch: string };
-        readonly seconds?: number;
-      },
-    ) => {
-      const patches = list(satori, collections.patch);
-      const { source: _, ...value } = patches[0]!.value;
-
-      patches.push({
-        uri: `at://${satori}/${collections.patch}/${patch.head}`,
-        value: {
-          ...value,
-          ticket: String(number),
-          head: { $type: "org.tangled.git.oid", oid: patch.head },
-          ...(patch.source === undefined ? {} : { source: patch.source }),
-          createdAt: new Date(
-            Date.parse(value.createdAt as string) + (patch.seconds ?? 60) * 1000,
-          ).toISOString(),
-          "x-tngl-editor": by,
-        },
-      });
-      moved(satori);
-    },
+    submits,
     client: Layer.succeed(HttpClient.HttpClient)(
       HttpClient.make((request, url) =>
         Effect.sync(() => {
@@ -168,17 +330,46 @@ export const make = () => {
           const params = Object.fromEntries(url.searchParams);
           asked.push(`${method} ${params.repo ?? params.uri ?? ""}`.trim());
 
+          const respond = (status: number, body: unknown) =>
+            HttpClientResponse.fromWeb(request, Response.json(body, { status }));
+
           // Nothing was recorded for a pipeline at a revision a test made up.
           const answer =
             find(method, params) ??
             (params.path === ci ? find(entry, { repo: satori, ref: "main", path: ci }) : undefined);
 
-          if (answer === undefined) throw new Error(`nothing recorded for ${url.href}`);
+          if (answer !== undefined) return respond(answer.status, answer.body);
+          const when = failing.get(method);
+          failing.delete(method);
 
-          return HttpClientResponse.fromWeb(
-            request,
-            Response.json(answer.body, { status: answer.status }),
-          );
+          if (when === "busy") return respond(429, { error: "RateLimitExceeded" });
+
+          if (when === "changed")
+            for (const e of [...list(satori, collections.ticket), ...comments])
+              e.cid = `cid-${++count}`;
+
+          if (when === "before") return respond(502, { error: "UpstreamFailure" });
+
+          const body =
+            request.body._tag === "Uint8Array"
+              ? JSON.parse(new TextDecoder().decode(request.body.body))
+              : undefined;
+
+          try {
+            const done = serve(
+              method,
+              params,
+              body,
+              request.headers.authorization?.replace(/^Bearer /, ""),
+            );
+
+            return when === "after" ? respond(504, { error: "Timeout" }) : respond(200, done);
+          } catch (e) {
+            if (!(e instanceof Refusal))
+              throw new Error(`${request.method} ${url.href}`, { cause: e });
+
+            return respond(e.status, { error: e.error, message: "why" });
+          }
         }),
       ),
     ),
