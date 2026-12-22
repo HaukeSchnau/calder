@@ -23,8 +23,9 @@ import { dirname, join } from "node:path";
 import * as Exec from "#/Exec.ts";
 import { link } from "#/Gen.ts";
 import type { Regenerated } from "#/Protocol.ts";
+import * as Repo from "#/worker/Repo.ts";
 import { Config } from "./Config.ts";
-import { Hosting, type Repo } from "./Forge.ts";
+import { Hosting, type Repo as ForgeRepo } from "./Forge.ts";
 import { Projects } from "./Projects.ts";
 
 export class NoPipeline extends Schema.TaggedError<NoPipeline>("calder/NoPipeline")("NoPipeline", {
@@ -752,15 +753,7 @@ export const layer = Layer.effect(Mirror)(
             if (!(yield* hasPipeline(project, sha)))
               return yield* NoPipeline.make({ revision: sha });
             yield* extract(root, (scratch) =>
-              Exec.run([
-                "bash",
-                "-c",
-                `git --git-dir "$1" archive "$2" .calder | tar -x -C "$3"`,
-                "calder",
-                path(project),
-                sha,
-                scratch,
-              ]).pipe(
+              Repo.unpack(path(project), sha, ".calder", scratch).pipe(
                 Effect.provideService(Exec.SpawnerTag, spawner),
                 Effect.andThen(Effect.sync(() => groupReadable(scratch))),
               ),
@@ -837,7 +830,7 @@ export const layer = Layer.effect(Mirror)(
           .all()
           .filter((project) => existsSync(join(path(project.name), "HEAD")));
 
-        const named = (project: string, repo: Repo) =>
+        const named = (project: string, repo: ForgeRepo) =>
           hosting.urls(repo).map((url) => [url, path(project)] as const);
 
         // A repository's own project comes last and wins over one that had the repository before.

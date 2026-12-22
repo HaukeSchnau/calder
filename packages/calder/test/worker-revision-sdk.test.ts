@@ -5,7 +5,15 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Job as JobSpec } from "#/Protocol.ts";
@@ -26,7 +34,11 @@ describe("a revision's pipeline on an agent", () => {
 
       for (const d of [repo, join(repo, ".calder"), workspaces, before, after]) mkdirSync(d);
 
-      writeFileSync(join(repo, ".calder", "ci.ts"), "export default 1\n");
+      writeFileSync(join(repo, ".calder", "ci.ts"), 'export default "$Format:%H$"\n');
+      writeFileSync(
+        join(repo, ".gitattributes"),
+        "/* export-ignore\n/.calder/ci.ts export-subst\n",
+      );
 
       const git = (...args: Array<string>) =>
         execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", ...args], {
@@ -50,7 +62,13 @@ describe("a revision's pipeline on an agent", () => {
       const extract = (sdk: string) =>
         pipelineDir(spec, sdk).pipe(Effect.provideService(Job, self), Effect.provide(processes));
 
+      // What an extraction that missed ci.ts left.
+      mkdirSync(join(workspaces, ".revs", "app", spec.run.revision, ".calder"), {
+        recursive: true,
+      });
+
       const first = yield* extract(before);
+      expect(readFileSync(join(first, "ci.ts"), "utf8")).toBe('export default "$Format:%H$"\n');
       expect(readlinkSync(join(first, "node_modules"))).toBe(before);
 
       // Without the repository, a second extraction would fail: the copy is reused, only its link moves.
