@@ -105,7 +105,6 @@ const scheduler = (
           hasFile: unused,
           fullName: unused,
           pull: unused,
-          mergedPull: unused,
           mergePull: unused,
         }),
       ]),

@@ -131,7 +131,6 @@ const world = (pulls: ReadonlyArray<Pull>, headDelay: Duration.Input = 0) =>
             hasFile: unused,
             fullName: (repo) => Effect.succeed(repo),
             pull: unused,
-            mergedPull: unused,
             mergePull: unused,
           }),
         ),

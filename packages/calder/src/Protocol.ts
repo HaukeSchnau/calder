@@ -95,10 +95,18 @@ export const PlannedStep = Schema.Struct({
       inputs: Schema.Array(Schema.String),
       interpolates: Schema.Array(Schema.String),
       shards: Schema.NullOr(Schema.Number),
-      /** For a task with `each`: every file with its own key, and whether it runs even when that key passed. */
+      /**
+       * For a task with `each`: every file with its own key, whether it runs even when that key passed, and
+       * whether it may call the host's Nix, whose version then counts too. Older plans lack `nix`.
+       */
       each: Schema.NullOr(
         Schema.Array(
-          Schema.Struct({ file: Schema.String, key: Schema.String, always: Schema.Boolean }),
+          Schema.Struct({
+            file: Schema.String,
+            key: Schema.String,
+            always: Schema.Boolean,
+            nix: Schema.optional(Schema.Boolean),
+          }),
         ),
       ),
       /** The key of the prepared workspace the task starts from: its setup's, or (without one) a hash of manifests, lockfiles, patches, `.ci/`, `flake.lock` and the dev shell. */
@@ -456,6 +464,8 @@ export const JobEvent = Schema.Union([
   /** The task's final key, once interpolated values are known. */
   Schema.TaggedStruct("Key", { key: Schema.String }),
   Schema.TaggedStruct("Attempt", { attempt: Schema.Number, reason: Schema.String }),
+  /** What `nix --version` says where a task runs, before its command starts. */
+  Schema.TaggedStruct("Nix", { version: Schema.String }),
 ]);
 
 export type JobEvent = typeof JobEvent.Type;
@@ -672,7 +682,7 @@ export class WorkerRpcs extends RpcGroup.make(
  * controller computes every key. Changes an older worker only fails on, such as a ci.ts that needs a
  * newer SDK, need no bump: failed steps are not reused.
  */
-export const compatibility = 10;
+export const compatibility = 11;
 
 /**
  * Who a job runs as. Forks' pull requests get a pool of their own, so nothing a fork's job leaves in its

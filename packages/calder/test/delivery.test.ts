@@ -6,7 +6,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
-import { backoff, converge, tick } from "#/controller/Delivery.ts";
+import { backoff, converge, mergedPull, tick } from "#/controller/Delivery.ts";
 import { Gitea } from "#/controller/Gitea.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import { Projects } from "#/controller/Projects.ts";
@@ -18,8 +18,17 @@ vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
 const project = { name: "p", repo: "o/p", defaultBranch: "main", targets: null, secrets: {} };
 
-/** Gitea where merge `m1` is pull request 7, and a mirror whose history is m1 <- m2. */
-const fakes = (options: { readonly giteaDown?: { count: number } } = {}) => {
+/** Pull request 7 with the head `h7`, as its run in the journal. */
+const pullRun = insertRun("p-0", {
+  at: 0,
+  branch: "f",
+  sha: "h7",
+  event: '{"_tag":"PullRequest","number":7,"base":"main","head":"f","fork":false}',
+});
+
+/** A mirror whose history is m1 <- m2, where m1 merges `h7`. It fails to read the first `unread` commits. */
+const fakes = (options: { readonly unread?: number } = {}) => {
+  let unread = options.unread ?? 0;
   const comments: Array<{ pr: number; body: string; existing: number | null }> = [];
   const reruns: Array<string> = [];
   const history = ["m1", "m2"];
@@ -42,10 +51,6 @@ const fakes = (options: { readonly giteaDown?: { count: number } } = {}) => {
     } as unknown as Runs["Service"]),
     Layer.succeed(Gitea)({
       head: () => Effect.succeed("m2"),
-      mergedPull: (_repo: string, sha: string) =>
-        options.giteaDown !== undefined && options.giteaDown.count-- > 0
-          ? Effect.fail(new Error("502"))
-          : Effect.succeed(sha === "m1" ? 7 : null),
       comment: (_repo: string, pr: number, body: string, existing: number | null) =>
         Effect.sync(() => {
           comments.push({ pr, body, existing });
@@ -54,6 +59,12 @@ const fakes = (options: { readonly giteaDown?: { count: number } } = {}) => {
         }),
     } as unknown as Gitea["Service"]),
     Layer.succeed(Mirror)({
+      commit: (_project: string, sha: string) =>
+        Effect.suspend(() =>
+          unread-- > 0
+            ? Effect.fail(new Error("git failed"))
+            : Effect.succeed({ title: "title", parents: sha === "m1" ? ["m0", "h7"] : ["m0"] }),
+        ),
       between: (_project: string, from: string, to: string) =>
         Effect.succeed(
           history
@@ -78,6 +89,7 @@ describe("delivery", () => {
       const { comments, services } = fakes();
 
       return Effect.gen(function* () {
+        yield* pullRun;
         yield* insertRun("p-1", {
           at: 1,
           branch: "main",
@@ -167,10 +179,11 @@ describe("delivery", () => {
     }).pipe(Effect.provide(Layer.merge(layer, services)));
   });
 
-  it.effect("asks again after Gitea failed to answer which pull request a merge was", () => {
-    const { comments, services } = fakes({ giteaDown: { count: 1 } });
+  it.effect("looks again after the mirror failed to read a merge", () => {
+    const { comments, services } = fakes({ unread: 1 });
 
     return Effect.gen(function* () {
+      yield* pullRun;
       yield* insertRun("p-1", {
         at: 1,
         branch: "main",
@@ -202,7 +215,6 @@ describe("delivery", () => {
 
       // As a renamed repository answers: hummel's comments failed every minute for days.
       const refusing = {
-        mergedPull: () => Effect.succeed(7),
         comment: () =>
           Effect.suspend(() => {
             tried++;
@@ -219,6 +231,7 @@ describe("delivery", () => {
       } as unknown as Gitea["Service"];
 
       return Effect.gen(function* () {
+        yield* pullRun;
         yield* insertRun("p-1", {
           at: 1,
           branch: "main",
@@ -232,6 +245,62 @@ describe("delivery", () => {
         expect(tried).toBe(tries);
       }).pipe(Effect.provide(Layer.merge(layer, services)));
     },
+  );
+});
+
+describe("mergedPull", () => {
+  const commits: Record<
+    string,
+    { readonly title: string; readonly parents: ReadonlyArray<string> }
+  > = {
+    merge: { title: "Merge pull request 'a' (#7) from f into main", parents: ["m0", "h7"] },
+    train: { title: "Merge #8 (h8) in a train on m0", parents: ["merge", "h8"] },
+    h9: { title: "a (#7)", parents: ["m0"] },
+    squash: { title: "a (#7)", parents: ["m0"] },
+    foreign: { title: "a (#4711)", parents: ["m0"] },
+    other: { title: "Merge branch 'g'", parents: ["m0", "h10"] },
+    unknown: { title: "Merge pull request 'a' (#11) from h into main", parents: ["m0", "h11"] },
+    direct: { title: "a", parents: ["m0"] },
+  };
+
+  const mirror = Layer.succeed(Mirror)({
+    commit: (_project: string, sha: string) => Effect.succeed(commits[sha]),
+  } as unknown as Mirror["Service"]);
+
+  it.effect.each([
+    ["a merge", "merge", 7],
+    ["a train, whose tip merges its last member", "train", 8],
+    ["a fast-forward to a head whose title names another", "h9", 9],
+    ["a squash", "squash", 7],
+    ["a commit that names a pull request the journal doesn't know", "foreign", null],
+    ["a merge of a head whose pull request goes into another branch", "other", null],
+    ["a merge of a pull request that never had a run", "unknown", null],
+    ["a direct push", "direct", null],
+  ] as const)("finds the pull request of %s", ([, sha, pr]) =>
+    Effect.gen(function* () {
+      for (const [i, [number, base]] of (
+        [
+          [7, "main"],
+          [8, "main"],
+          [9, "main"],
+          [10, "next"],
+        ] as const
+      ).entries()) {
+        yield* insertRun(`p-${i}`, {
+          at: i,
+          sha: `h${number}`,
+          event: JSON.stringify({ _tag: "PullRequest", number, base, head: "f", fork: false }),
+        });
+      }
+
+      // A second pull request with the head of the first, which Gitea doesn't name.
+      yield* insertRun("p-9", {
+        at: 9,
+        sha: "h7",
+        event: '{"_tag":"PullRequest","number":12,"base":"main","head":"g","fork":false}',
+      });
+      expect(yield* mergedPull(project, sha)).toBe(pr);
+    }).pipe(Effect.provide(Layer.merge(layer, mirror))),
   );
 });
 
@@ -364,23 +433,16 @@ describe("converge", () => {
       const { comments, services } = fakes();
 
       return Effect.gen(function* () {
+        yield* pullRun;
         yield* insertRun("p-1", {
           at: 1,
           branch: "main",
-          sha: "m2",
+          sha: "m1",
           status: "failed",
           planned: true,
         });
         yield* insertStep("p-1", "deploy", { status: "failed" });
-        yield* Effect.provideService(tick(10), Gitea, {
-          mergedPull: () => Effect.succeed(7),
-          comment: (_repo: string, pr: number, body: string, existing: number | null) =>
-            Effect.sync(() => {
-              comments.push({ pr, body, existing });
-
-              return existing ?? 100;
-            }),
-        } as unknown as Gitea["Service"]);
+        yield* tick(10);
         const sql = yield* SqlClient.SqlClient;
         yield* sql`update runs set status = 'passed', finished_at = 20, retries = 1 where id = 'p-1'`;
         yield* tick(30);

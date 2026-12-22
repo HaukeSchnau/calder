@@ -90,6 +90,27 @@ describe("Imports", () => {
     }),
   );
 
+  it.effect("tells the files that name a Nix command from those that only mention Nix", () =>
+    Effect.gen(function* () {
+      const calls = {
+        "eval.ts": `Exec.run(["nix", "--version"])`,
+        "store.ts": `spawnSync("nix-store", ["--realise"])`,
+        "script.ts": "execSync(`nix build .#app`)",
+        "path.ts": `const bin = "/run/current-system/sw/bin/nix"`,
+      };
+
+      const mentions = {
+        "docs.ts": `// runs nix eval, see https://nix.dev\nconst dir = "/nix/store"`,
+        "name.ts": `import { a } from "nix-darwin"\nconst file = "flake.nix"`,
+      };
+
+      const graph = yield* graphOf(memoryRepo({ ...calls, ...mentions }), []);
+      const files = [...Object.keys(calls), ...Object.keys(mentions)];
+      yield* graph.closure(files, { aliases: {}, types: false });
+      expect(files.filter(graph.nix)).toEqual(Object.keys(calls));
+    }),
+  );
+
   it.effect("finds a package's data files, without code or docs", () =>
     Effect.gen(function* () {
       const graph = yield* graphOf(fixture);

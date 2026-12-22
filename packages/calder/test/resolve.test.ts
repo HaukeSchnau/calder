@@ -112,6 +112,34 @@ describe("resolve", () => {
     }),
   );
 
+  it.effect("marks the test files that call Nix, also through what they import", () =>
+    Effect.gen(function* () {
+      const files = task(
+        yield* plan(
+          {
+            ...app,
+            "src/nix.ts": `export const version = () => run(["nix", "--version"])`,
+            "src/b.ts": `export { version } from "./nix"`,
+            "src/b.test.ts": `import { version } from "./b"`,
+          },
+          [
+            Task.make("test", {
+              each: Files.imports("src/*.test.ts"),
+              run: ({ files }) => cmd`vitest run ${files}`,
+              report: Report.junit("junit.xml"),
+            }),
+          ],
+        ),
+        "test",
+      ).each!;
+
+      expect(files.map((e) => [e.file, e.nix])).toEqual([
+        ["src/a.test.ts", undefined],
+        ["src/b.test.ts", true],
+      ]);
+    }),
+  );
+
   it.effect(
     "a step carries its timeout where the worker applies it: builds, tasks and actions",
     () =>

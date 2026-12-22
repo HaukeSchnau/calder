@@ -183,6 +183,29 @@ export const converge = (project: Project, now: number) =>
   });
 
 /**
+ * The pull request into the default branch that its commit `sha` merged, as git and the journal know it. A
+ * fast-forward lands the pull request's head itself, a merge has it as its second parent, also of a train's
+ * last member, and Gitea ends a squash's title with the number. Null for a direct push, and for a pull request
+ * that never had a run.
+ */
+export const mergedPull = (project: Project, sha: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const mirror = yield* Mirror;
+    const { parents, title } = yield* mirror.commit(project.name, sha);
+    const squashed = / \(#(\d+)\)$/.exec(title)?.[1] ?? null;
+
+    // Of two pull requests with one head, Gitea names the older as merged.
+    const [run] = yield* sql<{ pr: number }>`select pr from runs
+      where project = ${project.name} and json_extract(event, '$._tag') = 'PullRequest'
+        and json_extract(event, '$.base') = ${project.defaultBranch}
+        and (sha in (${sha}, ${parents[1] ?? null}) or pr = ${squashed})
+      order by sha = ${sha} desc, pr limit 1`;
+
+    return run?.pr ?? null;
+  });
+
+/**
  * Comments on a merged pull request whose run on the default branch failed, so "merged" doesn't read as
  * "shipped", and edits the comment once a run that includes the merge passes.
  */
@@ -214,11 +237,11 @@ export const tick = (now: number, looked: Set<string> = new Set()) =>
           order by created_at`;
 
         for (const run of failed) {
-          // A direct push has no pull request to tell, and asking Gitea once per run is enough.
+          // A direct push has no pull request to tell, and looking once per run is enough.
           if (looked.has(run.id)) continue;
           yield* Effect.gen(function* () {
             if (yield* shipped(run.sha)) return;
-            const pr = yield* gitea.mergedPull(project.repo, run.sha);
+            const pr = yield* mergedPull(project, run.sha);
 
             if (pr === null) {
               looked.add(run.id);

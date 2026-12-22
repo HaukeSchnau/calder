@@ -26,6 +26,10 @@ const urlImport = /new\s+URL\s*\(\s*["']([^"'\n]+)["']\s*,\s*import\.meta\.url\s
 const globImport = /import\.meta\.glob(?:Eager)?\s*\(\s*["']([^"'\n]+)["']/g;
 const computedImport = /(?:^|[^\w$.])import\s*\(\s*(?!["'])/;
 
+/** A string or path that names one of Nix's commands, such as `"nix"`, `'nix eval` or `bin/nix-store"`. */
+const nixCommand =
+  /["'`/]nix(?:-(?:build|channel|collect-garbage|copy-closure|daemon|env|hash|instantiate|prefetch-url|shell|store))?["'`\s]/;
+
 type Imports = Extract<Files.Files, { readonly _tag: "Imports" }>;
 
 type Aliases = Imports["aliases"];
@@ -254,6 +258,7 @@ export const make = (repo: Repo, workspace: ReadonlyArray<string>) =>
         readonly urls: ReadonlyArray<string>;
         readonly computed: boolean;
         readonly always: boolean;
+        readonly nix: boolean;
       }
     >();
 
@@ -274,6 +279,7 @@ export const make = (repo: Repo, workspace: ReadonlyArray<string>) =>
         urls,
         computed: computedImport.test(source),
         always: /^\s*(?:\/\/|\/?\*)\s*calder:\s*always\b/m.test(source),
+        nix: nixCommand.test(source),
       };
     };
 
@@ -476,6 +482,8 @@ export const make = (repo: Repo, workspace: ReadonlyArray<string>) =>
       data,
       /** Whether the file asks to run every time: a comment line starting with `calder: always`. */
       always: (path: string) => scanned.get(path)?.always === true,
+      /** Whether the file names a Nix command, which it may run from the host's PATH. */
+      nix: (path: string) => scanned.get(path)?.nix === true,
     };
   });
 

@@ -143,6 +143,7 @@ export const event = (redact: (text: string) => string, event: JobEvent): JobEve
     case "Activity":
     case "Attempt":
     case "Key":
+    case "Nix":
       return event;
   }
 };

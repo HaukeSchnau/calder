@@ -261,6 +261,8 @@ export interface Drive {
   readonly evaluator?: boolean;
   /** The agents that take tasks, read anew whenever the controller looks; none by default. */
   readonly agents?: () => ReadonlyArray<AgentUsage>;
+  /** The agent that takes each step's job that goes to one, always `agent` by default. */
+  readonly agentOf?: (step: string) => string;
   /** How agents hold memory for a build's `reserve` (Agents `hold`); granted at once by default. */
   readonly hold?: Agents["Service"]["hold"];
   /**
@@ -349,6 +351,7 @@ export const drive = ({
   statusDelay = () => undefined,
   evaluator = false,
   agents: taskAgents = () => [],
+  agentOf = () => "agent",
   hold,
   takes = () => Effect.succeed(true),
   rouseAfterStart = "0 millis",
@@ -840,6 +843,7 @@ export const drive = ({
             changeId: null,
             timestamp: 2,
             tree: "tree",
+            parents: [],
           }),
         between: unused,
         contains: (_project, revision, commit) =>
@@ -885,7 +889,6 @@ export const drive = ({
         hasFile: unused,
         fullName: unused,
         pull: unused,
-        mergedPull: unused,
         mergePull: unused,
         openPulls: unused,
         closedPulls: unused,
@@ -1012,8 +1015,8 @@ export const drive = ({
                 Effect.orDie,
               );
 
-              // Every job that goes to an agent goes to the same one.
-              if (options.agent === true) yield* options.onAgent?.("agent") ?? Effect.void;
+              if (options.agent === true)
+                yield* options.onAgent?.(agentOf(job.step)) ?? Effect.void;
             }
 
             if (options.large === true) large.push(jobs.at(-1) ?? "plan");

@@ -304,7 +304,6 @@ const setup = (
             repos: unused,
             hasFile: unused,
             fullName: unused,
-            mergedPull: unused,
             openPulls: unused,
             closedPulls: unused,
           }),

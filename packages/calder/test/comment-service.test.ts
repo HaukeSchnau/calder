@@ -85,7 +85,6 @@ const setup = (accept: (body: string) => Effect.Effect<void> = () => Effect.void
               hasFile: unused,
               fullName: unused,
               pull: unused,
-              mergedPull: unused,
               mergePull: unused,
               openPulls: unused,
               closedPulls: unused,
