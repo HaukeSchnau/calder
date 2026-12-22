@@ -255,8 +255,8 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   `ELIFECYCLE`, just's `Recipe ... failed`, `exit status N`) don't count as the last line.
 - **action** (`Action.make`): Effect code with side effects. `needs` are the steps whose values the
   body reads, `after` the steps that must pass first, `grants` what it may do (`deploy`, `secrets`).
-  Pull-request rules refuse steps with grants. Actions with grants also wait for the checks branch
-  protection requires (`calder/<step>`).
+  Pull-request rules refuse steps with grants. Calder doesn't read branch protection's required checks: a
+  deploy that must wait for a check names it in `after`.
 - **deploy** (`Deploy.host`, `Deploy.promote`): makes a host run the output of a build, such as its NixOS
   toplevel, through the agent on that host. The controller's config (`agents.deploys`) names, per host, the
   agent that deploys it and the projects that may; only their default branch's runs deploy, and a deploy of

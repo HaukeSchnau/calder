@@ -1420,11 +1420,6 @@ mark {
   stroke-width: 1.15;
   stroke-dasharray: 3 3;
 }
-.edges path.required {
-  stroke: #6a6e79;
-  stroke-width: 1.5;
-  stroke-dasharray: 4 3;
-}
 .edges path.exit {
   stroke: #5d616c;
   stroke-width: 1.15;
@@ -1446,8 +1441,7 @@ mark {
 .edges path.hot {
   stroke: #a4a8b2;
 }
-.edges path.after.hot,
-.edges path.required.hot {
+.edges path.after.hot {
   stroke: #8a8e99;
 }
 .edges path.live.hot {
@@ -1518,34 +1512,7 @@ mark {
 .gn.s-running.sel {
   border-color: #a4a8b3;
 }
-.gg {
-  position: absolute;
-  border: 1px solid var(--rule-2);
-  border-radius: 6px;
-  background: color-mix(in oklab, var(--raise) 60%, var(--bg));
-}
-.gg.s-failed {
-  border-color: color-mix(in oklab, var(--bad) 45%, var(--rule-2));
-}
-.gh {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  height: 30px;
-  padding: 0 10px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink-2);
-  border-bottom: 1px solid var(--rule);
-}
-.gh .mt {
-  font-weight: 500;
-}
 .gr {
-  position: absolute;
-  left: 0;
-  right: 0;
-  height: 28px;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -1572,36 +1539,6 @@ mark {
   display: flex;
   width: 10px;
   flex: none;
-}
-.gr .trk {
-  position: relative;
-  width: 40px;
-  height: 3px;
-  border-radius: 1.5px;
-  background: #2a2c33;
-  flex: none;
-}
-.gr .trk i {
-  position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  border-radius: 1.5px;
-  background: #6a6e79;
-  max-width: 100%;
-}
-.gr .trk i.run {
-  background: var(--heat);
-}
-.gr .trk i.failed {
-  background: var(--bad);
-}
-.gr .trk b {
-  position: absolute;
-  top: -2px;
-  width: 1px;
-  height: 7px;
-  background: var(--ink-3);
 }
 .gn .prog {
   position: absolute;
@@ -1649,11 +1586,6 @@ mark {
   stroke-width: 1.15;
   stroke-dasharray: 3 3;
 }
-.lg-required {
-  stroke: #6a6e79;
-  stroke-width: 1.5;
-  stroke-dasharray: 4 3;
-}
 .lg-exit {
   stroke: #5d616c;
   stroke-width: 1.15;
@@ -1676,12 +1608,6 @@ mark {
   border-top: 1px solid var(--rule);
 }
 .graph-list > .gr:first-child {
-  border-top: 0;
-}
-.graph-list .gl-group {
-  border-bottom: 1px solid var(--rule-2);
-}
-.graph-list .gl-group + .gr {
   border-top: 0;
 }
 
@@ -1787,10 +1713,6 @@ mark {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-}
-.req {
-  font-size: 11.5px;
-  color: var(--ink-3);
 }
 .iacts {
   display: flex;

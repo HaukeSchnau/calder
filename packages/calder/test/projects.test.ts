@@ -19,7 +19,6 @@ const gitea = (
 ) =>
   Layer.succeed(Gitea)({
     status: unused,
-    requiredChecks: unused,
     head: unused,
     pullTitle: unused,
     comment: unused,

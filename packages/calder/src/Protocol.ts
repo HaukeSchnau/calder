@@ -39,7 +39,6 @@ export const PlannedStep = Schema.Struct({
   needs: Schema.Array(Schema.String),
   exits: Schema.Array(Schema.String),
   after: Schema.Array(Schema.String),
-  required: Schema.Array(Schema.String),
   /**
    * The steps among `after` on this one's critical path (a task's `gate`). Older plans lack it, and
    * older controllers order by `after` alone.
@@ -309,7 +308,6 @@ export type Outcome = typeof Outcome.Type;
 
 export const PlanJob = Schema.TaggedStruct("Plan", {
   run: RunInfo,
-  requiredChecks: Schema.Array(Schema.String),
   /**
    * The newest plan of another commit with the same root tree, from a run this one may reuse (Rows.ts
    * `earlierPlan`), whose derivations the plan takes unless they mention that commit.

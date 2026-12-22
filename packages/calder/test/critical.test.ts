@@ -11,7 +11,6 @@ const p = (name: string, fields: Partial<PlannedStep>): PlannedStep => ({
   needs: [],
   exits: [],
   after: [],
-  required: [],
   target: true,
   neverReuse: false,
   detail: name,

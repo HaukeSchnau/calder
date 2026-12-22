@@ -79,7 +79,6 @@ const setup = (accept: (body: string) => Effect.Effect<void> = () => Effect.void
                   Effect.sync(() => (posted.push(body), posted.length)),
                 ),
               status: unused,
-              requiredChecks: unused,
               head: unused,
               pullTitle: unused,
               repos: unused,

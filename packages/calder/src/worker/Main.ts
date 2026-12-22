@@ -73,7 +73,6 @@ export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
 
     const planned = yield* Calder.plan(project, spec.run.event, {
       unchanged,
-      requiredChecks: spec.requiredChecks,
       trust: spec.run.trust,
     });
 

@@ -145,6 +145,12 @@ describe("a trusted run's plan", () => {
         unplanned: true,
         // main stops being the default branch while the plan job waits.
         defaultBranchLater: "trunk",
+        // No longer the default branch's, the push plans because a push rule names main.
+        seed: Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql`insert into pipeline_pushes (project, tree, branches) values ('app', 'tree', '["main"]')`,
+        ),
         read: Effect.flatMap(
           SqlClient.SqlClient,
           (sql) => sql`select provenance from run_plans where run_id = 'app-2'`,

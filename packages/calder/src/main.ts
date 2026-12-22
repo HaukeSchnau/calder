@@ -355,10 +355,6 @@ const plan = Command.make(
       ),
       Flag.withDefault("push:main"),
     ),
-    required: Flag.String("required").pipe(
-      Flag.withDescription("Checks branch protection requires, comma-separated, such as calder/qa"),
-      Flag.optional,
-    ),
     json: Flag.Boolean("json").pipe(
       Flag.withDescription(
         "Print the plan as JSON, such as for the checks a branch protection should require",
@@ -366,7 +362,7 @@ const plan = Command.make(
       Flag.withDefault(false),
     ),
   },
-  ({ dir, event, required, json }) =>
+  ({ dir, event, json }) =>
     Effect.gen(function* () {
       const parsed = yield* Cli.parseEvent(event);
       const pipelineDir = resolve(dir, ".calder");
@@ -375,25 +371,17 @@ const plan = Command.make(
       if (existsSync(pipelineDir)) Gen.linkCheckout(pipelineDir);
       const project = yield* Load.project(pipelineDir);
 
-      const requiredChecks = Option.match(required, {
-        onNone: () => [],
-        onSome: (r) => r.split(","),
-      });
-
-      const planned = yield* Calder.plan(project, parsed, { requiredChecks });
+      const planned = yield* Calder.plan(project, parsed);
 
       if (json) {
-        const steps = planned.steps.map(
-          ({ kind, name, target, needs, after, exits, required }) => ({
-            kind,
-            name,
-            target,
-            needs,
-            after,
-            exits,
-            required,
-          }),
-        );
+        const steps = planned.steps.map(({ kind, name, target, needs, after, exits }) => ({
+          kind,
+          name,
+          target,
+          needs,
+          after,
+          exits,
+        }));
 
         yield* Console.log(
           JSON.stringify(
@@ -414,9 +402,7 @@ const plan = Command.make(
         const deps = [
           ...step.needs.map((n) => `needs ${n}`),
           ...step.exits.map((n) => `exit ${n}`),
-          ...step.after.map((n) =>
-            step.required.includes(n) ? `after ${n} (required)` : `after ${n}`,
-          ),
+          ...step.after.map((n) => `after ${n}`),
         ];
 
         yield* Console.log(

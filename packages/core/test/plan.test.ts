@@ -18,7 +18,7 @@ import {
   Task,
   cmd,
 } from "#/index.ts";
-import { comment, flake, gate, preview, project, promote, qa, release, smoke } from "./fixtures.ts";
+import { comment, flake, gate, project, promote, qa, release, smoke } from "./fixtures.ts";
 
 const names = (plan: Calder.Plan) => plan.steps.map((s) => s.name);
 
@@ -91,29 +91,6 @@ describe("Calder.plan", () => {
       expect(plan.needs(promote)).toEqual([release]);
       expect(plan.waitsFor(promote)).toEqual(expect.arrayContaining([qa, gate]));
       expect(names(plan).indexOf("promote")).toBe(names(plan).length - 1);
-    }),
-  );
-
-  it.effect("branch protection adds required checks to steps with grants", () =>
-    Effect.gen(function* () {
-      const plan = yield* Calder.plan(project, Event.push("main"), {
-        requiredChecks: ["calder/smoke"],
-      });
-
-      expect(plan.get(promote)?.required).toEqual(["smoke"]);
-      expect(plan.runs(smoke)).toBe(true);
-      expect(plan.runs(preview)).toBe(true);
-    }),
-  );
-
-  it.effect("required checks Calder doesn't report are a plan error", () =>
-    Effect.gen(function* () {
-      const exit = yield* Effect.exit(
-        Calder.plan(project, Event.push("main"), { requiredChecks: ["CI / lint (pull_request)"] }),
-      );
-
-      expect(Exit.isFailure(exit)).toBe(true);
-      expect(String(exit)).toContain("required checks must be calder/<step>");
     }),
   );
 

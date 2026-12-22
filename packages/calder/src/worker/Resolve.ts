@@ -2870,7 +2870,6 @@ export const resolve = (
             needs: [...p.needs, ...(uses.get(p.name) ?? []).filter((n) => !p.needs.includes(n))],
             exits: p.exits,
             after: p.after,
-            required: p.required,
             ...(p.gates.length === 0 ? {} : { gates: p.gates }),
             target: p.target,
             neverReuse: p.neverReuse || (def._tag === "Task" && def.reuse === "never"),

@@ -1,11 +1,10 @@
 // Layered layout for a run's step graph. Columns come from the longest path over needs, after and
-// exits; steps without any edge wrap into a grid. Steps that some step requires through branch protection collapse into one "Required
-// checks" group, as in the prototype, so their gate edges merge into one. Within a column, nodes
-// follow the average height of what feeds them, so a chain of values runs on one straight row.
+// exits; steps without any edge wrap into a grid. Within a column, nodes follow the average height
+// of what feeds them, so a chain of values runs on one straight row.
 
 import type { Domain } from "@calder-ci/api";
 
-export type EdgeKind = "needs" | "after" | "required" | "exit";
+export type EdgeKind = "needs" | "after" | "exit";
 
 export interface Box {
   readonly x: number;
@@ -15,7 +14,6 @@ export interface Box {
 }
 
 export interface Edge {
-  /** Graph nodes, where the group stands for its members. */
   readonly from: string;
   readonly to: string;
   readonly kind: EdgeKind;
@@ -26,14 +24,10 @@ export interface Layout {
   readonly width: number;
   readonly height: number;
   readonly boxes: ReadonlyMap<string, Box>;
-  readonly group: { readonly box: Box; readonly members: ReadonlyArray<string> } | null;
   readonly edges: ReadonlyArray<Edge>;
 }
 
-export const GROUP = "@required";
 export const NODE_H = 44;
-export const ROW_H = 28;
-export const HEAD_H = 30;
 const GAP_X = 44;
 const GAP_Y = 14;
 const R = 6;
@@ -43,7 +37,7 @@ export const shapeKey = (steps: ReadonlyArray<Domain.StepRun>) =>
   steps
     .map(
       (s) =>
-        `${s.name}|${s.needs.join(",")}|${s.after.join(",")}|${s.exits.join(",")}|${s.required.join(",")}|${s.shards ?? ""}`,
+        `${s.name}|${s.needs.join(",")}|${s.after.join(",")}|${s.exits.join(",")}|${s.shards ?? ""}`,
     )
     .join("\n");
 
@@ -51,16 +45,7 @@ const textWidth = (s: string) => s.length * 7 + 70;
 
 export function layout(steps: ReadonlyArray<Domain.StepRun>): Layout {
   const names = new Set(steps.map((s) => s.name));
-  const required = [...new Set(steps.flatMap((s) => s.required))].filter((n) => names.has(n));
-
-  const members =
-    required.length >= 2 ? steps.map((s) => s.name).filter((n) => required.includes(n)) : [];
-
-  const port = (name: string) => (members.includes(name) ? GROUP : name);
-
-  const nodes: Array<string> = [];
-
-  for (const s of steps) if (!nodes.includes(port(s.name))) nodes.push(port(s.name));
+  const nodes = [...names];
 
   const links: Array<{ from: string; to: string; kind: EdgeKind }> = [];
   const seen = new Set<string>();
@@ -75,14 +60,11 @@ export function layout(steps: ReadonlyArray<Domain.StepRun>): Layout {
     for (const [kind, deps] of groups) {
       for (const dep of deps) {
         if (!names.has(dep)) continue;
-        const from = port(dep);
-        const to = port(s.name);
-        const k: EdgeKind = kind === "after" && s.required.includes(dep) ? "required" : kind;
-        const id = `${from}>${to}:${k}`;
+        const id = `${dep}>${s.name}:${kind}`;
 
-        if (from === to || seen.has(id)) continue;
+        if (dep === s.name || seen.has(id)) continue;
         seen.add(id);
-        links.push({ from, to, kind: k });
+        links.push({ from: dep, to: s.name, kind });
       }
     }
   }
@@ -141,13 +123,10 @@ export function layout(steps: ReadonlyArray<Domain.StepRun>): Layout {
   const label = (n: string) => steps.find((s) => s.name === n);
 
   const widthOf = (n: string) => {
-    if (n === GROUP) return Math.max(256, ...members.map((m) => textWidth(m) + 96));
     const s = label(n);
 
     return Math.min(240, Math.max(140, textWidth(n) + (s?.shards ? 24 : 0)));
   };
-
-  const heightOf = (n: string) => (n === GROUP ? HEAD_H + members.length * ROW_H + 6 : NODE_H);
 
   const boxes = new Map<string, Box>();
   let x = 0;
@@ -159,23 +138,21 @@ export function layout(steps: ReadonlyArray<Domain.StepRun>): Layout {
     const placed: Array<{ n: string; y: number; desired: number | null }> = [];
 
     for (const n of col) {
-      const h = heightOf(n);
-
       const ps = (preds.get(n) ?? [])
         .map((p) => boxes.get(p))
         .filter((b): b is Box => b !== undefined);
 
       const desired = ps.length
-        ? ps.reduce((a, b) => a + b.y + b.h / 2, 0) / ps.length - h / 2
+        ? ps.reduce((a, b) => a + b.y + b.h / 2, 0) / ps.length - NODE_H / 2
         : null;
 
       const y = Math.max(desired ?? stack, bottom + GAP_Y);
       placed.push({ n, y, desired });
-      bottom = y + h;
+      bottom = y + NODE_H;
       stack = bottom + GAP_Y;
     }
 
-    for (const p of placed) boxes.set(p.n, { x, y: p.y, w, h: heightOf(p.n) });
+    for (const p of placed) boxes.set(p.n, { x, y: p.y, w, h: NODE_H });
     x += w + GAP_X;
   }
 
@@ -202,14 +179,6 @@ export function layout(steps: ReadonlyArray<Domain.StepRun>): Layout {
     }
   }
 
-  const groupBox = boxes.get(GROUP);
-
-  if (groupBox) {
-    members.forEach((m, i) =>
-      boxes.set(m, { x: groupBox.x, y: groupBox.y + HEAD_H + i * ROW_H, w: groupBox.w, h: ROW_H }),
-    );
-  }
-
   const solid = nodes.map((n) => boxes.get(n)).filter((b): b is Box => b !== undefined);
   // Each source in a column gets its own vertical lane, so trunks of different sources never merge.
   const lanes = new Map<string, number>();
@@ -232,7 +201,6 @@ export function layout(steps: ReadonlyArray<Domain.StepRun>): Layout {
     width: Math.max(0, ...all.map((b) => b.x + b.w)),
     height: Math.max(0, ...all.map((b) => b.y + b.h)),
     boxes,
-    group: groupBox ? { box: groupBox, members } : null,
     edges,
   };
 }

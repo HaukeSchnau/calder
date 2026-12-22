@@ -1236,7 +1236,6 @@ export const simulate = (scenario: Scenario) =>
                 return delay === "never" ? Effect.never : Effect.sleep(delay);
               }),
             ),
-          requiredChecks: () => Effect.succeed([]),
           head: () =>
             alive(
               Effect.suspend(() => {

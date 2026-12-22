@@ -79,7 +79,7 @@ const step = (name: string) =>
     files: null,
   }) as Job;
 
-const plan = { _tag: "Plan", run, requiredChecks: [] } as Job;
+const plan = { _tag: "Plan", run } as Job;
 
 /**
  * m1 takes darwin jobs, and `placed` completes once it took `darwin` of them; no agent of another platform

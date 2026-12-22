@@ -13,13 +13,6 @@ import * as Trust from "./Trust.ts";
 
 export type StatusState = "pending" | "success" | "error" | "failure" | "warning";
 
-const Protection = Schema.Struct({
-  rule_name: Schema.optional(Schema.String),
-  branch_name: Schema.optional(Schema.String),
-  enable_status_check: Schema.optional(Schema.Boolean),
-  status_check_contexts: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
-});
-
 const Branch = Schema.Struct({ commit: Schema.Struct({ id: Schema.String }) });
 const Comment = Schema.Struct({ id: Schema.Number });
 const Pull = Schema.Struct({ title: Schema.String });
@@ -88,10 +81,6 @@ export interface Closing {
   readonly closedAt: number;
 }
 
-const matches = (pattern: string, branch: string) =>
-  pattern === branch ||
-  new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`).test(branch);
-
 /** The parts of Gitea's API Calder uses, as the `calder` bot user. */
 export class Gitea extends Context.Service<
   Gitea,
@@ -107,7 +96,6 @@ export class Gitea extends Context.Service<
         readonly targetUrl: string;
       },
     ) => Effect.Effect<void, HttpClientError.HttpClientError>;
-    readonly requiredChecks: (repo: string, branch: string) => Effect.Effect<ReadonlyArray<string>>;
     readonly head: (repo: string, branch: string) => Effect.Effect<string>;
     readonly pullTitle: (repo: string, number: number) => Effect.Effect<string | null>;
     /** Posts a comment, or edits `existing`, or posts a new one when `existing` is gone. Returns its id. */
@@ -257,19 +245,6 @@ export const layer = Layer.effect(Gitea)(
               return Effect.logWarning(`Gitea refused a status for ${repo}@${sha}`, e);
             },
           ),
-        ),
-      requiredChecks: (repo, branch) =>
-        get(`/repos/${repo}/branch_protections`, Schema.Array(Protection)).pipe(
-          Effect.map((rules) =>
-            rules
-              .filter(
-                (r) =>
-                  r.enable_status_check === true &&
-                  matches(r.rule_name ?? r.branch_name ?? "", branch),
-              )
-              .flatMap((r) => r.status_check_contexts ?? []),
-          ),
-          Effect.orDie,
         ),
       head: (repo, branch) =>
         get(`/repos/${repo}/branches/${encodeURIComponent(branch)}`, Branch).pipe(

@@ -998,7 +998,6 @@ export const layerCore = Layer.effectContext(
                         {
                           _tag: "Plan",
                           run: runInfo(run, pipelineDir.dir),
-                          requiredChecks: [],
                           rules: true,
                         },
                         { pool, onEvent: log },
@@ -1035,15 +1034,9 @@ export const layerCore = Layer.effectContext(
           }
         }
 
-        const required =
-          taken === undefined && run.trust === "trusted" && run.branch !== null
-            ? yield* gitea.requiredChecks(repoOf(run.project), run.branch)
-            : [];
-
         const job: Job = {
           _tag: "Plan",
           run: runInfo(run, pipelineDir.dir),
-          requiredChecks: required,
           earlier: handed,
         };
 
@@ -6310,7 +6303,6 @@ export const layerCore = Layer.effectContext(
                 {
                   _tag: "Plan",
                   run: info,
-                  requiredChecks: [],
                   earlier: null,
                   records,
                   audit: true,
