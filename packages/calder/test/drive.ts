@@ -837,6 +837,7 @@ export const drive = ({
             changeId: null,
             timestamp: 2,
             tree: "tree",
+            parents: [],
           }),
         between: unused,
         contains: (_project, revision, commit) =>
@@ -888,7 +889,6 @@ export const drive = ({
         hasFile: unused,
         fullName: unused,
         pull: unused,
-        mergedPull: unused,
         mergePull: unused,
         openPulls: unused,
         closedPulls: unused,

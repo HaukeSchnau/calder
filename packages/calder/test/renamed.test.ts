@@ -48,7 +48,6 @@ const world = Effect.gen(function* () {
           pullTitle: unused,
           comment: unused,
           pull: unused,
-          mergedPull: unused,
           mergePull: unused,
           closedPulls: unused,
         }),
