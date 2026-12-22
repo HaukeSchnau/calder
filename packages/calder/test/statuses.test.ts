@@ -41,7 +41,6 @@ describe("the status outbox", () => {
               return Effect.void;
             }),
           head: unused,
-          pullTitle: unused,
           comment: unused,
           repos: unused,
           hasFile: unused,

@@ -70,6 +70,65 @@ describe("Gitea", () => {
   );
 });
 
+describe("a pull request as Gitea answers for it", () => {
+  const read = (answer: object) =>
+    Effect.gen(function* () {
+      const client = HttpClient.make((request) =>
+        Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response(
+              JSON.stringify({
+                title: "a change",
+                state: "closed",
+                merged: false,
+                head: {
+                  ref: "feature",
+                  label: "feature",
+                  sha: "head",
+                  repo: { full_name: "o/app" },
+                },
+                base: { ref: "main", repo: { full_name: "o/app" } },
+                ...answer,
+              }),
+            ),
+          ),
+        ),
+      );
+
+      const gitea = yield* Effect.provide(
+        Effect.service(Gitea),
+        layer.pipe(
+          Layer.provide(Layer.mergeAll(config(), Layer.succeed(HttpClient.HttpClient)(client))),
+        ),
+      );
+
+      return yield* gitea.pull("o/app", 7);
+    });
+
+  it.effect("is open, closed or merged, and a fork's when its head's repository is another", () =>
+    Effect.gen(function* () {
+      expect(yield* read({ state: "open" })).toEqual({
+        number: 7,
+        title: "a change",
+        state: "open",
+        base: "main",
+        head: "feature",
+        sha: "head",
+        fork: false,
+      });
+      expect((yield* read({})).state).toBe("closed");
+      expect((yield* read({ merged: true })).state).toBe("merged");
+
+      // A fork that was deleted leaves no repository.
+      for (const repo of [{ full_name: "stranger/app" }, null])
+        expect(
+          (yield* read({ head: { ref: "feature", label: "feature", sha: "head", repo } })).fork,
+        ).toBe(true);
+    }),
+  );
+});
+
 describe("a write to a renamed repository", () => {
   /**
    * Gitea as it answers for a renamed repository: a 301 to the new name, whose comments and statuses a GET

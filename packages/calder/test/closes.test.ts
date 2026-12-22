@@ -125,7 +125,6 @@ const world = (pulls: ReadonlyArray<Pull>, headDelay: Duration.Input = 0) =>
                   .toSorted((a, b) => b.closedAt - a.closedAt),
               ),
             status: unused,
-            pullTitle: unused,
             comment: unused,
             repos: unused,
             hasFile: unused,

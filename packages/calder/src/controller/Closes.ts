@@ -3,8 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
-import { Hosting } from "./Forge.ts";
-import { type Closing, Gitea } from "./Gitea.ts";
+import { type Closing, Hosting, Pulls } from "./Forge.ts";
 import { Mirror } from "./Mirror.ts";
 import type { Project } from "./Projects.ts";
 import { Runs } from "./Workflow.ts";
@@ -24,7 +23,7 @@ export class Closes extends Context.Service<
   {
     /** The webhook's closing: cancels the pull request's active runs and starts its closed run. */
     readonly close: (project: Project, closing: Closing) => Effect.Effect<void>;
-    /** Closes the project's pull requests that ran and that Gitea closed in the last week, if nothing did yet. */
+    /** Closes the project's pull requests that ran and that closed in the last week, if nothing did yet. */
     readonly catchUp: (project: Project) => Effect.Effect<void>;
   }
 >()("calder/controller/Closes") {}
@@ -33,7 +32,7 @@ export const layer = Layer.effect(Closes)(
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const hosting = yield* Hosting;
-    const gitea = yield* Gitea;
+    const pulls = yield* Pulls;
     const mirror = yield* Mirror;
     const runs = yield* Runs;
     // One closing at a time, so the webhook and the catch-up never both find the same one unhandled.
@@ -124,7 +123,7 @@ export const layer = Layer.effect(Closes)(
       close: (project, closing) => handle(project, closing, Effect.succeed(true)),
       catchUp: (project) =>
         Effect.gen(function* () {
-          const closings = yield* gitea.closedPulls(project.repo, Date.now() - lookback);
+          const closings = yield* pulls.closedSince(project.repo, Date.now() - lookback);
           yield* Effect.forEach(
             closings,
             (closing) =>

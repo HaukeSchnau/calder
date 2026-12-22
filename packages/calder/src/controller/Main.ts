@@ -50,8 +50,11 @@ export const layer = (configPath: string) => {
     jobs,
   ).pipe(Layer.provideMerge(config), Layer.provideMerge(platform));
 
-  const hosting = named("Hosting", Forge.hosting).pipe(Layer.provideMerge(base));
-  const projects = named("Projects", Projects.layer).pipe(Layer.provideMerge(hosting));
+  const forge = Layer.mergeAll(named("Hosting", Forge.hosting), named("Pulls", Forge.pulls)).pipe(
+    Layer.provideMerge(base),
+  );
+
+  const projects = named("Projects", Projects.layer).pipe(Layer.provideMerge(forge));
 
   const fleet = Layer.mergeAll(
     named("Cache", Cache.layer),

@@ -116,14 +116,10 @@ describe("the lease a deploy takes", () => {
 
   it("lets a preview through only while its pull request is open at the run's revision, so none follows its removal", () => {
     const sha = "a".repeat(40);
-    expect(pullRequestStale(5, { open: true, merged: false, sha }, sha)).toBeUndefined();
-    expect(pullRequestStale(5, { open: false, merged: false, sha }, sha)).toBe(
-      "pull request #5 is closed",
-    );
-    expect(pullRequestStale(5, { open: false, merged: true, sha }, sha)).toBe(
-      "pull request #5 is merged",
-    );
-    expect(pullRequestStale(5, { open: true, merged: false, sha: "b".repeat(40) }, sha)).toBe(
+    expect(pullRequestStale(5, { state: "open", sha }, sha)).toBeUndefined();
+    expect(pullRequestStale(5, { state: "closed", sha }, sha)).toBe("pull request #5 is closed");
+    expect(pullRequestStale(5, { state: "merged", sha }, sha)).toBe("pull request #5 is merged");
+    expect(pullRequestStale(5, { state: "open", sha: "b".repeat(40) }, sha)).toBe(
       "pull request #5 moved on to bbbbbbbbbbbb",
     );
   });

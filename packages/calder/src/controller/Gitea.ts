@@ -9,14 +9,13 @@ import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { Config } from "./Config.ts";
-import type { GiteaRepo } from "./Forge.ts";
+import type { Closing, GiteaRepo, Pull, PullHead } from "./Forge.ts";
 import * as Trust from "./Trust.ts";
 
 export type StatusState = "pending" | "success" | "error" | "failure" | "warning";
 
 const Branch = Schema.Struct({ commit: Schema.Struct({ id: Schema.String }) });
 const Comment = Schema.Struct({ id: Schema.Number });
-const Pull = Schema.Struct({ title: Schema.String });
 
 const OpenPull = Schema.Struct({
   number: Schema.Number,
@@ -40,10 +39,12 @@ const ClosedPull = Schema.Struct({
 });
 
 const PullState = Schema.Struct({
+  title: Schema.String,
   state: Schema.String,
   merged: Schema.Boolean,
   head: Schema.Struct({
     ref: Schema.String,
+    label: Schema.optional(Schema.String),
     sha: Schema.String,
     repo: Schema.NullOr(Schema.Struct({ full_name: Schema.String })),
   }),
@@ -86,14 +87,6 @@ export interface Found {
   readonly defaultBranch: string;
 }
 
-/** A pull request's closing: Gitea closed or merged it at `closedAt` (Gitea's `closed_at`, in milliseconds). */
-export interface Closing {
-  readonly number: number;
-  readonly base: string;
-  readonly head: string;
-  readonly closedAt: number;
-}
-
 /** The parts of Gitea's API Calder uses, as the `calder` bot user. */
 export class Gitea extends Context.Service<
   Gitea,
@@ -110,7 +103,6 @@ export class Gitea extends Context.Service<
       },
     ) => Effect.Effect<void, HttpClientError.HttpClientError>;
     readonly head: (repo: string, branch: string) => Effect.Effect<string>;
-    readonly pullTitle: (repo: string, number: number) => Effect.Effect<string | null>;
     /** Posts a comment, or edits `existing`, or posts a new one when `existing` is gone. Returns its id. */
     readonly comment: (
       repo: string,
@@ -126,34 +118,13 @@ export class Gitea extends Context.Service<
      */
     readonly repo: (repo: string) => Effect.Effect<Found | undefined>;
     readonly hasFile: (repo: string, ref: string, path: string) => Effect.Effect<boolean>;
-    readonly pull: (
-      repo: string,
-      number: number,
-    ) => Effect.Effect<{
-      readonly open: boolean;
-      readonly merged: boolean;
-      readonly sha: string;
-      /** The head branch. */
-      readonly head: string;
-      readonly base: string;
-      readonly fork: boolean;
-    }>;
+    readonly pull: (repo: string, number: number) => Effect.Effect<Pull>;
     /**
      * Merges the pull request with a merge commit if its head is still `sha`; fails with Gitea's message,
      * such as a missing required check or a head that moved.
      */
     readonly mergePull: (repo: string, number: number, sha: string) => Effect.Effect<void, string>;
-    readonly openPulls: (repo: string) => Effect.Effect<
-      ReadonlyArray<{
-        readonly number: number;
-        readonly base: string;
-        /** The head branch, or `refs/pull/<n>/head` when no branch holds it (Trust.ts `head`). */
-        readonly head: string;
-        readonly sha: string;
-        /** The head lives in another repository. */
-        readonly fork: boolean;
-      }>
-    >;
+    readonly openPulls: (repo: string) => Effect.Effect<ReadonlyArray<PullHead>>;
     /** The pull requests closed or merged at or after `since`, the latest closing first. */
     readonly closedPulls: (repo: string, since: number) => Effect.Effect<ReadonlyArray<Closing>>;
   }
@@ -265,11 +236,6 @@ export const layer = Layer.effect(Gitea)(
           Effect.map((b) => b.commit.id),
           Effect.orDie,
         ),
-      pullTitle: (repo, number) =>
-        get(`/repos/${repo}/pulls/${number}`, Pull).pipe(
-          Effect.map((p) => p.title),
-          Effect.orElseSucceed(() => null),
-        ),
       comment: (repo, number, body, existing) => {
         const id = (request: ReturnType<typeof send>) =>
           request.pipe(
@@ -360,12 +326,13 @@ export const layer = Layer.effect(Gitea)(
         }).pipe(Effect.orDie),
       pull: (repo, number) =>
         get(`/repos/${repo}/pulls/${number}`, PullState).pipe(
-          Effect.map((p) => ({
-            open: p.state === "open",
-            merged: p.merged,
-            sha: p.head.sha,
-            head: p.head.ref,
+          Effect.map((p): Pull => ({
+            number,
+            title: p.title,
+            state: p.merged ? "merged" : p.state === "open" ? "open" : "closed",
             base: p.base.ref,
+            head: Trust.head(number, p.head),
+            sha: p.head.sha,
             fork: p.head.repo?.full_name !== p.base.repo?.full_name,
           })),
           Effect.orDie,
