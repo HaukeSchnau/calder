@@ -146,10 +146,11 @@ export const insertRun = (
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const project = id.slice(0, id.lastIndexOf("-"));
-    yield* sql`insert into runs (id, project, number, event, sha, branch, commit_title, author, commit_time, trust, status, created_at,
+    const event = options.event ?? '{"_tag":"Push","branch":"main"}';
+    yield* sql`insert into runs (id, project, number, event, sha, branch, pr, commit_title, author, commit_time, trust, status, created_at,
         finished_at, trace_id, span_id, planned_at, error)
-      values (${id}, ${project}, ${Number(id.slice(id.lastIndexOf("-") + 1))}, ${options.event ?? '{"_tag":"Push","branch":"main"}'},
-        ${options.sha ?? id}, ${options.branch ?? null}, 'title', 'hauke', ${options.at}, ${options.trust ?? "trusted"}, ${options.status ?? "passed"},
+      values (${id}, ${project}, ${Number(id.slice(id.lastIndexOf("-") + 1))}, ${event},
+        ${options.sha ?? id}, ${options.branch ?? null}, json_extract(${event}, '$.number'), 'title', 'hauke', ${options.at}, ${options.trust ?? "trusted"}, ${options.status ?? "passed"},
         ${options.at}, ${options.at}, 't', 's', ${options.planned === true ? options.at : null}, ${options.error ?? null})`;
     yield* sql`insert into run_plans (run_id, plan) values (${id}, '{}')`;
   });

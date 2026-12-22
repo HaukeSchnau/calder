@@ -38,6 +38,8 @@ export interface CommitInfo {
   readonly changeId: string | null;
   /** The commit's root tree. */
   readonly tree: string;
+  /** In order: a merge of a pull request has the pull request's head second. */
+  readonly parents: ReadonlyArray<string>;
 }
 
 /**
@@ -356,6 +358,7 @@ export const layer = Layer.effect(Mirror)(
           timestamp: Number(m?.[2] ?? 0) * 1000,
           changeId: field("change-id") ?? null,
           tree: field("tree") ?? "",
+          parents: lines.filter((l) => l.startsWith("parent ")).map((l) => l.slice(7)),
         };
       });
 
