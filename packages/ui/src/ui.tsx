@@ -182,7 +182,7 @@ export function Loaded<A, E>({
   return <p className="empty">Loading {what}</p>;
 }
 
-function failureText<E>(cause: Cause.Cause<E>, what: string): string {
+export function failureText<E>(cause: Cause.Cause<E>, what: string): string {
   const error: unknown = Cause.squash(cause);
 
   if (typeof error === "object" && error !== null && "_tag" in error) {

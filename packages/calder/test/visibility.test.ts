@@ -196,7 +196,7 @@ describe("the collector", () => {
       expect(collected).toContain("satori #1");
       expect(collected).toContain("calder.failing_runs");
       expect(collected).not.toMatch(/hidden|secret|more output/);
-      expect(result.step).toEqual([
+      expect(result.step.lines).toEqual([
         {
           step: "secret-step",
           shard: null,
@@ -206,7 +206,7 @@ describe("the collector", () => {
           text: "secret output",
         },
       ]);
-      expect(result.run.map(({ text }) => text)).toEqual(["secret output", "more output"]);
+      expect(result.run.lines.map(({ text }) => text)).toEqual(["secret output", "more output"]);
       expect(statSync(dir).mode & 0o777).toBe(0o700);
     }),
   );

@@ -17,7 +17,7 @@ import {
   traceAtom,
 } from "./data.ts";
 import { bytes, clockS, dur, spanDur, stepDuration } from "./format.ts";
-import { Check, Dash, Fail, Kbd, Loaded, Ring, useNow } from "./ui.tsx";
+import { Check, Dash, Fail, failureText, Kbd, Loaded, Ring, useNow } from "./ui.tsx";
 
 export type Tab = "logs" | "trace" | "metrics" | "tests" | "value";
 
@@ -181,7 +181,7 @@ function LogsView({
       : [];
 
   const [earlier, setEarlier] = useState<ReadonlyArray<Domain.LogEntry>>([]);
-  const [paging, setPaging] = useState(false);
+  const [paging, setPaging] = useState<"no" | "loading" | "failed">("no");
   const fetchEarlier = useAtomSet(earlierLogs, { mode: "promiseExit" });
 
   const lines = useMemo(
@@ -214,8 +214,8 @@ function LogsView({
   const anchor = useRef<number | null>(null);
 
   const loadEarlier = async () => {
-    if (!oldest || paging) return;
-    setPaging(true);
+    if (!oldest || paging === "loading") return;
+    setPaging("loading");
 
     const exit = await fetchEarlier({
       runId: detail.run.id,
@@ -223,9 +223,8 @@ function LogsView({
       before: oldest.index,
     });
 
-    setPaging(false);
-
-    if (exit._tag !== "Success") return;
+    if (exit._tag !== "Success") return setPaging("failed");
+    setPaging("no");
     anchor.current = body.current?.scrollHeight ?? null;
     setEarlier((e) => [...exit.value, ...e]);
   };
@@ -350,14 +349,21 @@ function LogsView({
         }}
       >
         {AsyncResult.isFailure(result) && !lines.length ? (
-          <Loaded result={result} what="log lines">
-            {() => null}
-          </Loaded>
+          <p className="empty">{failureText(result.cause, "log lines")}</p>
         ) : null}
         <div className={`loglist${scope === "run" ? " run" : ""}${sharded ? " sharded" : ""}`}>
           {oldest && oldest.index > 0 ? (
-            <button type="button" className="ll-more" onClick={loadEarlier} disabled={paging}>
-              {paging ? "Loading earlier lines" : "Load earlier lines"}
+            <button
+              type="button"
+              className="ll-more"
+              onClick={loadEarlier}
+              disabled={paging === "loading"}
+            >
+              {paging === "loading"
+                ? "Loading earlier lines"
+                : paging === "failed"
+                  ? "Couldn't load earlier lines, try again"
+                  : "Load earlier lines"}
               <span className="dim">
                 {oldest.index} before these, {LOG_PAGE} at a time
               </span>

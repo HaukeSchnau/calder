@@ -1,4 +1,4 @@
-import { Domain } from "@calder-ci/api";
+import { Domain, LogsUnread } from "@calder-ci/api";
 import type * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -69,10 +69,19 @@ export class Telemetry extends Context.Service<
       attributes: Record<string, string>,
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E, R>;
+    /**
+     * The last `limit` lines before position `before` of a run's or a step's log, or more: `start` is the
+     * first one's position. What is kept here and a hub that knows no pages come whole.
+     */
     readonly logs: (query: {
       readonly run: string;
       readonly step?: string;
-    }) => Effect.Effect<ReadonlyArray<Domain.LogLine>>;
+      readonly limit?: number;
+      readonly before?: number;
+    }) => Effect.Effect<
+      { readonly start: number; readonly lines: ReadonlyArray<Domain.LogLine> },
+      LogsUnread
+    >;
     readonly trace: (traceId: string) => Effect.Effect<ReadonlyArray<Domain.Span>>;
   }
 >()("calder/controller/Telemetry") {}
@@ -276,25 +285,43 @@ export const layer = Layer.effect(Telemetry)(
         const here = visibility.read(query.run);
 
         if (here !== null)
-          return Effect.succeed(
-            here
+          return Effect.succeed({
+            start: 0,
+            lines: here
               // A write that a full disk cut off leaves half a line.
               .flatMap((line) => Option.toArray(Option.map(keptLine(line), lineOf)))
               .filter(({ step }) => query.step === undefined || step === query.step)
               .toSorted((a, b) => a.timestamp - b.timestamp),
-          );
+          });
 
         return config.telemetry.logs === null
-          ? Effect.succeed([])
+          ? Effect.succeed({ start: 0, lines: [] })
           : ok
               .get(`${config.telemetry.logs}/api/logs`, {
-                urlParams: { run: query.run, step: query.step },
+                urlParams: {
+                  run: query.run,
+                  step: query.step,
+                  limit: query.limit,
+                  before: query.before,
+                },
               })
               .pipe(
-                Effect.flatMap(HttpClientResponse.schemaBodyJson(Schema.Array(HubLogLine))),
-                Effect.map((lines) => lines.map(lineOf)),
+                Effect.flatMap((response) =>
+                  Effect.map(
+                    HttpClientResponse.schemaBodyJson(Schema.Array(HubLogLine))(response),
+                    (lines) => ({
+                      start: Number(response.headers["x-log-start"] ?? 0),
+                      lines: lines.map(lineOf),
+                    }),
+                  ),
+                ),
                 Effect.timeout("15 seconds"),
-                Effect.orElseSucceed(() => []),
+                Effect.mapError((e) =>
+                  LogsUnread.make({
+                    reason:
+                      e._tag === "TimeoutError" ? "vitals' hub didn't answer in 15 s" : e.message,
+                  }),
+                ),
               );
       });
 

@@ -1,6 +1,6 @@
 // A step's log as `calder logs` and the UI read it (Ui `logs`) when the controller restarted while the step ran.
 import { describe, expect, it } from "@effect/vitest";
-import { UiRpcs, type Domain } from "@calder-ci/api";
+import { LogsUnread, UiRpcs, type Domain } from "@calder-ci/api";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -28,9 +28,10 @@ import { layer as sqlite, layerWith } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
-/** The hub: every line any controller logged, as it reads them back. */
+/** The hub: every line any controller logged, as it reads them back, and which pages it was asked for. */
 const hub = () => {
   const stored: Array<Domain.LogLine> = [];
+  const asked: Array<{ readonly limit?: number; readonly before?: number }> = [];
 
   const telemetry: Pick<Telemetry.Telemetry["Service"], "log" | "logs"> = {
     log: (r) =>
@@ -44,20 +45,31 @@ const hub = () => {
           text: r.text,
         });
       }),
-    logs: ({ step }) => Effect.succeed(stored.filter((l) => l.step === step || !step)),
+    logs: ({ step, limit, before }) =>
+      Effect.sync(() => {
+        asked.push({
+          ...(limit === undefined ? {} : { limit }),
+          ...(before === undefined ? {} : { before }),
+        });
+        const all = stored.filter((l) => l.step === step || !step);
+        const end = Math.min(before ?? all.length, all.length);
+        const start = Math.max(0, end - (limit ?? all.length));
+
+        return { start, lines: all.slice(start, end) };
+      }),
   };
 
-  return telemetry as Telemetry.Telemetry["Service"];
+  return Object.assign(telemetry as Telemetry.Telemetry["Service"], { asked });
 };
 
 /** A controller's Live, made when the controller starts. */
 const start = Effect.service(Live.Live).pipe(Effect.provide(Live.layer));
 
-/** Reads a step's log, or the run's, as `calder logs` does from a controller with `live` and `telemetry`. */
-const read = (
+/** The `logs` RPC's answer from a controller with `live` and `telemetry`. */
+const entries = (
   live: Live.Live["Service"],
   telemetry: Telemetry.Telemetry["Service"],
-  step?: string,
+  input: { readonly step?: string; readonly limit?: number; readonly before?: number },
 ) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -75,16 +87,22 @@ const read = (
       ]),
     );
 
-    const lines = yield* Effect.gen(function* () {
+    return yield* Effect.gen(function* () {
       const client = yield* RpcTest.makeClient(UiRpcs);
 
-      return yield* client
-        .logs({ runId: "app-1", ...(step === undefined ? {} : { step }) })
-        .pipe(Stream.runCollect);
+      return yield* client.logs({ runId: "app-1", ...input }).pipe(Stream.runCollect);
     }).pipe(Effect.scoped, Effect.provide(handlers));
-
-    return lines.map((l) => l.text);
   });
+
+/** Reads a step's log, or the run's, as `calder logs` does. */
+const read = (
+  live: Live.Live["Service"],
+  telemetry: Telemetry.Telemetry["Service"],
+  step?: string,
+) =>
+  Effect.map(entries(live, telemetry, step === undefined ? {} : { step }), (lines) =>
+    lines.map((l) => l.text),
+  );
 
 const print = (
   live: Live.Live["Service"],
@@ -209,5 +227,88 @@ describe("a step's log", () => {
         expect(yield* read(live, telemetry, "deploy")).toEqual(["line 1", "line 2"]);
       }).pipe(Effect.provide(db));
     },
+  );
+
+  it.live("fails when the hub can't be read, rather than looking empty", () =>
+    Effect.gen(function* () {
+      yield* insertRun("app-1", { at: Date.now(), status: "failed" });
+      yield* insertStep("app-1", "deploy", { status: "failed", started: 1 });
+      const why = LogsUnread.make({ reason: "no answer" });
+
+      const down = { logs: () => Effect.fail(why) } as unknown as Telemetry.Telemetry["Service"];
+
+      expect(yield* Effect.flip(entries(yield* start, down, { step: "deploy" }))).toEqual(why);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.live("asks storage for its last lines and older pages alone, each line at its index", () =>
+    Effect.gen(function* () {
+      const telemetry = hub();
+      yield* insertRun("app-1", { at: Date.now(), status: "passed" });
+      yield* insertStep("app-1", "deploy", { status: "passed", started: Date.now() });
+      yield* print(yield* start, telemetry, 1, 40);
+      const live = yield* start;
+
+      const page = (before?: number) =>
+        Effect.map(
+          entries(live, telemetry, {
+            step: "deploy",
+            limit: 3,
+            ...(before === undefined ? {} : { before }),
+          }),
+          (lines) => lines.map((l) => [l.index, l.text]),
+        );
+
+      expect(yield* page()).toEqual([
+        [37, "line 38"],
+        [38, "line 39"],
+        [39, "line 40"],
+      ]);
+      expect(yield* page(37)).toEqual([
+        [34, "line 35"],
+        [35, "line 36"],
+        [36, "line 37"],
+      ]);
+      expect(yield* page(1)).toEqual([[0, "line 1"]]);
+      expect(telemetry.asked).toEqual([
+        { limit: 3 },
+        { limit: 3, before: 37 },
+        { limit: 3, before: 1 },
+      ]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.live("reads whole when live has lines of it, also ones that came while storage answered", () =>
+    Effect.gen(function* () {
+      const telemetry = hub();
+      yield* insertRun("app-1", { at: Date.now(), status: "running" });
+      yield* insertStep("app-1", "deploy", { status: "running", started: Date.now() });
+      yield* print(yield* start, telemetry, 1, 38);
+      yield* Effect.sleep("2 millis");
+      const live = yield* start;
+      const last = { step: "deploy", limit: 3 };
+
+      // The step's next line arrives while storage answers, and storage doesn't have it yet.
+      const slow = {
+        logs: (query: Parameters<typeof telemetry.logs>[0]) =>
+          Effect.tap(telemetry.logs(query), () =>
+            live.lines("app-1", "deploy").length > 0
+              ? Effect.void
+              : print(live, { log: () => Effect.void } as never, 39, 39),
+          ),
+      } as unknown as Telemetry.Telemetry["Service"];
+
+      const expected = [
+        [36, "line 37"],
+        [37, "line 38"],
+        [38, "line 39"],
+      ];
+
+      const shown = (lines: ReadonlyArray<Domain.LogEntry>) => lines.map((l) => [l.index, l.text]);
+      expect(shown(yield* entries(live, slow, last))).toEqual(expected);
+      expect(telemetry.asked).toEqual([{ limit: 3 }, {}]);
+      expect(shown(yield* entries(live, telemetry, last))).toEqual(expected);
+      expect(telemetry.asked.at(-1)).toEqual({});
+    }).pipe(Effect.provide(sqlite)),
   );
 });
