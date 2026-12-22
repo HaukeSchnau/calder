@@ -99,7 +99,6 @@ const scheduler = (
           openPulls: unused,
           closedPulls: unused,
           status: unused,
-          requiredChecks: unused,
           pullTitle: unused,
           comment: unused,
           repos: unused,

@@ -18,7 +18,6 @@ interface StepPlan {
   readonly needs?: ReadonlyArray<string>;
   readonly after?: ReadonlyArray<string>;
   readonly exits?: ReadonlyArray<string>;
-  readonly required?: ReadonlyArray<string>;
   readonly shards?: number;
   readonly target?: boolean;
   /** Inputs that rarely change, such as a lockfile: the key survives commits, so later runs reuse it. */
@@ -177,18 +176,13 @@ const release = (project: string): StepPlan => ({
   duration: project === "t3code" ? 380 : 96,
 });
 
-const promote = (
-  after: ReadonlyArray<string>,
-  required: ReadonlyArray<string>,
-  duration: number,
-): StepPlan => ({
+const promote = (after: ReadonlyArray<string>, duration: number): StepPlan => ({
   name: "promote",
   kind: "action",
   detail: "Release.promote",
   duration,
   needs: ["projectRelease"],
-  after: [...after, ...required],
-  required,
+  after,
   target: true,
 });
 
@@ -248,7 +242,7 @@ function pipeline(project: string, event: Event): ReadonlyArray<StepPlan> {
     ];
 
     if (main) {
-      steps.push(promote(["releaseGate"], T3_CHECKS, 90));
+      steps.push(promote(["releaseGate", ...T3_CHECKS], 90));
       steps.push({
         name: "desktop-package",
         kind: "task",
@@ -294,7 +288,7 @@ function pipeline(project: string, event: Event): ReadonlyArray<StepPlan> {
       release(project),
     ];
 
-    if (event._tag !== "Schedule") steps.push(promote(["qa", "releaseGate"], [], 52));
+    if (event._tag !== "Schedule") steps.push(promote(["qa", "releaseGate"], 52));
 
     return steps;
   }
@@ -307,7 +301,7 @@ function pipeline(project: string, event: Event): ReadonlyArray<StepPlan> {
       duration: project === "hopwatch" ? 74 : 58,
     },
     release(project),
-    promote(["flake check"], [], 41),
+    promote(["flake check"], 41),
   ];
 }
 
@@ -1028,7 +1022,7 @@ export function toStep(world: World, run: SimRun, s: SimStep, now: number): Doma
     needs: s.plan.needs ?? [],
     exits: s.plan.exits ?? [],
     after: s.plan.after ?? [],
-    required: s.plan.required ?? [],
+    required: [],
     target: s.plan.target ?? false,
     platform: s.plan.platform ?? null,
     deploys: s.plan.detail === "Release.promote",
@@ -1705,7 +1699,7 @@ function promoteScript(run: SimRun, s: SimStep): Array<Line> {
       "calder",
       `lease deploy:${run.project} acquired (latest wins, fencing token ${1100 + run.number})`,
     ],
-    [0.002, "info", "calder", `required checks passed: ${after.join(", ")}`],
+    [0.002, "info", "calder", `checks passed: ${after.join(", ")}`],
   ];
 
   for (const ph of phases(run)) {

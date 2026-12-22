@@ -250,7 +250,6 @@ describe("the worker's plan of a push the controller doesn't trust", () => {
       const spec = {
         _tag: "Plan",
         rules: true,
-        requiredChecks: [],
         run: { trust, event: Event.push("renovate/toolchain"), pipelineDir: dir },
       } as unknown as Extract<Job, { _tag: "Plan" }>;
 

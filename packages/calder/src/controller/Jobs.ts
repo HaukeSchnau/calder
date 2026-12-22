@@ -132,7 +132,6 @@ const journaled = (spec: Job) =>
         ? {
             _tag: spec._tag,
             run: spec.run,
-            requiredChecks: spec.requiredChecks,
             earlier: spec.earlier ?? null,
           }
         : spec,

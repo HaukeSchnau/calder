@@ -290,7 +290,6 @@ const restarted = Effect.gen(function* () {
   const plan = {
     ...(yield* deployStep(11, "plan")),
     _tag: "Plan",
-    requiredChecks: [],
     records: { "packages.x86_64-linux.app": [] },
   } as unknown as Job;
 

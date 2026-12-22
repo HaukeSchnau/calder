@@ -40,7 +40,6 @@ describe("the status outbox", () => {
 
               return Effect.void;
             }),
-          requiredChecks: unused,
           head: unused,
           pullTitle: unused,
           comment: unused,

@@ -300,7 +300,6 @@ const setup = (
             comment: (_repo, pr, body) =>
               Effect.sync(() => comments.push(`#${pr}: ${body}`)).pipe(Effect.as(1)),
             status: unused,
-            requiredChecks: unused,
             pullTitle: unused,
             repos: unused,
             hasFile: unused,

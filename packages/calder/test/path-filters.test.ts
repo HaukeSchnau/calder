@@ -57,7 +57,6 @@ const fixture = Effect.gen(function* () {
   const plan = (revision: string, event: Event.Event) =>
     Main.plan({
       _tag: "Plan",
-      requiredChecks: [],
       run: {
         id: "app-1",
         project: "app",

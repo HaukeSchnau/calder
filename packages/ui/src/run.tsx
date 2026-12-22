@@ -39,13 +39,10 @@ const failedStatus = (s: Domain.StepStatus) => s === "failed" || s === "died";
 export function graphOrder(steps: ReadonlyArray<Domain.StepRun>): Array<Domain.StepRun> {
   const shape = layout(steps);
 
-  const pos = (s: Domain.StepRun) =>
-    shape.group?.members.includes(s.name) ? shape.group.box : shape.boxes.get(s.name);
+  const pos = (s: Domain.StepRun) => shape.boxes.get(s.name);
 
   return [...steps].sort(
-    (a, b) =>
-      (pos(a)?.x ?? 0) - (pos(b)?.x ?? 0) ||
-      (shape.boxes.get(a.name)?.y ?? 0) - (shape.boxes.get(b.name)?.y ?? 0),
+    (a, b) => (pos(a)?.x ?? 0) - (pos(b)?.x ?? 0) || (pos(a)?.y ?? 0) - (pos(b)?.y ?? 0),
   );
 }
 
@@ -731,14 +728,7 @@ function Inspector({
               ],
               step.after.length > 0 && [
                 "after",
-                <span className="inps">
-                  {step.after.map((n) =>
-                    link(
-                      n,
-                      step.required.includes(n) ? <span className="req">required</span> : null,
-                    ),
-                  )}
-                </span>,
+                <span className="inps">{step.after.map((n) => link(n))}</span>,
               ],
             ]}
           />

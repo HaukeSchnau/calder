@@ -89,7 +89,6 @@ export const sha = "5".repeat(40);
 export const step = {
   exits: [],
   after: [],
-  required: [],
   target: true,
   neverReuse: false,
   build: null,
@@ -145,8 +144,8 @@ export interface Drive {
   /** The project is gone from Calder's projects, as Projects `moved` drops one, while its run is unfinished. */
   readonly gone?: boolean;
   /**
-   * The default branch a trusted run's fresh plan job finds once it asked the forge for the branch's required
-   * checks, before it waits for a plan slot, as when the controller learned the project's anew meanwhile.
+   * The default branch a trusted run's fresh plan job finds once it read the pipeline, before it waits for a
+   * plan slot, as when the controller learned the project's anew meanwhile.
    */
   readonly defaultBranchLater?: string;
   /** What `nix-store --query --requisites` answers; any other query of the store finds nothing. */
@@ -542,7 +541,6 @@ export const drive = ({
               spec: {
                 _tag: "Plan",
                 run: { id: "app-2", project: "app", trust },
-                requiredChecks: [],
                 ...(adoptedPlan === true || adoptedPlan.earlier === undefined
                   ? {}
                   : { earlier: adoptedPlan.earlier }),
@@ -828,7 +826,12 @@ export const drive = ({
         path: () => "/mirror",
         fetch: () => Effect.sync(() => void (fetched = true)),
         hasPipeline: () => Effect.succeed(true),
-        pipelineTree: () => Effect.succeed("tree"),
+        pipelineTree: () =>
+          Effect.sync(() => {
+            if (defaultBranchLater !== undefined) project.defaultBranch = defaultBranchLater;
+
+            return "tree";
+          }),
         commit: (_project, sha) =>
           Effect.succeed({
             sha,
@@ -872,12 +875,6 @@ export const drive = ({
 
           return delay === undefined ? record : Effect.sleep(delay).pipe(Effect.andThen(record));
         },
-        requiredChecks: () =>
-          Effect.sync(() => {
-            if (defaultBranchLater !== undefined) project.defaultBranch = defaultBranchLater;
-
-            return [];
-          }),
         head: () =>
           Effect.suspend(() =>
             unanswered-- > 0 ? Effect.die(new Error("Gitea is down")) : Effect.succeed(main.head),

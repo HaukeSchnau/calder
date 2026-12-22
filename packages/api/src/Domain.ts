@@ -239,7 +239,7 @@ export const StepRun = Schema.Struct({
   needs: Schema.Array(Schema.String),
   exits: Schema.Array(Schema.String),
   after: Schema.Array(Schema.String),
-  /** Required checks that `after` gained from branch protection. */
+  /** Always empty: a `calder` CLI from before Calder dropped branch protection's required checks decodes it. */
   required: Schema.Array(Schema.String),
   target: Schema.Boolean,
   /** An action with `grants: { deploy: true }`: the step behind a rollout. */

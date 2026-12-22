@@ -24,10 +24,8 @@ export interface PlannedStep {
    * task's `afterEnded`.
    */
   readonly exits: ReadonlyArray<string>;
-  /** Steps that must pass first, including the implicit required checks. */
+  /** Steps that must pass first. */
   readonly after: ReadonlyArray<string>;
-  /** The required checks among `after`, added because the step has grants. */
-  readonly required: ReadonlyArray<string>;
   /** The steps among `after` on this one's critical path: a task's `gate`. */
   readonly gates: ReadonlyArray<string>;
   /** Requested by a rule rather than pulled in by another step. */
@@ -63,8 +61,6 @@ export interface Plan {
 export interface Options {
   /** Pull request filters known to be unchanged. Without a diff every rule runs. */
   readonly unchanged?: ReadonlySet<Files.Files>;
-  /** Status contexts that branch protection requires, such as `calder/qa`. */
-  readonly requiredChecks?: ReadonlyArray<string>;
   /**
    * "pr" when the controller doesn't trust the run's code, such as a push of a branch a bot pushes, which
    * then runs like a pull request. A pull request or check is "pr" either way.
@@ -198,12 +194,6 @@ export const plan = (
       return yield* fail(`no manual rule takes the inputs ${JSON.stringify(event.inputs)}`);
     }
 
-    const required = (options.requiredChecks ?? []).map((context) => {
-      const name = context.startsWith("calder/") ? context.slice("calder/".length) : undefined;
-
-      return { context, name };
-    });
-
     const planned = new Map<string, PlannedStep>();
     /** Actions and the steps after them, which an earlier result can't stand in for. */
     const ofActions = new Set<string>();
@@ -319,33 +309,13 @@ export const plan = (
         );
       }
 
-      const implicit: Array<string> = [];
-
-      if (trust === "trusted" && step.kind === "action" && hasGrants(step)) {
-        for (const r of required) {
-          if (r.name === undefined) {
-            return fail(
-              `branch protection requires "${r.context}", which Calder doesn't report; required checks must be calder/<step>`,
-            );
-          }
-
-          if (!all.has(r.name)) {
-            return fail(
-              `branch protection requires "${r.context}", but no step is named "${r.name}"`,
-            );
-          }
-
-          if (r.name !== step.name && !after.includes(r.name)) implicit.push(r.name);
-        }
-      }
-
-      for (const name of [...needs, ...exits, ...after, ...implicit]) {
+      for (const name of [...needs, ...exits, ...after]) {
         const error = visit(all.get(name)!, [...path, step.name], preview);
 
         if (error) return error;
       }
 
-      const upstream = [...needs, ...exits, ...after, ...implicit].map((n) => planned.get(n)!);
+      const upstream = [...needs, ...exits, ...after].map((n) => planned.get(n)!);
 
       if (step.kind === "action" || upstream.some((p) => ofActions.has(p.name)))
         ofActions.add(step.name);
@@ -354,7 +324,7 @@ export const plan = (
       // one and it opts in (Task `reuse: "key"`). Steps after it still count the action.
       const reads =
         def._tag === "Task" && def.reuse === "key"
-          ? [...needs, ...exits, ...implicit].map((n) => planned.get(n)!)
+          ? [...needs, ...exits].map((n) => planned.get(n)!)
           : upstream;
 
       planned.set(step.name, {
@@ -363,8 +333,7 @@ export const plan = (
         kind: step.kind,
         needs: unique(needs),
         exits: unique(exits),
-        after: unique([...after, ...implicit]),
-        required: unique(implicit),
+        after: unique(after),
         gates: def._tag === "Task" ? unique(def.gate.map((s) => canonical(s).name)) : [],
         target: targets.has(step.name),
         neverReuse:

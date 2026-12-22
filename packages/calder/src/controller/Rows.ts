@@ -223,7 +223,7 @@ export const step = (row: StepRow, expectedMs: number | null = null): Domain.Ste
     needs: s.needs,
     exits: s.exits,
     after: s.after,
-    required: s.required,
+    required: [],
     target: s.target,
     deploys: s.action?.deploy ?? false,
     detail: s.detail,

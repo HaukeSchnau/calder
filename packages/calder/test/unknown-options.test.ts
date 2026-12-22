@@ -37,7 +37,6 @@ describe("a ci.ts that passes an option this Calder doesn't know", () => {
       const spec = {
         _tag: "Plan",
         rules: true,
-        requiredChecks: [],
         run: { trust: "trusted", event: Event.push("main"), pipelineDir: dir },
       } as unknown as Extract<Job, { _tag: "Plan" }>;
 
