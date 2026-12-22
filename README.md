@@ -1098,7 +1098,7 @@ last 30 days and are signed with a key the controller keeps in its state directo
 
 ## Tangled
 
-With `tangled` in its config, the controller also runs the public repositories of one Tangled knot, which
+With `tangled` in its config, the controller also runs the repositories of one Tangled knot, which
 projects name by their DID. A repository of one of `tangled.owners` becomes a project once it names
 `tangled.spindle` as its spindle and carries `.calder/ci.ts`. A project of the same name keeps its name, its
 secrets and its deploys; `projects.<name>.repo` is the way to move it.
@@ -1110,9 +1110,11 @@ collaborator's pull request from a fork, or without a source branch, runs like a
 the source branch, the pull request's head is that branch's tip, also before a round says so.
 
 Calder writes to the knot with an account of its own, `tangled.bot`, which the repositories' owner makes a
-collaborator. Its app password signs in at its PDS, which mints a token of a minute for each request. Without
-`tangled.bot` Calder only reads and serves checks. With it, Calder
+collaborator. Its app password signs in at its PDS, which mints tokens of a minute. Without `tangled.bot` Calder
+only reads public repositories and serves their checks. With it, Calder
 
+- reads, fetches and runs the private repositories it is a collaborator of. The knot tells everyone else that
+  there is no such repository;
 - comments on pull requests, and edits its comments in place;
 - submits a round when a push moves the branch of an open pull request. Calder's own round counts as a
   collaborator's, so only a pull request whose newest round is one already gets it, and only for a branch of the
@@ -1121,8 +1123,8 @@ collaborator. Its app password signs in at its PDS, which mints a token of a min
   only while that is where it was, and then marks the pull request's ticket `completed`. When the controller stops
   in between, the queue finds the head in the base after the restart and marks the ticket then.
 
-Comments on Tangled say which step or merge failed and not why, since anyone can read them, and the message may name
-a private host.
+Comments on Tangled say which step or merge failed and not why, since anyone can read them, a private repository's
+once it becomes public, and the message may name a private host.
 
 Only one of the controllers that serve a repository may have the account: each submits every round it finds missing.
 

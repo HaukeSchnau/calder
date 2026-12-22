@@ -8,8 +8,8 @@ import { Knot, type Refs, type Ticket } from "./Knot.ts";
 
 /**
  * Whether Calder may run a pull request: the repository's owner or a collaborator (`trusted`) submitted its
- * newest round. The knot is public, so anyone with an account may submit one. It dates rounds to the second,
- * so where several share the newest one's, all of them have to be theirs.
+ * newest round. Anyone with an account may submit one to a public repository. The knot dates rounds to the
+ * second, so where several share the newest one's, all of them have to be theirs.
  */
 const isOffered = (ticket: Ticket, trusted: ReadonlySet<string>) =>
   ticket.rounds
@@ -122,11 +122,24 @@ export const hosting = Layer.effect(Hosting)(
           : { repo, name: manifest.name, defaultBranch: refs.defaultBranch };
       });
 
+    /** How git reaches the repository, as anyone or with a token of Calder's account. */
+    const access = (repo: string, token: string | undefined) => ({
+      url: `${base}/${repo}`,
+      env: {
+        ...(token === undefined
+          ? {}
+          : {
+              GIT_CONFIG_COUNT: "1",
+              GIT_CONFIG_KEY_0: "http.extraHeader",
+              GIT_CONFIG_VALUE_0: `Authorization: Bearer ${token}`,
+            }),
+        GIT_TERMINAL_PROMPT: "0",
+      },
+    });
+
     return {
-      repos: knot.revisions.pipe(
-        Effect.flatMap((revisions) =>
-          Effect.forEach(revisions.keys(), offered, { concurrency: 4 }),
-        ),
+      repos: knot.repos.pipe(
+        Effect.flatMap((repos) => Effect.forEach(repos.keys(), offered, { concurrency: 4 })),
         Effect.map((all) => all.filter((found) => found !== undefined)),
       ),
       offered,
@@ -142,35 +155,31 @@ export const hosting = Layer.effect(Hosting)(
         }),
       carriesPipeline: (repo, ref) => knot.hasFile(repo, ref, ".calder/ci.ts"),
       remote: (repo) =>
-        Effect.map(pullsOf(knot, repo), (all) => ({
-          url: `${base}/${repo}`,
-          env: { GIT_TERMINAL_PROMPT: "0" },
-          refs: [
-            "+refs/heads/*:refs/heads/*",
-            // What `calder check` pushed (Check.ts `gitRef`).
-            "+refs/calder/check/*:refs/calder/check/*",
-            // The knot has no refs for pull requests' heads, but gives out their commits by id. The branches
-            // bring the rest, and code Calder won't run it doesn't fetch.
-            ...all.flatMap(({ pull }) =>
-              pull.state === "open" && pull.offered && pull.head.startsWith("refs/")
-                ? [`+${pull.sha}:${pull.head}`]
-                : [],
-            ),
-          ],
-        })),
+        Effect.gen(function* () {
+          const all = yield* pullsOf(knot, repo);
+          const token = yield* knot.fetchToken(repo);
+
+          return {
+            ...access(repo, token),
+            refs: [
+              "+refs/heads/*:refs/heads/*",
+              // What `calder check` pushed (Check.ts `gitRef`).
+              "+refs/calder/check/*:refs/calder/check/*",
+              // The knot has no refs for pull requests' heads, but gives out their commits by id. The branches
+              // bring the rest, and code Calder won't run it doesn't fetch.
+              ...all.flatMap(({ pull }) =>
+                pull.state === "open" && pull.offered && pull.head.startsWith("refs/")
+                  ? [`+${pull.sha}:${pull.head}`]
+                  : [],
+              ),
+            ],
+          };
+        }),
       push: (repo) =>
         botOf(knot, repo).pipe(
           Effect.flatMap((bot) => bot.gitToken(repo)),
           Effect.orDie,
-          Effect.map((token) => ({
-            url: `${base}/${repo}`,
-            env: {
-              GIT_CONFIG_COUNT: "1",
-              GIT_CONFIG_KEY_0: "http.extraHeader",
-              GIT_CONFIG_VALUE_0: `Authorization: Bearer ${token}`,
-              GIT_TERMINAL_PROMPT: "0",
-            },
-          })),
+          Effect.map((token) => access(repo, token)),
         ),
       urls: (repo) => [`${base}/${repo}`],
     };

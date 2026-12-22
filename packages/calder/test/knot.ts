@@ -22,6 +22,9 @@ export const stranger = "did:plc:strangerstrangerstranger";
 /** Calder's account, a collaborator on Satori too, and its PDS, which `make` answers for beside the knot. */
 export const bot = "did:plc:553qyb4jeg5lt32uhtrhngwi";
 const pds = "https://pds.test";
+
+/** The knot's own DID. */
+const did = "did:web:knot.test";
 const password = "app-password";
 
 /** What Satori's `main` and pull request #1's only round are at. */
@@ -103,6 +106,8 @@ export const make = () => {
   const comments: Array<Entry & { cid: string }> = [];
   const sessions = new Set<string>();
   const tokens = new Set<string>();
+  /** The private repositories, which the knot shows to its members only. */
+  const hidden = new Set<string>();
   let logins = 0;
   let count = 0;
   /**
@@ -135,9 +140,17 @@ export const make = () => {
     rev: string;
   }>;
 
+  /** The private repositories as the knot lists them to Calder's account. */
+  const spaces: Array<{ uri: string; rev: string }> = [];
+
   const moved = (repo: string) => {
-    repos.find((r) => r.did === repo)!.rev += "a";
+    const listed = repos.find((r) => r.did === repo) ?? spaces.find((r) => r.uri === repo)!;
+    listed.rev += "a";
   };
+
+  /** Whether `token` is one of Calder's account for `method` of `audience`: a repository or the knot. */
+  const allows = (token: string | undefined, audience: string | undefined, method: string) =>
+    token !== undefined && tokens.has(token) && token.startsWith(`${audience} ${method} `);
 
   const pushes = (repo: string, branch: string, sha: string) => {
     const { value } = self(repo, collections.refs);
@@ -273,16 +286,36 @@ export const make = () => {
       case "com.atproto.repo.getRecord":
         return written(params.collection!, params.rkey!) as unknown as Record<string, unknown>;
 
-      default:
-        // The knot takes a token once, for its repository and method.
-        if (!tokens.delete(token ?? "") || !token!.startsWith(`${body?.repo} ${method} `))
+      default: {
+        const listing = method === "org.tangled.space.listSpaces";
+
+        // The knot takes a token once for anything but a read of a repository.
+        if (!allows(token, listing ? did : body?.repo, method) || !tokens.delete(token!))
           throw new Refusal(401, "AuthenticationRequired");
 
-        return write(method, body!);
+        return listing ? { spaces } : write(method, body!);
+      }
     }
   };
 
+  /** What the knot answers to a read of a private repository, or of one it doesn't have. */
+  const missing = { error: "RepoNotFound", message: "why" };
+
   return {
+    /** The knot shows the repository to its members only, of whom Calder's account is one. */
+    hides: (repo: string) => {
+      const at = repos.findIndex((r) => r.did === repo);
+      hidden.add(repo);
+      spaces.push({ uri: repo, rev: repos[at]!.rev });
+      repos.splice(at, 1);
+    },
+    /** Makes a private repository public. */
+    publishes: (repo: string) => {
+      const at = spaces.findIndex((r) => r.uri === repo);
+      hidden.delete(repo);
+      repos.push({ did: repo, rev: `${spaces[at]!.rev}a` });
+      spaces.splice(at, 1);
+    },
     /** Each request, as `<method> <repo or uri>`. */
     asked,
     answers,
@@ -347,6 +380,16 @@ export const make = () => {
           const respond = (status: number, body: unknown) =>
             HttpClientResponse.fromWeb(request, Response.json(body, { status }));
 
+          if (url.pathname === "/.well-known/did.json") return respond(200, { id: did });
+          const token = request.headers.authorization?.replace(/^Bearer /, "");
+          const repo = params.repo ?? /^at:\/\/([^/]+)/.exec(params.uri ?? "")?.[1];
+
+          if (repo !== undefined && token === undefined && hidden.has(repo))
+            return respond(400, missing);
+
+          if (repo !== undefined && token !== undefined && !allows(token, repo, method))
+            return respond(401, { error: "AuthenticationRequired" });
+
           // Nothing was recorded for a pipeline at a revision a test made up.
           const answer =
             find(method, params) ??
@@ -372,12 +415,7 @@ export const make = () => {
               : undefined;
 
           try {
-            const done = serve(
-              method,
-              params,
-              body,
-              request.headers.authorization?.replace(/^Bearer /, ""),
-            );
+            const done = serve(method, params, body, token);
 
             return when === "after" ? respond(504, { error: "Timeout" }) : respond(200, done);
           } catch (e) {

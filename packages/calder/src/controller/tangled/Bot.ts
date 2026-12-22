@@ -1,4 +1,8 @@
+import * as Cache from "effect/Cache";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import type * as HttpClient from "effect/http/HttpClient";
@@ -14,10 +18,12 @@ const Versioned = Schema.Struct({
 const comments = "org.tangled.feed.comment";
 const tickets = "org.tangled.track.ticket";
 
+const isRefused = (e: Xrpc.Refused | Xrpc.Unanswered) => e._tag === "XrpcRefused";
+
 /**
- * What Calder does on the knot with its account, a collaborator of the repositories it serves. The knot takes
- * each request with a token of its own, which the account's PDS mints for that repository and method and which
- * lasts a minute.
+ * What Calder does on the knot with its account, a collaborator of the repositories it serves. The account's PDS
+ * mints a token of a minute for each repository, or for the knot itself, and method. The knot takes one for any
+ * number of reads of a repository, and once for anything else.
  */
 export const make = (
   http: HttpClient.HttpClient,
@@ -31,40 +37,55 @@ export const make = (
   Effect.gen(function* () {
     const pds = options.pds.replace(/\/$/, "");
     const lock = yield* Semaphore.make(1);
-    let session: string | undefined;
 
-    const login = Xrpc.call(
-      http,
-      pds,
-      "com.atproto.server.createSession",
-      { body: { identifier: options.account, password: options.password } },
-      Schema.Struct({ accessJwt: Schema.String }),
-    ).pipe(Effect.map(({ accessJwt }) => accessJwt));
+    /** The account's session at its PDS, which lasts two hours, until the PDS refuses it. */
+    const session = yield* Cache.makeWith(
+      () =>
+        Xrpc.call(
+          http,
+          pds,
+          "com.atproto.server.createSession",
+          { body: { identifier: options.account, password: options.password } },
+          Schema.Struct({ accessJwt: Schema.String }),
+        ),
+      {
+        capacity: 1,
+        // The PDS allows ten logins a minute, and anyone can make Calder poll the knot every second.
+        timeToLive: (exit) =>
+          Exit.isSuccess(exit)
+            ? Duration.infinity
+            : Option.exists(Exit.findErrorOption(exit), isRefused)
+              ? "1 minute"
+              : "10 seconds",
+      },
+    );
 
-    const token = (repo: string, method: string) =>
+    const token = (audience: string, method: string) =>
       Effect.gen(function* () {
-        session ??= yield* login;
+        const { accessJwt } = yield* Cache.get(session, "session");
 
         const minted = yield* Xrpc.call(
           http,
           pds,
           "com.atproto.server.getServiceAuth",
-          { params: { aud: repo, lxm: method }, token: session },
+          { params: { aud: audience, lxm: method }, token: accessJwt },
           Schema.Struct({ token: Schema.String }),
-        );
+        ).pipe(Effect.tapErrorTag("XrpcRefused", () => Cache.invalidate(session, "session")));
 
         return minted.token;
-      }).pipe(
-        // A session lasts two hours, so a refusal first means a new one.
-        Effect.tapError(() =>
-          Effect.sync(() => {
-            session = undefined;
-          }),
-        ),
-        Effect.retry({ times: 1, while: (e) => e._tag === "XrpcRefused" }),
-        // The PDS allows ten logins a minute.
-        lock.withPermits(1),
-      );
+      }).pipe(Effect.retry({ times: 1, while: isRefused }), lock.withPermits(1));
+
+    const reading = yield* Cache.makeWith(
+      (key: string) => {
+        const [repo, method] = key.split(" ") as [string, string];
+
+        return token(repo, method);
+      },
+      { capacity: 1000, timeToLive: (exit) => (Exit.isSuccess(exit) ? "40 seconds" : 0) },
+    );
+
+    /** A token to read a repository with, for any number of requests. */
+    const readToken = (repo: string, method: string) => Cache.get(reading, `${repo} ${method}`);
 
     const write = <A>(
       repo: string,
@@ -81,19 +102,26 @@ export const make = (
 
     /** A record with the version a write names, so that it replaces no newer one. */
     const record = (repo: string, collection: string, rkey: string) =>
-      Xrpc.call(
-        http,
-        options.knot,
-        "com.atproto.repo.getRecord",
-        { params: { repo, collection, rkey } },
-        Versioned,
-      ).pipe(Xrpc.whileBusy);
+      readToken(repo, "com.atproto.repo.getRecord").pipe(
+        Effect.flatMap((token) =>
+          Xrpc.call(
+            http,
+            options.knot,
+            "com.atproto.repo.getRecord",
+            { params: { repo, collection, rkey }, token },
+            Versioned,
+          ),
+        ),
+        Xrpc.whileBusy,
+      );
 
     /** How the knot refuses to write a record, or a comment on one, that changed since it was read. */
     const changed = (e: Xrpc.Refused | Xrpc.Unanswered) =>
       e._tag === "XrpcRefused" && ["InvalidSwap", "InvalidRequest", "Conflict"].includes(e.error);
 
     return {
+      token,
+      readToken,
       /** A token to push to the repository with. */
       gitToken: (repo: string) => Xrpc.patiently(token(repo, "org.tangled.git.receivePack")),
       /** Marks an open pull request as merged. */

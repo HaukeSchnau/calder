@@ -168,28 +168,95 @@ describe("following the knot", () => {
   );
 });
 
+describe("a private repository", () => {
+  /** Satori as a private repository. */
+  const hidden = () => {
+    const knot = served();
+    knot.hides(satori);
+
+    return knot;
+  };
+
+  it.effect("runs its pushes and pull requests as Calder's account, and gets its rounds", () =>
+    Effect.gen(function* () {
+      const knot = hidden();
+      const watch = yield* follow(knot, knots.withBot);
+      expect(yield* watch.poll).toEqual([`satori: push main at ${main.slice(0, 4)}`]);
+      expect(yield* watch.poll).toEqual([]);
+
+      knot.pushes(satori, "topic", sha("a"));
+      knot.opens(2);
+      knot.submits(hauke, 2, { head: sha("a"), source: { repo: satori, branch: "topic" } });
+      expect(yield* watch.poll).toEqual(["satori: #2 at aaaa", "satori: push topic at aaaa"]);
+
+      knot.pushes(satori, "topic", sha("b"));
+      expect(yield* watch.poll).toEqual(["satori: #2 at bbbb", "satori: push topic at bbbb"]);
+      expect(knot.wrote).toEqual(["round of #2: aaff..bbbb"]);
+      expect(knot.logins()).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect("is none to a controller without the account", () =>
+    Effect.gen(function* () {
+      const watch = yield* follow(hidden());
+      expect(yield* watch.poll).toEqual([]);
+      expect(yield* watch.projects).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect("holds up no public one while the account's PDS is away", () =>
+    Effect.gen(function* () {
+      const knot = served();
+      knot.fork(fork, knots.org);
+      knot.settle(fork, {
+        declaration: { owner: knots.org, name: "hidden" },
+        spindle: tangled.spindle,
+      });
+      knot.carries(fork, "main");
+      knot.hides(fork);
+      knot.failing.set("com.atproto.server.createSession", "down");
+      const watch = yield* follow(knot, knots.withBot);
+      expect(yield* watch.poll).toEqual([`satori: push main at ${main.slice(0, 4)}`]);
+
+      expect(yield* watch.poll).toEqual([]);
+      expect(knot.asked.filter((a) => a.endsWith("createSession"))).toHaveLength(1);
+
+      knot.failing.clear();
+      yield* TestClock.adjust("10 seconds");
+      expect(yield* watch.poll).toEqual([`hidden: push main at ${main.slice(0, 4)}`]);
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+});
+
 describe("rings", () => {
+  /** The watch as the controller runs it, with no project to look at. */
+  const watching = (
+    knot: ReturnType<typeof knots.make>,
+    options: Parameters<typeof config>[0] = { tangled },
+  ) =>
+    Layer.build(
+      Layer.fresh(Watch.layer).pipe(
+        Layer.provide([
+          Layer.succeed(Hosting)({
+            offered: () => Effect.undefined,
+          } as unknown as Hosting["Service"]),
+          Layer.succeed(Projects.Projects)({
+            all: () => [],
+          } as unknown as Projects.Projects["Service"]),
+          Layer.succeed(Intake.Intake)({} as unknown as Intake.Intake["Service"]),
+          Layer.succeed(Mirror)({} as unknown as Mirror["Service"]),
+          config(options),
+          knot.client,
+        ]),
+      ),
+    ).pipe(Effect.map(Context.get(Watch.Watch)));
+
   it.effect("make one poll a second at most, however many come", () =>
     Effect.gen(function* () {
       const knot = knots.make();
       const polls = () => knot.asked.filter((a) => a === "com.atproto.sync.listRepos").length;
 
-      const watch = yield* Layer.build(
-        Watch.layer.pipe(
-          Layer.provide([
-            Layer.succeed(Hosting)({
-              offered: () => Effect.undefined,
-            } as unknown as Hosting["Service"]),
-            Layer.succeed(Projects.Projects)({
-              all: () => [],
-            } as unknown as Projects.Projects["Service"]),
-            Layer.succeed(Intake.Intake)({} as unknown as Intake.Intake["Service"]),
-            Layer.succeed(Mirror)({} as unknown as Mirror["Service"]),
-            config({ tangled }),
-            knot.client,
-          ]),
-        ),
-      ).pipe(Effect.map(Context.get(Watch.Watch)));
+      const watch = yield* watching(knot);
 
       expect(watch.isPublic(satori)).toBe(false);
       yield* TestClock.adjust(0);
@@ -209,7 +276,22 @@ describe("rings", () => {
       }
 
       expect(polls()).toBe(2 + 5);
-    }).pipe(Effect.scoped),
+    }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect("tell a repository that the knot lists to Calder's account from a public one", () =>
+    Effect.gen(function* () {
+      const knot = knots.make();
+      knot.hides(satori);
+      const watch = yield* watching(knot, knots.withBot);
+      yield* TestClock.adjust(0);
+      expect(knot.asked).toContain("org.tangled.space.listSpaces");
+      expect(watch.isPublic(satori)).toBe(false);
+
+      knot.publishes(satori);
+      yield* TestClock.adjust("10 seconds");
+      expect(watch.isPublic(satori)).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(database)),
   );
 });
 
