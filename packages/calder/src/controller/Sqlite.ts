@@ -176,11 +176,15 @@ export const make = (options: { readonly filename: string }) =>
       executeStream: () => Stream.die("executeStream not implemented"),
     };
 
-    const { onCommitFailure, transactionAcquirer } = Client.makeSqliteAcquirers({
+    const { onCommitFailure, transactionAcquirer: acquirer } = Client.makeSqliteAcquirers({
       connection: Effect.succeed(connection),
       semaphore: yield* Semaphore.make(1),
       isTransaction: () => inTransaction,
     });
+
+    // A released semaphore only schedules who waits for it, so a fiber that ran statements back to back took
+    // the connection again before anyone else, until its last one. The yield lets who waits go first.
+    const transactionAcquirer = Effect.andThen(Effect.yieldNow, acquirer);
 
     return yield* Client.make({
       // A statement holds the connection for its scope, which ends with it, as a transaction holds it from

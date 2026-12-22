@@ -14,13 +14,14 @@ import * as Trust from "./Trust.ts";
  */
 export const pause = Effect.sleep("50 millis");
 
-/** Writes `rows` a thousand at a time, pausing in between. */
+/** Writes `rows` a thousand at a time, or `size`, pausing in between. */
 export const inChunks = <A, E, R>(
   rows: ReadonlyArray<A>,
   write: (chunk: ReadonlyArray<A>) => Effect.Effect<unknown, E, R>,
+  size = 1000,
 ) =>
   Effect.forEach(
-    Arr.chunksOf(rows, 1000),
+    Arr.chunksOf(rows, size),
     (chunk, i) => Effect.andThen(i === 0 ? Effect.void : pause, write(chunk)),
     { discard: true },
   );

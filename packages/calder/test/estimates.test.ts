@@ -4,7 +4,7 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import * as Estimates from "#/controller/Estimates.ts";
-import { insertRun, insertStep, layer as sqlite } from "./sqlite.ts";
+import { insertRun, insertStep, layer as sqlite, layerWith } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -173,4 +173,34 @@ describe("Estimates", () => {
       expect((yield* estimates.memory("p")).get("test")).toBe(1000);
     }).pipe(Effect.provide(layer)),
   );
+
+  it.effect("reads a project's steps once for everyone who asks, a few runs at a time", () => {
+    const reads: Array<number> = [];
+
+    const counting = layerWith({
+      yields: true,
+      around: (sql, statement) =>
+        Effect.tap(statement, (rows) =>
+          Effect.sync(() => {
+            if (sql.startsWith("select") && sql.includes("from steps")) reads.push(rows.length);
+          }),
+        ),
+    });
+
+    return Effect.gen(function* () {
+      yield* history(50);
+      const estimates = yield* Estimates.Estimates;
+
+      const asked = yield* Effect.all(
+        Array.from({ length: 5 }, () => estimates.steps("p")),
+        { concurrency: "unbounded" },
+      );
+
+      // Runs 41 to 50, 41 s … 50 s.
+      expect(asked.map((steps) => steps.get("test"))).toEqual([
+        46_000, 46_000, 46_000, 46_000, 46_000,
+      ]);
+      expect(reads).toEqual([20, 20, 10]);
+    }).pipe(Effect.provide(Estimates.layer.pipe(Layer.provideMerge(counting))));
+  });
 });

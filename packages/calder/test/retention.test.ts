@@ -1,9 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import { prune } from "#/controller/Db.ts";
-import { insertRun, insertStep, layer } from "./sqlite.ts";
+import { insertRun, insertStep, layer, layerWith } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -169,4 +171,115 @@ describe("prune", () => {
       expect(yield* left("q-1")).toEqual({ plan: true, steps: 1, tests: 0, results: [] });
     }).pipe(Effect.provide(layer)),
   );
+
+  it.live("reads nothing again of the runs an earlier prune kept", () => {
+    let statements = 0;
+
+    const counting = layerWith({
+      around: (_, statement) =>
+        Effect.suspend(() => {
+          statements++;
+
+          return statement;
+        }),
+    });
+
+    return Effect.gen(function* () {
+      for (let n = 1; n <= 5; n++) {
+        yield* insertRun(`p-${n}`, { at: n * day });
+        yield* fileResult(`p-${n}`, `file-${n}`, "passed", n * day);
+      }
+
+      yield* insertRun("p-6", { at: 80 * day });
+      expect(yield* pruned).toEqual({ deleted: 0, trimmed: 5 });
+      statements = 0;
+      expect(yield* pruned).toEqual({ deleted: 0, trimmed: 0 });
+      // The one that finds what to prune.
+      expect(statements).toBe(1);
+    }).pipe(Effect.provide(counting));
+  });
+
+  describe("deletes a run an earlier prune kept", () => {
+    it.live("once a newer result of its key arrives", () =>
+      Effect.gen(function* () {
+        for (const [id, key] of [
+          ["p-1", "a"],
+          ["p-2", "b"],
+        ] as const) {
+          yield* insertRun(id, { at: 1 * day });
+          yield* result(id, key, 1 * day);
+          yield* fileResult(id, `file-${key}`, "passed", 1 * day);
+        }
+
+        yield* insertRun("p-3", { at: 80 * day });
+        expect(yield* pruned).toEqual({ deleted: 0, trimmed: 2 });
+        yield* result("p-3", "a", 80 * day);
+        yield* fileResult("p-3", "file-a", "failed", 80 * day);
+        expect(yield* pruned).toEqual({ deleted: 0, trimmed: 0 });
+        expect(yield* left("p-1")).toMatchObject({ results: ["file-a"] });
+        yield* fileResult("p-3", "file-a", "passed", 81 * day);
+        expect(yield* pruned).toEqual({ deleted: 1, trimmed: 0 });
+        expect(yield* left("p-1")).toBeNull();
+        expect(yield* left("p-2")).toMatchObject({ results: ["b", "file-b"] });
+      }).pipe(Effect.provide(layer)),
+    );
+
+    it.live("once a newer run of its event starts", () =>
+      Effect.gen(function* () {
+        const event = '{"_tag":"PullRequest","number":5,"base":"main","head":"feature"}';
+        yield* insertRun("p-1", { at: 1 * day, event });
+        yield* insertRun("p-2", { at: 80 * day });
+        expect(yield* pruned).toEqual({ deleted: 0, trimmed: 1 });
+        yield* insertRun("p-3", { at: 81 * day, event });
+        expect(yield* pruned).toEqual({ deleted: 1, trimmed: 0 });
+        expect(yield* left("p-1")).toBeNull();
+      }).pipe(Effect.provide(layer)),
+    );
+
+    it.live("once the run that reused it leaves the window", () =>
+      Effect.gen(function* () {
+        yield* insertRun("p-1", { at: 1 * day });
+        yield* result("p-1", "key", 1 * day);
+        yield* insertRun("p-2", { at: 80 * day });
+        yield* insertStep("p-2", "test", { status: "reused", reusedFrom: "p-1" });
+        yield* insertRun("p-3", { at: 82 * day });
+        yield* result("p-3", "key", 82 * day);
+        yield* insertRun("p-4", { at: 83 * day });
+        expect(yield* pruned).toEqual({ deleted: 0, trimmed: 1 });
+        expect(yield* left("p-1")).toMatchObject({ results: ["key"] });
+        // Day 111, whose window starts on day 81.
+        expect(yield* prune(30, 111 * day)).toEqual({ deleted: 2, trimmed: 0 });
+        expect(yield* left("p-1")).toBeNull();
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  it.live("looks at a run again whose result was superseded while it was pruned", () => {
+    const looked = Deferred.makeUnsafe<void>();
+
+    const watched = layerWith({
+      around: (sql, statement) =>
+        sql.startsWith("delete from file_results")
+          ? Effect.tap(statement, () => Deferred.succeed(looked, undefined))
+          : statement,
+    });
+
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* insertRun("p-1", { at: 1 * day });
+      yield* insertRun("p-2", { at: 80 * day });
+
+      // Enough for several statements, the first of which finds `file-0` the newest.
+      for (let n = 0; n < 250; n++) yield* fileResult("p-1", `file-${n}`, "passed", day);
+
+      const holding = sql`select run_id from file_results where key = 'file-0' order by run_id`;
+      const pruning = yield* Effect.forkChild(pruned);
+      yield* Deferred.await(looked);
+      yield* fileResult("p-2", "file-0", "passed", 80 * day);
+      yield* Fiber.join(pruning);
+      expect(yield* holding).toEqual([{ run_id: "p-1" }, { run_id: "p-2" }]);
+      yield* pruned;
+      expect(yield* holding).toEqual([{ run_id: "p-2" }]);
+    }).pipe(Effect.provide(watched));
+  });
 });

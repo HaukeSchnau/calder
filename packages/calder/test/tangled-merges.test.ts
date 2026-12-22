@@ -241,6 +241,8 @@ describe("merging on Tangled", () => {
           yield* queue.request("satori", 2);
           yield* queue.request("satori", 3);
           yield* tick;
+          // The tick only starts the train's making, which ends by the next.
+          yield* tick;
           expect(knot.tip("main")).toBe(base);
           yield* sql`update runs set status = 'passed' where id = 'satori-train'`;
           yield* tick;
@@ -308,6 +310,8 @@ describe("merging on Tangled", () => {
           const queue = yield* yield* start;
           yield* queue.request("satori", 2);
           pushing.lost = true;
+          yield* tick;
+          // The next one finds the merge on the base.
           yield* tick;
         }),
       );
