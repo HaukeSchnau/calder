@@ -67,6 +67,20 @@ export const unlock = (gitDir: string) =>
     return found;
   });
 
+/**
+ * Writes `path` of a revision into the existing directory `dir`, as a checkout has it. Not `git archive`,
+ * which leaves out what .gitattributes marks `export-ignore` and rewrites `export-subst` files, and which
+ * takes no option against either. The index goes beside `dir`, since a mirror belongs to another user.
+ */
+export const unpack = (gitDir: string, revision: string, path: string, dir: string) => {
+  const index = `${dir}.index`;
+
+  return Exec.run(
+    ["git", "--git-dir", gitDir, "--work-tree", dir, "checkout", "-q", revision, "--", path],
+    { env: { ...gitEnv, GIT_INDEX_FILE: index } },
+  ).pipe(Effect.ensuring(Effect.sync(() => rmSync(index, { force: true }))), Effect.asVoid);
+};
+
 export const make = (mirror: string, revision: string) =>
   Effect.gen(function* () {
     const git = (args: ReadonlyArray<string>) =>
