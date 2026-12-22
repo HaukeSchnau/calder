@@ -6,8 +6,11 @@ import { readFileSync } from "node:fs";
 
 /** Overrides for a project; every repository of an allowed owner is a project without any. */
 export const ProjectConfig = Schema.Struct({
-  /** Gitea `owner/name`. */
-  repo: Schema.TemplateLiteral([Schema.String, "/", Schema.String]),
+  /** Gitea's `owner/name`, or the DID of a repository on the knot (`tangled`). */
+  repo: Schema.Union([
+    Schema.TemplateLiteral(["did:", Schema.String]),
+    Schema.TemplateLiteral([Schema.String, "/", Schema.String]),
+  ]),
   defaultBranch: Schema.optional(Schema.String),
   /** Promotion endpoints in deploy order, instead of asking the fleet which hosts run the app. */
   targets: Schema.optional(Schema.Array(Schema.String)),
@@ -54,14 +57,16 @@ export const ConfigSchema = Schema.Struct({
   publicUrl: Schema.String,
   /**
    * The UI for people beyond the private network: served at the path of `publicUrl` on a listener of its
-   * own for a proxy to expose, to the Gitea users in `users` once they signed in through the OAuth2
-   * application `oauth`, whose redirect URI is `<publicUrl>/auth/callback`. Null without one.
+   * own for a proxy to expose. `publicUrl` has to be an https URL the account server can fetch, or
+   * `http://127.0.0.1:<port>/<path>` to try it on one machine. Null without one.
    */
   web: Schema.NullOr(
     Schema.Struct({
       listen: Schema.Struct({ host: Schema.String, port: Schema.Number }),
-      oauth: Schema.Struct({ clientId: Schema.String, clientSecretFile: Schema.String }),
-      users: Schema.Array(Schema.String),
+      /** The URL of the AT Protocol account server (PDS) where people sign in. */
+      pds: Schema.String,
+      /** The DIDs of the accounts that may open the UI. */
+      users: Schema.Array(Schema.TemplateLiteral(["did:", Schema.String])),
     }),
   ).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
   stateDir: Schema.String,
@@ -78,6 +83,37 @@ export const ConfigSchema = Schema.Struct({
     tokenFile: Schema.String,
     webhookSecretFile: Schema.String,
   }),
+  /** The Tangled knot whose repositories Calder runs beside Gitea's. Null without one. */
+  tangled: Schema.NullOr(
+    Schema.Struct({
+      /** Its URL, such as `https://knot.example`. */
+      knot: Schema.String,
+      /** Calder's DID as a spindle, `did:web:<host>`, which a repository names in its settings to be enrolled. */
+      spindle: Schema.String,
+      /**
+       * Where the knot and Tangled's web app reach Calder (tangled/Spindle.ts), for a proxy to expose at the
+       * host of `spindle`: `/.well-known/did.json` and `/xrpc/`. Anyone may call what it serves.
+       */
+      listen: Schema.Struct({ host: Schema.String, port: Schema.Number }),
+      /** DIDs of the accounts whose repositories are enrolled when they carry `.calder/ci.ts`, like `owners`. */
+      owners: Schema.Array(Schema.String),
+      /**
+       * Calder's account, a collaborator of those repositories, which reads the private ones, comments on pull
+       * requests, submits a round when a branch moves, and merges. Of the controllers that serve a repository, only
+       * one may have it, or each submits every round. Null for a controller that only reads public ones.
+       */
+      bot: Schema.NullOr(
+        Schema.Struct({
+          /** The URL of its PDS. */
+          pds: Schema.String,
+          /** Its handle or DID. */
+          account: Schema.String,
+          /** The file with an app password of it. */
+          passwordFile: Schema.String,
+        }),
+      ).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
+    }),
+  ).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
   promotion: Schema.Struct({ tokenFile: Schema.String }),
   /**
    * The key of the fleet's placement tokens. A project's token, HMAC-SHA256(key, project), is its
@@ -104,6 +140,11 @@ export const ConfigSchema = Schema.Struct({
     logs: Schema.NullOr(Schema.String),
     /** vitals' hub, which answers `GET /api/traces/<id>` in Tempo's OTLP JSON. */
     traces: Schema.NullOr(Schema.String),
+    /**
+     * Whether what Calder logs and measures of private Tangled repositories goes where the rest does: into the
+     * journal, and over `otlp` with the gauge that failing steps alert from. Otherwise it stays in files here.
+     */
+    private: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
   }),
   jobs: Schema.Struct({
     /** systemd: template units per pool (`calder-job-pr@`, `-fork@`, `-trusted@`) with their own users. process: child processes, for development. */
@@ -210,6 +251,7 @@ export class Config extends Context.Service<
     readonly webhookSecret: string;
     readonly promotionToken: string;
     readonly placementKey: string | null;
+    readonly botPassword: string | null;
   }
 >()("calder/controller/Config") {}
 
@@ -231,6 +273,7 @@ export const fromFile = (path: string) =>
           config.placementKeyFile === null || config.placementKeyFile === undefined
             ? null
             : readSecret(config.placementKeyFile),
+        botPassword: config.tangled?.bot ? readSecret(config.tangled.bot.passwordFile) : null,
       };
     }),
   );

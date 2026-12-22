@@ -70,11 +70,7 @@ let
           host = "127.0.0.1";
           port = cfg.web.port;
         };
-        oauth = {
-          clientId = cfg.web.oauthClientId;
-          clientSecretFile = "${credentials}/oauth-client-secret";
-        };
-        inherit (cfg.web) users;
+        inherit (cfg.web) pds users;
       };
       inherit stateDir runtimeDir;
       sdk = cfg.package.sdk;
@@ -86,6 +82,25 @@ let
         tokenFile = "${credentials}/gitea-token";
         webhookSecretFile = "${credentials}/webhook-secret";
       };
+      tangled =
+        if cfg.tangled == null then
+          null
+        else
+          {
+            inherit (cfg.tangled) knot spindle owners;
+            listen = {
+              host = "127.0.0.1";
+              inherit (cfg.tangled) port;
+            };
+            bot =
+              if cfg.tangled.bot == null then
+                null
+              else
+                {
+                  inherit (cfg.tangled.bot) pds account;
+                  passwordFile = "${credentials}/tangled-bot-password";
+                };
+          };
       promotion.tokenFile = "${credentials}/promotion-token";
       placementKeyFile = if cfg.placementKeyFile == null then null else "${credentials}/placement-key";
       agents = {
@@ -196,7 +211,7 @@ let
     options = {
       repo = lib.mkOption {
         type = lib.types.str;
-        description = "Gitea repository as owner/name.";
+        description = "Gitea repository as owner/name, or the DID of a repository on `tangled.knot`.";
       };
       defaultBranch = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -300,7 +315,7 @@ in
 
     publicUrl = lib.mkOption {
       type = lib.types.str;
-      description = "Where the web app (`web`) is reachable, behind the forge's sign-in.";
+      description = "Where the web app (`web`) is reachable, behind its sign-in. An https URL that the account server `web.pds` can reach: it fetches `<publicUrl>/auth/client-metadata.json` to know Calder by.";
     };
 
     web = {
@@ -308,17 +323,15 @@ in
         type = lib.types.port;
         description = "The port of the app for the web, on 127.0.0.1, for a proxy on this host.";
       };
-      oauthClientId = lib.mkOption {
-        type = lib.types.str;
-        description = "Calder's OAuth2 application in the forge, which redirects to `<publicUrl>/auth/callback`.";
-      };
-      oauthClientSecretFile = lib.mkOption {
-        type = lib.types.str;
-        description = "File with that application's client secret, loaded as a systemd credential.";
+      pds = lib.mkOption {
+        type = lib.types.strMatching "https://.+";
+        example = "https://pds.example.org";
+        description = "The AT Protocol account server (PDS) where people sign in to the app.";
       };
       users = lib.mkOption {
-        type = lib.types.listOf lib.types.str;
-        description = "Forge users who may sign in to the app.";
+        type = lib.types.listOf (lib.types.strMatching "did:(plc|web):.+");
+        example = [ "did:plc:ewvi7nxzyoun6zhxrhs64oiz" ];
+        description = "The DIDs of the accounts that may open the app. Handles can change hands, so they don't count.";
       };
     };
 
@@ -335,6 +348,59 @@ in
         type = lib.types.str;
         description = "File with the HMAC secret of Gitea's system webhook.";
       };
+    };
+
+    tangled = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.submodule {
+          options = {
+            knot = lib.mkOption {
+              type = lib.types.str;
+              example = "https://knot.example.org";
+              description = "The Tangled knot whose repositories Calder runs: the public ones, and with `bot` the private ones it is a collaborator of.";
+            };
+            spindle = lib.mkOption {
+              type = lib.types.str;
+              example = "did:web:calder.example.org";
+              description = "Calder's DID as a spindle, which repositories name in their pipeline settings.";
+            };
+            port = lib.mkOption {
+              type = lib.types.port;
+              description = "The port, on 127.0.0.1, of what the knot and Tangled's web app ask of Calder. A proxy on this host exposes `/.well-known/did.json` and `/xrpc/` of the spindle's host to the internet with it. Anyone may call it: it serves public repositories' checks, read only.";
+            };
+            owners = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              description = "DIDs of the accounts whose repositories become projects once they name the spindle and carry .calder/ci.ts.";
+            };
+            bot = lib.mkOption {
+              type = lib.types.nullOr (
+                lib.types.submodule {
+                  options = {
+                    pds = lib.mkOption {
+                      type = lib.types.str;
+                      example = "https://pds.example.org";
+                      description = "The PDS of the account.";
+                    };
+                    account = lib.mkOption {
+                      type = lib.types.str;
+                      example = "calder.example.org";
+                      description = "The account's handle or DID.";
+                    };
+                    passwordFile = lib.mkOption {
+                      type = lib.types.str;
+                      description = "File with an app password of the account.";
+                    };
+                  };
+                }
+              );
+              default = null;
+              description = "Calder's account, a collaborator of the repositories, with which it comments on pull requests, submits a round when a branch moves, and merges. Only one controller may have it. Null for a controller that only reads the knot and serves its checks.";
+            };
+          };
+        }
+      );
+      default = null;
+      description = "The Tangled knot that Calder serves beside Gitea. Null for none.";
     };
 
     promotionTokenFile = lib.mkOption {
@@ -423,6 +489,11 @@ in
         default = null;
         example = "http://vitals.example.org:8351";
         description = "The vitals hub the controller reads traces back from (`GET /api/traces/<id>`).";
+      };
+      private = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "What Calder logs and measures of private Tangled repositories goes where the rest does: into the journal, and over `otlp` with the gauge that failing steps alert from. Otherwise it stays in files in the state directory, and nothing alerts on those repositories.";
       };
     };
 
@@ -636,11 +707,13 @@ in
             "gitea-token:${cfg.gitea.tokenFile}"
             "webhook-secret:${cfg.gitea.webhookSecretFile}"
             "promotion-token:${cfg.promotionTokenFile}"
-            "oauth-client-secret:${cfg.web.oauthClientSecretFile}"
           ]
           ++ lib.optionals (cfg.agentKeyFile != null) [ "agent-key:${cfg.agentKeyFile}" ]
           ++ lib.optionals (cfg.placementKeyFile != null) [
             "placement-key:${cfg.placementKeyFile}"
+          ]
+          ++ lib.optionals (cfg.tangled != null && cfg.tangled.bot != null) [
+            "tangled-bot-password:${cfg.tangled.bot.passwordFile}"
           ]
           ++ map (secret: "${credentialName secret}:${cfg.secretFiles.${secret}}") projectSecrets;
         };

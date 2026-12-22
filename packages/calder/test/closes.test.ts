@@ -80,6 +80,8 @@ const world = (pulls: ReadonlyArray<Pull>, headDelay: Duration.Input = 0) =>
             path: () => "/mirror",
             fetch: () => Effect.void,
             hasPipeline: () => Effect.succeed(true),
+            mergeBase: unused,
+            join: unused,
             pipelineTree: unused,
             commit: unused,
             between: unused,

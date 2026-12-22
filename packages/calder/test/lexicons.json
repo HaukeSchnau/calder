@@ -1,0 +1,727 @@
+[
+  {
+    "lexicon": 1,
+    "id": "org.tangled.ci.defs",
+    "defs": {
+      "pipeline": {
+        "type": "object",
+        "description": "A CI pipeline. Record-like, but owned by the spindle rather than a PDS.",
+        "required": ["id", "repo", "trigger", "commit", "workflows"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "record-key",
+            "description": "Spindle-local pipeline id"
+          },
+          "repo": {
+            "type": "string",
+            "format": "did",
+            "description": "Repository DID"
+          },
+          "trigger": {
+            "type": "union",
+            "closed": false,
+            "refs": [
+              "org.tangled.event.push",
+              "org.tangled.event.pullRequest",
+              "org.tangled.ci.trigger.manual",
+              "org.tangled.ci.trigger.schedule"
+            ],
+            "description": "Trigger event that triggered this pipeline."
+          },
+          "commit": {
+            "type": "string",
+            "description": "Commit Id this pipeline is running on"
+          },
+          "sourceRepo": {
+            "type": "string",
+            "format": "did",
+            "description": "Repository DID that the commit was checked out from, if different from repo (e.g. a fork for a fork-based pull request)"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "datetime"
+          },
+          "workflows": {
+            "type": "array",
+            "description": "Triggered workflows",
+            "minLength": 1,
+            "maxLength": 50,
+            "items": {
+              "type": "ref",
+              "ref": "#workflowRun"
+            }
+          }
+        }
+      },
+      "workflowRun": {
+        "type": "object",
+        "required": ["definition", "id", "status"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Pipeline-local workflow id, usually same as name.",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "name": {
+            "type": "string",
+            "description": "Human-readable name of the workflow",
+            "maxLength": 128
+          },
+          "status": {
+            "type": "string",
+            "description": "Workflow status",
+            "enum": ["pending", "blocked", "running", "failed", "timeout", "cancelled", "success"]
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "datetime"
+          },
+          "finishedAt": {
+            "type": "string",
+            "format": "datetime"
+          },
+          "error": {
+            "type": "string"
+          },
+          "definition": {
+            "type": "ref",
+            "ref": "#workflow",
+            "description": "Workflow definition where this workflow run is originated from."
+          }
+        }
+      },
+      "workflow": {
+        "type": "object",
+        "description": "A workflow definition",
+        "required": ["id", "source", "triggers"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "hash": {
+            "type": "string",
+            "description": "Fingerprint of the workflow definition as resolved by the spindle."
+          },
+          "name": {
+            "type": "string",
+            "description": "Human-readable name of the workflow",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "source": {
+            "type": "union",
+            "refs": ["#fileSource", "#externalSource"]
+          },
+          "triggers": {
+            "type": "array",
+            "description": "Event types that triggers this workflow.",
+            "items": {
+              "type": "string",
+              "knownValues": [
+                "org.tangled.event.push",
+                "org.tangled.event.pullRequest",
+                "org.tangled.ci.trigger.manual",
+                "org.tangled.ci.trigger.schedule"
+              ]
+            }
+          }
+        }
+      },
+      "fileSource": {
+        "type": "object",
+        "required": ["repo", "commit", "path"],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "format": "did"
+          },
+          "commit": {
+            "type": "string",
+            "minLength": 40,
+            "maxLength": 128
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "lines": {
+            "type": "ref",
+            "ref": "#lineRange"
+          }
+        }
+      },
+      "lineRange": {
+        "type": "object",
+        "required": ["start", "end"],
+        "properties": {
+          "start": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "end": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "externalSource": {
+        "type": "object",
+        "required": ["link"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "human-readable name of external source"
+          },
+          "link": {
+            "type": "string",
+            "format": "uri"
+          }
+        }
+      }
+    }
+  },
+  {
+    "lexicon": 1,
+    "id": "org.tangled.ci.queryPipelines",
+    "defs": {
+      "main": {
+        "type": "query",
+        "description": "Query pipelines in a git repository",
+        "parameters": {
+          "type": "params",
+          "required": ["repo"],
+          "properties": {
+            "repo": {
+              "type": "string",
+              "format": "did",
+              "description": "DID of the repository"
+            },
+            "commits": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 64,
+                "description": "commit id (SHA-1 or SHA-256)"
+              },
+              "description": "Filter pipelines by commit ids."
+            },
+            "triggers": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "knownValues": [
+                  "org.tangled.event.push",
+                  "org.tangled.event.pullRequest",
+                  "org.tangled.ci.trigger.manual",
+                  "org.tangled.ci.trigger.schedule"
+                ]
+              },
+              "description": "Filter pipelines by trigger kind. When provided, pipelines matching any listed kind are returned; when omitted, every kind is returned."
+            },
+            "limit": {
+              "type": "integer",
+              "description": "Maximum number of pipelines to return",
+              "minimum": 1,
+              "maximum": 250,
+              "default": 50
+            },
+            "cursor": {
+              "type": "string",
+              "description": "Pagination cursor"
+            }
+          }
+        },
+        "output": {
+          "encoding": "application/json",
+          "schema": {
+            "type": "object",
+            "required": ["total", "pipelines"],
+            "properties": {
+              "cursor": {
+                "type": "string"
+              },
+              "total": {
+                "type": "integer",
+                "description": "Number of matching pipelines"
+              },
+              "pipelines": {
+                "type": "array",
+                "items": {
+                  "type": "ref",
+                  "ref": "org.tangled.ci.defs#pipeline"
+                }
+              }
+            }
+          }
+        },
+        "errors": [
+          {
+            "name": "InvalidRequest",
+            "description": "Invalid request parameters"
+          },
+          {
+            "name": "RepoNotFound",
+            "description": "Repository not found"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "lexicon": 1,
+    "id": "org.tangled.ci.getPipeline",
+    "defs": {
+      "main": {
+        "type": "query",
+        "parameters": {
+          "type": "params",
+          "required": ["repo", "pipeline"],
+          "properties": {
+            "repo": {
+              "type": "string",
+              "format": "did",
+              "description": "Repository DID"
+            },
+            "pipeline": {
+              "type": "string",
+              "description": "Spindle-local pipeline id"
+            }
+          }
+        },
+        "output": {
+          "encoding": "application/json",
+          "schema": {
+            "type": "ref",
+            "ref": "org.tangled.ci.defs#pipeline"
+          }
+        },
+        "errors": [
+          {
+            "name": "PipelineNotFound",
+            "description": "Pipeline not found"
+          },
+          {
+            "name": "InvalidRequest",
+            "description": "Invalid request parameters"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "lexicon": 1,
+    "id": "org.tangled.ci.trigger.manual",
+    "defs": {
+      "main": {
+        "type": "object",
+        "required": ["repo", "commit"],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "format": "did"
+          },
+          "commit": {
+            "type": "string",
+            "description": "Commit id the pipeline will run on.",
+            "minLength": 40,
+            "maxLength": 64
+          },
+          "ref": {
+            "type": "string",
+            "description": "Optional ref the commit was resolved from."
+          },
+          "workflows": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "description": "workflow name"
+            },
+            "description": "Workflow names to run. When not provided, every dispatchable workflow is run."
+          },
+          "inputs": {
+            "type": "array",
+            "items": {
+              "type": "ref",
+              "ref": "#pair"
+            }
+          }
+        }
+      },
+      "pair": {
+        "type": "object",
+        "required": ["key", "value"],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  {
+    "lexicon": 1,
+    "id": "org.tangled.ci.trigger.schedule",
+    "defs": {
+      "main": {
+        "type": "object",
+        "description": "A pipeline the spindle started on a workflow's cron schedule.",
+        "required": ["repo", "commit", "ref", "scheduledAt"],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "format": "did"
+          },
+          "commit": {
+            "type": "string",
+            "description": "Commit id the pipeline ran on, the head of ref at dispatch.",
+            "minLength": 40,
+            "maxLength": 64
+          },
+          "ref": {
+            "type": "string",
+            "description": "Branch the commit was resolved from, the repository's default branch."
+          },
+          "scheduledAt": {
+            "type": "string",
+            "format": "datetime",
+            "description": "The schedule tick this run is for, to the minute."
+          }
+        }
+      }
+    }
+  },
+  {
+    "lexicon": 1,
+    "id": "org.tangled.event.notifyEvent",
+    "defs": {
+      "main": {
+        "type": "procedure",
+        "description": "notify an event from external source",
+        "input": {
+          "encoding": "application/json",
+          "schema": {
+            "type": "object",
+            "required": ["repo", "event"],
+            "properties": {
+              "repo": {
+                "type": "string",
+                "format": "did",
+                "description": "Repository DID"
+              },
+              "event": {
+                "type": "union",
+                "refs": ["org.tangled.ci.trigger.manual", "org.tangled.event.push"],
+                "description": "Tangled event object"
+              }
+            }
+          }
+        },
+        "output": {
+          "encoding": "application/json",
+          "schema": {
+            "type": "object",
+            "required": [],
+            "properties": {
+              "ci": {
+                "type": "ref",
+                "ref": "#ciOutput"
+              }
+            }
+          }
+        },
+        "errors": [
+          {
+            "name": "InvalidRequest",
+            "description": "Invalid request parameters"
+          }
+        ]
+      },
+      "ciOutput": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "pipelines": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "record-key"
+            },
+            "description": "IDs of the scheduled pipelines"
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 1000,
+            "description": "Text returned by the server for this push, like how to follow a started CI."
+          }
+        }
+      }
+    }
+  },
+  {
+    "lexicon": 1,
+    "id": "org.tangled.event.push",
+    "defs": {
+      "main": {
+        "type": "object",
+        "description": "When a repository ref is updated.",
+        "required": ["repo", "ref", "oldSha", "newSha"],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "format": "did"
+          },
+          "ref": {
+            "type": "string"
+          },
+          "oldSha": {
+            "type": "string"
+          },
+          "newSha": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string",
+            "format": "did",
+            "description": "The account that pushed."
+          },
+          "pushOptions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxLength": 50,
+            "description": "The push options sent with the push, omitted when there were none."
+          }
+        }
+      }
+    }
+  },
+  {
+    "lexicon": 1,
+    "id": "org.tangled.event.pullRequest",
+    "defs": {
+      "main": {
+        "type": "object",
+        "description": "When pull request is created or resubmitted.",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "The pull request lifecycle action that produced this trigger.",
+            "enum": ["opened", "reopened", "closed", "merged", "synchronize"]
+          },
+          "pull": {
+            "type": "string",
+            "format": "at-uri",
+            "description": "AT-URI of the pull request record this run belongs to."
+          },
+          "sourceRepo": {
+            "type": "string",
+            "format": "did",
+            "description": "Repository DID to check out code and workflow definitions from, if different from the target repo."
+          },
+          "sourceBranch": {
+            "type": "string"
+          },
+          "targetBranch": {
+            "type": "string"
+          },
+          "sourceSha": {
+            "type": "string",
+            "description": "Commit id of the pull request head.",
+            "minLength": 40,
+            "maxLength": 64
+          }
+        }
+      }
+    }
+  },
+  {
+    "lexicon": 1,
+    "id": "org.tangled.ci.subscribePipelineLogs",
+    "defs": {
+      "main": {
+        "type": "subscription",
+        "description": "Pipeline logs stream",
+        "parameters": {
+          "type": "params",
+          "required": ["repo", "pipeline"],
+          "properties": {
+            "repo": {
+              "type": "string",
+              "format": "did",
+              "description": "Repository DID"
+            },
+            "pipeline": {
+              "type": "string",
+              "description": "Pipeline ID"
+            },
+            "workflows": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "description": "Workflow name"
+              },
+              "description": "filter logs by specific workflows"
+            }
+          }
+        },
+        "message": {
+          "schema": {
+            "type": "union",
+            "refs": ["#control", "#data"]
+          }
+        },
+        "errors": [
+          {
+            "name": "PipelineNotFound",
+            "description": "Pipeline not found"
+          },
+          {
+            "name": "WorkflowNotFound",
+            "description": "Workflow not found"
+          },
+          {
+            "name": "InvalidRequest",
+            "description": "Invalid request parameters"
+          }
+        ]
+      },
+      "control": {
+        "type": "object",
+        "required": ["time", "workflow", "step", "content"],
+        "properties": {
+          "time": {
+            "type": "string",
+            "format": "datetime"
+          },
+          "workflow": {
+            "type": "string",
+            "description": "workflow name"
+          },
+          "step": {
+            "type": "integer",
+            "description": "Step ID"
+          },
+          "content": {
+            "type": "string"
+          },
+          "command": {
+            "type": "string",
+            "description": "Step command"
+          },
+          "status": {
+            "type": "string",
+            "enum": ["start", "end"],
+            "description": "Step status"
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["system", "user"],
+            "description": "Step kind"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": ["success", "failed"],
+            "description": "How the step ended, only set on end frames for steps that can fail"
+          }
+        }
+      },
+      "data": {
+        "type": "object",
+        "required": ["time", "workflow", "step", "content", "stream"],
+        "properties": {
+          "time": {
+            "type": "string",
+            "format": "datetime"
+          },
+          "workflow": {
+            "type": "string",
+            "description": "workflow name"
+          },
+          "step": {
+            "type": "integer",
+            "description": "Step ID"
+          },
+          "content": {
+            "type": "string"
+          },
+          "stream": {
+            "type": "string",
+            "enum": ["stdout", "stderr"]
+          }
+        }
+      }
+    }
+  },
+  {
+    "lexicon": 1,
+    "id": "org.tangled.secret.listSecrets",
+    "defs": {
+      "main": {
+        "type": "query",
+        "parameters": {
+          "type": "params",
+          "required": ["repo"],
+          "properties": {
+            "repo": {
+              "type": "string",
+              "format": "did"
+            }
+          }
+        },
+        "output": {
+          "encoding": "application/json",
+          "schema": {
+            "type": "object",
+            "required": ["secrets"],
+            "properties": {
+              "secrets": {
+                "type": "array",
+                "items": {
+                  "type": "ref",
+                  "ref": "#secret"
+                }
+              }
+            }
+          }
+        },
+        "errors": [
+          {
+            "name": "InvalidRequest",
+            "description": "Invalid request parameters"
+          },
+          {
+            "name": "RepoNotFound",
+            "description": "Repository not found"
+          }
+        ]
+      },
+      "secret": {
+        "type": "object",
+        "required": ["key", "createdAt", "createdBy"],
+        "properties": {
+          "key": {
+            "type": "string",
+            "maxLength": 50,
+            "minLength": 1
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "datetime"
+          },
+          "createdBy": {
+            "type": "string",
+            "format": "did"
+          }
+        }
+      }
+    }
+  }
+]

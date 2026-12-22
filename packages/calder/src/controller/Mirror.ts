@@ -1,6 +1,7 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -23,8 +24,9 @@ import { dirname, join } from "node:path";
 import * as Exec from "#/Exec.ts";
 import { link } from "#/Gen.ts";
 import type { Regenerated } from "#/Protocol.ts";
+import * as Repo from "#/worker/Repo.ts";
 import { Config } from "./Config.ts";
-import { Hosting, type Repo } from "./Forge.ts";
+import { Hosting, isTangled, type Repo as ForgeRepo } from "./Forge.ts";
 import { Projects } from "./Projects.ts";
 
 export class NoPipeline extends Schema.TaggedError<NoPipeline>("calder/NoPipeline")("NoPipeline", {
@@ -69,6 +71,12 @@ export class Mirror extends Context.Service<
       revision: string,
       commit: string,
     ) => Effect.Effect<boolean>;
+    /** The newest commit that a branch and `revision` both descend from, null when there is none. */
+    readonly mergeBase: (
+      project: string,
+      branch: string,
+      revision: string,
+    ) => Effect.Effect<string | null>;
     /** The tree id of a revision's `.calder/`, null without one. */
     readonly pipelineTree: (project: string, sha: string) => Effect.Effect<string | null>;
     /** Extracts `.calder/` of a revision and links its `node_modules` to Calder's SDK. */
@@ -79,6 +87,13 @@ export class Mirror extends Context.Service<
     readonly flake: (project: string, sha: string) => string;
     /** Every fetched project's mirror by the URLs a flake input may name its repository with. */
     readonly byUrl: () => Record<string, string>;
+    /** A commit that merges `head` into `base`, which `head` contains, so that its files are `head`'s. */
+    readonly join: (
+      project: string,
+      base: string,
+      head: string,
+      message: string,
+    ) => Effect.Effect<string, Exec.ExecError>;
     /**
      * Merges `theirs` into `ours` as a commit with `message`, or says why not. With `generation`, the merge
      * makes the files the repository generates: first each `regenerated` command whose files conflict, then
@@ -280,6 +295,25 @@ export const layer = Layer.effect(Mirror)(
         Effect.orElseSucceed(() => false),
       );
 
+    /**
+     * Repeats what git asks of a project's forge while a knot has no time for it, for up to a minute: it limits
+     * its callers, and after a push it first reads the repository again.
+     */
+    const whileBusy =
+      (project: string) =>
+      <A>(effect: Effect.Effect<A, Exec.ExecError>) =>
+        effect.pipe(
+          Effect.retry({
+            while: (e) =>
+              e._tag === "CommandFailed" &&
+              isTangled(projects.get(project)!.repo) &&
+              /returned error: (429|503)/.test(e.stderr),
+            schedule: Schedule.exponential("500 millis").pipe(
+              Schedule.upTo({ duration: "1 minute" }),
+            ),
+          }),
+        );
+
     const ensure = (project: string) =>
       Effect.gen(function* () {
         const dir = path(project);
@@ -299,8 +333,12 @@ export const layer = Layer.effect(Mirror)(
         .withPermits(1)(
           Effect.gen(function* () {
             yield* ensure(project);
-            const { url, env, refs } = yield* remoteOf(project);
-            yield* git(project, ["fetch", "-q", "--prune", "--no-tags", url, ...refs], env);
+            yield* remoteOf(project).pipe(
+              Effect.flatMap(({ url, env, refs }) =>
+                git(project, ["fetch", "-q", "--prune", "--no-tags", url, ...refs], env),
+              ),
+              whileBusy(project),
+            );
             // Nix reads the flake's HEAD even for a pinned rev, and warns when it names no branch.
             yield* git(project, [
               "symbolic-ref",
@@ -744,6 +782,11 @@ export const layer = Layer.effect(Mirror)(
           Effect.as(true),
           Effect.orElseSucceed(() => false),
         ),
+      mergeBase: (project, branch, revision) =>
+        git(project, ["merge-base", `refs/heads/${branch}`, revision]).pipe(
+          Effect.map((out) => out.trim()),
+          Effect.orElseSucceed(() => null),
+        ),
       pipelineDir: (project, sha) =>
         Effect.gen(function* () {
           const root = join(config.stateDir, "revs", project, sha);
@@ -752,15 +795,7 @@ export const layer = Layer.effect(Mirror)(
             if (!(yield* hasPipeline(project, sha)))
               return yield* NoPipeline.make({ revision: sha });
             yield* extract(root, (scratch) =>
-              Exec.run([
-                "bash",
-                "-c",
-                `git --git-dir "$1" archive "$2" .calder | tar -x -C "$3"`,
-                "calder",
-                path(project),
-                sha,
-                scratch,
-              ]).pipe(
+              Repo.unpack(path(project), sha, ".calder", scratch).pipe(
                 Effect.provideService(Exec.SpawnerTag, spawner),
                 Effect.andThen(Effect.sync(() => groupReadable(scratch))),
               ),
@@ -775,6 +810,8 @@ export const layer = Layer.effect(Mirror)(
 
           return dir;
         }),
+      join: (project, base, head, message) =>
+        commitTree(project, `${head}^{tree}`, [base, head], message),
       merge,
       conflicts: (project, ours, theirs) =>
         Effect.map(mergeTree(project, ours, theirs), (m) => (m.clean ? null : m.conflicted)),
@@ -815,7 +852,7 @@ export const layer = Layer.effect(Mirror)(
           return { base: base ?? sha, heads: heads.toReversed() };
         }),
       push: (project, sha, ref, options) =>
-        Effect.flatMap(remoteOf(project), ({ url, env }) =>
+        Effect.flatMap(hosting.push(projects.get(project)!.repo), ({ url, env }) =>
           git(
             project,
             [
@@ -830,14 +867,14 @@ export const layer = Layer.effect(Mirror)(
             ],
             env,
           ),
-        ).pipe(Effect.asVoid),
+        ).pipe(whileBusy(project), Effect.asVoid),
       flake: (project, sha) => `git+file://${path(project)}?rev=${sha}`,
       byUrl: () => {
         const mirrored = projects
           .all()
           .filter((project) => existsSync(join(path(project.name), "HEAD")));
 
-        const named = (project: string, repo: Repo) =>
+        const named = (project: string, repo: ForgeRepo) =>
           hosting.urls(repo).map((url) => [url, path(project)] as const);
 
         // A repository's own project comes last and wins over one that had the repository before.

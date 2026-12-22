@@ -4,6 +4,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import type * as HttpClientError from "effect/http/HttpClientError";
@@ -12,6 +13,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { randomBytes } from "node:crypto";
 import { Config } from "./Config.ts";
+import { Visibility } from "./Visibility.ts";
 
 export interface Parent {
   readonly traceId: string;
@@ -42,7 +44,9 @@ export const spanId = () => randomBytes(8).toString("hex");
 
 /**
  * Calder's runs, steps, Nix builds and deploy calls as OTLP spans, and step output as OTLP logs, sent to
- * the host's collector. History is read back from vitals' hub, whose ClickHouse keeps the only copy.
+ * the host's collector. History is read back from vitals' hub, whose ClickHouse keeps the only copy. What names a
+ * private repository's project stays here (Visibility): step output in a file per run, which history is read back
+ * from, and spans and gauges nowhere, since the journal has what they say.
  */
 export class Telemetry extends Context.Service<
   Telemetry,
@@ -100,6 +104,14 @@ export const layer = Layer.effect(Telemetry)(
   Effect.gen(function* () {
     const config = yield* Config;
     const client = yield* HttpClient.HttpClient;
+    const visibility = yield* Visibility;
+
+    /** Whether something with these attributes stays on this host. */
+    const kept = (attributes: Record<string, string>) => {
+      const project = attributes["calder.project"] ?? attributes.project;
+
+      return project !== undefined && visibility.keeps(project);
+    };
 
     const resource = {
       attributes: attrs({
@@ -158,8 +170,19 @@ export const layer = Layer.effect(Telemetry)(
 
     const flush = (schedule: Schedule.Schedule<unknown>) =>
       Effect.suspend(() => {
-        const s = spans;
-        const l = logs;
+        const s = spans.filter((span) => !kept(span.attributes));
+        const l = logs.filter((line) => !kept(line.attributes));
+
+        for (const [run, lines] of Map.groupBy(
+          logs.filter((line) => kept(line.attributes)),
+          (line) => line.attributes["calder.run"]!,
+        ))
+          visibility.write(
+            run,
+            lines.map(({ timestamp, level, text, attributes }) =>
+              JSON.stringify({ timestamp, severity: level, body: text, attributes }),
+            ),
+          );
         spans = [];
         logs = [];
 
@@ -234,33 +257,46 @@ export const layer = Layer.effect(Telemetry)(
 
     const exportSpan = (span: SpanData) => Effect.sync(() => void spans.push(span));
 
-    const logs_: Telemetry["Service"]["logs"] = (query) =>
-      config.telemetry.logs === null
-        ? Effect.succeed([])
-        : ok
-            .get(`${config.telemetry.logs}/api/logs`, {
-              urlParams: { run: query.run, step: query.step },
-            })
-            .pipe(
-              Effect.flatMap(HttpClientResponse.schemaBodyJson(Schema.Array(HubLogLine))),
-              Effect.map((lines) =>
-                lines.map((line): Domain.LogLine => {
-                  const shard = line.attributes["calder.shard"];
-                  const level = line.severity.toLowerCase();
+    const lineOf = (line: typeof HubLogLine.Type): Domain.LogLine => {
+      const shard = line.attributes["calder.shard"];
+      const level = line.severity.toLowerCase();
 
-                  return {
-                    step: line.attributes["calder.step"] ?? "",
-                    shard: shard === undefined || shard === "" ? null : Number(shard),
-                    stream: streams.find((s) => s === line.attributes["calder.stream"]) ?? "stdout",
-                    level: levels.find((l) => l === level) ?? "info",
-                    timestamp: line.timestamp,
-                    text: line.body,
-                  };
-                }),
-              ),
-              Effect.timeout("15 seconds"),
-              Effect.orElseSucceed(() => []),
-            );
+      return {
+        step: line.attributes["calder.step"] ?? "",
+        shard: shard === undefined || shard === "" ? null : Number(shard),
+        stream: streams.find((s) => s === line.attributes["calder.stream"]) ?? "stdout",
+        level: levels.find((l) => l === level) ?? "info",
+        timestamp: line.timestamp,
+        text: line.body,
+      };
+    };
+
+    const logs_: Telemetry["Service"]["logs"] = (query) =>
+      Effect.suspend(() => {
+        const here = visibility.read(query.run);
+
+        if (here !== null)
+          return Effect.succeed(
+            here
+              // A write that a full disk cut off leaves half a line.
+              .flatMap((line) => Option.toArray(Option.map(keptLine(line), lineOf)))
+              .filter(({ step }) => query.step === undefined || step === query.step)
+              .toSorted((a, b) => a.timestamp - b.timestamp),
+          );
+
+        return config.telemetry.logs === null
+          ? Effect.succeed([])
+          : ok
+              .get(`${config.telemetry.logs}/api/logs`, {
+                urlParams: { run: query.run, step: query.step },
+              })
+              .pipe(
+                Effect.flatMap(HttpClientResponse.schemaBodyJson(Schema.Array(HubLogLine))),
+                Effect.map((lines) => lines.map(lineOf)),
+                Effect.timeout("15 seconds"),
+                Effect.orElseSucceed(() => []),
+              );
+      });
 
     const trace: Telemetry["Service"]["trace"] = (id) =>
       config.telemetry.traces === null
@@ -304,7 +340,9 @@ export const layer = Layer.effect(Telemetry)(
       exportSpan,
       log: (record) =>
         Effect.sync(() => void logs.push({ ...record, timeUnixNano: lineNanos(record.timestamp) })),
-      gauge: (name, description, points) => {
+      gauge: (name, description, all) => {
+        const points = all.filter((point) => !kept(point.attributes));
+
         if (points.length === 0) return Effect.void;
         const timeUnixNano = nanos(Date.now());
 
@@ -369,6 +407,8 @@ const HubLogLine = Schema.Struct({
   body: Schema.String,
   attributes: Schema.Record(Schema.String, Schema.String),
 });
+
+const keptLine = Schema.decodeUnknownOption(Schema.fromJsonString(HubLogLine));
 
 const streams = Domain.LogLine.fields.stream.literals;
 const levels = Domain.LogLine.fields.level.literals;

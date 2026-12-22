@@ -531,6 +531,55 @@ export const migrations = {
     // is of the newest. Projects from before get theirs as this version starts, and an older one ignores it.
     yield* sql`create table project_repos (id integer primary key autoincrement, project text not null, repo text not null)`;
   }),
+  "0048_checks": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // When each project got its repository (Projects `settled`): Tangled shows a repository's runs to anyone, and
+    // the project's earlier ones are of another's code (tangled/Spindle.ts). Null for those from before.
+    yield* sql`alter table project_repos add column since integer`;
+    yield* sql`create index runs_sha on runs (project, sha, created_at desc)`;
+  }),
+  "0049_comment_ids": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Tangled's comment ids are text. SQLite changes no column's type in place, so each table is made anew.
+    yield* sql`create table comments_new (project text not null, pr integer not null, step text not null, comment_id text not null, primary key (project, pr, step))`;
+    yield* sql`insert into comments_new (project, pr, step, comment_id) select project, pr, step, comment_id from comments`;
+    yield* sql`drop table comments`;
+    yield* sql`alter table comments_new rename to comments`;
+    yield* sql`create table shipments_new (project text not null, sha text not null, pr integer not null, run_id text not null,
+      comment_id text not null, shipped_run text, primary key (project, sha))`;
+    yield* sql`insert into shipments_new (project, sha, pr, run_id, comment_id, shipped_run)
+      select project, sha, pr, run_id, comment_id, shipped_run from shipments`;
+    yield* sql`drop table shipments`;
+    yield* sql`alter table shipments_new rename to shipments`;
+  }),
+  "0050_private_repositories": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Until when a project's repository was private (tangled/Watch.ts `noteVisibility`): only its members see the runs
+    // from before. Null for one that never was, and the largest number JavaScript counts to while one still is.
+    yield* sql`alter table project_repos add column private_until integer`;
+  }),
+  "0051_settled_runs": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // 1 once retention decided to keep a run past the window (`prune`), which then passes over it, and 0 while
+    // it decides. What could change that decision clears it: a newer result of a key the run holds, and a newer
+    // run of its event.
+    yield* sql`alter table runs add column settled integer`;
+    yield* sql`create index runs_unsettled on runs (finished_at) where settled is not 1`;
+    yield* sql`create index runs_event on runs (project, event, created_at)`;
+    yield* sql`create trigger results_unsettle after insert on results begin
+      update runs set settled = null
+        where settled is not null and id in (select run_id from results where key = new.key);
+    end`;
+    yield* sql`create trigger file_results_unsettle after insert on file_results when new.status != 'failed' begin
+      update runs set settled = null
+        where settled is not null and id in (select run_id from file_results where key = new.key);
+    end`;
+    yield* sql`create trigger runs_unsettle after insert on runs begin
+      update runs set settled = null
+        where settled is not null and project = new.project and event = new.event and created_at =
+          (select max(created_at) from runs where project = new.project and event = new.event and created_at < new.created_at);
+    end`;
+  }),
 };
 
 /**
@@ -580,6 +629,12 @@ export const fillFileProvenance = Effect.gen(function* () {
 });
 
 /**
+ * How many rows one statement of `prune` deletes or looks up. Each can read a cold page of its own or more, and
+ * every other statement waits meanwhile.
+ */
+const pruneChunk = 100;
+
+/**
  * Prunes runs that finished more than `days` ago, one at a time so other queries get their turn: their
  * steps, shards and tests go, and so do results Calder won't reuse or compare with. A result stays while
  * it's the newest of its key with its outcome (per trust, and for pull requests per fork) or a run
@@ -587,6 +642,9 @@ export const fillFileProvenance = Effect.gen(function* () {
  * Such a run keeps its row, without its plan, so the result stays reusable and links to it resolve;
  * so does the newest run of each branch push, pull request and schedule, which the catch-ups look for. Each
  * project's newest planned run stays whole.
+ *
+ * A run it keeps is settled, and later prunes pass over it until something clears that (migration 0051). One
+ * kept only while a run inside the window reuses it isn't, since nothing says when that ends.
  */
 export const prune = (days: number, now = Date.now()) =>
   Effect.gen(function* () {
@@ -602,22 +660,40 @@ export const prune = (days: number, now = Date.now()) =>
       created_at: number;
     }>`
       select id, project, event, json_extract(event, '$._tag') as tag, fork, created_at from runs
-      where finished_at < ${cutoff} and status not in ('queued', 'planning', 'running')
-        and id not in (select id from (
-          select id, row_number() over (partition by project order by created_at desc, number desc) as n from runs join run_plans on run_plans.run_id = runs.id
-        ) where n = 1)
+      where settled is not 1 and finished_at < ${cutoff} and status not in ('queued', 'planning', 'running')
+        and (not exists (select 1 from run_plans where run_id = runs.id) or exists (
+          select 1 from runs as newer join run_plans on run_plans.run_id = newer.id
+          where newer.project = runs.project and (newer.created_at, newer.number) > (runs.created_at, runs.number)))
       order by finished_at`;
 
     const counts = { deleted: 0, trimmed: 0 };
 
     for (const run of old) {
+      // Before it reads the run's results, so one that arrives after its key was looked up clears this.
+      yield* sql`update runs set settled = 0 where id = ${run.id}`;
+
       // A run can have tens of thousands of test results, too many for one statement.
       while (
-        (yield* sql`delete from tests where rowid in (select rowid from tests where run_id = ${run.id} limit 1000) returning 1`)
+        (yield* sql`delete from tests where rowid in (select rowid from tests where run_id = ${run.id} limit ${pruneChunk}) returning 1`)
           .length > 0
       ) {
         yield* Rows.pause;
       }
+
+      const files = yield* sql<{
+        rowid: number;
+      }>`select rowid from file_results where run_id = ${run.id}`;
+
+      yield* Rows.inChunks(
+        files.map((f) => f.rowid),
+        (
+          rowids,
+        ) => sql`delete from file_results where ${sql.in("rowid", rowids)} and (status = 'failed' or exists (
+          select 1 from file_results as newer join runs on runs.id = newer.run_id
+          where newer.key = file_results.key and newer.trust = file_results.trust and newer.status != 'failed'
+            and runs.fork = ${run.fork} and newer.created_at > file_results.created_at))`,
+        pruneChunk,
+      );
 
       const outcome = yield* sql.withTransaction(
         Effect.gen(function* () {
@@ -641,10 +717,6 @@ export const prune = (days: number, now = Date.now()) =>
               and runs.fork = ${run.fork} and newer.created_at > results.created_at)`;
           }
 
-          yield* sql`delete from file_results where run_id = ${run.id} and (status = 'failed' or exists (
-          select 1 from file_results as newer join runs on runs.id = newer.run_id
-          where newer.key = file_results.key and newer.trust = file_results.trust and newer.status != 'failed'
-            and runs.fork = ${run.fork} and newer.created_at > file_results.created_at))`;
           yield* sql`delete from shards where run_id = ${run.id}`;
           yield* sql`delete from steps where run_id = ${run.id}`;
 
@@ -652,14 +724,15 @@ export const prune = (days: number, now = Date.now()) =>
             (yield* sql`select 1 from results where run_id = ${run.id}
           union all select 1 from file_results where run_id = ${run.id} limit 1`).length > 0;
 
-          if (reused || latest || holds) {
-            const trimmed =
-              yield* sql`delete from run_plans where run_id = ${run.id} returning run_id`;
+          const plans = yield* sql`delete from run_plans where run_id = ${run.id} returning run_id`;
 
-            return trimmed.length > 0 ? "trimmed" : "kept";
+          if (reused || latest || holds) {
+            if (!reused)
+              yield* sql`update runs set settled = 1 where id = ${run.id} and settled = 0`;
+
+            return plans.length > 0 ? "trimmed" : "kept";
           }
 
-          yield* sql`delete from run_plans where run_id = ${run.id}`;
           yield* sql`delete from runs where id = ${run.id}`;
 
           return "deleted";

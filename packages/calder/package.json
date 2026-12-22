@@ -10,11 +10,18 @@
     "#/*": "./src/*"
   },
   "dependencies": {
+    "@atproto/crypto": "0.5.9",
+    "@atproto/jwk-jose": "0.3.0",
+    "@atproto/lex-cbor": "0.1.13",
+    "@atproto/oauth-client": "0.11.1",
     "@calder-ci/api": "workspace:*",
     "@calder-ci/core": "workspace:*",
     "@calder-ci/std": "workspace:*",
     "@effect/platform-bun": "4.0.0",
     "@effect/sql-sqlite-bun": "4.0.0",
     "effect": "4.0.0"
+  },
+  "devDependencies": {
+    "@atproto/lexicon": "^0.7.25"
   }
 }

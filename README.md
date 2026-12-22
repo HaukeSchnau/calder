@@ -1086,15 +1086,98 @@ list optional endpoints last.
 
 ## Two addresses
 
-The controller listens twice. `listen` is for the private network: Gitea's webhook, agents and their
+The controller listens twice, and a third time with a Tangled knot (below). `listen` is for the private network: Gitea's webhook, agents and their
 workers (who fetch revisions at `url`), the CLI and the UI at `/`, none of it behind a sign-in. `web`
 is the UI for everyone else, at the path of `publicUrl` (`/app`), for a proxy to expose: it serves only
-the UI, its RPC and task outputs, and only to the Gitea users in `web.users` once they signed in
-through the Gitea OAuth2 application `web.oauth` (redirect URI `<publicUrl>/auth/callback`). Sessions
-last 30 days and are signed with a key the controller keeps in its state directory;
-`<publicUrl>/auth/sign-out` ends one. In the fleet, `https://calder.schnau.dev` serves the website at
-`/` and the app at `/app/`, and agents and the CLI use `https://ci.schnau.dev` on the Tailnet
-(`$CALDER_URL`).
+the UI and its RPC, and sends people to `url` for outputs. It lets in only the accounts in `web.users`, once
+they signed in at `web.pds`.
+
+People sign in with an AT Protocol account, through OAuth at their account server. Calder asks for the scope
+`atproto`, which proves the account's DID and grants nothing else, and revokes the grant once it has the DID.
+It looks up which account server that DID names, and refuses the sign-in unless it is the one that answered.
+Then the DID has to be in `web.users`; handles don't count. The account server knows Calder by
+`<publicUrl>/auth/client-metadata.json`, so it has to reach `publicUrl`. With a `publicUrl` of
+`http://127.0.0.1:<port>/app` a controller on your machine signs you in without that.
+
+A sign-in ends after 10 minutes, when it completes, or when the controller restarts. Sessions last 30 days and
+are signed with a key the controller keeps in its state directory; `<publicUrl>/auth/sign-out` ends one in that
+browser, and taking an account out of `web.users` ends all of its sessions.
+
+In the fleet, `https://calder.schnau.dev` serves the website at `/` and the app at `/app/`, and agents and the CLI
+use `https://ci.schnau.dev` on the Tailnet (`$CALDER_URL`).
+
+## Tangled
+
+With `tangled` in its config, the controller also runs the repositories of one Tangled knot, which
+projects name by their DID. A repository of one of `tangled.owners` becomes a project once it names
+`tangled.spindle` as its spindle and carries `.calder/ci.ts`. A project of the same name keeps its name, its
+secrets and its deploys; `projects.<name>.repo` is the way to move it.
+
+Every 10 seconds the controller asks the knot for its repositories' revisions, which any push or record moves,
+and looks at those that changed. Anyone may open a pull request on a public repository. Calder runs one only while
+the repository's owner or a collaborator submitted its newest round, and doesn't even fetch another's code. A
+collaborator's pull request from a fork, or without a source branch, runs like a fork's. While the repository has
+the source branch, the pull request's head is that branch's tip, also before a round says so.
+
+Calder writes to the knot with an account of its own, `tangled.bot`, which the repositories' owner makes a
+collaborator. Its app password signs in at its PDS, which mints tokens of a minute. Without `tangled.bot` Calder
+only reads public repositories and serves their checks. With it, Calder
+
+- reads, fetches and runs the private repositories it is a collaborator of. The knot tells everyone else that
+  there is no such repository;
+- comments on pull requests, and edits its comments in place;
+- submits a round when a push moves the branch of an open pull request. Calder's own round counts as a
+  collaborator's, so only a pull request whose newest round is one already gets it, and only for a branch of the
+  repository itself. A stranger's pull request stays a stranger's, also when it names the repository's branch;
+- merges, alone or in a train (`calder merge`). Calder makes the merge commit in its mirror, pushes it to the base
+  only while that is where it was, and then marks the pull request's ticket `completed`. When the controller stops
+  in between, the queue finds the head in the base after the restart and marks the ticket then.
+
+Comments on Tangled say which step or merge failed and not why, since anyone can read them, a private repository's
+once it becomes public, and the message may name a private host.
+
+Only one of the controllers that serve a repository may have the account: each submits every round it finds missing.
+
+Tangled reads checks from Calder instead of being sent them. The controller answers on a third listener,
+`tangled.listen`, for a proxy to expose at the spindle's host, and serves nothing else there:
+
+| Request                                           | Answer                                                                                        |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `GET /.well-known/did.json`                       | The spindle's DID document                                                                    |
+| `POST /xrpc/org.tangled.event.notifyEvent`        | Asks the knot what changed now, at most once a second. Calder doesn't read what the call says |
+| `POST /xrpc/org.tangled.space.notifyWrite`        | The same, for a write to a private repository                                                 |
+| `POST /xrpc/org.tangled.space.notifySpaceDeleted` | The same, for its deletion                                                                    |
+| `POST /xrpc/org.tangled.ci.declareRepo`           | The same, for a private repository whose owner chose Calder in the web app                    |
+| `GET /xrpc/org.tangled.ci.queryPipelines`         | The newest runs of a repository's pushes and pull requests, or of up to 250 commits           |
+| `GET /xrpc/org.tangled.ci.getPipeline`            | One of those runs                                                                             |
+| `GET /xrpc/org.tangled.ci.subscribePipelineLogs`  | A WebSocket that sends a link to Calder's own page of the step, or of the run, and closes     |
+| `GET /xrpc/org.tangled.secret.listSecrets`        | None, for any repository: Calder keeps no secrets for Tangled                                 |
+| Any other `GET` or `POST` under `/xrpc/`          | 501, so that the web app can say what Calder doesn't do, such as retry a run or add a secret  |
+
+Anyone may call these. A run shows as a pipeline with the run itself as the workflow `calder` and its steps after
+it, by name, status and time. In place of a workflow's log the web app shows one line, a link to Calder's log,
+behind the sign-in at `publicUrl`, and a failure says no more than that either. A run from before the project had
+this repository isn't there. Requests read the journal and check tokens one at a time, and past 32 waiting they
+get a 503.
+
+A private repository's runs go to its members alone. The web app asks the knot for a token
+(`org.tangled.repo.mintToken`), which the knot signs for whoever may read the repository, for one method and a
+minute at most. Calder takes each token once, and then asks the knot whether that member still is one. Everyone
+else gets the answer an unknown repository gets: without a token, or with one that expired, was used before, or is
+for another spindle, method or repository. Calder makes the same requests and waits as long for both, namely for
+the knot's next list of public repositories, a second or so.
+
+- **A collaborator who is removed** gets nothing from their next request on.
+- **A repository that becomes public** is public from the next request on, with the runs since then. The earlier
+  ones stay its members', since they may name branches that were deleted while it was private.
+- **Logs of a private repository stay on the controller's host**, since the journal and what goes to the collector
+  leave it. Lines that name the repository, its project or one of its runs go to
+  `private/controller-<date>.log` in the state directory, and its steps' output to `private/<run>.log`, where the
+  app and `calder logs` read it, both for `retention.days`. Its spans and gauges go nowhere, so nothing alerts on
+  its failing steps. `telemetry.private` sends all of it where the rest goes. A repository counts as private until
+  the knot lists it as public, also while the controller starts.
+- **What Calder keeps:** the knot's public key for 5 minutes, and its account's tokens to read with for 40 seconds.
+  The knot checks at each read whether the account still may.
 
 ## Projects and history
 
@@ -1159,7 +1242,9 @@ a new push does. Meanwhile the request doesn't hold its base, so other requests 
 conflicts with is dropped: `calder merge` lists it as `dropped`, with the files, and one comment on the pull
 request says so. A push to it queues it again. Asked to merge it again at the same head, Calder checks the
 conflict anew and keeps it dropped while the base still conflicts in one of those files. A merge Gitea refuses
-ends the request with a comment. `calder merge` on a pull request Calder dropped, set aside or refused queues
+ends the request with a comment. So does a change of the pull request's base, which whoever opened it may make
+without write access: Calder merges only into the base it had when the merge was requested. `calder merge` on a
+pull request Calder dropped, set aside or refused queues
 it again and first says what Calder said then; asked again for one that waits, it keeps its place and what
 Calder said of it. A pull request from a fork is refused at once. How a request ends reaches its pull request:
 Calder comments when it drops, sets aside or refuses it, or when an error ends it, and the pull request reads

@@ -3,17 +3,18 @@ import { admit, type Session, sign, verify } from "#/controller/Web.ts";
 
 const key = Buffer.alloc(32, 7);
 const now = 1_800_000_000_000;
+const alice = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
 
 describe("sessions", () => {
   it("keep their payload until they expire, and only with the key that signed them", () => {
-    const value = sign(key, { user: "schnau", expires: now + 1000 });
-    expect(verify<Session>(key, value, now)).toEqual({ user: "schnau", expires: now + 1000 });
+    const value = sign(key, { user: alice, expires: now + 1000 });
+    expect(verify<Session>(key, value, now)).toEqual({ user: alice, expires: now + 1000 });
     expect(verify<Session>(key, value, now + 1000)).toBeUndefined();
     expect(verify<Session>(Buffer.alloc(32, 8), value, now)).toBeUndefined();
   });
 
   it("refuse a payload someone changed", () => {
-    const [, signature] = sign(key, { user: "schnau", expires: now + 1000 }).split(".");
+    const [, signature] = sign(key, { user: alice, expires: now + 1000 }).split(".");
     const forged = `${Buffer.from(JSON.stringify({ user: "mallory", expires: now + 1000 })).toString("base64url")}.${signature}`;
     expect(verify<Session>(key, forged, now)).toBeUndefined();
     expect(verify<Session>(key, undefined, now)).toBeUndefined();
@@ -22,8 +23,8 @@ describe("sessions", () => {
 });
 
 describe("admit", () => {
-  const base = { prefix: "/app", users: ["schnau"] };
-  const session = { user: "schnau", expires: now + 1000 };
+  const base = { prefix: "/app", users: [alice], mode: undefined };
+  const session = { user: alice, expires: now + 1000 };
 
   it("lets allowed users and sign-in through", () => {
     expect(admit({ ...base, path: "/app/", method: "GET", session })).toBe("pass");
@@ -45,5 +46,11 @@ describe("admit", () => {
     ).toBe("sign-in");
     expect(admit({ ...base, path: "/app/rpc", method: "GET", session: undefined })).toBe("refuse");
     expect(admit({ ...base, path: "/app/", method: "POST", session: undefined })).toBe("refuse");
+  });
+
+  it("sends what a page loads nowhere, so that only a page opens a sign-in", () => {
+    const icon = { ...base, path: "/app/favicon.ico", method: "GET", session: undefined };
+    expect(admit({ ...icon, mode: "no-cors" })).toBe("refuse");
+    expect(admit({ ...icon, path: "/app/", mode: "navigate" })).toBe("sign-in");
   });
 });

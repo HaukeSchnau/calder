@@ -7,6 +7,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import { backoff, converge, mergedPull, tick } from "#/controller/Delivery.ts";
+import type { Repo } from "#/controller/Forge.ts";
 import type { Gitea } from "#/controller/Gitea.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
@@ -34,7 +35,8 @@ const pullRun = insertRun("p-0", {
 });
 
 /** A mirror whose history is m1 <- m2, where m1 merges `h7`. It fails to read the first `unread` commits. */
-const fakes = (options: { readonly unread?: number } = {}) => {
+const fakes = (options: { readonly unread?: number; readonly repo?: Repo } = {}) => {
+  const at = { ...project, repo: options.repo ?? project.repo };
   let unread = options.unread ?? 0;
   const comments: Array<{ pr: number; body: string; existing: number | null }> = [];
   const reruns: Array<string> = [];
@@ -43,8 +45,8 @@ const fakes = (options: { readonly unread?: number } = {}) => {
   const services = Layer.mergeAll(
     config(),
     Layer.succeed(Projects)({
-      get: () => project,
-      all: () => [project],
+      get: () => at,
+      all: () => [at],
       byRepo: () => Effect.undefined,
       moved: () => Effect.die("unused"),
     }),
@@ -162,6 +164,29 @@ describe("delivery", () => {
       }).pipe(Effect.provide(Layer.merge(layer, services)));
     },
   );
+
+  it.effect("names the step that failed on Tangled, where everybody reads it, and not why", () => {
+    const { comments, services } = fakes({ repo: "did:plc:p" });
+
+    return Effect.gen(function* () {
+      yield* pullRun;
+      yield* insertRun("p-1", {
+        at: 1,
+        branch: "main",
+        sha: "m1",
+        status: "failed",
+        planned: true,
+      });
+      yield* insertStep("p-1", "placement", {
+        status: "failed",
+        error: "ssh tower.private refused",
+      });
+      yield* tick(2);
+      expect(comments).toHaveLength(1);
+      expect(comments[0]!.body).toContain("failed at `placement`.");
+      expect(comments[0]!.body).not.toContain("private");
+    }).pipe(Effect.provide(services), Effect.provide(layer));
+  });
 
   it.effect("leaves a failed merge alone when a run including it passed already", () => {
     const { comments, services } = fakes();

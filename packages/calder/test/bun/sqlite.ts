@@ -53,7 +53,30 @@ const program = Effect.gen(function* () {
 
   const rows = yield* sql<{ name: string }>`select name from t order by id`;
 
-  return { n: count?.n, ticks, reason: failed.reason._tag, rows: rows.map((r) => r.name) };
+  // Statements another fiber runs back to back while this one waits for its own.
+  let ran = 0;
+
+  const busy = yield* Effect.forkChild(
+    Effect.forEach(
+      Array.from({ length: 50 }),
+      () => Effect.tap(sql`select 1`, () => Effect.sync(() => ran++)),
+      { discard: true },
+    ),
+  );
+
+  while (ran === 0) yield* Effect.yieldNow;
+  const from = ran;
+  yield* sql`select 2`;
+  const overtaken = ran - from;
+  yield* Fiber.join(busy);
+
+  return {
+    n: count?.n,
+    ticks,
+    reason: failed.reason._tag,
+    rows: rows.map((r) => r.name),
+    overtaken,
+  };
 });
 
 const result = await Effect.runPromise(

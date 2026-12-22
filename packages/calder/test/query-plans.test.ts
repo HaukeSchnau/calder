@@ -81,4 +81,66 @@ describe("query plans", () => {
         expect(durations.join("\n")).toContain("COVERING INDEX file_results_file");
       }).pipe(Effect.provide(layer)),
   );
+
+  it.effect(
+    "what anyone on the internet may ask about checks reads runs and steps from indexes",
+    () =>
+      Effect.gen(function* () {
+        const since = `project = 'p' and json_extract(event, '$._tag') in ('Push', 'PullRequest')
+        and created_at >= (select max(since, coalesce(private_until, 0)) from project_repos where project = 'p' and repo = 'r' order by id desc limit 1)`;
+
+        const newest = yield* plan(
+          `select id from runs where ${since} order by created_at desc limit 250`,
+        );
+
+        expect(newest.join("\n")).toContain(
+          "USING INDEX runs_project (project=? AND created_at>?)",
+        );
+        expect(newest.join("\n")).not.toContain("TEMP B-TREE FOR ORDER BY");
+
+        const commits = yield* plan(`select id from runs where ${since} and sha in ('a', 'b')
+        order by row_number() over (partition by sha order by created_at desc), created_at desc limit 250`);
+
+        expect(commits.join("\n")).toContain(
+          "USING INDEX runs_sha (project=? AND sha=? AND created_at>?)",
+        );
+
+        const steps = yield* plan(
+          "select run_id, name, status from steps where run_id in ('a', 'b') and kind != 'output' limit 10000",
+        );
+
+        expect(steps.join("\n")).toContain("COVERING INDEX steps_outcomes");
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("retention finds what to prune, and what is newer than it, through indexes", () =>
+    Effect.gen(function* () {
+      const old = yield* plan(`select id, event from runs where settled is not 1 and finished_at < 5
+        and status not in ('queued', 'planning', 'running') and (not exists (select 1 from run_plans where run_id = runs.id) or exists (
+          select 1 from runs as newer join run_plans on run_plans.run_id = newer.id
+          where newer.project = runs.project and (newer.created_at, newer.number) > (runs.created_at, runs.number)))
+        order by finished_at`);
+
+      expect(old.join("\n")).toContain("SEARCH runs USING INDEX runs_unsettled (finished_at<?)");
+      expect(old.join("\n")).toContain(
+        "SEARCH newer USING INDEX runs_project (project=? AND created_at>?)",
+      );
+      expect(fullScan(old, "run_plans")).toEqual([]);
+
+      const latest = yield* plan(
+        "select 1 from runs where project = 'p' and event = 'e' and created_at > 1 limit 1",
+      );
+
+      expect(latest.join("\n")).toContain(
+        "COVERING INDEX runs_event (project=? AND event=? AND created_at>?)",
+      );
+
+      const newer = yield* plan(`delete from file_results where rowid in (1, 2) and exists (
+        select 1 from file_results as newer join runs on runs.id = newer.run_id
+        where newer.key = file_results.key and newer.created_at > file_results.created_at)`);
+
+      expect(newer.join("\n")).toContain("SEARCH file_results USING INTEGER PRIMARY KEY");
+      expect(newer.join("\n")).toContain("INDEX file_results_key (key=? AND created_at>?)");
+    }).pipe(Effect.provide(layer)),
+  );
 });

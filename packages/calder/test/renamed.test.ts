@@ -63,6 +63,8 @@ const world = Effect.gen(function* () {
           path: () => "/mirror",
           fetch: () => Effect.void,
           hasPipeline: () => Effect.succeed(true),
+          mergeBase: unused,
+          join: unused,
           pipelineTree: unused,
           commit: unused,
           between: unused,

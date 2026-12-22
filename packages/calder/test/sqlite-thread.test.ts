@@ -23,5 +23,7 @@ describe("the controller's SQLite client", () => {
     expect(result.reason).toBe("UniqueViolation");
     // The insert outside the rolled-back transaction stays.
     expect(result.rows).toEqual(["c"]);
+    // One may run already, and one may have asked before.
+    expect(result.overtaken).toBeLessThanOrEqual(2);
   }, 30_000);
 });

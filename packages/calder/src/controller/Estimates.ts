@@ -1,5 +1,8 @@
+import * as Arr from "effect/Array";
+import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
@@ -22,56 +25,60 @@ interface Execution {
 
 /**
  * The last `window` values of each name in a project, summed up by `of`: read once, then kept current as
- * executions finish.
+ * executions finish. Everyone who asks meanwhile waits for the one read, so never ask inside a transaction.
+ *
+ * `read` gets 20 runs at a time, since other statements wait while one runs: a step's times lie behind its
+ * spec, so a project's steps are thousands of cold pages, which one statement read for seconds after each
+ * restart, once per fiber that asked.
  */
 const recent = (
   window: number,
   of: (values: ReadonlyArray<number>) => number,
-  read: (project: string) => Effect.Effect<ReadonlyArray<Execution>, SqlError.SqlError>,
-) => {
-  const projects = new Map<string, Map<string, Array<Execution>>>();
+  read: (runs: ReadonlyArray<string>) => Effect.Effect<ReadonlyArray<Execution>, SqlError.SqlError>,
+) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
 
-  const add = (byName: Map<string, Array<Execution>>, execution: Execution) => {
-    const known = byName.get(execution.name) ?? [];
+    const add = (byName: Map<string, Array<Execution>>, execution: Execution) => {
+      const known = byName.get(execution.name) ?? [];
 
-    if (known.some((e) => e.id === execution.id)) return;
-    byName.set(
-      execution.name,
-      [...known, execution].toSorted((a, b) => b.finishedAt - a.finishedAt).slice(0, window),
+      if (known.some((e) => e.id === execution.id)) return;
+      byName.set(
+        execution.name,
+        [...known, execution].toSorted((a, b) => b.finishedAt - a.finishedAt).slice(0, window),
+      );
+    };
+
+    const projects = yield* Cache.makeWith(
+      (project: string) =>
+        Effect.gen(function* () {
+          const byName = new Map<string, Array<Execution>>();
+          const runs = yield* sql<{ id: string }>`select id from runs where project = ${project}`;
+
+          for (const some of Arr.chunksOf(runs, 20))
+            for (const row of yield* read(some.map((r) => r.id))) add(byName, row);
+
+          return byName;
+        }).pipe(Effect.orDie),
+      {
+        capacity: Number.POSITIVE_INFINITY,
+        timeToLive: (exit) => (Exit.isSuccess(exit) ? "Infinity" : 0),
+      },
     );
-  };
 
-  const load = (project: string) =>
-    Effect.gen(function* () {
-      const loaded = projects.get(project);
-
-      if (loaded !== undefined) return loaded;
-      const rows = yield* read(project).pipe(Effect.orDie);
-      // Another fiber may have read the project meanwhile and added executions that finished since.
-      const raced = projects.get(project);
-
-      if (raced !== undefined) return raced;
-      const byName = new Map<string, Array<Execution>>();
-
-      for (const row of rows) add(byName, row);
-      projects.set(project, byName);
-
-      return byName;
-    });
-
-  return {
-    summed: (project: string): Effect.Effect<ReadonlyMap<string, number>> =>
-      Effect.map(
-        load(project),
-        (byName) =>
-          new Map(
-            [...byName].map(([name, executions]) => [name, of(executions.map((e) => e.value))]),
-          ),
-      ),
-    add: (project: string, execution: Execution) =>
-      Effect.map(load(project), (byName) => add(byName, execution)),
-  };
-};
+    return {
+      summed: (project: string): Effect.Effect<ReadonlyMap<string, number>> =>
+        Effect.map(
+          Cache.get(projects, project),
+          (byName) =>
+            new Map(
+              [...byName].map(([name, executions]) => [name, of(executions.map((e) => e.value))]),
+            ),
+        ),
+      add: (project: string, execution: Execution) =>
+        Effect.map(Cache.get(projects, project), (byName) => add(byName, execution)),
+    };
+  });
 
 /** How long steps take, in ms, which orders the queues of slots and shows in the UI. */
 export class Estimates extends Context.Service<
@@ -124,55 +131,36 @@ export const layer = Layer.effect(Estimates)(
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
 
-    const steps = recent(
+    const steps = yield* recent(
       10,
       median,
-      (project) =>
-        sql<Execution>`select name, run_id as id, finished_at as finishedAt, ms as value from (
-        select steps.name, steps.run_id, steps.finished_at, steps.finished_at - steps.started_at as ms,
-          row_number() over (partition by steps.name order by steps.finished_at desc) as n
-        from steps join runs on runs.id = steps.run_id
-        where runs.project = ${project} and steps.status in ('passed', 'failed') and steps.started_at is not null
-      ) where n <= 10`,
+      (runs) =>
+        sql<Execution>`select name, run_id as id, finished_at as finishedAt, finished_at - started_at as value
+        from steps where ${sql.in("run_id", runs)} and status in ('passed', 'failed') and started_at is not null`,
     );
 
-    const shards = recent(
+    const shards = yield* recent(
       30,
       median,
-      (project) =>
-        sql<Execution>`select name, id, finished_at as finishedAt, ms as value from (
-        select shards.step as name, shards.run_id || '/' || shards.shard as id, shards.finished_at,
-          shards.finished_at - shards.started_at as ms,
-          row_number() over (partition by shards.step order by shards.finished_at desc) as n
-        from shards join runs on runs.id = shards.run_id
-        where runs.project = ${project} and shards.status in ('passed', 'failed') and shards.started_at is not null
-          and shards.finished_at is not null
-      ) where n <= 30`,
+      (runs) =>
+        sql<Execution>`select step as name, run_id || '/' || shard as id, finished_at as finishedAt, finished_at - started_at as value
+        from shards where ${sql.in("run_id", runs)} and status in ('passed', 'failed') and started_at is not null
+          and finished_at is not null`,
     );
 
     // One sample per job: a sharded step's row holds its largest shard's peak and settles after its
     // shards, so it would outlast the shard it came from in the window. A peak of 0 is a step whose jobs
     // nothing measured, such as one whose shards all ran on agents before workers reported theirs.
-    const memory = recent(
+    const memory = yield* recent(
       10,
       (peaks) => Math.max(...peaks),
-      (project) =>
-        sql<Execution>`select name, id, finished_at as finishedAt, peak as value from (
-        select name, id, finished_at, peak,
-          row_number() over (partition by name order by finished_at desc) as n
-        from (
-          select steps.name, steps.run_id as id, steps.finished_at, steps.memory_peak as peak
-          from steps join runs on runs.id = steps.run_id
-          where runs.project = ${project} and steps.status in ('passed', 'failed')
-            and steps.memory_peak > 0 and steps.finished_at is not null
-            and not exists (select 1 from shards where shards.run_id = steps.run_id and shards.step = steps.name)
-          union all
-          select shards.step, shards.run_id || '/' || shards.shard, shards.finished_at, shards.memory_peak
-          from shards join runs on runs.id = shards.run_id
-          where runs.project = ${project} and shards.status in ('passed', 'failed')
-            and shards.memory_peak > 0 and shards.finished_at is not null
-        )
-      ) where n <= 10`,
+      (runs) =>
+        sql<Execution>`select name, run_id as id, finished_at as finishedAt, memory_peak as value from steps
+        where ${sql.in("run_id", runs)} and status in ('passed', 'failed') and memory_peak > 0 and finished_at is not null
+          and not exists (select 1 from shards where shards.run_id = steps.run_id and shards.step = steps.name)
+        union all
+        select step, run_id || '/' || shard, finished_at, memory_peak from shards
+        where ${sql.in("run_id", runs)} and status in ('passed', 'failed') and memory_peak > 0 and finished_at is not null`,
     );
 
     return {

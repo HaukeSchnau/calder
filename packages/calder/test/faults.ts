@@ -1197,6 +1197,8 @@ export const simulate = (scenario: Scenario) =>
           path: () => "/mirror",
           fetch: () => Effect.void,
           hasPipeline: () => Effect.succeed(true),
+          mergeBase: unused,
+          join: unused,
           pipelineTree: () => Effect.succeed("tree"),
           commit: (_project, commit) =>
             Effect.succeed({
