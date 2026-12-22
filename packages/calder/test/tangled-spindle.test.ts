@@ -3,83 +3,29 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
-import * as Layer from "effect/Layer";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as SqlClient from "effect/sql/SqlClient";
-import { vi } from "vite-plus/test";
-import type { Repo } from "#/controller/Forge.ts";
-import { type Project, Projects } from "#/controller/Projects.ts";
-import * as Knot from "#/controller/tangled/Knot.ts";
-import * as Spindle from "#/controller/tangled/Spindle.ts";
-import { Watch } from "#/controller/tangled/Watch.ts";
-import { config } from "./config.ts";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { beforeAll, vi } from "vite-plus/test";
+import type * as Spindle from "#/controller/tangled/Spindle.ts";
+import type { Answer } from "./spindle-logs-bun.ts";
 import * as knots from "./knot.ts";
 // Tangled's own, at tangled-core 8f5b760e, the commit the fleet runs. Copy them again when that moves.
 import lexicons from "./lexicons.json" with { type: "json" };
+import { hidden, spindle, unknown } from "./spindle.ts";
 import { insertRun, insertStep, layer as database } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
 const { satori, hauke, stranger, org, main, round, tangled } = knots;
 const validator = new Lexicons(lexicons as unknown as Array<LexiconDoc>);
-const hidden = "did:plc:hiddenhiddenhiddenhidden";
-const unknown = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
 
-const project = (name: string, repo: Repo): Project => ({
-  name,
-  repo,
-  defaultBranch: "main",
-  targets: null,
-  secrets: {},
-});
-
-/**
- * The public listener over a journal in which Calder has Satori, a private repository of the same members and one
- * of Gitea's. `waits` counts how often it waited for the knot's next list of public repositories.
- */
-const openWith = (account: Parameters<typeof config>[0]) =>
+/** The public listener, and what the tests ask it. */
+const openWith = (account: Parameters<typeof spindle>[0]) =>
   Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    const rung: Array<string> = [];
-    const waits: Array<string> = [];
-    const listed = new Set<string>([satori]);
-    const knot = knots.make();
-    knot.fork(hidden, org);
-    knot.hides(hidden);
-
-    for (const [name, repo] of [
-      ["satori", "schnau/Satori"],
-      ["satori", satori],
-      ["hidden", hidden],
-      ["gitea", "schnau/gitea"],
-    ])
-      yield* sql`insert into project_repos (project, repo, since, private_until) values (${name}, ${repo},
-      ${repo === satori ? 100 : 0}, ${repo === hidden ? Number.MAX_SAFE_INTEGER : null})`;
-
-    const { handler, dispose } = HttpRouter.toWebHandler(
-      Spindle.routes.pipe(
-        Layer.provide(Layer.fresh(Knot.layer)),
-        Layer.provide([
-          config({ ...account, publicUrl: "https://calder.test/app/" }),
-          knot.client,
-          Layer.succeed(SqlClient.SqlClient)(sql),
-          Layer.succeed(Projects)({
-            all: () => [
-              project("satori", satori),
-              project("hidden", hidden),
-              project("gitea", "schnau/gitea"),
-            ],
-          } as unknown as Projects["Service"]),
-          Layer.succeed(Watch)({
-            ring: Effect.sync(() => void rung.push("ring")),
-            fresh: Effect.sync(() => void waits.push("wait")),
-            isPublic: (repo) => listed.has(repo),
-          }),
-        ]),
-      ),
-      { disableLogger: true },
-    );
-
+    const { routes, ...rest } = yield* spindle(account);
+    const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
     yield* Effect.addFinalizer(() => Effect.promise(dispose));
 
     const ask = (path: string, init?: RequestInit) =>
@@ -124,7 +70,7 @@ const openWith = (account: Parameters<typeof config>[0]) =>
           body as { readonly total: number; readonly pipelines: ReadonlyArray<Spindle.Pipeline> },
       );
 
-    return { ask, xrpc, list, rung, waits, knot, listed };
+    return { ask, xrpc, list, ...rest };
   });
 
 const open = openWith(knots.withBot);
@@ -222,6 +168,81 @@ describe("a run as Tangled's check", () => {
         expect(new Set(pipeline?.workflows.map((w) => w.id)).size).toBe(50);
       }).pipe(Effect.scoped, Effect.provide(database)),
   );
+});
+
+// The server is Bun's, which vitest's Node lacks. A URL, not a joined path, so that CI's test step follows the
+// script's imports into the controller.
+const script = fileURLToPath(new URL("./spindle-logs-bun.ts", import.meta.url));
+
+describe("a check's log on Tangled", () => {
+  let got: Record<string, Answer>;
+
+  beforeAll(() => {
+    const ran = spawnSync("bun", [script], { encoding: "utf8", timeout: 60_000 });
+
+    if (ran.status !== 0) throw new Error(`spindle-logs-bun.ts failed: ${ran.error ?? ran.stderr}`);
+    got = JSON.parse(ran.stdout.trim().split("\n").at(-1)!) as Record<string, Answer>;
+  }, 90_000);
+
+  const log = (workflow: string, url: string) => [
+    expect.objectContaining({ workflow, status: "start", content: "Calder's log" }),
+    expect.objectContaining({
+      workflow,
+      stream: "stdout",
+      content: `\x1b]8;;${url}\x1b\\${url}\x1b]8;;\x1b\\\n`,
+    }),
+  ];
+
+  it("is a link to the step's page and the end, in the lexicon's messages", () => {
+    const { code, frames } = got.step!;
+    expect(code).toBe(1000);
+    expect(frames.map(({ body }) => body)).toEqual([
+      ...log("test / 1", "https://calder.test/app/#/run/satori-1?step=test%20%2F%201"),
+      {
+        workflow: "test / 1",
+        step: 0,
+        time: "1970-01-01T00:00:00.120Z",
+        content: "Calder's log",
+        status: "end",
+        outcome: "failed",
+      },
+    ]);
+
+    for (const { header, body } of frames) {
+      expect(header.op).toBe(1);
+      validator.assertValidXrpcMessage("org.tangled.ci.subscribePipelineLogs", {
+        ...body,
+        $type: `org.tangled.ci.subscribePipelineLogs${header.t}`,
+      });
+    }
+  });
+
+  it("is the run's page for the run itself, and ends as well while the run goes on", () => {
+    expect(got.running).toMatchObject({ code: 1000 });
+    expect(got.running!.frames.map(({ body }) => body)).toEqual(
+      log("calder", "https://calder.test/app/#/run/satori-2"),
+    );
+  });
+
+  it("is every workflow's when the caller names none", () => {
+    expect(new Set(got.all!.frames.map(({ body }) => body.workflow))).toEqual(
+      new Set(["calder", "test / 1"]),
+    );
+  });
+
+  it("goes to a private repository's members alone, whose token no answer repeats", () => {
+    expect(got.member).toMatchObject({ code: 1000, protocol: "tangled.token" });
+    expect(got.member!.frames[1]!.body.content).toContain("/#/run/hidden-1");
+    expect(got.stranger).toEqual(got.unknown);
+    expect(got.stranger).toMatchObject({ status: 404, error: "RepoNotFound" });
+  });
+
+  it("is refused before the socket opens for a run, a step or a request that isn't one", () => {
+    expect(got.noRun).toMatchObject({ status: 404, error: "PipelineNotFound" });
+    expect(got.otherRun).toEqual(got.noRun);
+    expect(got.noStep).toMatchObject({ status: 404, error: "WorkflowNotFound" });
+    expect(got.plain).toMatchObject({ status: 400, error: "InvalidRequest" });
+  });
 });
 
 describe("which runs Tangled gets", () => {
@@ -328,13 +349,41 @@ describe("what a stranger learns", () => {
         ["GET", "/health"],
         ["GET", "/rpc"],
         ["POST", "/hooks/gitea"],
-        ["GET", "/xrpc/org.tangled.event.notifyEvent"],
-        ["POST", "/xrpc/org.tangled.ci.queryPipelines"],
-        ["POST", "/xrpc/org.tangled.ci.retryPipeline"],
-        ["GET", "/xrpc/org.tangled.ci.subscribePipelineLogs"],
       ] as const)
         expect((yield* ask(path, { method })).status, `${method} ${path}`).toBe(404);
+
+      for (const [method, name] of [
+        ["GET", "org.tangled.event.notifyEvent"],
+        ["POST", "org.tangled.ci.queryPipelines"],
+        ["POST", "org.tangled.ci.retryPipeline"],
+        ["POST", "org.tangled.secret.addSecret"],
+        ["POST", "org.tangled.secret.removeSecret"],
+      ] as const) {
+        const { status, headers, text } = yield* ask(`/xrpc/${name}`, { method });
+        expect(status, `${method} ${name}`).toBe(501);
+        expect(JSON.parse(text)).toMatchObject({ error: "MethodNotImplemented" });
+        // Without it the web app's pages get no answer at all.
+        expect(headers.get("access-control-allow-origin")).toBe("*");
+      }
     }).pipe(Effect.scoped, Effect.provide(database)),
+  );
+
+  it.effect(
+    "is that Calder keeps no secrets for Tangled, whichever repository they ask about",
+    () =>
+      Effect.gen(function* () {
+        const { ask, waits, xrpc } = yield* open;
+
+        for (const repo of [satori, hidden, unknown])
+          expect(yield* xrpc("org.tangled.secret.listSecrets", { repo })).toEqual({
+            status: 200,
+            body: { secrets: [] },
+          });
+
+        const { headers } = yield* ask(`/xrpc/org.tangled.secret.listSecrets?repo=${satori}`);
+        expect(headers.get("access-control-allow-origin")).toBe("*");
+        expect(waits).toEqual([]);
+      }).pipe(Effect.scoped, Effect.provide(database)),
   );
 });
 
