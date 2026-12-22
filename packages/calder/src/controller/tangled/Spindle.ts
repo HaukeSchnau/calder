@@ -10,8 +10,10 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { Config } from "#/controller/Config.ts";
 import type { Repo } from "#/controller/Forge.ts";
 import { serve } from "#/controller/Http.ts";
-import { Projects } from "#/controller/Projects.ts";
+import { type Project, Projects } from "#/controller/Projects.ts";
 import type { RunRow, StepRow } from "#/controller/Rows.ts";
+import * as Knot from "./Knot.ts";
+import * as Token from "./Token.ts";
 import * as Watch from "./Watch.ts";
 
 /** `org.tangled.ci.defs#workflowRun`, which the web app shows a check as. */
@@ -181,12 +183,11 @@ export const pipelineOf = (
   };
 };
 
+/** The web app's pages ask from the browser, and what one caller may see is no answer for another. */
+const headers = { "access-control-allow-origin": "*", "cache-control": "no-store" };
+
 const json = (body: unknown, status = 200) =>
-  HttpServerResponse.jsonUnsafe(body, {
-    status,
-    // The web app's pages ask from the browser, without credentials.
-    headers: { "access-control-allow-origin": "*" },
-  });
+  HttpServerResponse.jsonUnsafe(body, { status, headers });
 
 const refuse = (status: number, error: string, message: string) => json({ error, message }, status);
 
@@ -195,9 +196,19 @@ const invalid = (message: string) => refuse(400, "InvalidRequest", message);
 const paramsOf = (request: HttpServerRequest.HttpServerRequest) =>
   new URLSearchParams(request.url.slice(request.url.indexOf("?") + 1));
 
+const notFound = refuse(404, "RepoNotFound", "Calder has no runs of this repository");
+
+/** Whose runs a caller sees. */
+interface View {
+  readonly project: Project;
+  /** The caller is a member of the repository, and sees the runs from while it was private too. */
+  readonly member: boolean;
+}
+
 /**
  * What Tangled asks of a repository's spindle, for anyone on the internet to call: Calder's DID document, the
- * word that something was pushed, and the runs as the journal has them, without credentials and read only.
+ * word that something changed, and the runs as the journal has them, read only. A private repository's go to its
+ * members alone, and everyone else gets the answer an unknown repository gets.
  */
 export const routes = Layer.unwrap(
   Effect.gen(function* () {
@@ -206,59 +217,113 @@ export const routes = Layer.unwrap(
     if (tangled === null) return Layer.empty;
     const projects = yield* Projects;
     const watch = yield* Watch.Watch;
+    const knot = yield* Knot.Knot;
     const sql = yield* SqlClient.SqlClient;
+    const tokens = yield* Token.make(tangled.spindle);
     const calder = publicUrl.replace(/\/$/, "");
     const turn = yield* Semaphore.make(1);
     let waiting = 0;
 
     /**
-     * Answers from the journal, one request at a time, so that however many come, a statement of the controller
-     * waits for one of theirs at most. More than `mostWaiting` are turned away.
+     * Runs what costs the controller time, one request at a time, so that however many come, a statement of the
+     * controller waits for one of theirs at most. More than `mostWaiting` are turned away.
      */
-    const inTurn = (answer: Effect.Effect<HttpServerResponse.HttpServerResponse, unknown>) =>
-      Effect.suspend(() => {
-        if (waiting >= mostWaiting)
-          return Effect.succeed(refuse(503, "Busy", "too many requests, try again in a moment"));
+    const inTurn = <A, E>(work: Effect.Effect<A, E>) =>
+      Effect.suspend((): Effect.Effect<A, E | "Busy"> => {
+        if (waiting >= mostWaiting) return Effect.fail("Busy");
         waiting++;
 
         return turn
-          .withPermits(1)(answer)
-          .pipe(
-            Effect.ensuring(Effect.sync(() => waiting--)),
-            Effect.catchCause((cause) =>
-              Effect.logWarning("answering Tangled failed", cause).pipe(
-                Effect.as(refuse(500, "InternalServerError", "Calder couldn't answer")),
-              ),
-            ),
-          );
+          .withPermits(1)(work)
+          .pipe(Effect.ensuring(Effect.sync(() => waiting--)));
       });
 
     /**
-     * A repository's project, when anyone may see its runs. One that is private, unknown or not Calder's gets
-     * the same answer, from memory alone, so neither the answer nor its time tells them apart.
+     * What the caller sees of a repository. Undefined for one that is private, unknown or not Calder's. Which of
+     * those it is changes neither the answer nor its time: a token is checked without looking the repository up,
+     * and without a good one it takes the knot's next list of public repositories, whatever Calder knows.
      */
-    const publicProject = (repo: string | null) =>
-      repo !== null && watch.isPublic(repo)
-        ? projects.all().find((p) => p.repo === repo)
-        : undefined;
+    const viewOf = (
+      { headers }: HttpServerRequest.HttpServerRequest,
+      method: string,
+      repo: string,
+    ) =>
+      Effect.gen(function* () {
+        const find = () => projects.all().find((p) => p.repo === repo);
+        const token = /^Bearer (.+)$/.exec(headers["authorization"] ?? "")?.[1];
 
-    const notFound = refuse(404, "RepoNotFound", "Calder has no runs of this repository");
+        const account =
+          token === undefined
+            ? undefined
+            : yield* Effect.flatMap(knot.key, (key) =>
+                inTurn(tokens.memberOf(key, token, method, repo)),
+              );
 
-    /** A project's push and pull request runs since it has this repository: earlier ones are of another's code. */
-    const shown = (project: string, repo: Repo, tags: ReadonlyArray<string>) =>
-      sql`from runs where project = ${project} and json_extract(event, '$._tag') in ${sql.in(tags)}
-        and created_at >= (select since from project_repos where project = ${project} and repo = ${repo}
-          order by id desc limit 1)`;
+        const project = account === undefined ? undefined : find();
+
+        // The token says who could read the repository up to a minute ago.
+        if (
+          account !== undefined &&
+          project !== undefined &&
+          (yield* knot.isMember(repo, account).pipe(
+            Effect.timeout("10 seconds"),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("asking the knot who is a member failed", cause).pipe(
+                Effect.as(false),
+              ),
+            ),
+          ))
+        )
+          return { project, member: true };
+
+        if (!watch.isPublic(repo)) yield* watch.fresh;
+        const open = watch.isPublic(repo) ? find() : undefined;
+
+        return open === undefined ? undefined : { project: open, member: false };
+      });
+
+    /** Answers one of the queries for whom may see the repository it names. */
+    const answer = (
+      method: string,
+      respond: (
+        view: View,
+        params: URLSearchParams,
+      ) => Effect.Effect<HttpServerResponse.HttpServerResponse, unknown>,
+    ) =>
+      HttpRouter.add("GET", `/xrpc/${method}`, (request) =>
+        Effect.gen(function* () {
+          const params = paramsOf(request);
+          const view = yield* viewOf(request, method, params.get("repo") ?? "");
+
+          return view === undefined ? notFound : yield* respond(view, params);
+        }).pipe(
+          Effect.catchIf(
+            (e) => e === "Busy",
+            () => Effect.succeed(refuse(503, "Busy", "too many requests, try again in a moment")),
+          ),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("answering Tangled failed", cause).pipe(
+              Effect.as(refuse(500, "InternalServerError", "Calder couldn't answer")),
+            ),
+          ),
+        ),
+      );
+
+    /**
+     * The project's push and pull request runs since it has this repository: earlier ones are of another's code.
+     * Who isn't a member gets those since the repository is public.
+     */
+    const shown = ({ project: { name, repo }, member }: View, tags: ReadonlyArray<string>) =>
+      sql`from runs where project = ${name} and json_extract(event, '$._tag') in ${sql.in(tags)}
+        and created_at >= (select ${member ? sql`since` : sql`max(since, coalesce(private_until, 0))`}
+          from project_repos where project = ${name} and repo = ${repo} order by id desc limit 1)`;
 
     const columns = sql`select id, sha, event, status, created_at, started_at, finished_at`;
 
     const pipeline = (repo: Repo, run: Run, steps: ReadonlyArray<Step>) =>
       pipelineOf(repo, run, steps, `${calder}/#/run/${run.id}`);
 
-    const query = (params: URLSearchParams) => {
-      const project = publicProject(params.get("repo"));
-
-      if (project === undefined) return Effect.succeed(notFound);
+    const query = (view: View, params: URLSearchParams) => {
       const commits = [...new Set(params.getAll("commits"))];
       const asked = params.getAll("triggers");
       const limit = Number(params.get("limit") ?? "50");
@@ -277,7 +342,7 @@ export const routes = Layer.unwrap(
 
       return inTurn(
         Effect.gen(function* () {
-          const from = shown(project.name, project.repo, tags);
+          const from = shown(view, tags);
 
           // The web app shows a commit's first pipeline and asks for as many as commits, so each commit's
           // newest comes before any commit's second.
@@ -301,21 +366,18 @@ export const routes = Layer.unwrap(
           return json({
             // At most `most`, as far as a query can see.
             total: runs.length,
-            pipelines: page.map((run) => pipeline(project.repo, run, byRun.get(run.id) ?? [])),
+            pipelines: page.map((run) => pipeline(view.project.repo, run, byRun.get(run.id) ?? [])),
           });
         }),
       );
     };
 
-    const get = (params: URLSearchParams) => {
-      const project = publicProject(params.get("repo"));
-
-      if (project === undefined) return Effect.succeed(notFound);
+    const get = (view: View, params: URLSearchParams) => {
       const id = params.get("pipeline") ?? "";
 
       return inTurn(
         Effect.gen(function* () {
-          const from = shown(project.name, project.repo, Object.values(triggers));
+          const from = shown(view, Object.values(triggers));
           const [run] = yield* sql<Run>`${columns} ${from} and id = ${id}`;
 
           if (run === undefined)
@@ -324,7 +386,7 @@ export const routes = Layer.unwrap(
           const steps = yield* sql<Step>`select name, status, started_at, finished_at from steps
             where run_id = ${run.id} and kind != 'output' limit ${mostSteps}`;
 
-          return json(pipeline(project.repo, run, steps));
+          return json(pipeline(view.project.repo, run, steps));
         }),
       );
     };
@@ -352,12 +414,34 @@ export const routes = Layer.unwrap(
         "/xrpc/org.tangled.event.notifyEvent",
         Effect.as(watch.ring, json({ ci: { message: `Calder: ${calder}` } })),
       ),
-      HttpRouter.add("GET", "/xrpc/org.tangled.ci.queryPipelines", (request) =>
-        query(paramsOf(request)),
+      // The same for what the knot and the web app tell of private repositories: one was written to, deleted, or
+      // chose Calder. A deleted one's runs go with retention, as on Gitea, and nobody is its member until then.
+      ...[
+        "org.tangled.space.notifyWrite",
+        "org.tangled.space.notifySpaceDeleted",
+        "org.tangled.ci.declareRepo",
+      ].map((method) =>
+        HttpRouter.add(
+          "POST",
+          `/xrpc/${method}`,
+          Effect.as(watch.ring, HttpServerResponse.empty({ status: 200, headers })),
+        ),
       ),
-      HttpRouter.add("GET", "/xrpc/org.tangled.ci.getPipeline", (request) =>
-        get(paramsOf(request)),
+      // Browsers ask this before they send a token.
+      HttpRouter.add(
+        "OPTIONS",
+        "/xrpc/*",
+        HttpServerResponse.empty({
+          headers: {
+            ...headers,
+            "access-control-allow-methods": "GET, POST",
+            "access-control-allow-headers": "authorization, content-type",
+            "access-control-max-age": "86400",
+          },
+        }),
       ),
+      answer("org.tangled.ci.queryPipelines", query),
+      answer("org.tangled.ci.getPipeline", get),
     );
   }),
 );
@@ -375,6 +459,6 @@ export const layer = Layer.unwrap(
             // The knot's events are at most 8 KiB.
             maxRequestBodySize: 64 * 1024,
           }),
-        ).pipe(Layer.provide(Watch.layer)),
+        ).pipe(Layer.provide([Watch.layer, Knot.layer])),
   ),
 );

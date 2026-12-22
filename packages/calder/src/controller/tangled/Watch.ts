@@ -1,8 +1,10 @@
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/sql/SqlClient";
 import { Hosting, type TangledRepo } from "#/controller/Forge.ts";
 import { Intake } from "#/controller/Intake.ts";
 import { Mirror } from "#/controller/Mirror.ts";
@@ -15,6 +17,8 @@ export class Watch extends Context.Service<
   {
     /** Asks the knot now what changed, or a second after it last did. Rings meanwhile count as one. */
     readonly ring: Effect.Effect<void>;
+    /** Rings and waits until the knot answered, a second or so, or 3 seconds when it doesn't. */
+    readonly fresh: Effect.Effect<void>;
     /** Whether the knot ever listed the repository as public, which can't be undone. */
     readonly isPublic: (repo: string) => boolean;
   }
@@ -31,9 +35,10 @@ export const make = Effect.gen(function* () {
   const projects = yield* Projects;
   const intake = yield* Intake;
   const mirror = yield* Mirror;
+  const sql = yield* SqlClient.SqlClient;
   /** Every repository the knot ever listed as public. */
   const open = new Set<string>();
-  /** The revision each repository was last looked at. */
+  /** What each repository was last looked at as: its revision, and whether it was private. */
   const known = new Map<TangledRepo, string>();
   /** The repositories being looked at, one look at a time each. */
   const looking = new Set<TangledRepo>();
@@ -75,7 +80,16 @@ export const make = Effect.gen(function* () {
       }
     });
 
-  const look = (repo: TangledRepo) =>
+  /**
+   * Notes whether the project's repository is private now. Once it is public, its runs from before stay its
+   * members' alone: they may name branches that were deleted while it was private.
+   */
+  const noteVisibility = (project: Project, isPrivate: boolean) =>
+    sql`update project_repos set private_until = ${isPrivate ? Number.MAX_SAFE_INTEGER : Date.now()}
+      where id = (select max(id) from project_repos where project = ${project.name})
+        and private_until is ${isPrivate ? null : Number.MAX_SAFE_INTEGER}`.pipe(Effect.orDie);
+
+  const look = (repo: TangledRepo, isPrivate: boolean) =>
     Effect.gen(function* () {
       const found = yield* hosting.offered(repo);
 
@@ -83,13 +97,24 @@ export const make = Effect.gen(function* () {
       const refs = yield* knot.refs(repo);
 
       if (refs === undefined) return;
+
+      /** The repository's project, with its visibility noted before any run of it starts. */
+      const projectOf = (sha?: string) =>
+        projects
+          .byRepo(repo, { sha, found })
+          .pipe(
+            Effect.tap((project) =>
+              project === undefined ? Effect.void : noteVisibility(project, isPrivate),
+            ),
+          );
+
       const before = tips.get(repo);
 
       // The first look can't tell which branches moved, so what was pushed to others than the default one
       // while the controller was down gets no run, as with Gitea.
       for (const [branch, sha] of before === undefined ? [] : refs.branches) {
         if (before?.get(branch) === sha) continue;
-        const project = yield* projects.byRepo(repo, { sha, found });
+        const project = yield* projectOf(sha);
 
         // The sweep below starts the default branch's.
         if (project !== undefined && branch !== project.defaultBranch)
@@ -97,7 +122,7 @@ export const make = Effect.gen(function* () {
       }
 
       tips.set(repo, refs.branches);
-      const project = yield* projects.byRepo(repo, { found });
+      const project = yield* projectOf();
 
       if (project === undefined) return;
       yield* intake.sweep(project);
@@ -109,14 +134,15 @@ export const make = Effect.gen(function* () {
   const poll = Effect.gen(function* () {
     for (const [repo, { rev, isPrivate }] of yield* knot.repos) {
       if (!isPrivate) open.add(repo);
+      const now = `${isPrivate ? "private" : "public"} ${rev}`;
 
-      if (known.get(repo) === rev || looking.has(repo)) continue;
+      if (known.get(repo) === now || looking.has(repo)) continue;
       looking.add(repo);
       yield* slots
-        .withPermits(1)(look(repo))
+        .withPermits(1)(look(repo, isPrivate))
         .pipe(
           // Only a look that worked counts, so the next poll repeats one that didn't.
-          Effect.andThen(Effect.sync(() => known.set(repo, rev))),
+          Effect.andThen(Effect.sync(() => known.set(repo, now))),
           Effect.catchCause((cause) => Effect.logWarning(`looking at ${repo} failed`, cause)),
           Effect.ensuring(Effect.sync(() => looking.delete(repo))),
           Effect.forkScoped,
@@ -131,9 +157,18 @@ export const layer = Layer.effect(Watch)(
   Effect.gen(function* () {
     const { poll, isPublic } = yield* make;
     const rung = yield* Queue.sliding<void>(1);
+    /** Done once the poll that starts next has ended. */
+    let next = Deferred.makeUnsafe<void>();
 
-    yield* poll.pipe(
-      Effect.catchCause((cause) => Effect.logWarning("polling the knot failed", cause)),
+    yield* Effect.suspend(() => {
+      const done = next;
+      next = Deferred.makeUnsafe();
+
+      return poll.pipe(
+        Effect.catchCause((cause) => Effect.logWarning("polling the knot failed", cause)),
+        Effect.andThen(Deferred.succeed(done, undefined)),
+      );
+    }).pipe(
       // Anyone may ring, so a poll a second is the most that rings can cause.
       Effect.andThen(Effect.sleep("1 second")),
       Effect.andThen(Queue.take(rung).pipe(Effect.timeoutOption("9 seconds"))),
@@ -141,6 +176,15 @@ export const layer = Layer.effect(Watch)(
       Effect.forkScoped,
     );
 
-    return { ring: Effect.asVoid(Queue.offer(rung, undefined)), isPublic };
+    const ring = Effect.asVoid(Queue.offer(rung, undefined));
+
+    return {
+      ring,
+      fresh: Effect.suspend(() => Effect.andThen(ring, Deferred.await(next))).pipe(
+        Effect.timeoutOption("3 seconds"),
+        Effect.asVoid,
+      ),
+      isPublic,
+    };
   }),
 ).pipe(Layer.provide(Knot.layer));

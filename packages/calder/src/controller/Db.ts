@@ -552,6 +552,12 @@ export const migrations = {
     yield* sql`drop table shipments`;
     yield* sql`alter table shipments_new rename to shipments`;
   }),
+  "0050_private_repositories": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Until when a project's repository was private (tangled/Watch.ts `noteVisibility`): only its members see the runs
+    // from before. Null for one that never was, and the largest number JavaScript counts to while one still is.
+    yield* sql`alter table project_repos add column private_until integer`;
+  }),
 };
 
 /**

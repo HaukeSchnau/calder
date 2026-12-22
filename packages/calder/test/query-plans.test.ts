@@ -87,7 +87,7 @@ describe("query plans", () => {
     () =>
       Effect.gen(function* () {
         const since = `project = 'p' and json_extract(event, '$._tag') in ('Push', 'PullRequest')
-        and created_at >= (select since from project_repos where project = 'p' and repo = 'r' order by id desc limit 1)`;
+        and created_at >= (select max(since, coalesce(private_until, 0)) from project_repos where project = 'p' and repo = 'r' order by id desc limit 1)`;
 
         const newest = yield* plan(
           `select id from runs where ${since} order by created_at desc limit 250`,

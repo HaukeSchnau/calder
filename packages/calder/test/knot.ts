@@ -1,3 +1,4 @@
+import { Secp256k1Keypair } from "@atproto/crypto";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as HttpClient from "effect/http/HttpClient";
@@ -45,6 +46,44 @@ export const withBot = {
   botPassword: password,
 };
 
+/** The knot's key, which `make`'s DID document names, and one of somebody else's. */
+const keypair = await Secp256k1Keypair.create();
+export const otherKeypair = await Secp256k1Keypair.create();
+
+/**
+ * The token the knot makes for `by`, a member of `repo`, to call `method` of Calder with, now and for a minute.
+ * A test changes what it needs to.
+ */
+export const memberToken = async (
+  { repo, method, by }: { readonly repo: string; readonly method: string; readonly by: string },
+  changes: {
+    readonly header?: Readonly<Record<string, unknown>>;
+    readonly claims?: Readonly<Record<string, unknown>>;
+    readonly key?: Secp256k1Keypair;
+  } = {},
+) => {
+  const now = Math.floor(Date.now() / 1000);
+  const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+
+  const signed = [
+    part({ typ: "JWT", alg: "ES256K", ...changes.header }),
+    part({
+      iss: repo,
+      aud: tangled.spindle,
+      lxm: method,
+      iat: now,
+      exp: now + 60,
+      jti: crypto.randomUUID(),
+      act: { sub: by },
+      ...changes.claims,
+    }),
+  ].join(".");
+
+  const signature = await (changes.key ?? keypair).sign(new TextEncoder().encode(signed));
+
+  return `${signed}.${Buffer.from(signature).toString("base64url")}`;
+};
+
 interface Entry {
   uri: string;
   cid?: string;
@@ -59,6 +98,7 @@ interface Answer {
 }
 
 const collections = {
+  collaborator: "org.tangled.graph.collaborator",
   manifest: "org.tangled.repo.manifest",
   refs: "org.tangled.git.refs",
   ticket: "org.tangled.track.ticket",
@@ -283,8 +323,18 @@ export const make = () => {
         return { token: minted };
       }
 
-      case "com.atproto.repo.getRecord":
-        return written(params.collection!, params.rkey!) as unknown as Record<string, unknown>;
+      case "com.atproto.repo.getRecord": {
+        if (params.collection !== collections.collaborator)
+          return written(params.collection!, params.rkey!) as unknown as Record<string, unknown>;
+
+        const collaborator = list(params.repo!, collections.collaborator).find(({ uri }) =>
+          uri.endsWith(`/${params.rkey}`),
+        );
+
+        if (collaborator === undefined) throw new Refusal(400, "RecordNotFound");
+
+        return collaborator as unknown as Record<string, unknown>;
+      }
 
       default: {
         const listing = method === "org.tangled.space.listSpaces";
@@ -315,6 +365,15 @@ export const make = () => {
       hidden.delete(repo);
       repos.push({ did: repo, rev: `${spaces[at]!.rev}a` });
       spaces.splice(at, 1);
+    },
+    /** The owner removes a collaborator. */
+    removes: (repo: string, account: string) => {
+      const all = list(repo, collections.collaborator);
+      all.splice(
+        all.findIndex(({ uri }) => uri.endsWith(`/${account}`)),
+        1,
+      );
+      moved(repo);
     },
     /** Each request, as `<method> <repo or uri>`. */
     asked,
@@ -372,7 +431,11 @@ export const make = () => {
     submits,
     client: Layer.succeed(HttpClient.HttpClient)(
       HttpClient.make((request, url) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
+          // The knot takes a connection for its key and says nothing.
+          while (url.pathname === "/.well-known/did.json" && failing.has("did.json"))
+            yield* Effect.sleep("5 millis");
+
           const method = url.pathname.slice("/xrpc/".length);
           const params = Object.fromEntries(url.searchParams);
           asked.push(`${method} ${params.repo ?? params.uri ?? ""}`.trim());
@@ -380,7 +443,16 @@ export const make = () => {
           const respond = (status: number, body: unknown) =>
             HttpClientResponse.fromWeb(request, Response.json(body, { status }));
 
-          if (url.pathname === "/.well-known/did.json") return respond(200, { id: did });
+          if (url.pathname === "/.well-known/did.json")
+            return respond(200, {
+              id: did,
+              verificationMethod: [
+                {
+                  id: `${did}#atproto`,
+                  publicKeyMultibase: keypair.did().slice("did:key:".length),
+                },
+              ],
+            });
           const token = request.headers.authorization?.replace(/^Bearer /, "");
           const repo = params.repo ?? /^at:\/\/([^/]+)/.exec(params.uri ?? "")?.[1];
 

@@ -100,12 +100,16 @@ export class Knot extends Context.Service<
     readonly refs: (repo: string) => Effect.Effect<Refs | undefined>;
     /** The accounts its owner let push to it. */
     readonly collaborators: (repo: string) => Effect.Effect<ReadonlyArray<string>>;
+    /** Whether an account is the repository's owner or a collaborator now. */
+    readonly isMember: (repo: string, account: string) => Effect.Effect<boolean>;
     readonly tickets: (repo: string) => Effect.Effect<ReadonlyArray<Ticket>>;
     /** When a pull request's ticket was last changed. */
     readonly changedAt: (repo: string, number: number) => Effect.Effect<number>;
     readonly hasFile: (repo: string, ref: string, path: string) => Effect.Effect<boolean>;
     /** A token for git to fetch a private repository with. Undefined for a public one, which needs none. */
     readonly fetchToken: (repo: string) => Effect.Effect<string | undefined>;
+    /** The key the knot signs with, as a `did:key`. */
+    readonly key: Effect.Effect<string>;
     /** What Calder's account does there. Null without one, and then Calder only reads. */
     readonly bot: Bot.Bot | null;
   }
@@ -120,7 +124,11 @@ const collections = {
 };
 
 /** The knot's DID document. */
-const Identity = Schema.Struct({ id: Schema.String });
+const Identity = Schema.Struct({
+  id: Schema.String,
+  /** The one key it signs with. */
+  verificationMethod: Schema.Tuple([Schema.Struct({ publicKeyMultibase: Schema.String })]),
+});
 
 const spaces = "org.tangled.space.listSpaces";
 
@@ -197,12 +205,17 @@ export const layer = Layer.effect(Knot)(
         Effect.orDie,
       );
 
-    const record = <A>(repo: string, collection: string, schema: Schema.Decoder<A>) =>
+    const record = <A>(
+      repo: string,
+      collection: string,
+      schema: Schema.Decoder<A>,
+      rkey = "self",
+    ) =>
       orNone(
         get(
           repo,
           "com.atproto.repo.getRecord",
-          { repo, collection, rkey: "self" },
+          { repo, collection, rkey },
           Schema.Struct({ value: schema }),
         ).pipe(Effect.map(({ value }) => value)),
         "RepoNotFound",
@@ -373,6 +386,17 @@ export const layer = Layer.effect(Knot)(
         records(repo, collections.collaborator, Schema.Unknown).pipe(
           Effect.map((all) => all.map(({ key }) => key)),
         ),
+      isMember: (repo, account) =>
+        Effect.gen(function* () {
+          const found = yield* manifest(repo);
+
+          return (
+            found !== undefined &&
+            (found.owner === account ||
+              (yield* record(repo, collections.collaborator, Schema.Unknown, account)) !==
+                undefined)
+          );
+        }),
       tickets: (repo) =>
         Effect.gen(function* () {
           const [tickets, patches] = yield* Effect.all(
@@ -433,6 +457,10 @@ export const layer = Layer.effect(Knot)(
         bot !== null && hidden.has(repo)
           ? Xrpc.patiently(bot.token(repo, "org.tangled.git.uploadPack")).pipe(Effect.orDie)
           : Effect.undefined,
+      key: Effect.map(
+        identity,
+        ({ verificationMethod: [key] }) => `did:key:${key.publicKeyMultibase}`,
+      ),
       bot,
     };
   }),
