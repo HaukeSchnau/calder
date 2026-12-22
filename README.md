@@ -1150,11 +1150,15 @@ Tangled reads checks from Calder instead of being sent them. The controller answ
 | `POST /xrpc/org.tangled.ci.declareRepo`           | The same, for a private repository whose owner chose Calder in the web app                    |
 | `GET /xrpc/org.tangled.ci.queryPipelines`         | The newest runs of a repository's pushes and pull requests, or of up to 250 commits           |
 | `GET /xrpc/org.tangled.ci.getPipeline`            | One of those runs                                                                             |
+| `GET /xrpc/org.tangled.ci.subscribePipelineLogs`  | A WebSocket that sends a link to Calder's own page of the step, or of the run, and closes     |
+| `GET /xrpc/org.tangled.secret.listSecrets`        | None, for any repository: Calder keeps no secrets for Tangled                                 |
+| Any other `GET` or `POST` under `/xrpc/`          | 501, so that the web app can say what Calder doesn't do, such as retry a run or add a secret  |
 
 Anyone may call these. A run shows as a pipeline with the run itself as the workflow `calder` and its steps after
-it, by name, status and time. A failure says only where Calder's log is, behind the sign-in at `publicUrl`. A run
-from before the project had this repository isn't there. Requests read the journal and check tokens one at a time,
-and past 32 waiting they get a 503.
+it, by name, status and time. In place of a workflow's log the web app shows one line, a link to Calder's log,
+behind the sign-in at `publicUrl`, and a failure says no more than that either. A run from before the project had
+this repository isn't there. Requests read the journal and check tokens one at a time, and past 32 waiting they
+get a 503.
 
 A private repository's runs go to its members alone. The web app asks the knot for a token
 (`org.tangled.repo.mintToken`), which the knot signs for whoever may read the repository, for one method and a

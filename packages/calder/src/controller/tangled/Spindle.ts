@@ -1,3 +1,4 @@
+import { encode } from "@atproto/lex-cbor";
 import { BunHttpServer } from "@effect/platform-bun";
 import type { Domain } from "@calder-ci/api";
 import * as Effect from "effect/Effect";
@@ -6,6 +7,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as HttpRouter from "effect/http/HttpRouter";
 import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as Socket from "effect/socket/Socket";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Config } from "#/controller/Config.ts";
 import type { Repo } from "#/controller/Forge.ts";
@@ -137,6 +139,7 @@ export const pipelineOf = (
 
   const workflow = (
     id: string,
+    link: string,
     status: Workflow["status"],
     startedAt: number | null | undefined,
     finishedAt: number | null | undefined,
@@ -154,13 +157,19 @@ export const pipelineOf = (
     },
   });
 
-  const whole = workflow("calder", runStatus[run.status], run.started_at, run.finished_at);
+  const whole = workflow("calder", link, runStatus[run.status], run.started_at, run.finished_at);
 
   // By id, since a page is of one workflow by its id, and a step may be named like another once shortened.
   const byId = new Map(
     steps
       .map((s) =>
-        workflow(s.name.slice(0, longestId), stepStatus[s.status], s.started_at, s.finished_at),
+        workflow(
+          s.name.slice(0, longestId),
+          `${link}?step=${encodeURIComponent(s.name)}`,
+          stepStatus[s.status],
+          s.started_at,
+          s.finished_at,
+        ),
       )
       .toSorted((a, b) => urgency.indexOf(b.status) - urgency.indexOf(a.status))
       .map((w) => [w.id, w] as const),
@@ -183,6 +192,45 @@ export const pipelineOf = (
   };
 };
 
+/** Text that is a link to itself in the web app's log, as in a terminal. */
+const linked = (url: string) => `\x1b]8;;${url}\x1b\\${url}\x1b]8;;\x1b\\`;
+
+/**
+ * What Tangled shows as a workflow's log: a step whose only line links to Calder's. The web app makes nothing of
+ * a workflow's `source`, which has the link as well. Each message is one of the lexicon's, by its name there.
+ */
+const logOf = (
+  { id, status, startedAt, finishedAt, definition }: Workflow,
+  { createdAt }: Pipeline,
+) => {
+  const time = startedAt ?? createdAt;
+  const step = { workflow: id, step: 0 };
+  const content = "Calder's log";
+
+  return [
+    ["#control", { ...step, time, content, status: "start" }],
+    ["#data", { ...step, time, content: `${linked(definition.source.link)}\n`, stream: "stdout" }],
+    ...(finishedAt === undefined
+      ? []
+      : [
+          [
+            "#control",
+            {
+              ...step,
+              time: finishedAt,
+              content,
+              status: "end",
+              ...(status === "success" || status === "failed" ? { outcome: status } : {}),
+            },
+          ] as const,
+        ]),
+  ] as const;
+};
+
+/** An event of a subscription: its header and then its message, each in CBOR. */
+const frame = ([t, message]: ReturnType<typeof logOf>[number]) =>
+  Buffer.concat([encode({ op: 1, t }), encode(message)]);
+
 /** The web app's pages ask from the browser, and what one caller may see is no answer for another. */
 const headers = { "access-control-allow-origin": "*", "cache-control": "no-store" };
 
@@ -197,6 +245,11 @@ const paramsOf = (request: HttpServerRequest.HttpServerRequest) =>
   new URLSearchParams(request.url.slice(request.url.indexOf("?") + 1));
 
 const notFound = refuse(404, "RepoNotFound", "Calder has no runs of this repository");
+
+/** The token a caller sent. Browsers can't send a WebSocket's in a header of its own. */
+const tokenOf = ({ headers }: HttpServerRequest.HttpServerRequest) =>
+  /^Bearer (.+)$/.exec(headers["authorization"] ?? "")?.[1] ??
+  /^tangled\.token, *([^, ]+)$/.exec(headers["sec-websocket-protocol"] ?? "")?.[1];
 
 /** Whose runs a caller sees. */
 interface View {
@@ -243,14 +296,10 @@ export const routes = Layer.unwrap(
      * those it is changes neither the answer nor its time: a token is checked without looking the repository up,
      * and without a good one it takes the knot's next list of public repositories, whatever Calder knows.
      */
-    const viewOf = (
-      { headers }: HttpServerRequest.HttpServerRequest,
-      method: string,
-      repo: string,
-    ) =>
+    const viewOf = (request: HttpServerRequest.HttpServerRequest, method: string, repo: string) =>
       Effect.gen(function* () {
         const find = () => projects.all().find((p) => p.repo === repo);
-        const token = /^Bearer (.+)$/.exec(headers["authorization"] ?? "")?.[1];
+        const token = tokenOf(request);
 
         const account =
           token === undefined
@@ -288,6 +337,7 @@ export const routes = Layer.unwrap(
       respond: (
         view: View,
         params: URLSearchParams,
+        request: HttpServerRequest.HttpServerRequest,
       ) => Effect.Effect<HttpServerResponse.HttpServerResponse, unknown>,
     ) =>
       HttpRouter.add("GET", `/xrpc/${method}`, (request) =>
@@ -295,7 +345,7 @@ export const routes = Layer.unwrap(
           const params = paramsOf(request);
           const view = yield* viewOf(request, method, params.get("repo") ?? "");
 
-          return view === undefined ? notFound : yield* respond(view, params);
+          return view === undefined ? notFound : yield* respond(view, params, request);
         }).pipe(
           Effect.catchIf(
             (e) => e === "Busy",
@@ -372,24 +422,55 @@ export const routes = Layer.unwrap(
       );
     };
 
-    const get = (view: View, params: URLSearchParams) => {
-      const id = params.get("pipeline") ?? "";
-
-      return inTurn(
+    /** The run a caller names, if it is one they see. */
+    const named = (view: View, params: URLSearchParams) =>
+      inTurn(
         Effect.gen(function* () {
           const from = shown(view, Object.values(triggers));
-          const [run] = yield* sql<Run>`${columns} ${from} and id = ${id}`;
 
-          if (run === undefined)
-            return refuse(404, "PipelineNotFound", "Calder has no such run of this repository");
+          const [run] =
+            yield* sql<Run>`${columns} ${from} and id = ${params.get("pipeline") ?? ""}`;
+
+          if (run === undefined) return undefined;
 
           const steps = yield* sql<Step>`select name, status, started_at, finished_at from steps
             where run_id = ${run.id} and kind != 'output' limit ${mostSteps}`;
 
-          return json(pipeline(view.project.repo, run, steps));
+          return pipeline(view.project.repo, run, steps);
         }),
       );
-    };
+
+    const noRun = refuse(404, "PipelineNotFound", "Calder has no such run of this repository");
+
+    const get = (view: View, params: URLSearchParams) =>
+      Effect.map(named(view, params), (run) => (run === undefined ? noRun : json(run)));
+
+    /** Sends the logs' only lines and closes the socket, also while the run goes on: there is no more to come. */
+    const logs = (
+      view: View,
+      params: URLSearchParams,
+      request: HttpServerRequest.HttpServerRequest,
+    ) =>
+      Effect.gen(function* () {
+        const run = yield* named(view, params);
+
+        if (run === undefined) return noRun;
+        const asked = new Set(params.getAll("workflows"));
+        const workflows = run.workflows.filter(({ id }) => asked.size === 0 || asked.has(id));
+
+        if (workflows.length < asked.size)
+          return refuse(404, "WorkflowNotFound", "Calder's run has no such step");
+
+        if (request.headers["upgrade"]?.toLowerCase() !== "websocket")
+          return invalid("logs come over a WebSocket");
+
+        const { write } = yield* Effect.flatMap(request.upgrade, (socket) => socket.writer);
+
+        for (const message of workflows.flatMap((w) => logOf(w, run))) yield* write(frame(message));
+        yield* write(new Socket.CloseEvent(1000));
+
+        return HttpServerResponse.empty();
+      }).pipe(Effect.scoped);
 
     return Layer.mergeAll(
       HttpRouter.add(
@@ -442,6 +523,17 @@ export const routes = Layer.unwrap(
       ),
       answer("org.tangled.ci.queryPipelines", query),
       answer("org.tangled.ci.getPipeline", get),
+      answer("org.tangled.ci.subscribePipelineLogs", logs),
+      // Calder keeps none for Tangled, so everyone may know: the web app's settings ask for any repository.
+      HttpRouter.add("GET", "/xrpc/org.tangled.secret.listSecrets", json({ secrets: [] })),
+      // Browsers hide an answer without these headers from the web app, which then says "Failed to fetch".
+      ...(["GET", "POST"] as const).map((method) =>
+        HttpRouter.add(
+          method,
+          "/xrpc/*",
+          refuse(501, "MethodNotImplemented", "Calder doesn't do this for Tangled"),
+        ),
+      ),
     );
   }),
 );
