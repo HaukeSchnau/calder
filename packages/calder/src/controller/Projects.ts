@@ -4,6 +4,7 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Config } from "./Config.ts";
 import { type Found, Hosting, type Repo } from "./Forge.ts";
+import { Visibility } from "./Visibility.ts";
 
 export interface Project {
   readonly name: string;
@@ -61,8 +62,13 @@ export const layer = Layer.effect(Projects)(
     const config = yield* Config;
     const hosting = yield* Hosting;
     const sql = yield* SqlClient.SqlClient;
+    const visibility = yield* Visibility;
     const projects = new Map<string, Project>();
-    const add = (project: Project) => projects.set(project.name, project);
+
+    const add = (project: Project) => {
+      projects.set(project.name, project);
+      visibility.name(project.name, project.repo);
+    };
 
     const stored = yield* sql<{
       name: string;

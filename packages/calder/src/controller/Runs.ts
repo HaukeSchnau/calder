@@ -2250,6 +2250,7 @@ export const layerCore = Layer.effectContext(
               end: event.activity.end,
               error: event.activity.failed,
               attributes: {
+                "calder.project": run.project,
                 "nix.activity": event.activity.type,
                 ...(event.activity.drv ? { "nix.drv": event.activity.drv } : {}),
               },

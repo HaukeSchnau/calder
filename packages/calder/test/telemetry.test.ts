@@ -54,7 +54,9 @@ const logTwice = (statuses: Array<number>) =>
       Effect.provide(
         Telemetry.layer.pipe(
           Layer.provide([
-            config({ telemetry: { otlp: "http://otlp.test", logs: null, traces: null } }),
+            config({
+              telemetry: { otlp: "http://otlp.test", logs: null, traces: null, private: false },
+            }),
             otlp.layer,
           ]),
         ),
@@ -94,7 +96,12 @@ const fake = (answers: Record<string, unknown>) => {
   const layer = Telemetry.layer.pipe(
     Layer.provide([
       config({
-        telemetry: { otlp: "http://otlp.test", logs: "http://hub.test", traces: "http://hub.test" },
+        telemetry: {
+          otlp: "http://otlp.test",
+          logs: "http://hub.test",
+          traces: "http://hub.test",
+          private: false,
+        },
       }),
       Layer.succeed(HttpClient.HttpClient)(client),
     ]),

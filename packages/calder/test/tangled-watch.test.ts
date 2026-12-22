@@ -74,7 +74,8 @@ const follow = (knot: ReturnType<typeof knots.make>, options: Parameters<typeof 
         Layer.provideMerge(Projects.layer),
         Layer.provideMerge(Layer.fresh(Tangled.hosting)),
         Layer.provideMerge(Layer.fresh(Knot.layer)),
-        Layer.provide([config({ tangled, ...options }), knot.client]),
+        Layer.provideMerge(config({ tangled, ...options })),
+        Layer.provide(knot.client),
       ),
     );
 

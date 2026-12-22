@@ -496,6 +496,11 @@ in
         example = "http://vitals.example.org:8351";
         description = "The vitals hub the controller reads traces back from (`GET /api/traces/<id>`).";
       };
+      private = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "What Calder logs and measures of private Tangled repositories goes where the rest does: into the journal, and over `otlp` with the gauge that failing steps alert from. Otherwise it stays in files in the state directory, and nothing alerts on those repositories.";
+      };
     };
 
     cache = {

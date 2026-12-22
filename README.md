@@ -1156,6 +1156,12 @@ the knot's next list of public repositories, a second or so.
 - **A collaborator who is removed** gets nothing from their next request on.
 - **A repository that becomes public** is public from the next request on, with the runs since then. The earlier
   ones stay its members', since they may name branches that were deleted while it was private.
+- **Logs of a private repository stay on the controller's host**, since the journal and what goes to the collector
+  leave it. Lines that name the repository, its project or one of its runs go to
+  `private/controller-<date>.log` in the state directory, and its steps' output to `private/<run>.log`, where the
+  app and `calder logs` read it, both for `retention.days`. Its spans and gauges go nowhere, so nothing alerts on
+  its failing steps. `telemetry.private` sends all of it where the rest goes. A repository counts as private until
+  the knot lists it as public, also while the controller starts.
 - **What Calder keeps:** the knot's public key for 5 minutes, and its account's tokens to read with for 40 seconds.
   The knot checks at each read whether the account still may.
 

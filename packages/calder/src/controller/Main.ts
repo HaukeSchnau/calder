@@ -29,6 +29,7 @@ import * as Statuses from "./Statuses.ts";
 import { named, reportWhileStopping } from "./Stopping.ts";
 import * as Spindle from "./tangled/Spindle.ts";
 import * as Telemetry from "./Telemetry.ts";
+import * as Visibility from "./Visibility.ts";
 import * as Web from "./Web.ts";
 import * as WorkerServer from "./WorkerServer.ts";
 import * as Workflow from "./Workflow.ts";
@@ -37,6 +38,12 @@ import * as Workflow from "./Workflow.ts";
 export const layer = (configPath: string) => {
   const platform = Layer.mergeAll(BunServices.layer, FetchHttpClient.layer, BunCrypto.layer);
   const config = Config.fromFile(configPath);
+
+  const visibility = Visibility.logger.pipe(
+    Layer.provideMerge(Visibility.layer),
+    Layer.provideMerge(config),
+  );
+
   const db = named("Db", Db.layer);
 
   const jobs = named("Jobs", Jobs.layer).pipe(
@@ -50,7 +57,7 @@ export const layer = (configPath: string) => {
     named("Gitea", Gitea.layer),
     named("Live", Live.layer),
     jobs,
-  ).pipe(Layer.provideMerge(config), Layer.provideMerge(platform));
+  ).pipe(Layer.provideMerge(visibility), Layer.provideMerge(platform));
 
   const hosting = named("Hosting", Forges.hosting).pipe(Layer.provideMerge(base));
   const projects = named("Projects", Projects.layer).pipe(Layer.provideMerge(hosting));

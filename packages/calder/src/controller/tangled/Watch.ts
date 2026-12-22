@@ -9,6 +9,7 @@ import { Hosting, type TangledRepo } from "#/controller/Forge.ts";
 import { Intake } from "#/controller/Intake.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
+import { Visibility } from "#/controller/Visibility.ts";
 import { behind } from "./Forge.ts";
 import * as Knot from "./Knot.ts";
 
@@ -36,8 +37,7 @@ export const make = Effect.gen(function* () {
   const intake = yield* Intake;
   const mirror = yield* Mirror;
   const sql = yield* SqlClient.SqlClient;
-  /** Every repository the knot ever listed as public. */
-  const open = new Set<string>();
+  const visibility = yield* Visibility;
   /** What each repository was last looked at as: its revision, and whether it was private. */
   const known = new Map<TangledRepo, string>();
   /** The repositories being looked at, one look at a time each. */
@@ -133,7 +133,7 @@ export const make = Effect.gen(function* () {
   /** Looks at each repository whose revision moved, in the background. */
   const poll = Effect.gen(function* () {
     for (const [repo, { rev, isPrivate }] of yield* knot.repos) {
-      if (!isPrivate) open.add(repo);
+      if (!isPrivate) visibility.publish(repo);
       const now = `${isPrivate ? "private" : "public"} ${rev}`;
 
       if (known.get(repo) === now || looking.has(repo)) continue;
@@ -150,7 +150,7 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  return { poll, isPublic: (repo: string) => open.has(repo) };
+  return { poll, isPublic: visibility.isPublic };
 });
 
 export const layer = Layer.effect(Watch)(
