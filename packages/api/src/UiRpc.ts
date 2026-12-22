@@ -34,6 +34,16 @@ export class Refused extends Schema.TaggedError<Refused>("@calder-ci/api/Refused
   }
 }
 
+/** The stored part of a log couldn't be read, which says nothing about whether it has lines. */
+export class LogsUnread extends Schema.TaggedError<LogsUnread>("@calder-ci/api/LogsUnread")(
+  "LogsUnread",
+  { reason: Schema.String },
+) {
+  override get message() {
+    return `the stored log couldn't be read, try again: ${this.reason}`;
+  }
+}
+
 /** What the web UI asks the controller. Served over a WebSocket at `/rpc`. */
 export class UiRpcs extends RpcGroup.make(
   Rpc.make("overview", { success: Overview }),
@@ -54,7 +64,8 @@ export class UiRpcs extends RpcGroup.make(
   Rpc.make("run", { payload: { id: Schema.String }, success: RunDetail, error: NotFound }),
   /**
    * History from vitals' hub, then live lines while the step runs. `limit` keeps the last lines of the
-   * history (default 5000); `before` pages back from a line's `index`.
+   * history (default 5000); `before` pages back from a line's `index`. Fails with `LogsUnread` before
+   * the first line when it needs the hub and can't read it.
    */
   Rpc.make("logs", {
     payload: {
@@ -65,7 +76,7 @@ export class UiRpcs extends RpcGroup.make(
       before: Schema.optional(Schema.Number),
     },
     success: LogEntry,
-    error: NotFound,
+    error: Schema.Union([NotFound, LogsUnread]),
     stream: true,
   }),
   /** The run's trace from vitals' hub: steps, Nix builds, HTTP calls of deploys. */
