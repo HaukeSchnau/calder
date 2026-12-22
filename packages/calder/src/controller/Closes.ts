@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
-import { type Closing, Hosting, Pulls } from "./Forge.ts";
+import { type Closing, Hosting, NoBranch, Pulls } from "./Forge.ts";
 import { Mirror } from "./Mirror.ts";
 import type { Project } from "./Projects.ts";
 import { Runs } from "./Workflow.ts";
@@ -68,8 +68,23 @@ export const layer = Layer.effect(Closes)(
         yield* Effect.forEach(active, (r) => runs.cancel(r.id, "pull request closed"), {
           discard: true,
         });
+
         // `On.pullRequestClosed` rules run the base branch's head, trusted unless a bot pushes it (Trust.ts).
-        const sha = yield* hosting.head(project.repo, closing.base);
+        const sha = yield* hosting
+          .head(project.repo, closing.base)
+          .pipe(
+            Effect.catchDefect((defect) =>
+              defect instanceof NoBranch ? Effect.undefined : Effect.die(defect),
+            ),
+          );
+
+        // A stacked pull request's base goes once it is merged, and takes its rules with it.
+        if (sha === undefined) {
+          return yield* Effect.logInfo(
+            `closing #${closing.number} of ${project.name}: its base ${closing.base} is gone, ignored`,
+          );
+        }
+
         yield* mirror.fetch(project.name);
 
         if (!(yield* mirror.hasPipeline(project.name, sha))) {

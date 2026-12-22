@@ -2,14 +2,16 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
+import * as TestClock from "effect/testing/TestClock";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
-import { Hosting } from "#/controller/Forge.ts";
+import { Hosting, NoBranch } from "#/controller/Forge.ts";
 import { Gitea, layer } from "#/controller/Gitea.ts";
 import * as Forge from "#/controller/gitea/Forge.ts";
 import { config } from "./config.ts";
@@ -67,6 +69,52 @@ describe("Gitea", () => {
         });
         expect(requests).toEqual(["PATCH /repos/o/app/issues/comments/42"]);
       }),
+  );
+});
+
+describe("a branch's head", () => {
+  /** Why asking for the branch `gone` fails when Gitea answers for it with `branch` and for its repository with `repo`. */
+  const why = (branch: number, repo: number) =>
+    Effect.gen(function* () {
+      const client = HttpClient.make((request) =>
+        Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            request.url.endsWith("/branches/gone")
+              ? new Response('{"message":"not found"}', { status: branch })
+              : Response.json(
+                  { full_name: "o/app", default_branch: "main", archived: false, empty: false },
+                  { status: repo },
+                ),
+          ),
+        ),
+      );
+
+      const hosting = yield* Effect.provide(
+        Effect.service(Hosting),
+        Forge.hosting.pipe(
+          Layer.provide(layer),
+          Layer.provide(Layer.mergeAll(config(), Layer.succeed(HttpClient.HttpClient)(client))),
+        ),
+      );
+
+      const asking = yield* Effect.forkChild(
+        Effect.flip(Effect.sandbox(hosting.head("o/app", "gone"))),
+      );
+
+      yield* TestClock.adjust("6 minutes");
+
+      return Cause.squash(yield* Fiber.join(asking));
+    });
+
+  // Gitea answers 404 for a branch of a repository it has and of one it doesn't have or show.
+  it.effect("is told apart from a branch, a repository and a Gitea that isn't there", () =>
+    Effect.gen(function* () {
+      expect(yield* why(404, 200)).toBeInstanceOf(NoBranch);
+      expect(yield* why(404, 404)).not.toBeInstanceOf(NoBranch);
+      expect(yield* why(404, 503)).not.toBeInstanceOf(NoBranch);
+      expect(yield* why(503, 200)).not.toBeInstanceOf(NoBranch);
+    }),
   );
 });
 

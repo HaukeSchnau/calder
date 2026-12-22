@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { Config } from "#/controller/Config.ts";
-import { type Found, Hosting, isTangled, type Pull, Pulls } from "#/controller/Forge.ts";
+import { type Found, Hosting, isTangled, NoBranch, type Pull, Pulls } from "#/controller/Forge.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import { Projects } from "#/controller/Projects.ts";
 import { Knot, type Refs, type Ticket } from "./Knot.ts";
@@ -150,7 +150,7 @@ export const hosting = Layer.effect(Hosting)(
           const tip = branches.get(branch);
 
           return tip === undefined
-            ? Effect.die(new Error(`${repo} has no branch ${branch}`))
+            ? Effect.die(NoBranch.make({ message: `${repo} has no branch ${branch}` }))
             : Effect.succeed(tip);
         }),
       carriesPipeline: (repo, ref) => knot.hasFile(repo, ref, ".calder/ci.ts"),

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
-import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Schedule from "effect/Schedule";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -9,6 +9,7 @@ import { createHmac } from "node:crypto";
 import { vi } from "vite-plus/test";
 import * as Catchup from "#/controller/Catchup.ts";
 import { Closes, layer as closes } from "#/controller/Closes.ts";
+import { NoBranch } from "#/controller/Forge.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
 import * as Webhook from "#/controller/gitea/Webhook.ts";
@@ -32,6 +33,8 @@ const project: Project = {
 /** A pull request as Gitea has it: open, or closed at `closedAt`. */
 interface Pull {
   readonly number: number;
+  /** `main` unless it is stacked on another branch. */
+  readonly base?: string;
   readonly head: string;
   closedAt: number | null;
 }
@@ -55,10 +58,13 @@ const closedRun = (id: string, number: number, at: number) =>
   });
 
 /**
- * Gitea with `pulls`, which answers a branch's head after `headDelay`, and the runs Calder started and
+ * Gitea with `pulls`, which answers for a branch's head with `head`, and the runs Calder started and
  * cancelled. A started run leaves no row, as a closed run that matches no rule doesn't.
  */
-const world = (pulls: ReadonlyArray<Pull>, headDelay: Duration.Input = 0) =>
+const world = (
+  pulls: ReadonlyArray<Pull>,
+  head: (branch: string) => Effect.Effect<string> = () => Effect.succeed("main-sha"),
+) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const started: Array<RunInput> = [];
@@ -105,7 +111,7 @@ const world = (pulls: ReadonlyArray<Pull>, headDelay: Duration.Input = 0) =>
             local: (_claim, effect) => effect,
           }),
           forge.gitea({
-            head: () => Effect.succeed("main-sha").pipe(Effect.delay(headDelay)),
+            head: (_repo, branch) => head(branch),
             openPulls: () =>
               Effect.succeed(
                 pulls
@@ -125,7 +131,14 @@ const world = (pulls: ReadonlyArray<Pull>, headDelay: Duration.Input = 0) =>
                   .flatMap((p) =>
                     p.closedAt === null || p.closedAt < since
                       ? []
-                      : [{ number: p.number, base: "main", head: p.head, closedAt: p.closedAt }],
+                      : [
+                          {
+                            number: p.number,
+                            base: p.base ?? "main",
+                            head: p.head,
+                            closedAt: p.closedAt,
+                          },
+                        ],
                   )
                   .toSorted((a, b) => b.closedAt - a.closedAt),
               ),
@@ -246,7 +259,7 @@ describe("a closed pull request", () => {
       // Gitea answering slowly keeps both inside their closing at once.
       const { closed, layer } = yield* world(
         [{ number: 121, head: "m1/icons-stickers", closedAt: merged }],
-        "50 millis",
+        () => Effect.delay(Effect.succeed("main-sha"), "50 millis"),
       );
 
       yield* ran("app-1", 121);
@@ -286,6 +299,71 @@ describe("a closed pull request", () => {
         }).pipe(Effect.provide(layer));
         expect(closed()).toEqual([]);
       }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.live("whose base branch is gone runs nothing, says so once and is settled", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const closedAt = secondsAgo(60);
+      const logged: Array<string> = [];
+
+      const { closed, cancelled, layer } = yield* world(
+        [{ number: 12, base: "live/base", head: "stacked", closedAt }],
+        (branch) =>
+          branch === "main"
+            ? Effect.succeed("main-sha")
+            : Effect.die(NoBranch.make({ message: `o/app has no branch ${branch}` })),
+      );
+
+      yield* ran("app-1", 12, "running");
+      yield* Effect.gen(function* () {
+        const sweep = yield* Catchup.make;
+        yield* sweep;
+        yield* sweep;
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provide(
+          Logger.layer([
+            Logger.make((log) => void logged.push(`${log.logLevel} ${String(log.message)}`)),
+          ]),
+        ),
+      );
+      expect(closed()).toEqual([]);
+      expect(cancelled).toEqual(["app-1"]);
+      expect(yield* sql`select pr, settled from pull_closes`).toEqual([
+        { pr: 12, settled: closedAt },
+      ]);
+      expect(logged.filter((line) => line.includes("#12"))).toEqual([
+        expect.stringMatching(/^Info no webhook brought the closing of #12/),
+        "Info closing #12 of app: its base live/base is gone, ignored",
+      ]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.live("stays unsettled while the forge can't be asked, and runs once it answers", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      let down = true;
+
+      const { closed, cancelled, layer } = yield* world(
+        [{ number: 12, base: "live/base", head: "stacked", closedAt: secondsAgo(60) }],
+        (branch) =>
+          branch !== "main" && down
+            ? Effect.die(new Error("the knot didn't answer"))
+            : Effect.succeed(`${branch}-sha`),
+      );
+
+      yield* ran("app-1", 12, "running");
+      yield* Effect.gen(function* () {
+        const sweep = yield* Catchup.make;
+        yield* sweep;
+        expect(cancelled).toEqual(["app-1"]);
+        expect(yield* sql`select * from pull_closes`).toEqual([]);
+        down = false;
+        yield* sweep;
+      }).pipe(Effect.provide(layer));
+      expect(closed()).toEqual(["#12 stacked@live/base-sha"]);
+    }).pipe(Effect.provide(sqlite)),
   );
 
   it.live("that never ran gets no closed run from the catch-up, but one from its webhook", () =>
