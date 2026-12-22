@@ -1089,12 +1089,22 @@ list optional endpoints last.
 The controller listens twice, and a third time with a Tangled knot (below). `listen` is for the private network: Gitea's webhook, agents and their
 workers (who fetch revisions at `url`), the CLI and the UI at `/`, none of it behind a sign-in. `web`
 is the UI for everyone else, at the path of `publicUrl` (`/app`), for a proxy to expose: it serves only
-the UI, its RPC and task outputs, and only to the Gitea users in `web.users` once they signed in
-through the Gitea OAuth2 application `web.oauth` (redirect URI `<publicUrl>/auth/callback`). Sessions
-last 30 days and are signed with a key the controller keeps in its state directory;
-`<publicUrl>/auth/sign-out` ends one. In the fleet, `https://calder.schnau.dev` serves the website at
-`/` and the app at `/app/`, and agents and the CLI use `https://ci.schnau.dev` on the Tailnet
-(`$CALDER_URL`).
+the UI and its RPC, and sends people to `url` for outputs. It lets in only the accounts in `web.users`, once
+they signed in at `web.pds`.
+
+People sign in with an AT Protocol account, through OAuth at their account server. Calder asks for the scope
+`atproto`, which proves the account's DID and grants nothing else, and revokes the grant once it has the DID.
+It looks up which account server that DID names, and refuses the sign-in unless it is the one that answered.
+Then the DID has to be in `web.users`; handles don't count. The account server knows Calder by
+`<publicUrl>/auth/client-metadata.json`, so it has to reach `publicUrl`. With a `publicUrl` of
+`http://127.0.0.1:<port>/app` a controller on your machine signs you in without that.
+
+A sign-in ends after 10 minutes, when it completes, or when the controller restarts. Sessions last 30 days and
+are signed with a key the controller keeps in its state directory; `<publicUrl>/auth/sign-out` ends one in that
+browser, and taking an account out of `web.users` ends all of its sessions.
+
+In the fleet, `https://calder.schnau.dev` serves the website at `/` and the app at `/app/`, and agents and the CLI
+use `https://ci.schnau.dev` on the Tailnet (`$CALDER_URL`).
 
 ## Tangled
 

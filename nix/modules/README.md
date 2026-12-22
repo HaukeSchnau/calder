@@ -33,7 +33,7 @@ reach on any address over HTTPS, through an agent's proxy only (Task `reach`).
     port = 18110;
     url = "https://ci.example.org";
     publicUrl = "https://calder.example.org/app";
-    web = { port = 18111; oauthClientId = "…"; oauthClientSecretFile = "/run/secrets/oauth"; users = [ "alice" ]; };
+    web = { port = 18111; pds = "https://pds.example.org"; users = [ "did:plc:…" ]; };
     gitea = { url = "https://git.example.org"; tokenFile = "/run/secrets/gitea-token"; webhookSecretFile = "/run/secrets/webhook"; };
     promotionTokenFile = "/run/secrets/promotion-token";
     agentKeyFile = "/run/secrets/agent-key";

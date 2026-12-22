@@ -70,11 +70,7 @@ let
           host = "127.0.0.1";
           port = cfg.web.port;
         };
-        oauth = {
-          clientId = cfg.web.oauthClientId;
-          clientSecretFile = "${credentials}/oauth-client-secret";
-        };
-        inherit (cfg.web) users;
+        inherit (cfg.web) pds users;
       };
       inherit stateDir runtimeDir;
       sdk = cfg.package.sdk;
@@ -319,7 +315,7 @@ in
 
     publicUrl = lib.mkOption {
       type = lib.types.str;
-      description = "Where the web app (`web`) is reachable, behind the forge's sign-in.";
+      description = "Where the web app (`web`) is reachable, behind its sign-in. An https URL that the account server `web.pds` can reach: it fetches `<publicUrl>/auth/client-metadata.json` to know Calder by.";
     };
 
     web = {
@@ -327,17 +323,15 @@ in
         type = lib.types.port;
         description = "The port of the app for the web, on 127.0.0.1, for a proxy on this host.";
       };
-      oauthClientId = lib.mkOption {
-        type = lib.types.str;
-        description = "Calder's OAuth2 application in the forge, which redirects to `<publicUrl>/auth/callback`.";
-      };
-      oauthClientSecretFile = lib.mkOption {
-        type = lib.types.str;
-        description = "File with that application's client secret, loaded as a systemd credential.";
+      pds = lib.mkOption {
+        type = lib.types.strMatching "https://.+";
+        example = "https://pds.example.org";
+        description = "The AT Protocol account server (PDS) where people sign in to the app.";
       };
       users = lib.mkOption {
-        type = lib.types.listOf lib.types.str;
-        description = "Forge users who may sign in to the app.";
+        type = lib.types.listOf (lib.types.strMatching "did:(plc|web):.+");
+        example = [ "did:plc:ewvi7nxzyoun6zhxrhs64oiz" ];
+        description = "The DIDs of the accounts that may open the app. Handles can change hands, so they don't count.";
       };
     };
 
@@ -713,7 +707,6 @@ in
             "gitea-token:${cfg.gitea.tokenFile}"
             "webhook-secret:${cfg.gitea.webhookSecretFile}"
             "promotion-token:${cfg.promotionTokenFile}"
-            "oauth-client-secret:${cfg.web.oauthClientSecretFile}"
           ]
           ++ lib.optionals (cfg.agentKeyFile != null) [ "agent-key:${cfg.agentKeyFile}" ]
           ++ lib.optionals (cfg.placementKeyFile != null) [

@@ -2,10 +2,7 @@ import { BunHttpServer } from "@effect/platform-bun";
 import { UiRpcs } from "@calder-ci/api";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Schema from "effect/Schema";
-import * as HttpClient from "effect/http/HttpClient";
-import * as HttpClientRequest from "effect/http/HttpClientRequest";
-import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
@@ -17,6 +14,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Config } from "./Config.ts";
 import { serve } from "./Http.ts";
+import * as SignIn from "./SignIn.ts";
 import * as Ui from "./Ui.ts";
 
 const sessionCookie = "calder_session";
@@ -49,12 +47,14 @@ export const verify = <A extends { readonly expires: number }>(
 };
 
 export interface Session {
+  /** The account's DID. */
   readonly user: string;
   readonly expires: number;
 }
 
-interface SignIn {
-  readonly state: string;
+/** What the browser that started a sign-in keeps until it comes back. */
+interface Started {
+  readonly browser: string;
   readonly next: string;
   readonly expires: number;
 }
@@ -67,13 +67,20 @@ export const admit = (options: {
   readonly prefix: string;
   readonly path: string;
   readonly method: string;
+  /** The request's `Sec-Fetch-Mode`, which a browser sends. */
+  readonly mode: string | undefined;
   readonly session: Session | undefined;
   readonly users: ReadonlyArray<string>;
 }): "pass" | "sign-in" | "refuse" => {
   if (options.path.startsWith(`${options.prefix}/auth/`)) return "pass";
 
   if (options.session !== undefined && options.users.includes(options.session.user)) return "pass";
-  const page = options.method === "GET" && options.path !== `${options.prefix}/rpc`;
+
+  // An image or a script would open a sign-in nobody sees, in place of the one its page is in.
+  const page =
+    options.method === "GET" &&
+    options.path !== `${options.prefix}/rpc` &&
+    (options.mode === undefined || options.mode === "navigate");
 
   return page ? "sign-in" : "refuse";
 };
@@ -81,8 +88,32 @@ export const admit = (options: {
 const isPath = (path: string): path is `/${string}` => path.startsWith("/") && path.length > 1;
 
 /** Where sign-in returns to: a path of the UI, never another site. */
-const nextOf = (prefix: string, next: string | null) =>
-  next !== null && next.startsWith(`${prefix}/`) && !next.startsWith("//") ? next : `${prefix}/`;
+const nextOf = (prefix: string, next: string | null) => {
+  const url = URL.parse(next ?? "", "http://calder");
+
+  return url?.origin === "http://calder" && url.pathname.startsWith(`${prefix}/`)
+    ? `${url.pathname}${url.search}${url.hash}`
+    : `${prefix}/`;
+};
+
+/**
+ * Goes on to sign-in with the page's whole address: a run's is `#/run/<id>`, which browsers don't send, and
+ * which the account server's own pages would lose.
+ */
+const signInPage = (prefix: string, asked: URL) => {
+  const signIn = `${prefix}/auth/sign-in?next=`;
+
+  return HttpServerResponse.html(`<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Calder</title>
+<script>
+location.replace("${signIn}" + encodeURIComponent(location.pathname + location.search + location.hash));
+</script>
+<noscript><a href="${signIn}${encodeURIComponent(asked.pathname + asked.search)}">Sign in to Calder</a></noscript>
+</html>
+`).pipe(HttpServerResponse.setStatus(401));
+};
 
 /** The key that signs sessions, made once and kept with the controller's state so restarts keep sessions. */
 const sessionKey = (stateDir: string) => {
@@ -115,6 +146,7 @@ export const gate = (options: {
             prefix,
             path: url.pathname,
             method: request.method,
+            mode: request.headers["sec-fetch-mode"],
             session,
             users: options.users,
           })
@@ -122,9 +154,7 @@ export const gate = (options: {
           case "pass":
             return yield* app;
           case "sign-in":
-            return HttpServerResponse.redirect(
-              `${prefix}/auth/sign-in?next=${encodeURIComponent(url.pathname + url.search)}`,
-            );
+            return signInPage(prefix, url);
           case "refuse":
             return HttpServerResponse.text("Sign in to Calder first.", { status: 401 });
         }
@@ -146,14 +176,139 @@ export const outputs = (prefix: `/${string}`, url: string) =>
     );
   });
 
-const AccessToken = Schema.Struct({ access_token: Schema.String });
-const UserInfo = Schema.Struct({ preferred_username: Schema.String });
+/**
+ * Sign-in for the app at `app`, and the gate in front of everything else under its path. People sign in at
+ * the account server `pds`, and the accounts `users`, by DID, get a session.
+ */
+export const signIn = (options: {
+  readonly app: URL;
+  readonly prefix: `/${string}`;
+  readonly key: Buffer;
+  readonly pds: string;
+  readonly users: ReadonlyArray<string>;
+}) =>
+  Layer.unwrap(
+    Effect.gen(function* () {
+      const { app, prefix, key, users } = options;
+      const { host } = new URL(options.pds);
+
+      const accounts = SignIn.make({
+        app: `${app.origin}${prefix}`,
+        pds: options.pds,
+        fetch: yield* FetchHttpClient.Fetch,
+      });
+
+      const cookie = {
+        httpOnly: true,
+        secure: app.protocol === "https:",
+        sameSite: "lax" as const,
+      };
+
+      const urlOf = (request: HttpServerRequest.HttpServerRequest) =>
+        new URL(request.url, app.origin);
+
+      const clear = (name: string, path: string) =>
+        HttpServerResponse.setCookieUnsafe(name, "", { ...cookie, path, maxAge: 0 });
+
+      const again = `Open ${app.href} to sign in again.`;
+
+      const failed = Effect.catchTags({
+        SignInFailed: ({ cause }: SignIn.Failed) =>
+          Effect.logWarning(`sign-in at ${host} failed`, cause).pipe(
+            Effect.as(
+              HttpServerResponse.text(`${host} didn't complete the sign-in. ${again}`, {
+                status: 502,
+              }),
+            ),
+          ),
+      });
+
+      const start = Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const browser = randomBytes(32).toString("base64url");
+        const authorize = yield* accounts.start(browser);
+
+        if (authorize === undefined)
+          return HttpServerResponse.text(
+            "Too many people sign in right now. Try again in a moment.",
+            {
+              status: 503,
+            },
+          );
+
+        const started: Started = {
+          browser,
+          next: nextOf(prefix, urlOf(request).searchParams.get("next")),
+          expires: Date.now() + SignIn.minutes * 60_000,
+        };
+
+        return HttpServerResponse.redirect(authorize.href).pipe(
+          HttpServerResponse.setCookieUnsafe(stateCookie, sign(key, started), {
+            ...cookie,
+            path: `${prefix}/auth`,
+            maxAge: `${SignIn.minutes} minutes`,
+          }),
+        );
+      }).pipe(failed);
+
+      const callback = Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const started = verify<Started>(key, request.cookies[stateCookie], Date.now());
+
+        const user =
+          started === undefined
+            ? undefined
+            : yield* accounts.finish(urlOf(request).searchParams, started.browser);
+
+        if (started === undefined || user === undefined)
+          return HttpServerResponse.text(`This sign-in expired or was already used. ${again}`, {
+            status: 400,
+          });
+
+        if (!users.includes(user))
+          return HttpServerResponse.text(
+            `${host} signed you in as ${user}, who may not open Calder.`,
+            { status: 403 },
+          ).pipe(clear(stateCookie, `${prefix}/auth`));
+
+        const session: Session = {
+          user,
+          expires: Date.now() + sessionDays * 24 * 60 * 60_000,
+        };
+
+        return HttpServerResponse.redirect(started.next).pipe(
+          HttpServerResponse.setCookieUnsafe(sessionCookie, sign(key, session), {
+            ...cookie,
+            path: prefix,
+            maxAge: `${sessionDays} days`,
+          }),
+          clear(stateCookie, `${prefix}/auth`),
+        );
+      }).pipe(failed);
+
+      return Layer.mergeAll(
+        gate({ prefix, key, users }),
+        HttpRouter.add(
+          "GET",
+          `${prefix}/auth/client-metadata.json`,
+          HttpServerResponse.jsonUnsafe(accounts.metadata),
+        ),
+        HttpRouter.add("GET", `${prefix}/auth/sign-in`, start),
+        HttpRouter.add("GET", `${prefix}/auth/callback`, callback),
+        HttpRouter.add(
+          "GET",
+          `${prefix}/auth/sign-out`,
+          HttpServerResponse.redirect("/").pipe(clear(sessionCookie, prefix)),
+        ),
+      );
+    }),
+  );
 
 /**
  * The UI for people beyond the Tailnet, on its own listener for a proxy to expose: at the path of
- * `publicUrl` (`/app`), to the Gitea users in `web.users` once they signed in with Gitea's OAuth2.
- * The listener serves nothing else, so agents, workers, the CLI, Gitea's webhook and outputs stay on
- * the private one (`url`).
+ * `publicUrl` (`/app`), to the accounts in `web.users` once they signed in at `web.pds`. The listener
+ * serves nothing else, so agents, workers, the CLI, Gitea's webhook and outputs stay on the private
+ * one (`url`).
  */
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
@@ -162,133 +317,13 @@ export const layer = Layer.unwrap(
 
     if (web === null) return Layer.empty;
 
-    const key = sessionKey(config.stateDir);
-    const clientSecret = readFileSync(web.oauth.clientSecretFile, "utf8").trim();
-    const publicUrl = new URL(config.publicUrl);
-    const prefix = publicUrl.pathname.replace(/\/$/, "");
+    const app = new URL(config.publicUrl);
+    const prefix = app.pathname.replace(/\/$/, "");
 
     if (!isPath(prefix))
       return yield* Effect.die(
         new Error(`publicUrl ${config.publicUrl} needs a path, such as /app, for the web UI`),
       );
-    const redirectUri = `${publicUrl.origin}${prefix}/auth/callback`;
-    const gitea = config.gitea.url.replace(/\/$/, "");
-
-    const cookie = {
-      httpOnly: true,
-      secure: publicUrl.protocol === "https:",
-      sameSite: "lax" as const,
-    };
-
-    const urlOf = (request: HttpServerRequest.HttpServerRequest) =>
-      new URL(request.url, publicUrl.origin);
-
-    const clear = (name: string, path: string) =>
-      HttpServerResponse.setCookieUnsafe(name, "", { ...cookie, path, maxAge: 0 });
-
-    const signIn = Effect.gen(function* () {
-      const request = yield* HttpServerRequest.HttpServerRequest;
-      const next = nextOf(prefix, urlOf(request).searchParams.get("next"));
-      const state = randomBytes(16).toString("base64url");
-      const authorize = new URL(`${gitea}/login/oauth/authorize`);
-      authorize.search = new URLSearchParams({
-        client_id: web.oauth.clientId,
-        redirect_uri: redirectUri,
-        response_type: "code",
-        scope: "openid profile",
-        state,
-      }).toString();
-      const saved: SignIn = { state, next, expires: Date.now() + 10 * 60_000 };
-
-      return HttpServerResponse.redirect(authorize.toString()).pipe(
-        HttpServerResponse.setCookieUnsafe(stateCookie, sign(key, saved), {
-          ...cookie,
-          path: `${prefix}/auth`,
-          maxAge: "10 minutes",
-        }),
-      );
-    });
-
-    const callback = Effect.gen(function* () {
-      const request = yield* HttpServerRequest.HttpServerRequest;
-      const url = urlOf(request);
-      const saved = verify<SignIn>(key, request.cookies[stateCookie], Date.now());
-      const code = url.searchParams.get("code");
-
-      if (saved === undefined || saved.state !== url.searchParams.get("state") || code === null) {
-        return HttpServerResponse.text(
-          `This sign-in expired or was already used. Open ${publicUrl.href} to sign in again.`,
-          { status: 400 },
-        );
-      }
-
-      const client = yield* HttpClient.HttpClient;
-
-      const token = yield* client
-        .execute(
-          HttpClientRequest.post(`${gitea}/login/oauth/access_token`).pipe(
-            HttpClientRequest.acceptJson,
-            HttpClientRequest.bodyUrlParams({
-              client_id: web.oauth.clientId,
-              client_secret: clientSecret,
-              code,
-              grant_type: "authorization_code",
-              redirect_uri: redirectUri,
-            }),
-          ),
-        )
-        .pipe(
-          Effect.flatMap(HttpClientResponse.filterStatusOk),
-          Effect.flatMap(HttpClientResponse.schemaBodyJson(AccessToken)),
-        );
-
-      const user = yield* client
-        .execute(
-          HttpClientRequest.get(`${gitea}/login/oauth/userinfo`).pipe(
-            HttpClientRequest.acceptJson,
-            HttpClientRequest.bearerToken(token.access_token),
-          ),
-        )
-        .pipe(
-          Effect.flatMap(HttpClientResponse.filterStatusOk),
-          Effect.flatMap(HttpClientResponse.schemaBodyJson(UserInfo)),
-        );
-
-      const login = user.preferred_username;
-
-      if (!web.users.includes(login)) {
-        return HttpServerResponse.text(
-          `Gitea signed you in as ${login}, who may not open Calder.`,
-          { status: 403 },
-        ).pipe(clear(stateCookie, `${prefix}/auth`));
-      }
-
-      const session: Session = {
-        user: login,
-        expires: Date.now() + sessionDays * 24 * 60 * 60_000,
-      };
-
-      return HttpServerResponse.redirect(saved.next).pipe(
-        HttpServerResponse.setCookieUnsafe(sessionCookie, sign(key, session), {
-          ...cookie,
-          path: prefix,
-          maxAge: `${sessionDays} days`,
-        }),
-        clear(stateCookie, `${prefix}/auth`),
-      );
-    }).pipe(
-      Effect.catch((error) =>
-        Effect.logWarning("sign-in with Gitea failed", error).pipe(
-          Effect.as(
-            HttpServerResponse.text("Gitea didn't complete the sign-in. Try again in a moment.", {
-              status: 502,
-            }),
-          ),
-        ),
-      ),
-    );
-
-    const signOut = HttpServerResponse.redirect("/").pipe(clear(sessionCookie, prefix));
 
     const rpc = RpcServer.layer(UiRpcs).pipe(
       Layer.provide(Ui.handlers),
@@ -297,10 +332,7 @@ export const layer = Layer.unwrap(
     );
 
     const routes = Layer.mergeAll(
-      gate({ prefix, key, users: web.users }),
-      HttpRouter.add("GET", `${prefix}/auth/sign-in`, signIn),
-      HttpRouter.add("GET", `${prefix}/auth/callback`, callback),
-      HttpRouter.add("GET", `${prefix}/auth/sign-out`, signOut),
+      signIn({ app, prefix, key: sessionKey(config.stateDir), pds: web.pds, users: web.users }),
       outputs(prefix, config.url),
       rpc,
       config.ui === null

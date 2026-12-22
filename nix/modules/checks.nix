@@ -116,8 +116,7 @@ lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
         publicUrl = "http://localhost/app";
         web = {
           port = 18111;
-          oauthClientId = "calder";
-          oauthClientSecretFile = "/dev/null";
+          pds = "https://pds.example.org";
           users = [ ];
         };
         gitea = {
