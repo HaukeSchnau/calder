@@ -16,5 +16,8 @@
     "@effect/platform-bun": "4.0.0",
     "@effect/sql-sqlite-bun": "4.0.0",
     "effect": "4.0.0"
+  },
+  "devDependencies": {
+    "@atproto/lexicon": "^0.7.25"
   }
 }

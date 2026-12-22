@@ -1,12 +1,22 @@
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Schedule from "effect/Schedule";
+import * as Queue from "effect/Queue";
 import * as Semaphore from "effect/Semaphore";
-import { Config } from "#/controller/Config.ts";
 import { Hosting, type TangledRepo } from "#/controller/Forge.ts";
 import { Intake } from "#/controller/Intake.ts";
 import { Projects } from "#/controller/Projects.ts";
 import * as Knot from "./Knot.ts";
+
+export class Watch extends Context.Service<
+  Watch,
+  {
+    /** Asks the knot now what changed, or a second after it last did. Rings meanwhile count as one. */
+    readonly ring: Effect.Effect<void>;
+    /** Whether the knot ever listed the repository as public, which can't be undone. */
+    readonly isPublic: (repo: string) => boolean;
+  }
+>()("calder/controller/tangled/Watch") {}
 
 /**
  * Follows the knot. Every push and every record, such as a pull request's, moves its repository's revision, so
@@ -18,6 +28,8 @@ export const make = Effect.gen(function* () {
   const hosting = yield* Hosting;
   const projects = yield* Projects;
   const intake = yield* Intake;
+  /** Every repository the knot listed, and it lists public ones only. */
+  const listed = new Set<string>();
   /** The revision each repository was last looked at. */
   const known = new Map<TangledRepo, string>();
   /** The repositories being looked at, one look at a time each. */
@@ -54,8 +66,10 @@ export const make = Effect.gen(function* () {
     });
 
   /** Looks at each repository whose revision moved, in the background. */
-  return Effect.gen(function* () {
+  const poll = Effect.gen(function* () {
     for (const [repo, revision] of yield* knot.revisions) {
+      listed.add(repo);
+
       if (known.get(repo) === revision || looking.has(repo)) continue;
       looking.add(repo);
       yield* slots
@@ -69,22 +83,24 @@ export const make = Effect.gen(function* () {
         );
     }
   });
+
+  return { poll, isPublic: (repo: string) => listed.has(repo) };
 });
 
-/** Polls the knot, if there is one. */
-export const layer = Layer.unwrap(
-  Effect.map(Config, ({ tangled }) =>
-    tangled === null
-      ? Layer.empty
-      : Layer.effectDiscard(
-          Effect.gen(function* () {
-            const poll = yield* make;
-            yield* poll.pipe(
-              Effect.catchCause((cause) => Effect.logWarning("polling the knot failed", cause)),
-              Effect.repeat(Schedule.spaced("10 seconds")),
-              Effect.forkScoped,
-            );
-          }),
-        ).pipe(Layer.provide(Knot.layer)),
-  ),
-);
+export const layer = Layer.effect(Watch)(
+  Effect.gen(function* () {
+    const { poll, isPublic } = yield* make;
+    const rung = yield* Queue.sliding<void>(1);
+
+    yield* poll.pipe(
+      Effect.catchCause((cause) => Effect.logWarning("polling the knot failed", cause)),
+      // Anyone may ring, so a poll a second is the most that rings can cause.
+      Effect.andThen(Effect.sleep("1 second")),
+      Effect.andThen(Queue.take(rung).pipe(Effect.timeoutOption("9 seconds"))),
+      Effect.forever,
+      Effect.forkScoped,
+    );
+
+    return { ring: Effect.asVoid(Queue.offer(rung, undefined)), isPublic };
+  }),
+).pipe(Layer.provide(Knot.layer));
