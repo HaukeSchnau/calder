@@ -5,7 +5,7 @@ import { cmd, Event, Task } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Job as JobSpec } from "#/Protocol.ts";
+import type { Job as JobSpec, JobEvent } from "#/Protocol.ts";
 import { Job } from "#/worker/Client.ts";
 import * as Steps from "#/worker/Steps.ts";
 
@@ -83,9 +83,10 @@ const job = (
 ) =>
   Effect.gen(function* () {
     const logs: Array<string> = [];
+    const events: Array<JobEvent> = [];
 
     const self = {
-      emit: () => Effect.void,
+      emit: (event: JobEvent) => Effect.sync(() => void events.push(event)),
       log: (_stream: string, line: string) =>
         failingLog && line.startsWith("could not tidy")
           ? Effect.die(new Error("the log is gone"))
@@ -117,7 +118,7 @@ const job = (
       {},
     ).pipe(Effect.provideService(Job, self), Effect.provide(processes));
 
-    return { result, logs };
+    return { result, logs, events };
   });
 
 // Git and the jobs' processes take seconds on a loaded runner.
@@ -141,6 +142,14 @@ describe("a slot between jobs", { timeout: 30_000 }, () => {
         expect(existsSync(join(slot, "src/deps/installed"))).toBe(true);
         expect(existsSync(join(slot, "src/dist"))).toBe(false);
         expect(existsSync(readFileSync(seen, "utf8").trim())).toBe(false);
+
+        // It said which Nix its command finds, which the keys of files that call Nix need (Runs.ts `nixVersions`).
+        const nix = spawnSync("nix", ["--version"], { encoding: "utf8" });
+
+        expect(first.events).toContainEqual({
+          _tag: "Nix",
+          version: nix.status === 0 ? nix.stdout.trim() : "none",
+        });
 
         // The second finds the slot set up for its key, skips the setup, and still has what it installed.
         const second = yield* job(repo, slot, "test -f deps/installed");

@@ -44,7 +44,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import * as Exec from "#/Exec.ts";
 import * as Publish from "#/Publish.ts";
 import { only } from "#/StorePaths.ts";
-import { nixSettings } from "#/NixSettings.ts";
+import { nixSettings, nixVersion } from "#/NixSettings.ts";
 import { link, sdkPath } from "#/Gen.ts";
 import type { Job as JobSpec, JobResult, Outcome, Records, RunInfo } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
@@ -1474,6 +1474,12 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
       ...def.env,
       ...secretEnv,
       ...passing,
+    });
+
+    // Asked here, not by the agent, whose own PATH keeps the old Nix after a host switch until it restarts.
+    yield* emit({
+      _tag: "Nix",
+      version: yield* nixVersion.pipe(Effect.orElseSucceed(() => "none")),
     });
 
     let attempt = 0;

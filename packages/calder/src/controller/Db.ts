@@ -520,6 +520,11 @@ export const migrations = {
     yield* sql`update host_applies set agent_went = 1 where status = 'died'
       and (reason = 'the agent lost the worker' or reason glob 'the agent lost the worker; *')`;
   }),
+  "0046_agent_nix": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // The Nix version each agent's last task ran with, which its next ones are expected to (Runs `nixVersions`).
+    yield* sql`create table agent_nix (agent text primary key, version text not null)`;
+  }),
 };
 
 /**

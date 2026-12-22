@@ -11,11 +11,11 @@ Most projects run the standard pipeline, which `calder gen` writes into a reposi
 ```ts
 // .calder/ci.ts
 import { Step, Task, cmd } from "@calder-ci/core";
-import { Pnpm, Project } from "@calder-ci/std";
+import { Bun, Project } from "@calder-ci/std";
 import { flake } from "./flake.ts";
 
 const shell = flake.devShells.ci;
-const install = Pnpm.install({ shell });
+const install = Bun.install({ shell });
 
 const qa = Task.make("qa", { shell, setup: install, run: cmd`just qa` }).pipe(
   Step.timeout("30 minutes"),
@@ -114,7 +114,7 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   revision built. `Pnpm.install` and `Bun.install` name their step `install`; a second install, say
   with another shell, needs its own `name`. With `dir` they install a directory with its own lockfile
   instead of the root, and put its `node_modules/.bin` on PATH. A setup and its tasks run on one platform, so tasks for
-  another platform's agents name an install with that `platform` (`Pnpm.install({ platform: "x86_64-linux", name: ... })`).
+  another platform's agents name an install with that `platform` (`Bun.install({ platform: "x86_64-linux", name: ... })`).
   A setup without a `platform` whose tasks may run on another Linux system's agents may go there too, like
   those tasks: to such an agent with room when it starts, or to the first that frees up while it waits. The agent keeps the prepared workspace, and the setup's tasks go to it first. A
   task that runs elsewhere sets up its own workspace when it finds none prepared for its key.
@@ -143,6 +143,10 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   `outputs` again, files of tasks with `each` included. A task with `reuse: "never"` runs every time,
   for checks of the machine rather than the code. When a task's outcome differs from an earlier one
   with the same key, the UI and `calder status` flag it: the key misses an input, or the task is flaky.
+  A file of a task with `each` that names a Nix command, or imports a repository file that does, may call its
+  host's Nix, which its key can't cover. Its result counts only while a host that may run the task has the
+  Nix version it ran with, by what the last task on each connected agent said. After a Nix upgrade such files run once
+  more, once no such host has the old version; other files and tasks without `each` keep their results.
   The paths a task names in `outputs` go to the Nix store, also when the task fails, and the UI and
   `calder status` link to them; a failed task's outputs are never reused. The controller serves them at
   `/outputs/<run>/<step>/<output>/` of its private `url` only; the web app on the public listener sends
@@ -616,7 +620,7 @@ export default Environments.project({
     shell,
     dir: "deploy",
     env: "cloudflare",
-    setup: Pnpm.install({ shell, dir: "deploy", name: "deploy-install" }),
+    setup: Bun.install({ shell, dir: "deploy", name: "deploy-install" }),
     secrets: { FLEET_TOKEN_FILE: "placement-token" },
     outputs: { name: "Studienbuch", schema: Outputs },
   },
@@ -646,9 +650,8 @@ With `ALCHEMY_STATE_STORE_URL` and `ALCHEMY_STATE_STORE_TOKEN` in the env file, 
 URL and token, each command starts from a cache the step writes into an `ALCHEMY_HOME` of its own, which
 it removes when the command ends; Alchemy's run log stays in the job's HOME. A token the store refuses
 makes the CLI fetch it as before; a URL that doesn't answer fails the command. Every command runs with
-`DO_NOT_TRACK=1`, which turns Alchemy's telemetry off. The CLI is the installed `node_modules/.bin/alchemy`, not `pnpm exec alchemy`, which checks the install
-again first; a Bun repository sets `runner: "bun"` and installs with `Bun.install`, and its steps run
-`bun alchemy`. Trusted tasks keep Node's compile cache in their workspace slot (`NODE_COMPILE_CACHE`), so the
+`DO_NOT_TRACK=1`, which turns Alchemy's telemetry off. The CLI is the installed `node_modules/.bin/alchemy`, run directly rather than through the package
+manager, which would check the install again first; `runner: "bun"` runs it on Bun instead, as `bun alchemy`. Trusted tasks keep Node's compile cache in their workspace slot (`NODE_COMPILE_CACHE`), so the
 CLI doesn't compile itself from scratch on every deploy. A stack whose package has its own lockfile in a
 directory, such as a website in `site/`, sets `dir` on the stack and on its install, and the CLI runs
 there.
@@ -664,7 +667,8 @@ export default Project.alchemy({
   flake,
   stack: {
     shell,
-    setup: Pnpm.install({ shell }),
+    setup: Bun.install({ shell }),
+    runner: "bun",
     env: "cloudflare",
     outputs: { name: "Site", schema: Schema.Struct({ url: Schema.String }) },
   },
@@ -723,7 +727,7 @@ const ios = Expo.runtimeVersion("ios", { shell, setup: install });
 const android = Expo.runtimeVersion("android", { shell, setup: install });
 const update = Expo.exportUpdate({
   shell,
-  setup: Pnpm.install({ ...tower, name: "install-tower" }),
+  setup: Bun.install({ ...tower, name: "install-tower" }),
   after: checks,
 });
 const ota = Expo.publishUpdate({
@@ -735,12 +739,14 @@ const ota = Expo.publishUpdate({
   runtimes: { ios, android },
 });
 const testflight = Expo.testflight({
+  packageManager: "bun",
   runtime: ios,
   appId: "6818526671",
   appStoreConnect: { key: "app-store-connect", keyId, issuerId },
   after: checks,
 });
 const play = Expo.playInternal({
+  packageManager: "bun",
   shell,
   runtime: android,
   keystore: "play-upload-keystore",
@@ -787,7 +793,7 @@ const testServer = Vitest.files({
   setup: install,
   dir: "apps/server",
   tests: ["src/**/*.test.ts"],
-  inputs: Files.of("package.json", "pnpm-lock.yaml", "apps/server/vitest.config.ts"),
+  inputs: Files.of("package.json", "bun.lock", "apps/server/vitest.config.ts"),
   shards: 4,
   args: ["--maxWorkers", "3"],
 });
@@ -821,7 +827,7 @@ a repository with a root `vite.config.ts` and `vite-plus` among its root depende
 ```ts
 const shell = flake.devShells.ci;
 
-export default Project.standard({ flake, vp: { shell, setup: Pnpm.install({ shell }) } });
+export default Project.standard({ flake, vp: { shell, setup: Bun.install({ shell }) } });
 ```
 
 `vp.test` takes `Vp.test`'s options, such as `{ tests: ["src/**/*.test.ts"], shards: 2 }`. `vp` is off unless given. The tasks are named

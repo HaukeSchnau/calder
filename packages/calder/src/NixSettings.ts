@@ -16,13 +16,16 @@ const buildOnly = new Set([
   "read-only-local-store",
 ]);
 
+/** What `nix --version` says here. */
+export const nixVersion = Effect.map(Exec.run(["nix", "--version"]), (out) => out.trim());
+
 /**
  * This host's Nix version, import-from-derivation setting and a hash of `NIX_CONFIG`, which decide what
  * an evaluation gives, and the rest of its configuration that can (`features`): the experimental features
  * that aren't `buildOnly` and the plugins, which can add builtins. "?" where Nix didn't say.
  */
 export const nixSettings = Effect.gen(function* () {
-  const nix = (yield* Exec.run(["nix", "--version"])).trim();
+  const nix = yield* nixVersion;
 
   const show = (setting: string) =>
     Exec.run(["nix", "config", "show", setting]).pipe(
