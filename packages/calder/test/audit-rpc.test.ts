@@ -11,7 +11,6 @@ import { Agents } from "#/controller/Agents.ts";
 import { Delivery } from "#/controller/Delivery.ts";
 import * as Estimates from "#/controller/Estimates.ts";
 import * as Fleet from "#/controller/Fleet.ts";
-import { Gitea } from "#/controller/Gitea.ts";
 import { Jobs } from "#/controller/Jobs.ts";
 import { Leases } from "#/controller/Leases.ts";
 import { Live } from "#/controller/Live.ts";
@@ -21,6 +20,7 @@ import * as Telemetry from "#/controller/Telemetry.ts";
 import * as Ui from "#/controller/Ui.ts";
 import { Runs } from "#/controller/Workflow.ts";
 import { config } from "./config.ts";
+import * as forge from "./forge.ts";
 import { unused } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";
 
@@ -67,7 +67,7 @@ describe("calder audit", () => {
           Layer.succeed(Agents)({} as never),
           Layer.succeed(Leases)({} as never),
           Layer.succeed(Fleet.Fleet)({} as never),
-          Layer.succeed(Gitea)({} as never),
+          forge.gitea({} as never),
           Layer.succeed(Runs)({
             create: unused,
             ensure: unused,

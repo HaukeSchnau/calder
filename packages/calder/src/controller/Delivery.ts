@@ -8,6 +8,7 @@ import * as HttpClientError from "effect/http/HttpClientError";
 import * as SqlClient from "effect/sql/SqlClient";
 import { span } from "#/Cli.ts";
 import { Config } from "./Config.ts";
+import { Hosting } from "./Forge.ts";
 import { Gitea } from "./Gitea.ts";
 import { Mirror } from "./Mirror.ts";
 import { type Project, Projects } from "./Projects.ts";
@@ -76,7 +77,7 @@ export const backoff = (attempt: number) =>
 export const converge = (project: Project, now: number) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const gitea = yield* Gitea;
+    const hosting = yield* Hosting;
     const mirror = yield* Mirror;
     const runs = yield* Runs;
     const pushes = sql`project = ${project.name} and branch = ${project.defaultBranch} and trust = 'trusted' and event like ${'{"_tag":"Push"%'}`;
@@ -104,7 +105,7 @@ export const converge = (project: Project, now: number) =>
     }>`select id from runs where ${pushes} and planned_at is not null order by created_at desc limit 1`;
 
     if (planned === undefined || !(yield* critical(planned.id))) return null;
-    const head = yield* gitea.head(project.repo, project.defaultBranch);
+    const head = yield* hosting.head(project.repo, project.defaultBranch);
     const deployed = yield* deployedRun(project);
 
     const delivery = {
@@ -344,7 +345,7 @@ export class Delivery extends Context.Service<
 export const layer = Layer.effect(Delivery)(
   Effect.gen(function* () {
     const context = yield* Effect.context<
-      SqlClient.SqlClient | Config | Gitea | Mirror | Projects | Runs
+      SqlClient.SqlClient | Config | Hosting | Gitea | Mirror | Projects | Runs
     >();
 
     const projects = yield* Projects;

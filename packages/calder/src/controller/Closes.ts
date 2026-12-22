@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
+import { Hosting } from "./Forge.ts";
 import { type Closing, Gitea } from "./Gitea.ts";
 import { Mirror } from "./Mirror.ts";
 import type { Project } from "./Projects.ts";
@@ -31,6 +32,7 @@ export class Closes extends Context.Service<
 export const layer = Layer.effect(Closes)(
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const hosting = yield* Hosting;
     const gitea = yield* Gitea;
     const mirror = yield* Mirror;
     const runs = yield* Runs;
@@ -68,7 +70,7 @@ export const layer = Layer.effect(Closes)(
           discard: true,
         });
         // `On.pullRequestClosed` rules run the base branch's head, trusted unless a bot pushes it (Trust.ts).
-        const sha = yield* gitea.head(project.repo, closing.base);
+        const sha = yield* hosting.head(project.repo, closing.base);
         yield* mirror.fetch(project.name);
 
         if (!(yield* mirror.hasPipeline(project.name, sha))) {

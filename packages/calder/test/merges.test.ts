@@ -13,14 +13,14 @@ import { mkdtempSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
-import { Gitea } from "#/controller/Gitea.ts";
 import { Jobs } from "#/controller/Jobs.ts";
 import { layer as merges, Merges } from "#/controller/Merges.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import type { JobResult } from "#/Protocol.ts";
-import { Projects } from "#/controller/Projects.ts";
+import { type Project, Projects } from "#/controller/Projects.ts";
 import { Runs } from "#/controller/Workflow.ts";
 import { config } from "./config.ts";
+import * as forge from "./forge.ts";
 import { unused } from "./drive.ts";
 import { insertRun, insertStep, layer as sqlite } from "./sqlite.ts";
 
@@ -87,7 +87,7 @@ const setup = (
       { base: string; heads: ReadonlyArray<{ pr: number; sha: string; tip: string }> }
     >();
 
-    const project = {
+    const project: Project = {
       name: "app",
       repo: "o/app",
       defaultBranch: "main",
@@ -282,7 +282,7 @@ const setup = (
             audit: unused,
             local: (_claim, effect) => effect,
           }),
-          Layer.succeed(Gitea)({
+          forge.gitea({
             pull: (_repo, pr) =>
               Effect.succeed({
                 open: !merged.includes(pr),
@@ -303,7 +303,7 @@ const setup = (
             pullTitle: unused,
             repos: unused,
             hasFile: unused,
-            fullName: unused,
+            repo: unused,
             openPulls: unused,
             closedPulls: unused,
           }),

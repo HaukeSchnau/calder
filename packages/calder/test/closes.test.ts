@@ -9,12 +9,12 @@ import { createHmac } from "node:crypto";
 import { vi } from "vite-plus/test";
 import * as Catchup from "#/controller/Catchup.ts";
 import { Closes, layer as closes } from "#/controller/Closes.ts";
-import { Gitea } from "#/controller/Gitea.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
 import * as Webhook from "#/controller/Webhook.ts";
 import { type RunInput, Runs } from "#/controller/Workflow.ts";
 import { config } from "./config.ts";
+import * as forge from "./forge.ts";
 import { unused } from "./drive.ts";
 import { insertRun, layer as sqlite } from "./sqlite.ts";
 
@@ -100,7 +100,7 @@ const world = (pulls: ReadonlyArray<Pull>, headDelay: Duration.Input = 0) =>
             audit: unused,
             local: (_claim, effect) => effect,
           }),
-          Layer.succeed(Gitea)({
+          forge.gitea({
             head: () => Effect.succeed("main-sha").pipe(Effect.delay(headDelay)),
             openPulls: () =>
               Effect.succeed(
@@ -129,7 +129,7 @@ const world = (pulls: ReadonlyArray<Pull>, headDelay: Duration.Input = 0) =>
             comment: unused,
             repos: unused,
             hasFile: unused,
-            fullName: (repo) => Effect.succeed(repo),
+            repo: () => Effect.succeed({ repo: "o/app", defaultBranch: "main" }),
             pull: unused,
             mergePull: unused,
           }),

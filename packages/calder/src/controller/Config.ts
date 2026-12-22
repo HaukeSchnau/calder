@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 /** Overrides for a project; every repository of an allowed owner is a project without any. */
 export const ProjectConfig = Schema.Struct({
   /** Gitea `owner/name`. */
-  repo: Schema.String,
+  repo: Schema.TemplateLiteral([Schema.String, "/", Schema.String]),
   defaultBranch: Schema.optional(Schema.String),
   /** Promotion endpoints in deploy order, instead of asking the fleet which hosts run the app. */
   targets: Schema.optional(Schema.Array(Schema.String)),

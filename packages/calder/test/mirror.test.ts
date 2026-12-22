@@ -21,10 +21,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Exec from "#/Exec.ts";
+import * as GiteaForge from "#/controller/gitea/Forge.ts";
 import * as Mirror from "#/controller/Mirror.ts";
 import { Projects } from "#/controller/Projects.ts";
 import * as Repo from "#/worker/Repo.ts";
 import { config } from "./config.ts";
+import * as forgePorts from "./forge.ts";
 import { insertRun, layer as sqlite } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -112,10 +114,20 @@ const sweptOnce = (state: string) =>
 
     yield* Effect.asVoid(Mirror.Mirror).pipe(
       Effect.provide(
-        Mirror.layer.pipe(Layer.provide([config({ stateDir: state }), projects, spawner])),
+        Mirror.layer.pipe(Layer.provide([controller(state, "/forge"), projects, spawner])),
       ),
     );
   });
+
+/** The controller's configuration and its forge's ports, over the repositories in the directory `gitea`. */
+const controller = (state: string, gitea: string) => {
+  const settings = {
+    stateDir: state,
+    gitea: { url: `file://${gitea}`, tokenFile: "", webhookSecretFile: "" },
+  };
+
+  return Layer.merge(config(settings), forgePorts.gitea({} as never, settings));
+};
 
 const directories = (state: string, dirs: ReadonlyArray<string>) => {
   for (const dir of dirs) mkdirSync(join(state, dir), { recursive: true });
@@ -190,16 +202,7 @@ describe("Mirror", () => {
 
       yield* Effect.flatMap(Mirror.Mirror, (mirror) => mirror.fetch("app")).pipe(
         Effect.provide(
-          Mirror.layer.pipe(
-            Layer.provide([
-              config({
-                stateDir: state,
-                gitea: { url: `file://${forge}`, tokenFile: "", webhookSecretFile: "" },
-              }),
-              projects,
-              processes,
-            ]),
-          ),
+          Mirror.layer.pipe(Layer.provide([controller(state, forge), projects, processes])),
         ),
       );
       expect(
@@ -307,16 +310,7 @@ describe("Mirror", () => {
           };
         }).pipe(
           Effect.provide(
-            Mirror.layer.pipe(
-              Layer.provide([
-                config({
-                  stateDir: state,
-                  gitea: { url: `file://${forge}`, tokenFile: "", webhookSecretFile: "" },
-                }),
-                projects,
-                processes,
-              ]),
-            ),
+            Mirror.layer.pipe(Layer.provide([controller(state, forge), projects, processes])),
           ),
         );
 
@@ -536,16 +530,7 @@ describe("Mirror", () => {
           };
         }).pipe(
           Effect.provide(
-            Mirror.layer.pipe(
-              Layer.provide([
-                config({
-                  stateDir: state,
-                  gitea: { url: `file://${forge}`, tokenFile: "", webhookSecretFile: "" },
-                }),
-                projects,
-                processes,
-              ]),
-            ),
+            Mirror.layer.pipe(Layer.provide([controller(state, forge), projects, processes])),
           ),
         );
 
@@ -704,16 +689,7 @@ describe("Mirror", () => {
           };
         }).pipe(
           Effect.provide(
-            Mirror.layer.pipe(
-              Layer.provide([
-                config({
-                  stateDir: state,
-                  gitea: { url: `file://${forge}`, tokenFile: "", webhookSecretFile: "" },
-                }),
-                projects,
-                processes,
-              ]),
-            ),
+            Mirror.layer.pipe(Layer.provide([controller(state, forge), projects, processes])),
           ),
         );
 
@@ -797,7 +773,10 @@ describe("flake inputs", () => {
       ...process.env,
       ...Repo.insteadOf(
         Object.fromEntries(
-          Mirror.urls("https://git.example.org/", "schnau/Studienbuch").map((url) => [url, mirror]),
+          GiteaForge.urls("https://git.example.org/", "schnau/Studienbuch").map((url) => [
+            url,
+            mirror,
+          ]),
         ),
       ),
       GIT_SSH_COMMAND: "false",

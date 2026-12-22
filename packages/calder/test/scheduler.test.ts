@@ -4,12 +4,12 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import * as Agents from "#/controller/Agents.ts";
-import { Gitea } from "#/controller/Gitea.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
 import * as Scheduler from "#/controller/Scheduler.ts";
 import { type RunInput, Runs } from "#/controller/Workflow.ts";
 import { unused } from "./drive.ts";
 import { insertRun, insertStep, layer as sqlite } from "./sqlite.ts";
+import * as forge from "./forge.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -91,7 +91,7 @@ const scheduler = (
           audit: unused,
           local: (_claim, effect) => effect,
         }),
-        Layer.succeed(Gitea)({
+        forge.gitea({
           head: () =>
             options.failing === true && answers++ === 0
               ? Effect.die(new Error("Gitea is away"))
@@ -103,7 +103,7 @@ const scheduler = (
           comment: unused,
           repos: unused,
           hasFile: unused,
-          fullName: unused,
+          repo: unused,
           pull: unused,
           mergePull: unused,
         }),

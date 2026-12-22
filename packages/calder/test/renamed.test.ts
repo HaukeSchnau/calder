@@ -5,19 +5,20 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import * as Catchup from "#/controller/Catchup.ts";
 import { Closes } from "#/controller/Closes.ts";
-import { Gitea } from "#/controller/Gitea.ts";
+import type { GiteaRepo } from "#/controller/Forge.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import * as Projects from "#/controller/Projects.ts";
 import * as Rows from "#/controller/Rows.ts";
 import { Runs } from "#/controller/Workflow.ts";
 import { config } from "./config.ts";
+import * as forge from "./forge.ts";
 import { drive, unused } from "./drive.ts";
 import { insertRun, layer as sqlite } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
 /** Gitea's names of repositories since renamed, whose old names it redirects to these. */
-const renamed: Record<string, string> = {
+const renamed: Record<string, GiteaRepo> = {
   "schnau/hummel": "schnau/beetkompass",
   "schnau/busy": "schnau/bee",
   "schnau/declared": "schnau/elsewhere",
@@ -37,19 +38,26 @@ const world = Effect.gen(function* () {
       Layer.mergeAll(
         Layer.succeed(SqlClient.SqlClient)(sql),
         config({ owners: ["schnau"], projects: { declared: { repo: "schnau/declared" } } }),
-        Layer.succeed(Gitea)({
-          fullName: (repo) => Effect.succeed(names[repo] ?? repo),
-          head: () => Effect.succeed("head"),
-          openPulls: () => Effect.succeed([]),
-          repos: () => Effect.succeed([]),
-          hasFile: () => Effect.succeed(true),
-          status: unused,
-          pullTitle: unused,
-          comment: unused,
-          pull: unused,
-          mergePull: unused,
-          closedPulls: unused,
-        }),
+        forge.gitea(
+          {
+            repo: (repo) =>
+              Effect.succeed({
+                repo: names[repo] ?? (repo as GiteaRepo),
+                defaultBranch: "main",
+              }),
+            head: () => Effect.succeed("head"),
+            openPulls: () => Effect.succeed([]),
+            repos: () => Effect.succeed([]),
+            hasFile: () => Effect.succeed(true),
+            status: unused,
+            pullTitle: unused,
+            comment: unused,
+            pull: unused,
+            mergePull: unused,
+            closedPulls: unused,
+          },
+          { owners: ["schnau"] },
+        ),
         Layer.succeed(Mirror)({
           path: () => "/mirror",
           fetch: () => Effect.void,

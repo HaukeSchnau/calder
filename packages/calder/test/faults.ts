@@ -42,7 +42,6 @@ import * as Cache from "#/controller/Cache.ts";
 import { Comments } from "#/controller/Comments.ts";
 import { migrations } from "#/controller/Db.ts";
 import { Fleet } from "#/controller/Fleet.ts";
-import { Gitea } from "#/controller/Gitea.ts";
 import { type ActiveJob, type Adopted, Jobs } from "#/controller/Jobs.ts";
 import * as Leases from "#/controller/Leases.ts";
 import { Live } from "#/controller/Live.ts";
@@ -72,6 +71,7 @@ import {
   WorkerRpcs,
 } from "#/Protocol.ts";
 import { config } from "./config.ts";
+import * as forge from "./forge.ts";
 import { step as fields, noHosts, unused } from "./drive.ts";
 import { clientOf, type Rows as Found } from "./sqlite.ts";
 
@@ -1227,7 +1227,7 @@ export const simulate = (scenario: Scenario) =>
           logs: unused,
           trace: unused,
         }),
-        Layer.succeed(Gitea)({
+        forge.gitea({
           status: (_repo, _sha, status) =>
             alive(
               Effect.suspend(() => {
@@ -1252,7 +1252,7 @@ export const simulate = (scenario: Scenario) =>
           comment: unused,
           repos: unused,
           hasFile: unused,
-          fullName: unused,
+          repo: unused,
           pull: unused,
           mergePull: unused,
           openPulls: unused,

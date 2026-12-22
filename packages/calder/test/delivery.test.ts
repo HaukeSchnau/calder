@@ -9,14 +9,21 @@ import { vi } from "vite-plus/test";
 import { backoff, converge, mergedPull, tick } from "#/controller/Delivery.ts";
 import { Gitea } from "#/controller/Gitea.ts";
 import { Mirror } from "#/controller/Mirror.ts";
-import { Projects } from "#/controller/Projects.ts";
+import { type Project, Projects } from "#/controller/Projects.ts";
 import { Runs } from "#/controller/Workflow.ts";
 import { config } from "./config.ts";
+import * as forge from "./forge.ts";
 import { insertRun, insertStep, layer } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
-const project = { name: "p", repo: "o/p", defaultBranch: "main", targets: null, secrets: {} };
+const project: Project = {
+  name: "p",
+  repo: "o/p",
+  defaultBranch: "main",
+  targets: null,
+  secrets: {},
+};
 
 /** Pull request 7 with the head `h7`, as its run in the journal. */
 const pullRun = insertRun("p-0", {
@@ -49,7 +56,7 @@ const fakes = (options: { readonly unread?: number } = {}) => {
           return { id: `${id}-again` };
         }),
     } as unknown as Runs["Service"]),
-    Layer.succeed(Gitea)({
+    forge.gitea({
       head: () => Effect.succeed("m2"),
       comment: (_repo: string, pr: number, body: string, existing: number | null) =>
         Effect.sync(() => {
