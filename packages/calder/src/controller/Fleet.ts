@@ -238,7 +238,7 @@ export const layer = Layer.effect(Fleet)(
         telemetry.span(
           trace,
           `preflight ${hostOf(target)}`,
-          { "http.url": `${target}/preflight/${project}` },
+          { "http.url": `${target}/preflight/${project}`, "calder.project": project },
           post(`${target}/preflight/${project}`, { descriptor }).pipe(
             Effect.catch((e) => Effect.succeed({ status: 0, text: String(e) })),
             Effect.flatMap((r) =>
@@ -258,7 +258,11 @@ export const layer = Layer.effect(Fleet)(
         telemetry.span(
           trace,
           `deploy ${hostOf(target)}`,
-          { "http.url": `${target}/deploy/${project}`, "calder.fence": String(release.fence) },
+          {
+            "http.url": `${target}/deploy/${project}`,
+            "calder.fence": String(release.fence),
+            "calder.project": project,
+          },
           post(`${target}/deploy/${project}`, {
             revision: release.revision,
             storePath: release.storePath,

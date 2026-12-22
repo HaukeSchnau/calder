@@ -138,6 +138,11 @@ export const ConfigSchema = Schema.Struct({
     logs: Schema.NullOr(Schema.String),
     /** vitals' hub, which answers `GET /api/traces/<id>` in Tempo's OTLP JSON. */
     traces: Schema.NullOr(Schema.String),
+    /**
+     * Whether what Calder logs and measures of private Tangled repositories goes where the rest does: into the
+     * journal, and over `otlp` with the gauge that failing steps alert from. Otherwise it stays in files here.
+     */
+    private: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
   }),
   jobs: Schema.Struct({
     /** systemd: template units per pool (`calder-job-pr@`, `-fork@`, `-trusted@`) with their own users. process: child processes, for development. */
