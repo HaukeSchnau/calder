@@ -24,7 +24,7 @@ import * as Exec from "#/Exec.ts";
 import { link } from "#/Gen.ts";
 import type { Regenerated } from "#/Protocol.ts";
 import { Config } from "./Config.ts";
-import { Hosting } from "./Forge.ts";
+import { Hosting, type Repo } from "./Forge.ts";
 import { Projects } from "./Projects.ts";
 
 export class NoPipeline extends Schema.TaggedError<NoPipeline>("calder/NoPipeline")("NoPipeline", {
@@ -287,6 +287,7 @@ export const layer = Layer.effect(Mirror)(
         if (existsSync(join(dir, "HEAD"))) return;
         mkdirSync(dir, { recursive: true });
         yield* git(project, ["init", "-q", "--bare"]);
+        // For an older controller, which fetches from it. This one names the URL, since a project's repository may change.
         yield* git(project, ["remote", "add", "origin", (yield* remoteOf(project)).url]);
         yield* git(project, ["config", "core.sharedRepository", "group"]);
         yield* git(project, ["config", "uploadpack.allowAnySHA1InWant", "true"]);
@@ -298,8 +299,8 @@ export const layer = Layer.effect(Mirror)(
         .withPermits(1)(
           Effect.gen(function* () {
             yield* ensure(project);
-            const { env, refs } = yield* remoteOf(project);
-            yield* git(project, ["fetch", "-q", "--prune", "--no-tags", "origin", ...refs], env);
+            const { url, env, refs } = yield* remoteOf(project);
+            yield* git(project, ["fetch", "-q", "--prune", "--no-tags", url, ...refs], env);
             // Nix reads the flake's HEAD even for a pinned rev, and warns when it names no branch.
             yield* git(project, [
               "symbolic-ref",
@@ -814,7 +815,7 @@ export const layer = Layer.effect(Mirror)(
           return { base: base ?? sha, heads: heads.toReversed() };
         }),
       push: (project, sha, ref, options) =>
-        Effect.flatMap(remoteOf(project), ({ env }) =>
+        Effect.flatMap(remoteOf(project), ({ url, env }) =>
           git(
             project,
             [
@@ -824,22 +825,27 @@ export const layer = Layer.effect(Mirror)(
               ...(options?.lease === undefined
                 ? []
                 : [`--force-with-lease=${ref}:${options.lease}`]),
-              "origin",
+              url,
               `${sha}:${ref}`,
             ],
             env,
           ),
         ).pipe(Effect.asVoid),
       flake: (project, sha) => `git+file://${path(project)}?rev=${sha}`,
-      byUrl: () =>
-        Object.fromEntries(
-          projects
-            .all()
-            .filter((project) => existsSync(join(path(project.name), "HEAD")))
-            .flatMap((project) =>
-              hosting.urls(project.repo).map((url) => [url, path(project.name)]),
-            ),
-        ),
+      byUrl: () => {
+        const mirrored = projects
+          .all()
+          .filter((project) => existsSync(join(path(project.name), "HEAD")));
+
+        const named = (project: string, repo: Repo) =>
+          hosting.urls(repo).map((url) => [url, path(project)] as const);
+
+        // A repository's own project comes last and wins over one that had the repository before.
+        return Object.fromEntries([
+          ...mirrored.flatMap((p) => (p.earlier ?? []).flatMap((repo) => named(p.name, repo))),
+          ...mirrored.flatMap((p) => named(p.name, p.repo)),
+        ]);
+      },
     };
   }),
 );

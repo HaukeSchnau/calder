@@ -525,6 +525,12 @@ export const migrations = {
     // The Nix version each agent's last task ran with, which its next ones are expected to (Runs `nixVersions`).
     yield* sql`create table agent_nix (agent text primary key, version text not null)`;
   }),
+  "0047_project_repos": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // The repositories each project had, in order (Projects `settled`): what Calder keeps of its pull requests
+    // is of the newest. Projects from before get theirs as this version starts, and an older one ignores it.
+    yield* sql`create table project_repos (id integer primary key autoincrement, project text not null, repo text not null)`;
+  }),
 };
 
 /**
