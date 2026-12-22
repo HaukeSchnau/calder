@@ -55,6 +55,8 @@ const setup = (
     readonly noPipeline?: ReadonlyArray<number>;
     /** Pull requests from a fork. */
     readonly forks?: ReadonlyArray<number>;
+    /** Pull requests their forge doesn't offer Calder. */
+    readonly unoffered?: ReadonlyArray<number>;
     /** Reading the base's head dies, as a bug or a long Gitea outage makes it. */
     readonly baseDies?: boolean;
     /** Gitea refuses every merge with this message. */
@@ -294,6 +296,7 @@ const setup = (
                 head: `pr-${pr}`,
                 base: (options.retargeted ?? []).includes(pr) ? "release" : "main",
                 fork: (options.forks ?? []).includes(pr),
+                offered: !(options.unoffered ?? []).includes(pr),
               }),
             head: () =>
               options.baseDies === true
@@ -434,6 +437,29 @@ describe("the merge queue", () => {
       }).pipe(Effect.provide(layer));
 
       expect(refused.reason).toBe("Calder merges pull requests from this repository only");
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.live("refuses a pull request its forge doesn't offer Calder, also one queued before", () =>
+    Effect.gen(function* () {
+      const { sql, merged, layer } = yield* setup({ unoffered: [1, 2] });
+      yield* insertRun("app-2", { at: 1, status: "passed", sha: "sha-2" });
+      yield* sql`update runs set pr = 2`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at) values ('app', 2, 'main', 'waiting', null, 1)`;
+
+      const refused = yield* Effect.gen(function* () {
+        const queue = yield* Merges;
+        yield* Effect.sleep("200 millis");
+
+        return yield* Effect.flip(queue.request("app", 1));
+      }).pipe(Effect.provide(layer));
+
+      const reason = "neither the repository's owner nor a collaborator submitted it";
+      expect(refused.reason).toBe(reason);
+      expect(yield* sql`select pr, status, message from merges`).toEqual([
+        { pr: 2, status: "failed", message: reason },
+      ]);
+      expect(merged).toEqual([]);
     }).pipe(Effect.provide(sqlite)),
   );
 

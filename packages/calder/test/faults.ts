@@ -1261,6 +1261,7 @@ export const simulate = (scenario: Scenario) =>
               head: "feature",
               sha: "head",
               fork: false,
+              offered: true,
             }),
           mergePull: unused,
           openPulls: unused,

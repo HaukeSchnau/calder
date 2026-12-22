@@ -5,6 +5,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import * as Catchup from "#/controller/Catchup.ts";
 import { Closes } from "#/controller/Closes.ts";
+import * as Intake from "#/controller/Intake.ts";
 import type { GiteaRepo } from "#/controller/Forge.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import * as Projects from "#/controller/Projects.ts";
@@ -33,7 +34,8 @@ const world = Effect.gen(function* () {
   const ensured: Array<string> = [];
   const names = { ...renamed };
 
-  const layer = Projects.layer.pipe(
+  const layer = Intake.layer.pipe(
+    Layer.provideMerge(Projects.layer),
     Layer.provideMerge(
       Layer.mergeAll(
         Layer.succeed(SqlClient.SqlClient)(sql),

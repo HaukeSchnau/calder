@@ -22,7 +22,7 @@ import { Comments } from "#/controller/Comments.ts";
 import type { Config } from "#/controller/Config.ts";
 import type { Gate } from "#/controller/Gate.ts";
 import { Estimates } from "#/controller/Estimates.ts";
-import type { Gitea } from "#/controller/Gitea.ts";
+import type { Hosting, Pulls } from "#/controller/Forge.ts";
 import * as HostsService from "#/controller/Hosts.ts";
 import { Hosts } from "#/controller/Hosts.ts";
 import { type Adopted, Jobs } from "#/controller/Jobs.ts";
@@ -166,7 +166,8 @@ export interface Drive {
     | Config
     | Mirror
     | Projects
-    | Gitea
+    | Hosting
+    | Pulls
   >;
   /**
    * Gitea's head of the default branch, with the commits it descends from as the mirror knows them once it
@@ -897,6 +898,7 @@ export const drive = ({
             head: "feature",
             sha: "head",
             fork: false,
+            offered: true,
           }),
         mergePull: unused,
         openPulls: unused,

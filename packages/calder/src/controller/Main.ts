@@ -16,6 +16,7 @@ import * as Forge from "./gitea/Forge.ts";
 import * as Health from "./Health.ts";
 import * as Hosts from "./Hosts.ts";
 import * as Http from "./Http.ts";
+import * as Intake from "./Intake.ts";
 import * as Jobs from "./Jobs.ts";
 import * as Leases from "./Leases.ts";
 import * as Live from "./Live.ts";
@@ -69,7 +70,8 @@ export const layer = (configPath: string) => {
   const core = named("Runs", Runs.layerCore).pipe(Layer.provideMerge(hosts));
   const runs = named("Workflow", Workflow.layer).pipe(Layer.provideMerge(core));
   const closing = named("Closes", Closes.layer).pipe(Layer.provideMerge(runs));
-  const merging = named("Merges", Merges.layer).pipe(Layer.provideMerge(closing));
+  const intake = named("Intake", Intake.layer).pipe(Layer.provideMerge(closing));
+  const merging = named("Merges", Merges.layer).pipe(Layer.provideMerge(intake));
   const delivery = named("Delivery", Delivery.layer).pipe(Layer.provideMerge(merging));
 
   return Layer.mergeAll(
