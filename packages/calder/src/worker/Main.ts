@@ -185,8 +185,8 @@ export const generate = (spec: Extract<JobSpec, { readonly _tag: "Generate" }>) 
   );
 
 /**
- * Runs one of the pipeline's `regenerated` commands for a merge the merge queue made, in an export of the
- * merge's tree, and reports the files it names, which the controller takes into the merge. Each has to be
+ * Runs one of the pipeline's `regenerated` commands for a merge the merge queue made, in the merge's
+ * full tree, and reports the files it names, which the controller takes into the merge. Each has to be
  * a regular file the command left without conflict markers.
  */
 export const regenerate = (spec: Extract<JobSpec, { readonly _tag: "Regenerate" }>) =>
@@ -204,18 +204,7 @@ export const regenerate = (spec: Extract<JobSpec, { readonly _tag: "Regenerate" 
 
         for (const made of [tree, home, tmp]) mkdirSync(made);
 
-        yield* Exec.run(
-          [
-            "bash",
-            "-c",
-            `set -o pipefail; git --git-dir "$1" archive "$2" | tar -x -C "$3"`,
-            "calder",
-            spec.run.mirror,
-            spec.run.revision,
-            tree,
-          ],
-          { env: Repo.gitEnv },
-        );
+        yield* Repo.unpack(spec.run.mirror, spec.run.revision, ".", tree);
 
         const ran = yield* Exec.exec(["bash", "-c", run], {
           cwd: tree,
@@ -291,18 +280,16 @@ export const pipelineDir = (spec: Extract<JobSpec, { readonly _tag: "Step" }>, s
       job.remote,
       git(["fetch", "-q", "--no-tags", "--depth=1", spec.run.mirror, spec.run.revision]),
     );
-    yield* git([
-      "archive",
-      `--output=${join(scratch, "pipeline.tar")}`,
-      spec.run.revision,
-      ".calder",
-    ]);
-    yield* Exec.run(["tar", "-x", "-C", scratch, "-f", join(scratch, "pipeline.tar")]);
+    yield* Repo.unpack(join(scratch, "git"), spec.run.revision, ".calder", scratch);
     rmSync(join(scratch, "git"), { recursive: true, force: true });
     link(join(scratch, ".calder", "node_modules"), sdk);
 
-    if (existsSync(root)) rmSync(scratch, { recursive: true, force: true });
-    else renameSync(scratch, root);
+    if (existsSync(join(dir, "ci.ts"))) rmSync(scratch, { recursive: true, force: true });
+    else {
+      // Whatever is there without ci.ts is a leftover, as in the controller's `extract`.
+      rmSync(root, { recursive: true, force: true });
+      renameSync(scratch, root);
+    }
 
     return dir;
   });

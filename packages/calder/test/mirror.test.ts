@@ -13,6 +13,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -707,6 +708,67 @@ describe("Mirror", () => {
         expect(results.asked).toEqual(["a", "hash"]);
         expect(ran).toEqual(["update-hash on the conflict", "update-hash on the conflict"]);
       }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("unpacks a pipeline that .gitattributes leaves out of archives, as committed", () =>
+    Effect.gen(function* () {
+      const state = mkdtempSync(join(tmpdir(), "calder-state-"));
+      const forge = mkdtempSync(join(tmpdir(), "calder-forge-"));
+      const work = join(forge, "work");
+      const remote = join(forge, "schnau", "app.git");
+
+      const git = (...args: ReadonlyArray<string>) =>
+        execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+          encoding: "utf8",
+          env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" },
+        }).trim();
+
+      git("init", "-q", "--bare", remote);
+      git("init", "-q", "-b", "main", work);
+      mkdirSync(join(work, ".calder"));
+      writeFileSync(join(work, ".calder", "ci.ts"), 'export default "$Format:%H$"\n');
+      writeFileSync(
+        join(work, ".gitattributes"),
+        "/* export-ignore\n/.calder/ci.ts export-subst\n",
+      );
+      git("-C", work, "add", "-A");
+      git("-C", work, "commit", "-q", "-m", "pipeline");
+      git("-C", work, "push", "-q", remote, "main");
+      const sha = git("-C", work, "rev-parse", "HEAD");
+      // What the extraction with `git archive` left.
+      directories(state, [`revs/app/${sha}`]);
+
+      const projects = Layer.succeed(Projects)({
+        get: (name) => ({
+          name,
+          repo: "schnau/app",
+          defaultBranch: "main",
+          targets: null,
+          secrets: {},
+        }),
+        all: () => [],
+        byRepo: () => Effect.die("unused"),
+        moved: () => Effect.die("unused"),
+      });
+
+      const processes = BunChildProcessSpawner.layer.pipe(
+        Layer.provide([BunFileSystem.layer, BunPath.layer]),
+      );
+
+      const dir = yield* Effect.gen(function* () {
+        const mirror = yield* Mirror.Mirror;
+        yield* mirror.fetch("app");
+
+        return yield* mirror.pipelineDir("app", sha);
+      }).pipe(
+        Effect.provide(
+          Mirror.layer.pipe(Layer.provide([controller(state, forge), projects, processes])),
+        ),
+      );
+
+      expect(readFileSync(join(dir, "ci.ts"), "utf8")).toBe('export default "$Format:%H$"\n');
+      expect(readdirSync(join(state, "revs", "app"))).toEqual([sha]);
+    }).pipe(Effect.provide(sqlite)),
   );
 
   it.effect("removes revisions no run used for a day, unless a run of them is still going", () =>

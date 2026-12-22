@@ -98,7 +98,10 @@ describe("a regenerate job", () => {
 
     git("init", "-q", "--bare", mirror);
     git("init", "-q", "-b", "main", work);
+    // Attributes only a release tarball is meant to follow.
+    writeFileSync(join(work, ".gitattributes"), "/lock export-ignore\n/version export-subst\n");
     writeFileSync(join(work, "lock"), "one two\n");
+    writeFileSync(join(work, "version"), "$Format:%H$\n");
     writeFileSync(join(work, "hash"), "<<<<<<< ours\nh1\n=======\nh2\n>>>>>>> theirs\n");
     git("-C", work, "add", "-A");
     git("-C", work, "commit", "-q", "-m", "merge");
@@ -117,17 +120,20 @@ describe("a regenerate job", () => {
     }).pipe(Effect.provide(processes));
   };
 
-  it.live("runs the command in an export of the merge and reports the files it names", () =>
+  it.live("runs the command in the merge's full tree and reports the files it names", () =>
     Effect.gen(function* () {
       // From a home of its own, which no other pull request's job wrote to.
       const result = yield* regenerating(
-        `[ -z "$(ls -A "$HOME")" ] && [ "$HOME" != "$TMPDIR" ] && printf 'of %s' "$(cat lock)" > hash`,
+        `[ -z "$(ls -A "$HOME")" ] && [ "$HOME" != "$TMPDIR" ] && printf '%s of %s' "$(cat version)" "$(cat lock)" > hash`,
       );
 
       expect(result).toEqual({
         _tag: "Regenerated",
         files: {
-          hash: { content: Buffer.from("of one two").toString("base64"), executable: false },
+          hash: {
+            content: Buffer.from("$Format:%H$ of one two").toString("base64"),
+            executable: false,
+          },
         },
       });
     }),
