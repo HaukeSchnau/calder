@@ -67,6 +67,7 @@ import * as StepLog from "./StepLog.ts";
 import * as Telemetry from "./Telemetry.ts";
 import * as Tests from "./Tests.ts";
 import * as Trust from "./Trust.ts";
+import * as Waits from "./Waits.ts";
 import { deployRefusal, leaseOf, Reported } from "./WorkerServer.ts";
 
 const activeStatuses = ["queued", "planning", "running"] as const;
@@ -354,6 +355,17 @@ export const layerCore = Layer.effectContext(
             each: Math.floor((config.jobs.memory ?? 0) / Math.max(1, config.jobs.slots.tasks)),
           });
 
+    const waits = yield* Waits.Waits;
+
+    const waitsIn = (pool: string, platform?: string) => ({
+      in: waits,
+      as: { pool, ...(platform === undefined ? {} : { platform }) },
+    });
+
+    /** Runs what waits for the outcome of other work of a step's. */
+    const depending = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      waits.during(Waits.steps, "dependency", effect);
+
     const slots = {
       // One plan per project at a time: two of infra's plans side by side, a pull request's and a push's,
       // held 8.7 GB of the 8 GiB jobs slice and both ran past 30 minutes. A long plan also leaves the other
@@ -361,6 +373,7 @@ export const layerCore = Layer.effectContext(
       // every other project's runs stayed in planning.
       plans: Slots.make({
         capacity: config.jobs.slots.plans,
+        waits: waitsIn("plans"),
         maxPerProject: 1,
         memory: hostMemory,
       }),
@@ -369,28 +382,44 @@ export const layerCore = Layer.effectContext(
       // requests' plans waited up to three hours behind them in one slot.
       evaluations: Slots.make({
         capacity: config.jobs.slots.plans,
+        waits: waitsIn("evaluations"),
         maxPerProject: 1,
         memory: hostMemory,
       }),
-      builds: Slots.make({ capacity: config.jobs.slots.builds, lane, memory: hostMemory }),
+      builds: Slots.make({
+        capacity: config.jobs.slots.builds,
+        lane,
+        memory: hostMemory,
+        waits: waitsIn("builds", config.system),
+      }),
       // Each other system's builds wait for its remote builders apart, so one that is unavailable stalls only its own.
       remoteBuilds: new Map<string, Slots.Slots>(),
       // One project's shards may not take every task slot, so other projects can always start.
       tasks: Slots.make({
         capacity: config.jobs.slots.tasks,
+        waits: waitsIn("tasks"),
         perProject: Math.max(1, config.jobs.slots.tasks - 1),
         lane,
         memory: hostMemory,
       }),
-      actions: Slots.make({ capacity: config.jobs.slots.actions, lane, memory: hostMemory }),
+      actions: Slots.make({
+        capacity: config.jobs.slots.actions,
+        lane,
+        memory: hostMemory,
+        waits: waitsIn("actions"),
+      }),
       // Agents limit themselves; this only orders their jobs.
-      agents: Slots.make({ capacity: 64 }),
+      agents: Slots.make({ capacity: 64, waits: waitsIn("agents") }),
       // Builds wait for agents' build slots in Agents itself, apart from other agent jobs: a fleet run's 80
       // builds would fill `agents` and keep tasks off idle agents.
       agentBuilds: Slots.make({ capacity: Number.POSITIVE_INFINITY }),
       // Jobs here that take no slot, such as a push's branch rules and the audit's: only this host's memory
       // holds them back.
-      unslotted: Slots.make({ capacity: Number.MAX_SAFE_INTEGER, memory: hostMemory }),
+      unslotted: Slots.make({
+        capacity: Number.MAX_SAFE_INTEGER,
+        memory: hostMemory,
+        waits: waitsIn("unslotted"),
+      }),
     };
 
     /** Every pool, the remote builds' of each system included. */
@@ -461,7 +490,11 @@ export const layerCore = Layer.effectContext(
 
       const pool =
         slots.remoteBuilds.get(system) ??
-        Slots.make({ capacity: config.jobs.slots.builds * hosts, lane });
+        Slots.make({
+          capacity: config.jobs.slots.builds * hosts,
+          lane,
+          waits: waitsIn("builds", system),
+        });
 
       slots.remoteBuilds.set(system, pool);
 
@@ -2166,7 +2199,7 @@ export const layerCore = Layer.effectContext(
           if (critical) Deferred.doneUnsafe(running.urgent, Effect.void);
 
           return waiting(run.id, name, `${running.run}'s setup of the same dependencies`).pipe(
-            Effect.andThen(Deferred.await(running.done)),
+            Effect.andThen(depending(Deferred.await(running.done))),
             Effect.tap(() => waiting(run.id, name, null)),
             Effect.flatMap(
               Option.match({
@@ -2722,11 +2755,11 @@ export const layerCore = Layer.effectContext(
         yield* changed(run.id);
 
         // A task whose setup still runs isn't waiting for a slot yet, so its queue time starts after.
-        const waits = (yield* db(Rows.loadSteps(run.id))).some(
+        const pending = (yield* db(Rows.loadSteps(run.id))).some(
           (s) => setups.includes(s.name) && !Rows.terminal(s.status),
         );
 
-        if (waits) {
+        if (pending) {
           yield* db(
             sql`update steps set status = 'pending', waiting = ${`setup ${setups.join(", ")}`} where run_id = ${run.id} and name = ${row.name}
             and status in ('pending', 'queued', 'running')`,
@@ -2734,9 +2767,9 @@ export const layerCore = Layer.effectContext(
           yield* publishStep(run.id, row.name);
         }
 
-        yield* ended(run.id, setups);
+        yield* pending ? depending(ended(run.id, setups)) : ended(run.id, setups);
 
-        if (waits) {
+        if (pending) {
           yield* db(
             sql`update steps set status = 'queued', queued_at = ${Date.now()}, waiting = null where run_id = ${run.id} and name = ${row.name}
             and status in ('pending', 'queued', 'running')`,
@@ -3470,7 +3503,7 @@ export const layerCore = Layer.effectContext(
         if (!pending) return yield* ready;
         yield* waiting(run.id, name, "the run's builds to be evaluated");
 
-        return yield* ready.pipe(Effect.ensuring(waiting(run.id, name, null)));
+        return yield* depending(ready).pipe(Effect.ensuring(waiting(run.id, name, null)));
       });
 
     /** The run's evaluation, started as `name`'s job unless one runs, in the controller's scope (`evaluation`). */
@@ -3868,7 +3901,7 @@ export const layerCore = Layer.effectContext(
         );
 
         if (late.length > 0) {
-          yield* ended(runId, late);
+          yield* depending(ended(runId, late));
           all = yield* db(Rows.loadSteps(runId));
           byName = new Map(all.map((s) => [s.name, s]));
         }
@@ -4095,12 +4128,14 @@ export const layerCore = Layer.effectContext(
           while (drv !== null && builds.has(drv)) {
             yield* waiting(runId, name, "another run's build of the same derivation");
 
-            const ended = yield* Effect.raceFirst(
-              builds.landing([drv]).pipe(Effect.as(false)),
+            const ended = yield* depending(
               Effect.raceFirst(
-                Deferred.await(cancelSignal(runId)),
-                Deferred.await(supersedeSignal(runId)),
-              ).pipe(Effect.as(true)),
+                builds.landing([drv]).pipe(Effect.as(false)),
+                Effect.raceFirst(
+                  Deferred.await(cancelSignal(runId)),
+                  Deferred.await(supersedeSignal(runId)),
+                ).pipe(Effect.as(true)),
+              ),
             );
 
             yield* waiting(runId, name, null);

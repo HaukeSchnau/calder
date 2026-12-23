@@ -868,6 +868,7 @@ export const drive = ({
         exportSpan: () => Effect.void,
         log: () => Effect.void,
         gauge: () => Effect.void,
+        histogram: () => Effect.void,
         span: (_parent, _name, _attributes, effect) => effect,
         logs: unused,
         trace: unused,

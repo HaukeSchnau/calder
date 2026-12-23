@@ -20,6 +20,7 @@ import * as Rows from "./Rows.ts";
 import { RunsCore } from "./Runs.ts";
 import * as Telemetry from "./Telemetry.ts";
 import * as Trust from "./Trust.ts";
+import { steps, Waits } from "./Waits.ts";
 
 export class RunError extends Schema.TaggedError<RunError>("calder/RunError")("RunError", {
   message: Schema.String,
@@ -103,6 +104,7 @@ export const layer = Layer.effect(Runs)(
     const pulls = yield* Pulls;
     const live = yield* Live;
     const projects = yield* Projects;
+    const waits = yield* Waits;
     const config = yield* Config;
     const patience = yield* GiteaPatience;
 
@@ -229,6 +231,15 @@ export const layer = Layer.effect(Runs)(
         const fibers = yield* FiberSet.make();
         // Steps the driver ran again because what blocked them passed, so a step blocked for another reason runs once.
         const reconciled = new Set<string>();
+        /** What ends the wait of each step that waits for its dependencies. */
+        const held = new Map<string, () => void>();
+
+        const go = (name: string) => {
+          held.get(name)?.();
+          held.delete(name);
+        };
+
+        yield* Effect.addFinalizer(() => Effect.sync(() => [...held.keys()].forEach(go)));
 
         while (true) {
           const change = core.changes(runId);
@@ -256,15 +267,25 @@ export const layer = Layer.effect(Runs)(
               const asks: Array<[string, { answer: boolean | null }]> = [];
 
               for (const s of plan.steps) {
+                if (driver.started.has(s.name) || ended(s.name)) {
+                  go(s.name);
+                  continue;
+                }
+
                 if (
-                  driver.started.has(s.name) ||
-                  ended(s.name) ||
                   !ready(s.name, ended, outs.get(s.name) ?? null, (n, probe) =>
                     asks.push([n, probe]),
                   )
-                )
+                ) {
+                  if (!held.has(s.name))
+                    held.set(
+                      s.name,
+                      waits.begin(steps, () => "dependency"),
+                    );
                   continue;
+                }
 
+                go(s.name);
                 launched = true;
                 const done = Deferred.makeUnsafe<void>();
                 driver.started.add(s.name);

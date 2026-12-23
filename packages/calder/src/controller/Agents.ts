@@ -26,6 +26,7 @@ import {
 import { Config } from "./Config.ts";
 import * as Hosts from "./Hosts.ts";
 import * as Slots from "./Slots.ts";
+import * as Waits from "./Waits.ts";
 
 interface Connection {
   readonly name: string;
@@ -163,6 +164,8 @@ interface Waiter extends Slots.Queued {
   /** What it was last told it waits for, so an evaluation hears only changes. */
   told: string | null;
   readonly onLog: (text: string) => Effect.Effect<void>;
+  /** Ends its wait (Waits), once it leaves the queue. */
+  left?: () => void;
   /** When it asked among the waiters and holds: a hold waits for the evaluations that asked first. */
   readonly order: number;
 }
@@ -591,6 +594,8 @@ export const make = (
   deployers: Readonly<Record<string, string>> = {},
   /** Records what the agent that deploys a host reported of its system on connecting (Hosts `report`). */
   report: (state: Hosts.Report) => Effect.Effect<void> = () => Effect.void,
+  /** Where the jobs and holds that wait for an agent count. */
+  tracker: Waits.Tracker = Waits.make(),
 ): Agents["Service"] & {
   /**
    * The controller started: evaluations wait for agents that evaluate for `evaluatorAbsence`, as after the
@@ -1431,6 +1436,43 @@ export const make = (
     return null;
   };
 
+  /** Takes a job out of the queue. */
+  const leave = (waiter: Waiter) => {
+    waiters.splice(waiters.indexOf(waiter), 1);
+    waiter.left?.();
+  };
+
+  /**
+   * What a waiting job waits for (Waits): an agent that takes its kind of job, one that refuses them now to
+   * take them again, a slot of one, or where a slot is free, its memory, which holds and older jobs keep too.
+   * While an agent holds all of the job, the smaller ones don't count (`candidates`).
+   */
+  const waitsFor = (w: Waiter): Waits.Reason => {
+    if (w.host !== null) return "agent";
+
+    const able = [...connections.values()].filter(
+      (c) =>
+        runsKind(c, w) &&
+        c.compatibility === version &&
+        // One that refuses jobs offers no slots.
+        (w.build === null ? c.slots > 0 || c.refusing !== null : c.builds > 0),
+    );
+
+    const open = able.filter(
+      (c) => c.refusing === null && (w.build === null || c.refusingBuilds === null),
+    );
+
+    if (open.length === 0) return able.length === 0 ? "agent" : "refused";
+
+    const fit = holders(w).length > 0 ? open.filter((c) => holdsWhole(c, w.memory)) : open;
+
+    if (fit.length === 0) return "agent";
+
+    return w.build === null && fit.some((c) => slotted(c.name).length < c.slots)
+      ? "memory"
+      : "slot";
+  };
+
   const assign = Effect.gen(function* () {
     // Read once, so nothing runs between seeing an agent's room and taking it.
     const now = yield* Clock.currentTimeMillis;
@@ -1452,7 +1494,7 @@ export const make = (
         continue;
       }
 
-      waiters.splice(waiters.indexOf(waiter), 1);
+      leave(waiter);
 
       const reserves =
         waiter.host === null && waiter.build === null ? reserve(agent, waiter.memory) : 0;
@@ -1801,23 +1843,24 @@ export const make = (
 
         waiters.push(waiter);
         yield* assign;
+        const now = yield* Clock.currentTimeMillis;
         const waits = waiters.includes(waiter);
+
         // An evaluation that no agent that evaluates is around for runs on the controller instead of
         // waiting, unless the last one left less than `evaluatorAbsence` ago.
-        const now = yield* Clock.currentTimeMillis;
-
         if (
           waits &&
           (options?.wait === false ||
             (waiter.evaluation && !evaluatorAround(now, waiter.pool)) ||
             (waiter.build !== null && !buildable(waiter)))
         ) {
-          waiters.splice(waiters.indexOf(waiter), 1);
+          leave(waiter);
 
           return -2;
         }
 
         if (waits) {
+          waiter.left = tracker.begin({ pool: "agents", platform }, () => waitsFor(waiter));
           waiter.told =
             waiter.host !== null
               ? hostReason(waiter.host)
@@ -1827,7 +1870,6 @@ export const make = (
                   waiter.memory,
                   waiter.build !== null,
                 );
-          yield* waiter.onWaiting(waiter.told);
         }
 
         // While the job waits, no connected agent of its platforms has a free slot. An evaluation wakes no
@@ -1875,14 +1917,23 @@ export const make = (
 
         const p = yield* (
           waits
-            ? Effect.raceFirst(Effect.raceFirst(Deferred.await(waiter.placed), rousing), given)
+            ? waiter
+                .onWaiting(waiter.told!)
+                .pipe(
+                  Effect.andThen(
+                    Effect.raceFirst(
+                      Effect.raceFirst(Deferred.await(waiter.placed), rousing),
+                      given,
+                    ),
+                  ),
+                )
             : Deferred.await(waiter.placed)
         ).pipe(
           // The jobs it held back (`drainFor`) go on.
           Effect.onInterrupt(() =>
             Effect.suspend(() => {
               if (!waiters.includes(waiter)) return Effect.void;
-              waiters.splice(waiters.indexOf(waiter), 1);
+              leave(waiter);
 
               return assign;
             }),
@@ -1891,7 +1942,7 @@ export const make = (
 
         // It gave up without an agent, unless one took it in the same instant: then it runs after all.
         if (p === undefined && waiters.includes(waiter)) {
-          waiters.splice(waiters.indexOf(waiter), 1);
+          leave(waiter);
 
           return -2;
         }
@@ -1987,7 +2038,26 @@ export const make = (
             }
           }),
         );
-        yield* Deferred.await(h.granted);
+
+        if (since(h) !== null) return;
+
+        const platform = seen.get(agent)?.platform;
+
+        yield* Effect.acquireUseRelease(
+          Effect.sync(() =>
+            tracker.begin(
+              { pool: "reserves", ...(platform === undefined ? {} : { platform }) },
+              () =>
+                h.build !== undefined && diskWait(h) !== null
+                  ? "refused"
+                  : connections.has(agent)
+                    ? "memory"
+                    : "agent",
+            ),
+          ),
+          () => Deferred.await(h.granted),
+          (end) => Effect.sync(end),
+        );
       }),
     stop: (job) =>
       Effect.sync(() => {
@@ -2401,6 +2471,8 @@ export const layer = Layer.effect(Agents)(
         ? null
         : readFileSync(config.agents.keyFile, "utf8").trim() || null;
 
+    const waits = yield* Waits.Waits;
+
     const agents = make(
       key,
       compatibility,
@@ -2414,6 +2486,7 @@ export const layer = Layer.effect(Agents)(
             Effect.logWarning(`couldn't record what ${state.host} runs`, cause),
           ),
         ),
+      waits,
     );
 
     yield* agents.started;

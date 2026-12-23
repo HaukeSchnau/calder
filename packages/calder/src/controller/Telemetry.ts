@@ -42,6 +42,20 @@ export interface LogRecord {
 export const traceId = () => randomBytes(16).toString("hex");
 export const spanId = () => randomBytes(8).toString("hex");
 
+/** A metric's value, with its attributes as labels. */
+export interface Point {
+  readonly attributes: Record<string, string>;
+  readonly value: number;
+}
+
+/** A histogram's observations since it started: `buckets` counts those up to each bound, and then the rest. */
+export interface HistogramPoint {
+  readonly attributes: Record<string, string>;
+  readonly count: number;
+  readonly sum: number;
+  readonly buckets: ReadonlyArray<number>;
+}
+
 /**
  * Calder's runs, steps, Nix builds and deploy calls as OTLP spans, and step output as OTLP logs, sent to
  * the host's collector. History is read back from vitals' hub, whose ClickHouse keeps the only copy. What names a
@@ -57,10 +71,18 @@ export class Telemetry extends Context.Service<
     readonly gauge: (
       name: string,
       description: string,
-      points: ReadonlyArray<{
-        readonly attributes: Record<string, string>;
-        readonly value: number;
-      }>,
+      points: ReadonlyArray<Point>,
+    ) => Effect.Effect<void>;
+    /** Sends a histogram's points at once, each counting from `start` on. */
+    readonly histogram: (
+      name: string,
+      description: string,
+      histogram: {
+        /** Unix ms. */
+        readonly start: number;
+        readonly bounds: ReadonlyArray<number>;
+        readonly points: ReadonlyArray<HistogramPoint>;
+      },
     ) => Effect.Effect<void>;
     /** Runs an effect as a child span of `parent`. */
     readonly span: <A, E, R>(
@@ -260,6 +282,37 @@ export const layer = Layer.effect(Telemetry)(
         );
       });
 
+    /** Sends a metric's points that may leave this host, as `data` puts them. */
+    const metric = <P extends { readonly attributes: Record<string, string> }>(
+      name: string,
+      description: string,
+      all: ReadonlyArray<P>,
+      data: (points: ReadonlyArray<P>, timeUnixNano: string) => Record<string, unknown>,
+    ) => {
+      const points = all.filter((point) => !kept(point.attributes));
+
+      if (points.length === 0) return Effect.void;
+
+      return post(
+        "/v1/metrics",
+        {
+          resourceMetrics: [
+            {
+              resource,
+              scopeMetrics: [
+                {
+                  scope: { name: "calder" },
+                  metrics: [{ name, description, ...data(points, nanos(Date.now())) }],
+                },
+              ],
+            },
+          ],
+        },
+        `${points.length} ${name} points`,
+        Schedule.recurs(2),
+      );
+    };
+
     // Batches wait while one is retried, so they arrive in order.
     yield* flush(retrying).pipe(Effect.delay("2 seconds"), Effect.forever, Effect.forkScoped);
     yield* Effect.addFinalizer(() => flush(Schedule.recurs(0)));
@@ -367,43 +420,32 @@ export const layer = Layer.effect(Telemetry)(
       exportSpan,
       log: (record) =>
         Effect.sync(() => void logs.push({ ...record, timeUnixNano: lineNanos(record.timestamp) })),
-      gauge: (name, description, all) => {
-        const points = all.filter((point) => !kept(point.attributes));
-
-        if (points.length === 0) return Effect.void;
-        const timeUnixNano = nanos(Date.now());
-
-        return post(
-          "/v1/metrics",
-          {
-            resourceMetrics: [
-              {
-                resource,
-                scopeMetrics: [
-                  {
-                    scope: { name: "calder" },
-                    metrics: [
-                      {
-                        name,
-                        description,
-                        gauge: {
-                          dataPoints: points.map((p) => ({
-                            attributes: attrs(p.attributes),
-                            timeUnixNano,
-                            asDouble: p.value,
-                          })),
-                        },
-                      },
-                    ],
-                  },
-                ],
-              },
-            ],
+      gauge: (name, description, all) =>
+        metric(name, description, all, (points, timeUnixNano) => ({
+          gauge: {
+            dataPoints: points.map((p) => ({
+              attributes: attrs(p.attributes),
+              timeUnixNano,
+              asDouble: p.value,
+            })),
           },
-          `${points.length} ${name} points`,
-          Schedule.recurs(2),
-        );
-      },
+        })),
+      histogram: (name, description, { start, bounds, points: all }) =>
+        metric(name, description, all, (points, timeUnixNano) => ({
+          histogram: {
+            // Cumulative.
+            aggregationTemporality: 2,
+            dataPoints: points.map((p) => ({
+              attributes: attrs(p.attributes),
+              startTimeUnixNano: nanos(start),
+              timeUnixNano,
+              count: String(p.count),
+              sum: p.sum,
+              explicitBounds: bounds,
+              bucketCounts: p.buckets.map(String),
+            })),
+          },
+        })),
       span: (parent, name, attributes, effect) =>
         Effect.gen(function* () {
           const start = Date.now();

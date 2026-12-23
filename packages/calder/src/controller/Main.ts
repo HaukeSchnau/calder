@@ -30,6 +30,7 @@ import { named, reportWhileStopping } from "./Stopping.ts";
 import * as Spindle from "./tangled/Spindle.ts";
 import * as Telemetry from "./Telemetry.ts";
 import * as Visibility from "./Visibility.ts";
+import * as Waits from "./Waits.ts";
 import * as Web from "./Web.ts";
 import * as WorkerServer from "./WorkerServer.ts";
 import * as Workflow from "./Workflow.ts";
@@ -91,5 +92,6 @@ export const layer = (configPath: string) => {
     named("Http", Http.layer),
     named("Web", Web.layer),
     named("Health", Health.layer),
+    named("Waits", Waits.layer),
   ).pipe(Layer.provide(delivery));
 };
