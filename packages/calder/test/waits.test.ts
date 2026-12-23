@@ -158,14 +158,14 @@ describe("Waits", () => {
       )
       .pipe(Stream.runDrain, Effect.forkChild, Effect.andThen(ticks));
 
-  it.effect("counts an agent that refuses jobs for its disk as disk, not as missing", () =>
+  it.effect("counts an agent whose host refuses jobs as refusing, not as missing", () =>
     Effect.gen(function* () {
       const { waits, waiting } = tracked();
       const agents = Agents.make("key", 1, [], null, {}, undefined, waits);
-      yield* connect(agents, "full", { slots: 0, refusing: "3 GiB free on /" });
+      yield* connect(agents, "full", { slots: 0, refusing: "nightly maintenance" });
       yield* Effect.forkChild(agents.run({ id: "a", token: "t" }, "x86_64-linux"));
       yield* ticks;
-      expect(waiting()).toEqual({ "agents/x86_64-linux disk": 1 });
+      expect(waiting()).toEqual({ "agents/x86_64-linux refused": 1 });
     }),
   );
 
@@ -198,7 +198,7 @@ describe("Waits", () => {
         yield* connect(agents, "box", { ...agent, refusingBuilds: "3 GiB free on /" });
         yield* Effect.forkChild(Effect.scoped(agents.hold("box", GiB, { build })));
         yield* ticks;
-        expect(waiting()).toEqual({ "reserves/x86_64-linux disk": 1 });
+        expect(waiting()).toEqual({ "reserves/x86_64-linux refused": 1 });
 
         yield* connect(agents, "box", agent);
         expect(waiting()).toMatchObject({ "reserves/x86_64-linux memory": 1 });

@@ -1231,7 +1231,7 @@ The controller exports how long jobs wait and for what, every 15 seconds, withou
 - `pool` is the controller's pool (`plans`, `evaluations`, `builds`, `tasks`, `actions`, or `unslotted` for jobs that need
   only memory), `agents` for the agents' queue, `reserves` for a build's `reserve` on an agent, or `steps` for steps that
   wait for other work before they queue. `builds`, `agents` and `reserves` also have a `platform`.
-- `reason` is `slot`, `memory`, `disk` (an agent that takes no jobs or builds, mostly for its disk), `agent` (none that runs
+- `reason` is `slot`, `memory`, `refused` (an agent's host takes none for now, such as for its disk, its maintenance or its power), `agent` (none that runs
   such a job is connected, or a task waits here for one elsewhere) or `dependency`.
 
 A wait's reason is read every 15 seconds, so a change of reason counts from the next reading. Waits of a deploy for its lease

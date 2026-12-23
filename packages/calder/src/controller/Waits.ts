@@ -5,10 +5,11 @@ import * as Schedule from "effect/Schedule";
 import * as Telemetry from "./Telemetry.ts";
 
 /**
- * What a job waits for: a free slot, room in a host's memory, room on an agent's build disk, an agent that
- * runs its kind of job to connect, or other work whose outcome it needs.
+ * What a job waits for: a free slot, room in a host's memory, an agent whose host refuses work for now, such
+ * as for its disk or its maintenance, an agent that runs its kind of job to connect, or other work whose
+ * outcome it needs.
  */
-export type Reason = "slot" | "memory" | "disk" | "agent" | "dependency";
+export type Reason = "slot" | "memory" | "refused" | "agent" | "dependency";
 
 /** Where a job waits: one of the controller's pools, the agents' queue of a platform, or its step's dependencies. */
 export interface Queue {

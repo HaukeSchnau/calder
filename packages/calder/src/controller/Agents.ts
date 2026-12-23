@@ -1462,7 +1462,7 @@ export const make = (
       (c) => c.refusing === null && (w.build === null || c.refusingBuilds === null),
     );
 
-    if (open.length === 0) return able.length === 0 ? "agent" : "disk";
+    if (open.length === 0) return able.length === 0 ? "agent" : "refused";
 
     const fit = holders(w).length > 0 ? open.filter((c) => holdsWhole(c, w.memory)) : open;
 
@@ -2049,7 +2049,7 @@ export const make = (
               { pool: "reserves", ...(platform === undefined ? {} : { platform }) },
               () =>
                 h.build !== undefined && diskWait(h) !== null
-                  ? "disk"
+                  ? "refused"
                   : connections.has(agent)
                     ? "memory"
                     : "agent",
