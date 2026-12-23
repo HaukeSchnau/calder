@@ -1,0 +1,213 @@
+import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as Agents from "#/controller/Agents.ts";
+import * as Slots from "#/controller/Slots.ts";
+import * as Telemetry from "#/controller/Telemetry.ts";
+import * as Waits from "#/controller/Waits.ts";
+import { agentToken } from "#/Keys.ts";
+import { config } from "./config.ts";
+
+const GiB = 1024 ** 3;
+
+/** An OTLP metrics export, as far as the test reads it. */
+interface Sent {
+  readonly resourceMetrics: ReadonlyArray<{
+    readonly scopeMetrics: ReadonlyArray<{
+      readonly metrics: ReadonlyArray<{
+        readonly name: string;
+        readonly gauge?: unknown;
+        readonly histogram?: unknown;
+      }>;
+    }>;
+  }>;
+}
+
+const ticks = Effect.yieldNow.pipe(Effect.repeat({ times: 20 }));
+
+/** A tracker on a clock the test sets, in seconds. */
+const tracked = () => {
+  const clock = { seconds: 0 };
+  const waits = Waits.make(() => clock.seconds * 1000);
+
+  return {
+    clock,
+    waits,
+    /** The jobs that wait, as `pool[/platform] reason`. */
+    waiting: () =>
+      Object.fromEntries(
+        waits.look().lengths.map(({ attributes: a, value }) => [name(a), value] as const),
+      ),
+    /** How many waits ended and the seconds they took. */
+    waited: () =>
+      Object.fromEntries(
+        waits.look().waited.map((p) => [name(p.attributes), [p.count, p.sum]] as const),
+      ),
+  };
+};
+
+const name = (a: Record<string, string>) =>
+  `${a.pool}${a.platform === undefined ? "" : `/${a.platform}`} ${a.reason}`;
+
+const claim = (memory: number | null = null) => ({ project: "p", expected: 0, run: 0, memory });
+
+describe("Waits", () => {
+  it.effect("splits a job's wait between a slot and the host's memory", () =>
+    Effect.gen(function* () {
+      const { clock, waits, waiting, waited } = tracked();
+      const host = { free: 8 * GiB, pressure: 0 };
+      const memory = Slots.hostGate({ live: () => host, each: GiB });
+      const as = { pool: "tasks" };
+      const tasks = Slots.make({ capacity: 2, memory, waits: { in: waits, as } });
+      const [one, two] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()];
+      const first = yield* Effect.forkChild(tasks.with(claim(), Deferred.await(one)));
+      const second = yield* Effect.forkChild(tasks.with(claim(), Deferred.await(two)));
+      yield* ticks;
+      const large = yield* Effect.forkChild(tasks.with(claim(8 * GiB), Effect.void));
+      yield* ticks;
+      expect(waiting()).toEqual({ "tasks slot": 1 });
+
+      clock.seconds = 30;
+      yield* Deferred.succeed(one, undefined);
+      yield* Fiber.join(first);
+      expect(waiting()).toEqual({ "tasks slot": 0, "tasks memory": 1 });
+
+      clock.seconds = 130;
+      yield* Deferred.succeed(two, undefined);
+      yield* Effect.forEach([second, large], Fiber.join);
+      expect(waiting()).toEqual({ "tasks slot": 0, "tasks memory": 0 });
+      expect(waited()).toEqual({ "tasks slot": [1, 30], "tasks memory": [1, 100] });
+    }),
+  );
+
+  it.effect("ends the wait of a claim that leaves the queue without a slot", () =>
+    Effect.gen(function* () {
+      const { waits, waiting } = tracked();
+      const tasks = Slots.make({ capacity: 1, waits: { in: waits, as: { pool: "tasks" } } });
+      yield* Effect.forkChild(tasks.with(claim(), Effect.never));
+      yield* ticks;
+      const interrupted = yield* Effect.forkChild(tasks.with(claim(), Effect.never));
+      yield* Effect.forkChild(tasks.with({ ...claim(), owner: "p-1" }, Effect.never));
+      yield* ticks;
+      expect(waiting()).toEqual({ "tasks slot": 2 });
+
+      yield* Fiber.interrupt(interrupted);
+      expect(waiting()).toEqual({ "tasks slot": 1 });
+
+      tasks.withdraw("p-1");
+      expect(waiting()).toEqual({ "tasks slot": 0 });
+    }),
+  );
+
+  it.effect("tells a missing agent from a busy one and from one without the memory", () =>
+    Effect.gen(function* () {
+      const { waits, waiting } = tracked();
+      const agents = Agents.make("key", 1, [], null, {}, undefined, waits);
+      const platform = "x86_64-linux";
+
+      const job = (id: string, memory: number) =>
+        Effect.forkChild(agents.run({ id, token: "t" }, platform, { memory }));
+
+      yield* job("a", 3 * GiB);
+      yield* ticks;
+      expect(waiting()).toEqual({ "agents/x86_64-linux agent": 1 });
+
+      yield* agents
+        .connect(
+          { name: "box", token: agentToken("key", "box") },
+          { platform, slots: 2, running: [], build: "b", compatibility: 1, memory: 4 * GiB },
+          0,
+        )
+        .pipe(Stream.runDrain, Effect.forkChild);
+      yield* ticks;
+      expect(waiting()).toEqual({ "agents/x86_64-linux agent": 0 });
+
+      yield* job("b", 3 * GiB);
+      yield* ticks;
+      expect(waiting()).toMatchObject({ "agents/x86_64-linux memory": 1 });
+
+      const mac = agents.run({ id: "m", token: "t" }, "aarch64-darwin");
+      yield* agents
+        .connect(
+          { name: "mac", token: agentToken("key", "mac") },
+          { platform: "aarch64-darwin", slots: 1, running: [], build: "b", compatibility: 1 },
+          0,
+        )
+        .pipe(Stream.runDrain, Effect.forkChild);
+      yield* ticks;
+      yield* Effect.forkChild(mac);
+      yield* ticks;
+      yield* Effect.forkChild(agents.run({ id: "n", token: "t" }, "aarch64-darwin"));
+      yield* ticks;
+      expect(waiting()).toMatchObject({ "agents/aarch64-darwin slot": 1 });
+    }),
+  );
+
+  it.live(
+    "reaches the collector as a gauge and a cumulative histogram without run or job ids",
+    () =>
+      Effect.gen(function* () {
+        const sent: Array<Sent> = [];
+
+        const client = HttpClient.make((request) =>
+          Effect.sync(() => {
+            if (request.body._tag === "Uint8Array")
+              sent.push(JSON.parse(new TextDecoder().decode(request.body.body)));
+
+            return HttpClientResponse.fromWeb(request, new Response(null, { status: 200 }));
+          }),
+        );
+
+        const { clock, waits } = tracked();
+        const end = waits.begin({ pool: "tasks" }, () => "slot");
+        waits.begin(Waits.steps, () => "dependency");
+        clock.seconds = 70;
+        end();
+
+        yield* Layer.launch(Waits.layer).pipe(
+          Effect.provide(
+            Telemetry.layer.pipe(
+              Layer.provide([
+                config({
+                  telemetry: { otlp: "http://otlp.test", logs: null, traces: null, private: false },
+                }),
+                Layer.succeed(HttpClient.HttpClient)(client),
+              ]),
+            ),
+          ),
+          Effect.provideService(Waits.Waits, waits),
+          Effect.timeoutOption("200 millis"),
+        );
+
+        const metrics = sent.flatMap((body) =>
+          body.resourceMetrics.flatMap((r) => r.scopeMetrics.flatMap((s) => s.metrics)),
+        );
+
+        const label = (key: string, stringValue: string) => ({ key, value: { stringValue } });
+
+        expect(metrics.map((m) => m.name)).toEqual(["calder.queue.length", "calder.wait.duration"]);
+        expect(metrics[0]?.gauge).toMatchObject({
+          dataPoints: [
+            { attributes: [label("pool", "steps"), label("reason", "dependency")], asDouble: 1 },
+          ],
+        });
+        expect(metrics[1]?.histogram).toMatchObject({
+          aggregationTemporality: 2,
+          dataPoints: [
+            {
+              attributes: [label("pool", "tasks"), label("reason", "slot")],
+              count: "1",
+              sum: 70,
+              explicitBounds: Waits.bounds,
+              bucketCounts: ["0", "0", "0", "0", "1", "0", "0", "0", "0", "0", "0"],
+            },
+          ],
+        });
+      }),
+  );
+});

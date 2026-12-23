@@ -3,6 +3,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as HostMemory from "#/HostMemory.ts";
 import type { Pool } from "#/Protocol.ts";
+import type * as Waits from "./Waits.ts";
 
 /** What a step asks the pool for. */
 export interface Claim {
@@ -73,6 +74,8 @@ interface Waiter extends Claim {
   /** When it queued, or for a raised background claim, when it was raised. */
   since: number;
   readonly granted: Deferred.Deferred<void>;
+  /** Ends its wait (`waits`), once it leaves the queue. */
+  left?: () => void;
 }
 
 /** A claim that holds a slot. */
@@ -290,6 +293,8 @@ export const make = (options: {
   readonly refresh?: Duration.Input;
   /** For a pool whose jobs run on this host: the host's memory, which its other such pools share (`hostGate`). */
   readonly memory?: HostGate | undefined;
+  /** Where this pool's waits count, and as which queue's. */
+  readonly waits?: { readonly in: Waits.Tracker; readonly as: Waits.Queue } | undefined;
 }) => {
   const now = options.now ?? Date.now;
   const lane = options.lane ?? 0;
@@ -384,6 +389,10 @@ export const make = (options: {
   const waitsForRecovery = (w: Claim) =>
     gate !== undefined && gate.recovering.size > 0 && w.deploy !== true;
 
+  /** What a waiting claim waits for: another host's agent, this host's memory, or else a slot or its turn. */
+  const reason = (w: Claim): Waits.Reason =>
+    away(w) ? "agent" : free(w) && (waitsForRecovery(w) || !roomy(w)) ? "memory" : "slot";
+
   const eligible = (w: Claim) => free(w) && !waitsForRecovery(w) && roomy(w) && !away(w);
 
   /**
@@ -408,8 +417,14 @@ export const make = (options: {
     return first(ready, now(), fits);
   };
 
-  const admit = (waiter: Waiter) => {
+  /** Takes a claim out of the queue. */
+  const leave = (waiter: Waiter) => {
     waiters.splice(waiters.indexOf(waiter), 1);
+    waiter.left?.();
+  };
+
+  const admit = (waiter: Waiter) => {
+    leave(waiter);
     holding.set(waiter.granted, take(waiter));
     Deferred.doneUnsafe(waiter.granted, Effect.void);
   };
@@ -457,6 +472,9 @@ export const make = (options: {
       waiters.push(waiter);
       grant();
 
+      if (options.waits !== undefined && waiters.includes(waiter))
+        waiter.left = options.waits.in.begin(options.waits.as, () => reason(waiter));
+
       const handOver = Effect.sync(() => {
         const holder = holding.get(waiter.granted)!;
         holding.delete(waiter.granted);
@@ -484,10 +502,8 @@ export const make = (options: {
         Effect.andThen(handOver),
         Effect.onInterrupt(() =>
           Effect.suspend(() => {
-            const index = waiters.indexOf(waiter);
-
-            if (index >= 0) {
-              waiters.splice(index, 1);
+            if (waiters.includes(waiter)) {
+              leave(waiter);
 
               // Background work may have waited only for this claim.
               return Effect.sync(grant);
@@ -736,8 +752,7 @@ export const make = (options: {
      * counts as waiting. Their callers still wait until interrupted.
      */
     withdraw: (owner: string) => {
-      for (let i = waiters.length - 1; i >= 0; i--)
-        if (waiters[i]!.owner === owner) waiters.splice(i, 1);
+      for (const waiter of waiters.filter((w) => w.owner === owner)) leave(waiter);
       // Background work may have waited only for those claims.
       grant();
     },
@@ -768,7 +783,7 @@ export const make = (options: {
 
       if (next === undefined) return null;
 
-      waiters.splice(waiters.indexOf(next), 1);
+      leave(next);
       Deferred.doneUnsafe(next.spill!.signal, Effect.void);
       // Background work may have waited only for this claim.
       grant();

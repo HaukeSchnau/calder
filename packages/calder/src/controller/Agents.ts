@@ -26,6 +26,7 @@ import {
 import { Config } from "./Config.ts";
 import * as Hosts from "./Hosts.ts";
 import * as Slots from "./Slots.ts";
+import * as Waits from "./Waits.ts";
 
 interface Connection {
   readonly name: string;
@@ -163,6 +164,8 @@ interface Waiter extends Slots.Queued {
   /** What it was last told it waits for, so an evaluation hears only changes. */
   told: string | null;
   readonly onLog: (text: string) => Effect.Effect<void>;
+  /** Ends its wait (Waits), once it leaves the queue. */
+  left?: () => void;
   /** When it asked among the waiters and holds: a hold waits for the evaluations that asked first. */
   readonly order: number;
 }
@@ -591,6 +594,8 @@ export const make = (
   deployers: Readonly<Record<string, string>> = {},
   /** Records what the agent that deploys a host reported of its system on connecting (Hosts `report`). */
   report: (state: Hosts.Report) => Effect.Effect<void> = () => Effect.void,
+  /** Where the jobs and holds that wait for an agent count. */
+  tracker: Waits.Tracker = Waits.make(),
 ): Agents["Service"] & {
   /**
    * The controller started: evaluations wait for agents that evaluate for `evaluatorAbsence`, as after the
@@ -1431,6 +1436,37 @@ export const make = (
     return null;
   };
 
+  /** Takes a job out of the queue. */
+  const leave = (waiter: Waiter) => {
+    waiters.splice(waiters.indexOf(waiter), 1);
+    waiter.left?.();
+  };
+
+  /**
+   * What a waiting job waits for (Waits): an agent that takes its kind of job, a slot of one, or where a
+   * slot is free, its memory, which holds and older jobs keep too.
+   */
+  const waitsFor = (w: Waiter): Waits.Reason => {
+    if (w.host !== null) return "agent";
+
+    const able = [...connections.values()].filter(
+      (c) =>
+        runsKind(c, w) &&
+        c.compatibility === version &&
+        (w.build === null ? c.slots > 0 : c.builds > 0),
+    );
+
+    const open = able.filter(
+      (c) => c.refusing === null && (w.build === null || c.refusingBuilds === null),
+    );
+
+    if (open.length === 0) return able.length === 0 ? "agent" : "disk";
+
+    return w.build === null && open.some((c) => slotted(c.name).length < c.slots)
+      ? "memory"
+      : "slot";
+  };
+
   const assign = Effect.gen(function* () {
     // Read once, so nothing runs between seeing an agent's room and taking it.
     const now = yield* Clock.currentTimeMillis;
@@ -1452,7 +1488,7 @@ export const make = (
         continue;
       }
 
-      waiters.splice(waiters.indexOf(waiter), 1);
+      leave(waiter);
 
       const reserves =
         waiter.host === null && waiter.build === null ? reserve(agent, waiter.memory) : 0;
@@ -1812,12 +1848,13 @@ export const make = (
             (waiter.evaluation && !evaluatorAround(now, waiter.pool)) ||
             (waiter.build !== null && !buildable(waiter)))
         ) {
-          waiters.splice(waiters.indexOf(waiter), 1);
+          leave(waiter);
 
           return -2;
         }
 
         if (waits) {
+          waiter.left = tracker.begin({ pool: "agents", platform }, () => waitsFor(waiter));
           waiter.told =
             waiter.host !== null
               ? hostReason(waiter.host)
@@ -1882,7 +1919,7 @@ export const make = (
           Effect.onInterrupt(() =>
             Effect.suspend(() => {
               if (!waiters.includes(waiter)) return Effect.void;
-              waiters.splice(waiters.indexOf(waiter), 1);
+              leave(waiter);
 
               return assign;
             }),
@@ -1891,7 +1928,7 @@ export const make = (
 
         // It gave up without an agent, unless one took it in the same instant: then it runs after all.
         if (p === undefined && waiters.includes(waiter)) {
-          waiters.splice(waiters.indexOf(waiter), 1);
+          leave(waiter);
 
           return -2;
         }
@@ -1987,7 +2024,21 @@ export const make = (
             }
           }),
         );
-        yield* Deferred.await(h.granted);
+
+        if (since(h) !== null) return;
+
+        const platform = seen.get(agent)?.platform;
+
+        yield* Effect.acquireUseRelease(
+          Effect.sync(() =>
+            tracker.begin(
+              { pool: "reserves", ...(platform === undefined ? {} : { platform }) },
+              () => (h.state === "disk" ? "disk" : connections.has(agent) ? "memory" : "agent"),
+            ),
+          ),
+          () => Deferred.await(h.granted),
+          (end) => Effect.sync(end),
+        );
       }),
     stop: (job) =>
       Effect.sync(() => {
@@ -2401,6 +2452,8 @@ export const layer = Layer.effect(Agents)(
         ? null
         : readFileSync(config.agents.keyFile, "utf8").trim() || null;
 
+    const waits = yield* Waits.Waits;
+
     const agents = make(
       key,
       compatibility,
@@ -2414,6 +2467,7 @@ export const layer = Layer.effect(Agents)(
             Effect.logWarning(`couldn't record what ${state.host} runs`, cause),
           ),
         ),
+      waits,
     );
 
     yield* agents.started;
