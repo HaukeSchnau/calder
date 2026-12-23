@@ -3,6 +3,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
@@ -304,8 +305,14 @@ describe("Waits", () => {
         work: () =>
           Effect.gen(function* () {
             if (++running === 64) {
-              yield* Effect.sleep("100 millis");
-              length = waits.look().lengths;
+              // The 65th asks for its slot a moment after the 64th started.
+              yield* Effect.sync(() => (length = waits.look().lengths)).pipe(
+                Effect.repeat({
+                  until: (all) => all.some((p) => p.attributes.pool === "agents" && p.value === 1),
+                  schedule: Schedule.spaced("10 millis"),
+                }),
+                Effect.timeoutOption("3 seconds"),
+              );
               yield* Deferred.succeed(full, undefined);
             }
 
