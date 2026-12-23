@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Agents from "#/controller/Agents.ts";
@@ -11,7 +12,12 @@ import * as Slots from "#/controller/Slots.ts";
 import * as Telemetry from "#/controller/Telemetry.ts";
 import * as Waits from "#/controller/Waits.ts";
 import { agentToken } from "#/Keys.ts";
+import type { PlannedStep } from "#/Protocol.ts";
+import { vi } from "vite-plus/test";
 import { config } from "./config.ts";
+import { drive, step } from "./drive.ts";
+
+vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
 const GiB = 1024 ** 3;
 
@@ -55,6 +61,30 @@ const name = (a: Record<string, string>) =>
   `${a.pool}${a.platform === undefined ? "" : `/${a.platform}`} ${a.reason}`;
 
 const claim = (memory: number | null = null) => ({ project: "p", expected: 0, run: 0, memory });
+
+/** A task that only an aarch64-darwin agent runs. */
+const agentTask = (name: string): PlannedStep => ({
+  ...step,
+  name,
+  kind: "task",
+  needs: [],
+  detail: name,
+  task: {
+    shell: null,
+    keyBase: name,
+    inputs: [],
+    interpolates: [],
+    shards: null,
+    each: null,
+    deps: "deps",
+    outputs: [],
+    secrets: [],
+    platform: "aarch64-darwin",
+    offload: true,
+    preview: false,
+    lease: false,
+  },
+});
 
 describe("Waits", () => {
   it.effect("splits a job's wait between a slot and the host's memory", () =>
@@ -219,6 +249,72 @@ describe("Waits", () => {
 
       yield* Fiber.interrupt(job);
       expect(waiting()).toEqual({ "agents/x86_64-linux agent": 0 });
+    }),
+  );
+
+  it.effect(
+    "reads reasons every 15 seconds while the collector doesn't answer, one export at a time",
+    () =>
+      Effect.gen(function* () {
+        const { clock, waits, waited } = tracked();
+        let exports = 0;
+        let reason: Waits.Reason = "slot";
+        const end = waits.begin({ pool: "tasks" }, () => reason);
+
+        const stuck = Layer.succeed(Telemetry.Telemetry)({
+          exportSpan: () => Effect.void,
+          log: () => Effect.void,
+          gauge: () => Effect.suspend(() => (exports++, Effect.never)),
+          histogram: () => Effect.void,
+          span: (_parent, _name, _attributes, effect) => effect,
+          logs: () => Effect.succeed({ start: 0, lines: [] }),
+          trace: () => Effect.succeed([]),
+        });
+
+        yield* Layer.launch(Waits.layer).pipe(
+          Effect.provide(stuck),
+          Effect.provideService(Waits.Waits, waits),
+          Effect.forkChild,
+        );
+
+        yield* ticks;
+
+        for (const next of ["memory", "memory", "slot"] as const) {
+          reason = next;
+          clock.seconds += 15;
+          yield* TestClock.adjust("15 seconds");
+          yield* ticks;
+        }
+
+        end();
+        expect(waited()).toEqual({ "tasks slot": [1, 15], "tasks memory": [1, 30] });
+        expect(exports).toBe(1);
+      }),
+  );
+
+  it.live("counts agents' jobs beyond the 64 the controller hands on at once", () =>
+    Effect.gen(function* () {
+      const waits = Waits.make();
+      const full = yield* Deferred.make<void>();
+      let running = 0;
+      let length: ReadonlyArray<Telemetry.Point> = [];
+
+      const { status } = yield* drive({
+        steps: Array.from({ length: 65 }, (_, i) => agentTask(`t${i}`)),
+        work: () =>
+          Effect.gen(function* () {
+            if (++running === 64) {
+              yield* Effect.sleep("100 millis");
+              length = waits.look().lengths;
+              yield* Deferred.succeed(full, undefined);
+            }
+
+            yield* Deferred.await(full);
+          }),
+      }).pipe(Effect.provideService(Waits.Waits, waits));
+
+      expect(status).toBe("passed");
+      expect(length).toContainEqual({ attributes: { pool: "agents", reason: "slot" }, value: 1 });
     }),
   );
 

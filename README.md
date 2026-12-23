@@ -1173,8 +1173,9 @@ the knot's next list of public repositories, a second or so.
 - **Logs of a private repository stay on the controller's host**, since the journal and what goes to the collector
   leave it. Lines that name the repository, its project or one of its runs go to
   `private/controller-<date>.log` in the state directory, and its steps' output to `private/<run>.log`, where the
-  app and `calder logs` read it, both for `retention.days`. Its spans and gauges go nowhere, so nothing alerts on
-  its failing steps. `telemetry.private` sends all of it where the rest goes. A repository counts as private until
+  app and `calder logs` read it, both for `retention.days`. Its spans and the gauges that name it go nowhere, so
+  nothing alerts on its failing steps. The queue lengths and wait times ("How long jobs wait") count its jobs too,
+  without naming it. `telemetry.private` sends all of it where the rest goes. A repository counts as private until
   the knot lists it as public, also while the controller starts.
 - **What Calder keeps:** the knot's public key for 5 minutes, and its account's tokens to read with for 40 seconds.
   The knot checks at each read whether the account still may.
@@ -1228,11 +1229,14 @@ The controller exports how long jobs wait and for what, every 15 seconds, withou
 | `calder_queue_length`  | Gauge: the jobs that wait now                                                                                                                                                                                 |
 | `calder_wait_duration` | Histogram: the seconds a job waited for one `reason`, once it no longer waits. A job that waited for two counts once for each, so the sums add up to all the time waited; one that never waited doesn't count |
 
-- `pool` is the controller's pool (`plans`, `evaluations`, `builds`, `tasks`, `actions`, or `unslotted` for jobs that need
-  only memory), `agents` for the agents' queue, `reserves` for a build's `reserve` on an agent, or `steps` for steps that
-  wait for other work before they queue. `builds`, `agents` and `reserves` also have a `platform`.
-- `reason` is `slot`, `memory`, `refused` (an agent's host takes none for now, such as for its disk, its maintenance or its power), `agent` (none that runs
-  such a job is connected, or a task waits here for one elsewhere) or `dependency`.
+- `pool` is the controller's pool (`plans`, `evaluations`, `builds`, `tasks`, `actions`, or `unslotted` for jobs that
+  need only memory), `agents` for jobs that go to agents, `reserves` for a build's `reserve` on an agent, or `steps` for
+  steps that wait for other work before they queue. `builds`, `agents` and `reserves` also have a `platform`; `agents`
+  without one is the controller's own limit of 64 agent jobs at once, which a job passes before it joins the agents'
+  queue.
+- `reason` is `slot`, `memory`, `refused` (an agent's host takes none for now, such as for its disk, its maintenance
+  or its power), `agent` (none that runs such a job is connected, or a task waits here for one elsewhere) or
+  `dependency`.
 
 A wait's reason is read every 15 seconds, so a change of reason counts from the next reading. Waits of a deploy for its lease
 or its host's switch aren't in it. The histogram starts over when the controller restarts.

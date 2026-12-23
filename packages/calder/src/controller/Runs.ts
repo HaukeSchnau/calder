@@ -409,7 +409,7 @@ export const layerCore = Layer.effectContext(
         waits: waitsIn("actions"),
       }),
       // Agents limit themselves; this only orders their jobs.
-      agents: Slots.make({ capacity: 64 }),
+      agents: Slots.make({ capacity: 64, waits: waitsIn("agents") }),
       // Builds wait for agents' build slots in Agents itself, apart from other agent jobs: a fleet run's 80
       // builds would fill `agents` and keep tasks off idle agents.
       agentBuilds: Slots.make({ capacity: Number.POSITIVE_INFINITY }),

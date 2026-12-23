@@ -40,10 +40,12 @@ const labels = (queue: Queue, reason: Reason) => ({
 
 /**
  * Every wait of a job right now, and how long the finished ones took. A wait's reason is read when it starts
- * and at every `look`, and the time until the next look counts for it.
+ * and at every `look`, and the time until the next look counts for it. `now` is a clock that never steps, in
+ * whole milliseconds, so what was over as its wait began took none.
  */
-export const make = (now: () => number = Date.now) => {
-  const started = now();
+export const make = (now: () => number = () => Math.round(performance.now())) => {
+  /** Unix ms. */
+  const started = Date.now();
   const waits = new Set<Wait>();
   const series = new Map<string, Telemetry.HistogramPoint>();
   /** Queues that had a wait: they go on reporting 0, so a series doesn't end at its last length. */
@@ -51,7 +53,7 @@ export const make = (now: () => number = Date.now) => {
 
   const credit = (wait: Wait) => {
     const at = now();
-    wait.waited.set(wait.reason, (wait.waited.get(wait.reason) ?? 0) + Math.max(0, at - wait.at));
+    wait.waited.set(wait.reason, (wait.waited.get(wait.reason) ?? 0) + at - wait.at);
     wait.at = at;
   };
 
@@ -132,8 +134,7 @@ export const layer = Layer.effectDiscard(
     const waits = yield* Waits;
     const telemetry = yield* Telemetry.Telemetry;
 
-    const tick = Effect.gen(function* () {
-      const { lengths, waited } = waits.look();
+    const send = Effect.fnUntraced(function* ({ lengths, waited }: ReturnType<typeof waits.look>) {
       yield* telemetry.gauge(
         "calder.queue.length",
         "Jobs that wait, by what they wait for",
@@ -143,6 +144,20 @@ export const layer = Layer.effectDiscard(
         "calder.wait.duration",
         "Seconds a job waited in a queue for one reason, once it no longer waits; jobs that never waited don't count",
         { start: waits.started, bounds, points: waited },
+      );
+    });
+
+    let sending = false;
+
+    // An export the collector doesn't answer takes longer than the time to the next look, which goes on without it.
+    const tick = Effect.suspend(() => {
+      const seen = waits.look();
+
+      if (sending) return Effect.void;
+      sending = true;
+
+      return Effect.forkChild(
+        send(seen).pipe(Effect.ensuring(Effect.sync(() => (sending = false)))),
       );
     });
 
