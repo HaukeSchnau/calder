@@ -1219,14 +1219,13 @@ already runs it, or one it just deployed) says through it how long the target ha
 When the run of a merge on the default branch fails, Calder comments on the merged pull request that it isn't
 shipped yet, and edits that comment once a run that includes the merge passes.
 
-
 ## How long jobs wait
 
 The controller exports how long jobs wait and for what, every 15 seconds, without run or step names:
 
-| Metric | What it says |
-| --- | --- |
-| `calder_queue_length` | Gauge: the jobs that wait now |
+| Metric                 | What it says                                                                                                                                                                                                  |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `calder_queue_length`  | Gauge: the jobs that wait now                                                                                                                                                                                 |
 | `calder_wait_duration` | Histogram: the seconds a job waited for one `reason`, once it no longer waits. A job that waited for two counts once for each, so the sums add up to all the time waited; one that never waited doesn't count |
 
 - `pool` is the controller's pool (`plans`, `evaluations`, `builds`, `tasks`, `actions`, or `unslotted` for jobs that need
