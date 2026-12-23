@@ -50,7 +50,7 @@ export const make = (now: () => number = Date.now) => {
 
   const credit = (wait: Wait) => {
     const at = now();
-    wait.waited.set(wait.reason, (wait.waited.get(wait.reason) ?? 0) + at - wait.at);
+    wait.waited.set(wait.reason, (wait.waited.get(wait.reason) ?? 0) + Math.max(0, at - wait.at));
     wait.at = at;
   };
 

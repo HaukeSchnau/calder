@@ -148,6 +148,80 @@ describe("Waits", () => {
     }),
   );
 
+  /** An x86_64-linux agent `name` with `extra`, connected to `agents`. */
+  const connect = (agents: Agents.Agents["Service"], name: string, extra: object) =>
+    agents
+      .connect(
+        { name, token: agentToken("key", name) },
+        { platform: "x86_64-linux", slots: 1, running: [], build: "b", compatibility: 1, ...extra },
+        0,
+      )
+      .pipe(Stream.runDrain, Effect.forkChild, Effect.andThen(ticks));
+
+  it.effect("counts an agent that refuses jobs for its disk as disk, not as missing", () =>
+    Effect.gen(function* () {
+      const { waits, waiting } = tracked();
+      const agents = Agents.make("key", 1, [], null, {}, undefined, waits);
+      yield* connect(agents, "full", { slots: 0, refusing: "3 GiB free on /" });
+      yield* Effect.forkChild(agents.run({ id: "a", token: "t" }, "x86_64-linux"));
+      yield* ticks;
+      expect(waiting()).toEqual({ "agents/x86_64-linux disk": 1 });
+    }),
+  );
+
+  it.effect("ignores the free slot of an agent too small for the job", () =>
+    Effect.gen(function* () {
+      const { waits, waiting } = tracked();
+      const agents = Agents.make("key", 1, [], null, {}, undefined, waits);
+
+      const run = (id: string) =>
+        Effect.forkChild(agents.run({ id, token: "t" }, "x86_64-linux", { memory: 4 * GiB }));
+
+      yield* connect(agents, "large", { memory: 16 * GiB });
+      yield* run("a");
+      yield* ticks;
+      yield* connect(agents, "small", { memory: 2 * GiB });
+      yield* run("b");
+      yield* ticks;
+      expect(waiting()).toEqual({ "agents/x86_64-linux slot": 1 });
+    }),
+  );
+
+  it.effect(
+    "reads a reserve's wait for the controller's memory once its agent's disk recovered",
+    () =>
+      Effect.gen(function* () {
+        const { waits, waiting } = tracked();
+        const agents = Agents.make("key", 1, [], null, {}, undefined, waits);
+        const build = { release: Effect.void, tryReserve: () => false };
+        const agent = { memory: 8 * GiB, builds: 1 };
+        yield* connect(agents, "box", { ...agent, refusingBuilds: "3 GiB free on /" });
+        yield* Effect.forkChild(Effect.scoped(agents.hold("box", GiB, { build })));
+        yield* ticks;
+        expect(waiting()).toEqual({ "reserves/x86_64-linux disk": 1 });
+
+        yield* connect(agents, "box", agent);
+        expect(waiting()).toMatchObject({ "reserves/x86_64-linux memory": 1 });
+      }),
+  );
+
+  it.effect("ends the wait of a job interrupted while it says what it waits for", () =>
+    Effect.gen(function* () {
+      const { waits, waiting } = tracked();
+      const agents = Agents.make("key", 1, [], null, {}, undefined, waits);
+
+      const job = yield* Effect.forkChild(
+        agents.run({ id: "a", token: "t" }, "x86_64-linux", { onWaiting: () => Effect.never }),
+      );
+
+      yield* ticks;
+      expect(waiting()).toEqual({ "agents/x86_64-linux agent": 1 });
+
+      yield* Fiber.interrupt(job);
+      expect(waiting()).toEqual({ "agents/x86_64-linux agent": 0 });
+    }),
+  );
+
   it.live(
     "reaches the collector as a gauge and a cumulative histogram without run or job ids",
     () =>

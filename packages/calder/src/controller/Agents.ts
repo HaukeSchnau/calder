@@ -1443,8 +1443,9 @@ export const make = (
   };
 
   /**
-   * What a waiting job waits for (Waits): an agent that takes its kind of job, a slot of one, or where a
-   * slot is free, its memory, which holds and older jobs keep too.
+   * What a waiting job waits for (Waits): an agent that takes its kind of job, one that refuses them now to
+   * take them again, a slot of one, or where a slot is free, its memory, which holds and older jobs keep too.
+   * While an agent holds all of the job, the smaller ones don't count (`candidates`).
    */
   const waitsFor = (w: Waiter): Waits.Reason => {
     if (w.host !== null) return "agent";
@@ -1453,7 +1454,8 @@ export const make = (
       (c) =>
         runsKind(c, w) &&
         c.compatibility === version &&
-        (w.build === null ? c.slots > 0 : c.builds > 0),
+        // One that refuses jobs offers no slots.
+        (w.build === null ? c.slots > 0 || c.refusing !== null : c.builds > 0),
     );
 
     const open = able.filter(
@@ -1462,7 +1464,11 @@ export const make = (
 
     if (open.length === 0) return able.length === 0 ? "agent" : "disk";
 
-    return w.build === null && open.some((c) => slotted(c.name).length < c.slots)
+    const fit = holders(w).length > 0 ? open.filter((c) => holdsWhole(c, w.memory)) : open;
+
+    if (fit.length === 0) return "agent";
+
+    return w.build === null && fit.some((c) => slotted(c.name).length < c.slots)
       ? "memory"
       : "slot";
   };
@@ -1837,11 +1843,11 @@ export const make = (
 
         waiters.push(waiter);
         yield* assign;
+        const now = yield* Clock.currentTimeMillis;
         const waits = waiters.includes(waiter);
+
         // An evaluation that no agent that evaluates is around for runs on the controller instead of
         // waiting, unless the last one left less than `evaluatorAbsence` ago.
-        const now = yield* Clock.currentTimeMillis;
-
         if (
           waits &&
           (options?.wait === false ||
@@ -1864,7 +1870,6 @@ export const make = (
                   waiter.memory,
                   waiter.build !== null,
                 );
-          yield* waiter.onWaiting(waiter.told);
         }
 
         // While the job waits, no connected agent of its platforms has a free slot. An evaluation wakes no
@@ -1912,7 +1917,16 @@ export const make = (
 
         const p = yield* (
           waits
-            ? Effect.raceFirst(Effect.raceFirst(Deferred.await(waiter.placed), rousing), given)
+            ? waiter
+                .onWaiting(waiter.told!)
+                .pipe(
+                  Effect.andThen(
+                    Effect.raceFirst(
+                      Effect.raceFirst(Deferred.await(waiter.placed), rousing),
+                      given,
+                    ),
+                  ),
+                )
             : Deferred.await(waiter.placed)
         ).pipe(
           // The jobs it held back (`drainFor`) go on.
@@ -2033,7 +2047,12 @@ export const make = (
           Effect.sync(() =>
             tracker.begin(
               { pool: "reserves", ...(platform === undefined ? {} : { platform }) },
-              () => (h.state === "disk" ? "disk" : connections.has(agent) ? "memory" : "agent"),
+              () =>
+                h.build !== undefined && diskWait(h) !== null
+                  ? "disk"
+                  : connections.has(agent)
+                    ? "memory"
+                    : "agent",
             ),
           ),
           () => Deferred.await(h.granted),
