@@ -28,7 +28,6 @@ import {
   FetchEnv,
   heldRecords,
   lock as lockFile,
-  pullRequestChanges,
   resolve,
   withOwnNix,
 } from "./Resolve.ts";
@@ -69,12 +68,8 @@ export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
     const project = yield* Load.project(spec.run.pipelineDir);
 
     const repo = yield* Repo.make(spec.run.mirror, spec.run.revision);
-    const { unchanged, changed } = yield* pullRequestChanges(project, spec.run, repo);
 
-    const planned = yield* Calder.plan(project, spec.run.event, {
-      unchanged,
-      trust: spec.run.trust,
-    });
+    const planned = yield* Calder.plan(project, spec.run.event, { trust: spec.run.trust });
 
     const generated = project.generated.map((ref) => Flake.attrPath(ref, spec.run.system));
     const refused = generated.filter((attr) => Flake.components(attr) === null);
@@ -113,11 +108,10 @@ export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
       steps: [],
     };
 
-    const filtered =
-      unchanged.size > 0 || project.rules.some((rule) => Calder.leavesOut(rule, spec.run.event));
+    const filtered = project.rules.some((rule) => Calder.leavesOut(rule, spec.run.event));
 
     if (planned.steps.length === 0 && filtered) {
-      yield* checkFiles(project, repo, changed);
+      yield* checkFiles(project, repo);
 
       return { _tag: "Planned", plan: { ...empty, filtered: true } } satisfies JobResult;
     }
@@ -140,7 +134,6 @@ export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
 
     const plan = yield* resolve(planned, project, spec.run, repo, spec.earlier ?? undefined, {
       records: spec.records,
-      changed,
     });
 
     return {

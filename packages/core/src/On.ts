@@ -1,5 +1,4 @@
 import type * as Schema from "effect/Schema";
-import type * as Files from "./Files.ts";
 import { strict } from "./Options.ts";
 import type { Step } from "./Step.ts";
 
@@ -15,8 +14,6 @@ export type Reuse =
   | "none";
 
 export interface PullRequestOptions {
-  /** Run when the pull request changes any of these files. Without a usable base, run anyway. */
-  readonly when?: Files.Files;
   /**
    * Leave out pull requests, checks and merge trains into this branch, such as one nothing deploys (`*`
    * matches within a segment).
@@ -34,21 +31,20 @@ export interface ManualOptions<
   readonly inputs?: I;
 }
 
-const checkPullRequest = strict<PullRequestOptions>("On.pullRequest", {
-  when: true,
-  notInto: true,
-});
+const checkPullRequest = strict<PullRequestOptions>(
+  "On.pullRequest",
+  { notInto: true },
+  {
+    when: "Merge main if this branch is behind it; else drop the option, since a step whose key is unchanged is reused anyway.",
+  },
+);
 
 const checkPush = strict<Options>("On.push", { reuse: true });
 const checkSchedule = strict<Options>("On.schedule", { reuse: true });
 const checkManual = strict<ManualOptions>("On.manual", { inputs: true, reuse: true });
 
 export type Trigger =
-  | {
-      readonly _tag: "PullRequest";
-      readonly when: Files.Files | undefined;
-      readonly notInto: string | undefined;
-    }
+  | { readonly _tag: "PullRequest"; readonly notInto: string | undefined }
   | { readonly _tag: "Preview" }
   | { readonly _tag: "PullRequestClosed" }
   | { readonly _tag: "Push"; readonly branch: string }
@@ -87,9 +83,7 @@ export const pullRequest: {
 
   checkPullRequest(options);
 
-  const { when, notInto } = options;
-
-  return make("pr", { _tag: "PullRequest", when, notInto }, "all", targets);
+  return make("pr", { _tag: "PullRequest", notInto: options.notInto }, "all", targets);
 };
 
 /**
