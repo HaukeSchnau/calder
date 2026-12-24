@@ -2005,6 +2005,8 @@ export const layerCore = Layer.effectContext(
       options: {
         /** When the job this one retries first asked for a slot; now by default. */
         readonly since?: number;
+        /** Until when it waits for agents first (`place`); `agentsFirst` from `since` by default. */
+        readonly until?: number;
         /** How long the job is expected to take, in ms (`longestHere`). */
         readonly expected?: number;
         readonly setup?: boolean;
@@ -2086,7 +2088,8 @@ export const layerCore = Layer.effectContext(
             options.systems,
             true,
             memory,
-            undefined,
+            // From when it queued, so a restart doesn't start the wait anew.
+            options.until ?? since + Duration.toMillis(agentsFirst),
             options.urgent,
             options.agents,
             long,
@@ -2816,8 +2819,9 @@ export const layerCore = Layer.effectContext(
         );
 
         if (pending) {
+          // It queues once its setups ended, also for a controller that restarts meanwhile (`placed`'s `since`).
           yield* db(
-            sql`update steps set status = 'pending', waiting = ${`setup ${setups.join(", ")}`} where run_id = ${run.id} and name = ${row.name}
+            sql`update steps set status = 'pending', queued_at = null, waiting = ${`setup ${setups.join(", ")}`} where run_id = ${run.id} and name = ${row.name}
             and status in ('pending', 'queued', 'running')`,
           );
           yield* publishStep(run.id, row.name);
@@ -5393,7 +5397,13 @@ export const layerCore = Layer.effectContext(
         // Failed files run again in a job that keeps the place their first ones had in the queues.
         const since = row.queued_at ?? Date.now();
 
-        const job = (files: ReadonlyArray<string>, index: number, total: number, ms: number) =>
+        const job = (
+          files: ReadonlyArray<string>,
+          index: number,
+          total: number,
+          ms: number,
+          until?: number,
+        ) =>
           Effect.gen(function* () {
             const mine = { tests: [] as Array<TestRow>, attempts: 0 };
 
@@ -5440,6 +5450,7 @@ export const layerCore = Layer.effectContext(
                 ),
               {
                 since,
+                ...(until === undefined ? {} : { until }),
                 expected: ms,
                 here: task.offload === false,
                 systems: task.systems ?? [],
@@ -5484,6 +5495,8 @@ export const layerCore = Layer.effectContext(
             count + 1,
             count,
             failing.reduce((sum, f) => sum + duration(f), 0),
+            // Agents get their time again: files that failed here, such as on a slow host, may pass there.
+            Date.now() + Duration.toMillis(agentsFirst),
           );
 
           for (const [file, o] of stopped(retry.r) ? [] : outcomes(retry)) {
