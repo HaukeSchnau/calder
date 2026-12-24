@@ -870,7 +870,9 @@ calder hosts                           # the hosts agents deploy, whether each o
                                      # from an agent too old to say, or "never reported", whether it runs
                                      # its newest promotion ("runs fleet-12") or since when it hasn't
                                      # ("behind fleet-12 for 3m"), and the last switch its reconciler
-                                     # started, and how it ended
+                                     # started, and how it ended. Then what each
+                                     # agent's jobs reserved of its memory, by whom, and which waiting job
+                                     # it keeps room for
 calder status <run>                    # a run's steps, how long each waited for a slot and ran, what waiting
                                      # ones wait for, why failed ones failed, and links to outputs
 calder logs <run> [step] [-f] [--all]  # a step's output, or every step's with its name in front; of a failed

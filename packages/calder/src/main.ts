@@ -687,10 +687,12 @@ const hosts = Command.make("hosts", { url }, ({ url }) =>
 
     for (const line of Cli.table(overview.hosts.map((h) => Cli.hostRow(h, now))))
       yield* Console.log(line);
+
+    for (const r of overview.reservations ?? []) yield* Console.log(Cli.reservationLine(r));
   }).pipe(Effect.scoped, Effect.provide(Remote.layer(url))),
 ).pipe(
   Command.withDescription(
-    "List the hosts agents deploy with their agent, the system each runs and boots, when its agent reported it, whether it runs its newest promotion or since when it hasn't, and its last switch",
+    "List the hosts agents deploy with their agent, the system each runs and boots, when its agent reported it, whether it runs its newest promotion or since when it hasn't, and its last switch; then what each agent's jobs reserved of its memory, and which waiting job it keeps room for",
   ),
 );
 

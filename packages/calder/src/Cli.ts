@@ -195,6 +195,27 @@ export const hostRow = (h: Domain.HostState, now: number) => [
   lastSwitch(h.apply, now),
 ];
 
+const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+
+/** What keeps an agent's memory from its next job, in one line. */
+export const reservationLine = (r: NonNullable<Domain.Overview["reservations"]>[number]) => {
+  const list = (some: typeof r.by) => some.map((s) => `${s.what} ${gib(s.bytes)}`).join(", ");
+  const total = r.by.reduce((sum, s) => sum + s.bytes, 0);
+
+  const memory =
+    r.free === null
+      ? "its host's free memory unknown"
+      : r.live
+        ? `${gib(r.free)} free on its host past its headroom`
+        : `may hold ${gib(r.free)}`;
+
+  return [
+    `${r.agent}'s jobs: ${memory}, ${gib(total)} reserved`,
+    ...(r.by.length === 0 ? [] : [` by ${list(r.by)}`]),
+    ...(r.waiting.length === 0 ? [] : [`; keeps room for ${list(r.waiting)}`]),
+  ].join("");
+};
+
 /** A duration for people: `12 s`, `1m 52s`. */
 export const took = (ms: number) => {
   const s = Math.max(0, Math.round(ms / 1000));
