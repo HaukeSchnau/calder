@@ -454,7 +454,7 @@ export const evaluate = (job: StepJob, what: NonNullable<StepJob["evaluate"]>) =
           derivation(b.attr) === null ? [] : [{ name: b.name, drv: derivation(b.attr)!.drv }],
         ),
       ],
-      stream.closures,
+      stream.graph,
     );
 
     const result = {
@@ -518,9 +518,9 @@ const streaming = (what: NonNullable<StepJob["evaluate"]>) =>
   Effect.gen(function* () {
     const self = yield* Job;
     const landed = yield* Queue.unbounded<readonly [string, Resolve.Derivation] | "ended">();
-    /** Derivations it pushed that the controller holds roots of, and the closures it found uses from. */
+    /** Derivations it pushed that the controller holds roots of, and the references it found uses from. */
     const pushed = new Set<string>();
-    const closures = new Map<string, ReadonlySet<string>>();
+    const graph = new Map<string, ReadonlyArray<string>>();
     const known = [...what.planned];
     /** The derivations it reported, by build: an edge to one names it again (Runs `applyEvaluated`). */
     const given = new Map<string, Resolve.Derivation>();
@@ -539,7 +539,7 @@ const streaming = (what: NonNullable<StepJob["evaluate"]>) =>
         if (!sent.ok) return yield* Effect.fail(`pushing them failed: ${sent.message}`);
         known.push(...builds.map((b) => ({ name: b.name, drv: b.derivation.drv })));
         builds.forEach((b) => given.set(b.name, b.derivation));
-        const uses = yield* Resolve.buildEdges(known, closures);
+        const uses = yield* Resolve.buildEdges(known, graph);
         const used = builds.flatMap((b) => uses.get(b.name) ?? []);
 
         const held = yield* reconnecting(
@@ -592,7 +592,7 @@ const streaming = (what: NonNullable<StepJob["evaluate"]>) =>
         Effect.andThen(Fiber.join(reporting)),
         Effect.as(pushed as ReadonlySet<string>),
       ),
-      closures,
+      graph,
     };
   });
 
