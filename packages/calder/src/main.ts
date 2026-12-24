@@ -482,13 +482,9 @@ const trigger = Command.make(
       Flag.withSchema(Schema.fromJsonString(Event.Manual.fields.inputs)),
       Flag.optional,
     ),
-    background: Flag.Boolean("background").pipe(
-      Flag.withDescription("Start the run and return"),
-      Flag.withDefault(false),
-    ),
     url,
   },
-  ({ project, branch, schedule, inputs, background, url }) =>
+  ({ project, branch, schedule, inputs, url }) =>
     Effect.gen(function* () {
       const client = yield* Remote.client;
 
@@ -499,7 +495,6 @@ const trigger = Command.make(
         ...Option.match(inputs, { onNone: () => ({}), onSome: (i) => ({ inputs: i }) }),
       });
 
-      if (background) return yield* Console.log(`${run.id} started`);
       const ended = yield* Cli.follow(client, run);
 
       if (ended.status !== "passed")
@@ -507,7 +502,7 @@ const trigger = Command.make(
     }).pipe(Effect.scoped, Effect.provide(Remote.layer(url))),
 ).pipe(
   Command.withDescription(
-    "Run a branch head, a schedule or manual inputs on the controller and follow it until it ends, unless it is to run in the background",
+    "Run a branch head, a schedule or manual inputs on the controller and follow it until it ends",
   ),
 );
 

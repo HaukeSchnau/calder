@@ -20,6 +20,40 @@ const migrate = (upTo: string) =>
     table: "calder_migrations",
   }).pipe(Effect.orDie);
 
+/** Each `table.column` with its type, and `required` if an insert has to name it. */
+const columns = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  const rows = yield* sql<{ id: string; is: string }>`select t.name || '.' || c.name as id,
+      c.type || iif(c."notnull" and c.dflt_value is null, ' required', '') as "is"
+    from pragma_table_list t join pragma_table_info(t.name) c where t.schema = 'main' and t.type = 'table'`;
+
+  return new Map(rows.map((row) => [row.id, row.is]));
+});
+
+/** What each migration changed that the version before it uses. */
+const changed = Effect.gen(function* () {
+  const found: Array<string> = [];
+  let before = new Map<string, string>();
+
+  for (const name of Object.keys(migrations)) {
+    yield* migrate(name);
+    const after = yield* columns;
+    const tables = new Set([...before.keys()].map((id) => id.split(".")[0]));
+
+    for (const [id, was] of before)
+      if (after.get(id) !== was)
+        found.push(`${name}: ${id} was ${was}, is ${after.get(id) ?? "gone"}`);
+
+    for (const [id, is] of after)
+      if (!before.has(id) && tables.has(id.split(".")[0]) && is.endsWith("required"))
+        found.push(`${name}: ${id} is new and required`);
+    before = after;
+  }
+
+  return found;
+});
+
 describe("migrations", () => {
   // The migrator drops names without a number and runs only migrations numbered above the last one
   // applied (0 on a new database), so an unnumbered migration, or one added below the newest, never runs and
@@ -32,6 +66,22 @@ describe("migrations", () => {
     const outOfOrder = names.filter((_, i) => numbers[i]! <= (numbers[i - 1] ?? 0));
     expect(outOfOrder).toEqual([]);
   });
+
+  // srv-2 goes back to the version before when a new controller doesn't come up, onto the database the new one
+  // migrated. So drop, rename or retype only what the version before no longer uses, and then name it here.
+  it.effect("only add to what the version before uses", () =>
+    Effect.gen(function* () {
+      expect(yield* changed).toEqual([
+        "0026_run_plans: runs.plan was TEXT, is gone",
+        "0049_comment_ids: comments.comment_id was INTEGER required, is TEXT required",
+        "0049_comment_ids: shipments.comment_id was INTEGER required, is TEXT required",
+      ]);
+    }).pipe(
+      Effect.provide(
+        Layer.effect(SqlClient.SqlClient)(client).pipe(Layer.provide(Reactivity.layer)),
+      ),
+    ),
+  );
 
   it.effect("0026 moves each run's plan out of runs and keeps it", () =>
     Effect.gen(function* () {

@@ -4,16 +4,14 @@ The README explains how Calder works. These are the traps agents walked into any
 
 ## Three ways to hurt yourself
 
-1. **Calling a merged change live, or merging one that isn't ready to be.** A merge goes to production by itself:
-   main's step `go-live` has fleet bump its `flake.lock` in a pull request that merges once fleet's checks pass
-   (fleet's `services/calder/README.md`). Expect half an hour to an hour, and more when `nix/modules` changed, which
-   rebuilds every host. One bump goes at a time. Fleet's main run then restarts the controller as it switches
-   srv-2, and agents move to the new build only after it. A restart takes
+1. **Calling a merged change live, or merging one that isn't ready to be.** A merge goes to production by itself,
+   in about an hour: every 20 minutes fleet moves its `flake.lock` to main's newest commit that passed, in a pull
+   request that merges once fleet's checks pass (fleet's `services/calder/README.md`). A change that needs one in
+   fleet, such as a new option, fails there until a pull request bumps `calder` and `calder-controller` with it.
+   Fleet's main run restarts the controller as it switches srv-2, and agents move to the
+   new build only after it. A restart takes
    over the plans, actions and agents' jobs that run, but a push's plan that only reads ci.ts, the nightly audit
-   and merges' generate jobs start over, and a deploy whose agent stays away for 30 minutes is lost. srv-2 goes
-   back when the controller doesn't come up, onto the database the new one migrated, so a migration may only add:
-   drop or rename what the version before reads in a later one. A change that needs one in fleet, such as a
-   new option, waits red until a pull request there bumps `calder` and `calder-controller` with it. A restart by
+   and merges' generate jobs start over, and a deploy whose agent stays away for 30 minutes is lost. A restart by
    hand for a security fix that can't wait still needs a window from Hauke. Before you call a change live, read
    the controller's pid on srv-2 with `systemctl show calder -p MainPID --value` and check that its
    `/proc/<pid>/cmdline` names the store path in `systemctl show calder -p ExecStart --value`.
