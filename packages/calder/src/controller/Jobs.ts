@@ -30,7 +30,7 @@ import { groupId } from "#/Groups.ts";
 import { sha256 } from "#/Keys.ts";
 import * as MemoryNeed from "#/MemoryNeed.ts";
 import type { Job, JobEvent, JobResult, Pool } from "#/Protocol.ts";
-import { compatibility, sandboxed, Unauthorized } from "#/Protocol.ts";
+import { appAttr, compatibility, sandboxed, Unauthorized } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
 import { Agents, type Placement } from "./Agents.ts";
 import type * as Slots from "./Slots.ts";
@@ -57,11 +57,11 @@ export interface Lease {
   readonly systems?: ReadonlyArray<string>;
 }
 
-/** How many attributes an evaluation evaluates: its builds', or the audit's records'. */
+/** How many attributes an evaluation evaluates together: its builds', or the audit's records' but the app's. */
 const attributes = (spec: Job) =>
   spec._tag !== "Step" || spec.evaluate === undefined
     ? 0
-    : (spec.evaluate.audit?.evaluations.length ??
+    : (spec.evaluate.audit?.evaluations.filter((e) => e.attr !== appAttr).length ??
       new Set(spec.evaluate.builds.map((b) => b.attr)).size);
 
 export interface ActiveJob {
