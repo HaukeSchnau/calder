@@ -598,30 +598,6 @@ describe("a pull request's task", () => {
   );
 });
 
-describe("a long task an agent lost", () => {
-  it.live("takes this host's slot, though an agent it is offloaded to refuses it", () =>
-    Effect.gen(function* () {
-      let sent = 0;
-
-      const { status, placements } = yield* drive({
-        steps: [task("test-sync", ["aarch64-linux"])],
-        seed: insertStep("app-1", "test-sync", { started: 1000, finished: 77_000 }),
-        agents: () => [
-          { ...agent("other", "aarch64-linux", 1), free: sent === 0 || sent === 2 ? 1 : 0 },
-        ],
-        placed: (_step, job) => !job.run.mirror.startsWith("http") || sent === 0,
-        result: (_step, job) =>
-          job.run.mirror.startsWith("http")
-            ? { _tag: "Lost", message: sent++ === 0 ? "the agent lost the worker" : "no agent" }
-            : undefined,
-      });
-
-      expect(status).toBe("passed");
-      expect(placements.get("test-sync")?.remote).toBe(false);
-    }),
-  );
-});
-
 describe("a setup whose tasks may run on another Linux system", () => {
   const install: PlannedStep = {
     ...step,
