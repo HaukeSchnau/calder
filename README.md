@@ -863,6 +863,7 @@ calder plan [dir] --event push:main    # what push[:branch], pr[:n], check[:ref]
 calder check [dir]                     # runs the working copy (jj or git) like a pull request, before pushing
 calder trigger <project> [--branch b]  # runs a branch head on the controller, follows it, and exits 1 unless
   [--inputs '{"release":"ios"}']     # it passes; with --inputs a manual run of the On.manual rules they match
+                                     # instead; --background starts the run and returns
 calder runs [project] [--limit n]      # recent runs with their status (and failed steps, also of running runs,
                                      # and the away hosts a run only waits for), event, commit and age
 calder projects                        # the projects, the latest run of each default branch, and how far a
