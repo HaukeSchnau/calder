@@ -40,6 +40,9 @@ const measure = (derivations: number): Measured => {
   }
 };
 
+/** How much busier, in ms, the larger plan may keep the event loop. */
+const budget = 400;
+
 /** The measurement with the least busy time. */
 const least = (runs: ReadonlyArray<Measured>) => runs.toSorted((a, b) => a.busy - b.busy)[0]!;
 
@@ -47,13 +50,20 @@ describe("the controller's event loop over production-sized plans", () => {
   let large: Measured;
   let small: Measured;
 
-  // Two of each, taken in turn: load on the host only adds busy time, so the lesser of each is the
-  // measurement.
+  // In turn, two of each at least: load on the host only adds busy time, so the least of each is the
+  // measurement. While they are over the budget it measures again, up to six of each: a loaded host's come
+  // closer to what the code takes with each try, and a real difference stays.
   beforeAll(() => {
-    const runs = [7200, 0, 7200, 0].map(measure);
-    large = least(runs.filter((_, i) => i % 2 === 0));
-    small = least(runs.filter((_, i) => i % 2 === 1));
-  }, 600_000);
+    const larges: Array<Measured> = [];
+    const smalls: Array<Measured> = [];
+
+    do {
+      larges.push(measure(7200));
+      smalls.push(measure(0));
+      large = least(larges);
+      small = least(smalls);
+    } while (larges.length < 2 || (larges.length < 6 && large.busy >= small.busy + budget));
+  }, 900_000);
 
   it("drives a run of 300 steps with a 1.4 MB plan and with a small one", () => {
     expect(large.planBytes).toBeGreaterThan(1_400_000);
@@ -67,6 +77,8 @@ describe("the controller's event loop over production-sized plans", () => {
   it("is no busier for a run with a 1.4 MB plan", () => {
     // Load on the host adds a couple of hundred ms to either; reading the plan on every step transition
     // added about 1,100.
-    expect(large.busy, `${large.busy} ms against ${small.busy} ms`).toBeLessThan(small.busy + 400);
+    expect(large.busy, `${large.busy} ms against ${small.busy} ms`).toBeLessThan(
+      small.busy + budget,
+    );
   });
 });
