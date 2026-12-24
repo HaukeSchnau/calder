@@ -598,6 +598,30 @@ describe("a pull request's task", () => {
   );
 });
 
+describe("a long task an agent lost", () => {
+  it.live("takes this host's slot, though an agent it is offloaded to refuses it", () =>
+    Effect.gen(function* () {
+      let sent = 0;
+
+      const { status, placements } = yield* drive({
+        steps: [task("test-sync", ["aarch64-linux"])],
+        seed: insertStep("app-1", "test-sync", { started: 1000, finished: 77_000 }),
+        agents: () => [
+          { ...agent("other", "aarch64-linux", 1), free: sent === 0 || sent === 2 ? 1 : 0 },
+        ],
+        placed: (_step, job) => !job.run.mirror.startsWith("http") || sent === 0,
+        result: (_step, job) =>
+          job.run.mirror.startsWith("http")
+            ? { _tag: "Lost", message: sent++ === 0 ? "the agent lost the worker" : "no agent" }
+            : undefined,
+      });
+
+      expect(status).toBe("passed");
+      expect(placements.get("test-sync")?.remote).toBe(false);
+    }),
+  );
+});
+
 describe("a setup whose tasks may run on another Linux system", () => {
   const install: PlannedStep = {
     ...step,
@@ -626,6 +650,31 @@ describe("a setup whose tasks may run on another Linux system", () => {
         systems: ["aarch64-linux"],
       });
       expect(prefers.get("test")).toEqual(["agent"]);
+    }),
+  );
+
+  it.live("runs once more here after it failed on an agent, also one it waited for", () =>
+    Effect.gen(function* () {
+      const real = Date.now.bind(Date);
+      let later = 0;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => real() + later);
+
+      const { status, placements } = yield* drive({
+        steps: [install, { ...task("test"), needs: ["install"] }],
+        seed: insertStep("app-1", "install", { started: 1000, finished: 121_000 }),
+        agents: () => [{ ...agent("m1-linux", "aarch64-linux", 1, true), free: 0 }],
+        meanwhile: Effect.sleep("200 millis").pipe(
+          Effect.andThen(Effect.sync(() => (later = 21 * 60_000))),
+        ),
+        value,
+        result: (name, job) =>
+          name === "install" && job.run.mirror.startsWith("http")
+            ? { _tag: "Failed", error: null, tag: "TaskFailed", message: "exit code 1", key: null }
+            : undefined,
+      }).pipe(Effect.ensuring(Effect.sync(() => clock.mockRestore())));
+
+      expect(status).toBe("passed");
+      expect(placements.get("install")?.remote).toBe(false);
     }),
   );
 

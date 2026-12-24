@@ -2021,9 +2021,13 @@ export const layerCore = Layer.effectContext(
         // Every attempt keeps its place in the queues: the job waited its turn already.
         // After a restart too, by the step's own stamp.
         const since = options.since ?? row.queued_at ?? Date.now();
-        const long = (options.expected ?? 0) > Duration.toMillis(longestHere);
 
-        const runs = (first: Placement) =>
+        // Critical work takes this host's slot at once (Slots `away`).
+        const long =
+          Rows.spec(row).critical !== true &&
+          (options.expected ?? 0) > Duration.toMillis(longestHere);
+
+        const runs = (first: Placement, joins = long) =>
           Effect.gen(function* () {
             let placement = first;
             let r = yield* attempt(placement, since);
@@ -2044,7 +2048,7 @@ export const layerCore = Layer.effectContext(
                 placement.until,
                 options.urgent,
                 options.agents,
-                long,
+                joins,
               );
               r = yield* attempt(placement, since);
             }
@@ -2133,6 +2137,8 @@ export const layerCore = Layer.effectContext(
                 undefined,
                 options.agents,
               ),
+              // It may run here at once, so an agent that keeps losing it can't end it.
+              false,
             ));
             continue;
           }
@@ -2144,7 +2150,9 @@ export const layerCore = Layer.effectContext(
           // One larger than this host's jobs may hold would only swap here, and one for agents only can't run here.
           const there =
             ((placement.remote && result._tag === "Died" && !local) ||
-              (options.setup === true && placement.offload && result._tag === "Failed")) &&
+              (options.setup === true &&
+                (placement.offload || placement.gone !== undefined) &&
+                result._tag === "Failed")) &&
             fitsHere(memory) &&
             options.agents !== true;
 
@@ -4227,6 +4235,11 @@ export const layerCore = Layer.effectContext(
 
           if (held !== undefined) return yield* settle(run, held, { status: "blocked" });
 
+          let asked: number | undefined;
+
+          /** When the build's first job asked for a slot, whose place its retries keep (Slots `since`). */
+          const since = () => (asked ??= Date.now());
+
           const here = (): Effect.Effect<Executed> =>
             Effect.gen(function* () {
               return yield* execute(
@@ -4273,6 +4286,7 @@ export const layerCore = Layer.effectContext(
                         ),
                       }),
                   ...(build.reserve === undefined ? {} : { reserve: build.reserve }),
+                  since: since(),
                 },
                 collect,
               );
@@ -4303,6 +4317,7 @@ export const layerCore = Layer.effectContext(
                 platform: system ?? config.system,
                 build: derivation,
                 offload,
+                since: since(),
                 flies: derivation,
                 // Only a build its agent can take: one of the same pool.
                 stops: stopsBuild(run.project, derivation, () =>
