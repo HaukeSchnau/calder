@@ -410,6 +410,14 @@ export const handlers = UiRpcs.toLayer(
           const running = jobs.active();
           const usage = agents.usage();
 
+          const named = (id: string) => {
+            const spec = jobs.get(id)?.spec;
+
+            return spec?._tag === "Step"
+              ? `${spec.run.id} ${spec.evaluate === undefined ? spec.step : "evaluation"}${spec.shard === null ? "" : ` #${spec.shard.index}`}`
+              : `job ${id}`;
+          };
+
           return {
             seq,
             host: config.host,
@@ -427,6 +435,21 @@ export const handlers = UiRpcs.toLayer(
               buildsMax: config.jobs.slots.builds,
             },
             agents: usage,
+            reservations: (yield* agents.reservations).map((r) => ({
+              agent: r.agent,
+              live: r.live,
+              free: r.free,
+              by: [
+                ...r.jobs.map((j) => ({ what: named(j.job), bytes: j.bytes })),
+                ...r.holds.filter((h) => h.granted).map((h) => ({ what: h.label, bytes: h.bytes })),
+              ],
+              waiting: [
+                ...r.holds
+                  .filter((h) => !h.granted)
+                  .map((h) => ({ what: h.label, bytes: h.bytes })),
+                ...(r.drain === null ? [] : [{ what: named(r.drain.job), bytes: r.drain.bytes }]),
+              ],
+            })),
             hosts: Hosts.view(
               config.agents?.deploys ?? {},
               yield* db(Hosts.list),

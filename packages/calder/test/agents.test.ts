@@ -2900,6 +2900,32 @@ describe("an agent that admits by its host's memory", () => {
     }),
   );
 
+  it.effect("says who reserved an agent's memory and which waiting job it keeps room for", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      yield* connect(agents, devHauke({ free: 6 * GiB, pressure: 0 }));
+      yield* job(agents, "a", 4 * GiB);
+      yield* ticks;
+      yield* job(agents, "b", 5 * GiB);
+      yield* job(agents, "c", 1 * GiB);
+      yield* ticks;
+      expect(yield* agents.reservations).toEqual([
+        {
+          agent: "dev-hauke-tasks",
+          live: true,
+          free: 6 * GiB,
+          jobs: [{ job: "a", bytes: 4 * GiB }],
+          holds: [],
+          drain: { job: "b", bytes: 5 * GiB },
+        },
+      ]);
+
+      // What the host said counts only while it is recent, though nothing was assigned since.
+      yield* later(HostMemory.freshFor + 1000);
+      expect((yield* agents.reservations)[0]?.free).toBeNull();
+    }),
+  );
+
   it.effect("gives an evaluation more evaluators only from room no other job waits for", () =>
     Effect.gen(function* () {
       const alone = Agents.make("key", 1);

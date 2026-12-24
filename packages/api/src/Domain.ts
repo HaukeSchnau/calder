@@ -574,6 +574,22 @@ export const Overview = Schema.Struct({
       ),
     }),
   ),
+  /**
+   * What keeps each agent's memory from its next job: the bytes its host has free past its headroom (`live`,
+   * null while unknown) or its jobs may fill, who reserved how much of them, and what waits for room it
+   * keeps. Older controllers send none.
+   */
+  reservations: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        agent: Schema.String,
+        live: Schema.Boolean,
+        free: Schema.NullOr(Schema.Number),
+        by: Schema.Array(Schema.Struct({ what: Schema.String, bytes: Schema.Number })),
+        waiting: Schema.Array(Schema.Struct({ what: Schema.String, bytes: Schema.Number })),
+      }),
+    ),
+  ),
   /** The hosts agents deploy, by name. Older controllers send none. */
   hosts: Schema.optional(Schema.Array(HostState)),
 });
