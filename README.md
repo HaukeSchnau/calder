@@ -719,13 +719,47 @@ Mac, where React Native's Hermes compiler runs, and `Expo.publishUpdate` publish
 channel with the app's own `eas` (eas-cli in its devDependencies, so the lockfile pins it) on every run, after
 checking that its host resolves the runtime versions CI did. Only eas gets the Expo token. The publish warns
 when a reverted native change sends the update to an older runtime version, which builds of the newer one never
-load. Its value is each platform's update. `Expo.playPromote` releases one build, named by its versionCode (a
-number, or a step whose value is one), to a Play track, to everyone or to a `rollout` share; unlike `gplay
-promote`, which copies whatever another track holds at the time, a newer upload in between never goes out in
-its place. Another channel's upload can replace its open edit, so it tries once more after any failure but
-the Console's review-state refusal.
+load. Its value is each platform's update.
 
-The publish, the store builds and the promotion each hold a deploy lease named after the step,
+A production channel gives the same steps its own names, `env`, app id and bundle id, and then moves one build, named
+by its number, through review and rollout. Each step reads the store before it writes, so a run that died halfway
+can start again without a second version, a second submission or a wider rollout. Exit code 6 says that a person has
+to act in the store first, and Calder doesn't retry it.
+
+| Step                                                       | What it does                                                                                                                                                                                           |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `Expo.testflight` with `group`, `bundleId`, `entitlements` | Builds only for that bundle id, uploads only an app signed with those entitlements, and adds the build to that internal group, which must not have access to all builds. Its value is the build number |
+| `Expo.playBuild`                                           | Builds as `playInternal` does, for any `track`, with a `rollout` share or as a `draft`, and `releaseNotes` by locale. Its value is the versionCode                                                     |
+| `Expo.appStoreSubmit`                                      | Creates the build's App Store version if it is missing, writes the release and review notes, attaches the build and submits it, to be released by hand and in phases                                   |
+| `Expo.appStoreRelease`                                     | Releases the approved version in phases                                                                                                                                                                |
+| `Expo.playPromote`                                         | Releases a build to a track, to everyone or to a `rollout` share, or widens its rollout. `gplay promote` copies whatever another track holds at the time; this never sends out a newer upload instead  |
+| `Expo.appStorePause`, `Expo.playHalt`                      | Stop a rollout, read the store again and fail while it goes on. With nothing to stop they pass and say so                                                                                              |
+
+The two stops hold no lease, since Calder skips a step with one once its branch moved on. After a stop,
+`appStoreRelease` and `playPromote` fail until a step says `resume: true`. Play refuses a commit that raced a halt.
+App Store Connect has no such check, and it can't pause a version before its release: a pause that comes between
+`appStoreRelease`'s last read and its release has to run again. A commit to Play, also another channel's upload,
+takes the app's changes that are in review back and submits them anew.
+
+```ts
+const store = { appId: "1234567890", appStoreConnect };
+const build = Expo.testflight({
+  ...store,
+  name: "testflight-prod",
+  runtime: prodIos,
+  env: prodEnv,
+  bundleId: "dev.example.hop",
+  entitlements: { "keychain-access-groups": ["TEAM42.dev.example.shared"] },
+  group: "Release",
+});
+const submit = Expo.appStoreSubmit({
+  ...store,
+  build,
+  releaseNotes: { "de-DE": "release-notes/de-DE.txt" },
+});
+```
+
+The publish, the store builds, `appStoreSubmit`, `appStoreRelease` and `playPromote` each hold a deploy lease named after the step,
 `<project>#<name>`, such as `#ota-production`, `#testflight` and `#play`, so a second channel's steps, which take
 other names (`name: "testflight-prod"`), never wait for the first's: each runs one at a time, a newer run's replaces an older one's that still waits, and a run whose branch moved on
 skips it, so an older commit never ships last. None of them waits for the project's environment deploys or holds

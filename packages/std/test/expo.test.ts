@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Calder, Cmd, cmd, Event, Files, Flake, On, Secret, Step, Task } from "@calder-ci/core";
+import { Calder, Cmd, Event, Files, Flake, On, Secret, Step } from "@calder-ci/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { spawnSync } from "node:child_process";
@@ -40,8 +40,12 @@ interface World {
   readonly pass?: number;
   /** How gplay exits, 0 unless given. */
   readonly gplay?: number;
-  /** How many of gplay's `edits commit` fail before one passes, and with which exit code. */
-  readonly commits?: { readonly fails: number; readonly exit: number };
+  /** The app's TestFlight groups, by their attributes. */
+  readonly groups?: ReadonlyArray<object>;
+  /** The signed app's entitlements. */
+  readonly entitlements?: object;
+  /** The track's releases, as `gplay tracks releases list` prints them. */
+  readonly releases?: ReadonlyArray<object>;
   /** The CMake versions in the Android SDK, 3.22.1 unless given. */
   readonly cmakes?: ReadonlyArray<string>;
 }
@@ -81,17 +85,17 @@ else
   cp "$(echo "$@" | sed 's/.*-exportOptionsPlist \\([^ ]*\\).*/\\1/')" "$FAKE/export.plist"
 fi`,
   asc: `echo "$ASC_KEY_ID $ASC_ISSUER_ID $(cat "$ASC_PRIVATE_KEY_PATH")" > "$FAKE/asc-auth"
-if [ "$1" = versions ]; then cat "$FAKE/versions.json"; fi`,
+case "$1 $2" in
+  "versions list") cat "$FAKE/versions.json" ;;
+  "testflight groups") cat "$FAKE/groups.json" ;;
+esac`,
+  codesign: `cat "$FAKE/entitlements.json"`,
+  plutil: "cat",
   unzip: `cat "$FAKE/embedded-android"`,
   keytool: `echo "Owner: CN=upload"; echo "SHA256: AA:BB"`,
   gplay: `echo "$GPLAY_SERVICE_ACCOUNT_JSON" > "$FAKE/gplay-account"
-case "$1 $2" in
-  "edits create") echo '{"id":"edit-7","expiryTimeSeconds":"1765500000"}'; exit ;;
-  "edits delete") echo "Error: edit not found" >&2; exit 3 ;;
-  "edits commit")
-    left=$(cat "$FAKE/commit-fails")
-    if [ "$left" -gt 0 ]; then echo $((left - 1)) > "$FAKE/commit-fails"; echo "Error: commit refused" >&2; exit "$(cat "$FAKE/commit-exit")"; fi ;;
-esac
+if [ "$1 $2" = "tracks releases" ]; then cat "$FAKE/releases.json"; exit; fi
+for arg in "$@"; do case "$arg" in @*) cp "\${arg#@}" "$FAKE/notes.json" ;; esac; done
 exit "$(cat "$FAKE/gplay-exit")"`,
   git: `echo "feat: a change"`,
   "calder-pass": `exit "$(cat "$FAKE/pass-exit")"`,
@@ -188,8 +192,13 @@ const run = (
   writeFileSync(join(fake, "embedded-ios"), world.embedded?.ios ?? "rv-ios");
   writeFileSync(join(fake, "embedded-android"), world.embedded?.android ?? "rv-android");
   writeFileSync(join(fake, "gplay-exit"), String(world.gplay ?? 0));
-  writeFileSync(join(fake, "commit-fails"), String(world.commits?.fails ?? 0));
-  writeFileSync(join(fake, "commit-exit"), String(world.commits?.exit ?? 1));
+  writeFileSync(
+    join(fake, "groups.json"),
+    JSON.stringify({ data: (world.groups ?? []).map((attributes) => ({ attributes })) }),
+  );
+  writeFileSync(join(fake, "entitlements.json"), JSON.stringify(world.entitlements ?? {}));
+  writeFileSync(join(fake, "releases.json"), JSON.stringify({ releases: world.releases }));
+  writeFileSync(join(repo, "de.txt"), "Neue Stundenpläne\n");
   writeFileSync(join(fake, "pass-exit"), String(world.pass ?? 0));
   writeFileSync(
     join(fake, "versions.json"),
@@ -236,6 +245,7 @@ const run = (
       // A host's own JDK would run its real keytool on the stand-in bundle instead of the stand-in.
       JAVA_HOME: "",
       ANDROID_HOME: join(fake, "sdk"),
+      CALDER_REVISION: "0123456789abcdef0123456789abcdef01234567",
       FAKE: fake,
       REPO: repo,
     },
@@ -564,6 +574,144 @@ describe("Expo.testflight", scripts, () => {
   });
 });
 
+describe("Expo.testflight for a channel", scripts, () => {
+  const options = {
+    name: "testflight-prod",
+    runtime: ios,
+    appId: "456",
+    appStoreConnect,
+    group: "Release",
+    bundleId: "dev.example.hop",
+    entitlements: { "keychain-access-groups": ["TEAM42.shared"], "aps-environment": "production" },
+  } as const;
+
+  const step = Expo.testflight(options);
+  const groups = [{ name: "Release", isInternalGroup: true }];
+
+  const entitlements = {
+    "aps-environment": "production",
+    "keychain-access-groups": ["TEAM42.dev.example.hop", "TEAM42.shared"],
+  };
+
+  it("adds the build to its group once Apple processed it, and its value is the build number", () => {
+    const ran = run(step, { values, world: { groups, entitlements } });
+    expect(ran.status).toBe(0);
+    const build = /build (\d+) of 1\.2\.0/.exec(ran.stdout)![1]!;
+    expect(ran.calls.at(-2)).toContain(
+      `asc / builds wait --app 456 --version 1.2.0 --build-number ${build}`,
+    );
+    expect(ran.calls.at(-1)).toBe(
+      `asc / builds add-groups --app 456 --version 1.2.0 --build-number ${build} --platform IOS --group Release`,
+    );
+    const value = task(step).value!;
+    expect(Schema.decodeUnknownSync(value.schema)(JSON.parse(ran.read(value.path)!))).toBe(build);
+    expect(task(step).lease).toBe("testflight-prod");
+  });
+
+  it("builds nothing for a group that doesn't exist, is external or gets every channel's builds", () => {
+    for (const [group, problem] of [
+      [{ name: "Beta", isInternalGroup: true }, "app 456 has no such group"],
+      [{ name: "Release" }, "it is external"],
+      [
+        { name: "Release", isInternalGroup: true, hasAccessToAllBuilds: true },
+        "access to all builds",
+      ],
+    ] as const) {
+      const ran = run(step, { values, world: { groups: [group], entitlements } });
+      expect(ran.status).toBe(1);
+      expect(ran.stderr).toContain(problem);
+      expect(ran.calls.some((call) => call.startsWith("xcodebuild"))).toBe(false);
+    }
+  });
+
+  it("builds nothing for another bundle id than the channel's", () => {
+    const other = Expo.testflight({ ...options, bundleId: "dev.example.legacy" });
+    const ran = run(other, { values, world: { groups, entitlements } });
+    expect(ran.status).toBe(1);
+    expect(ran.stderr).toContain(
+      "bundle id is dev.example.hop, but this channel ships dev.example.legacy",
+    );
+    expect(ran.calls.some((call) => call.startsWith("xcodebuild"))).toBe(false);
+  });
+
+  it("uploads nothing when the signed app lacks an entitlement", () => {
+    for (const signed of [
+      {},
+      { ...entitlements, "keychain-access-groups": ["TEAM42.dev.example.hop"] },
+    ]) {
+      const ran = run(step, { values, world: { groups, entitlements: signed } });
+      expect(ran.status).toBe(1);
+      expect(ran.stderr).toContain(`but the channel needs ["TEAM42.shared"]`);
+      expect(ran.calls.some((call) => call.includes("-exportArchive"))).toBe(false);
+    }
+  });
+});
+
+describe("Expo.playBuild", scripts, () => {
+  const options = {
+    runtime: android,
+    keystore: "keystore",
+    password: "password",
+    serviceAccount: "play",
+    track: "production",
+  };
+
+  const step = Expo.playBuild({ ...options, rollout: 0.2, releaseNotes: { "de-DE": "de.txt" } });
+
+  const valueOf = (ran: Ran) => {
+    const value = task(step).value!;
+
+    return Schema.decodeUnknownSync(value.schema)(JSON.parse(ran.read(value.path)!));
+  };
+
+  it("releases to the track's share of users with its notes, and its value is the versionCode", () => {
+    const ran = run(step, { values });
+    expect(ran.status).toBe(0);
+    expect(ran.calls.at(-1)).toMatch(
+      /^gplay \/ release --package dev\.example\.hop --track production --bundle \S+ --version-name 1\.2\.0 \(0123456789ab\) --rollout 0\.2 --release-notes @\S+\/notes\.json$/,
+    );
+    expect(ran.calls.at(-2)).toBe("calder-pass / ");
+    expect(JSON.parse(ran.read(".fake/notes.json")!)).toEqual([
+      { language: "de-DE", text: "Neue Stundenpläne" },
+    ]);
+    expect(valueOf(ran)).toBe(Number(/build (\d+) of/.exec(ran.stdout)![1]));
+    expect(step.name).toBe("play-production-build");
+    expect(task(step).lease).toBe("play-production-build");
+    expect(task(step).inputs).toEqual(Files.union(Files.of(), Files.of("de.txt")));
+  });
+
+  it("builds nothing when a run that died released this commit before", () => {
+    const releases = [
+      { releaseName: "1.2.0 (fedcba987654)", activeArtifacts: [{ versionCode: 7 }] },
+      { releaseName: "1.2.0 (0123456789ab)", activeArtifacts: [{ versionCode: 8 }] },
+    ];
+
+    const ran = run(step, { values, world: { releases } });
+    expect(ran.status).toBe(0);
+    expect(valueOf(ran)).toBe(8);
+    expect(ran.calls.some((call) => /^(gradlew|calder-pass|gplay \/ release)/.test(call))).toBe(
+      false,
+    );
+    const other = run(step, { values, world: { releases: releases.slice(0, 1) } });
+    expect(valueOf(other)).not.toBe(7);
+    expect(other.calls.at(-1)).toMatch(/^gplay \/ release /);
+  });
+
+  it("leaves a draft for playPromote, and can commit without sending it to review", () => {
+    const draft = Expo.playBuild({ ...options, status: "draft", changesNotSentForReview: true });
+    expect(run(draft, { values }).calls.at(-1)).toMatch(
+      /--version-name 1\.2\.0 \(0123456789ab\) --status draft --changes-not-sent-for-review$/,
+    );
+  });
+
+  it("refuses a rollout outside (0, 1] and one for a draft where the pipeline defines it", () => {
+    expect(() => Expo.playBuild({ ...options, rollout: 2 })).toThrow("rollout 2 is not above 0");
+    expect(() => Expo.playBuild({ ...options, rollout: 0.2, status: "draft" })).toThrow(
+      "a draft has no rollout",
+    );
+  });
+});
+
 describe("Expo.playInternal", scripts, () => {
   const options = {
     runtime: android,
@@ -727,144 +875,6 @@ describe("Expo.playInternal", scripts, () => {
       "UPLOAD_KEYSTORE",
       "UPLOAD_KEYSTORE_PASSWORD",
     ]);
-  });
-});
-
-describe("Expo.playPromote", scripts, () => {
-  const options = {
-    package: "dev.example.hop",
-    versionCode: 29950692,
-    track: "production",
-    serviceAccount: "play",
-  };
-
-  const step = Expo.playPromote(options);
-
-  it("releases the build it names to the track, to every user, in one edit", () => {
-    const ran = run(step);
-    expect(ran.status).toBe(0);
-    expect(ran.calls.filter((call) => call.startsWith("gplay"))).toEqual([
-      "gplay / edits create --package dev.example.hop --output json",
-      'gplay / tracks update --package dev.example.hop --edit edit-7 --track production --releases [{"versionCodes":["29950692"],"status":"completed"}]',
-      "gplay / edits commit --package dev.example.hop --edit edit-7",
-    ]);
-    expect(ran.read(".fake/gplay-account")).toBe(`${ran.repo}/.fake/secret-play`);
-  });
-
-  it("rolls out to a share of users, and commits without review when asked", () => {
-    const staged = Expo.playPromote({ ...options, rollout: 0.2, changesNotSentForReview: true });
-    const ran = run(staged);
-    expect(ran.status).toBe(0);
-    expect(ran.calls).toContain(
-      'gplay / tracks update --package dev.example.hop --edit edit-7 --track production --releases [{"versionCodes":["29950692"],"status":"inProgress","userFraction":0.2}]',
-    );
-    expect(ran.calls.at(-1)).toBe(
-      "gplay / edits commit --package dev.example.hop --edit edit-7 --changes-not-sent-for-review",
-    );
-  });
-
-  it.effect("takes the versionCode from a step's value, such as the run's input", () =>
-    Effect.gen(function* () {
-      const chosen = Task.make("version-code", {
-        run: cmd`true`,
-        value: { path: "code.json", schema: Schema.Number },
-      });
-
-      const promote = Expo.playPromote({ ...options, versionCode: chosen });
-      const ran = run(promote, { values: { "version-code": 31000000 } });
-      expect(ran.status).toBe(0);
-      expect(ran.calls.find((call) => call.includes("tracks update"))).toContain(
-        '"versionCodes":["31000000"]',
-      );
-
-      const plan = yield* Calder.plan(
-        Calder.project({ rules: [On.manual({}, [promote])] }),
-        Event.manual({}),
-      );
-
-      expect(plan.get("play-production")?.needs).toEqual(["version-code"]);
-    }),
-  );
-
-  it("refuses a versionCode that isn't a number before it opens an edit", () => {
-    const chosen = Task.make("version-code", {
-      run: cmd`true`,
-      value: { path: "code.json", schema: Schema.String },
-    });
-
-    const bad = run(Expo.playPromote({ ...options, versionCode: chosen }), {
-      values: { "version-code": "latest" },
-    });
-
-    expect(bad.status).not.toBe(0);
-    expect(bad.stderr).toContain('the versionCode to promote is "latest", not a number');
-    expect(bad.calls.some((call) => call.startsWith("gplay"))).toBe(false);
-  });
-
-  const gplayCalls = (ran: Ran) =>
-    ran.calls.filter((call) => call.startsWith("gplay")).map((call) => call.split(" ")[3]);
-
-  it("removes its edit when Play refuses the track, and fails with its noRetryCode", () => {
-    const ran = run(step, { world: { gplay: 6 } });
-    expect(ran.status).toBe(6);
-    expect(task(step).noRetryCode).toBe(6);
-    expect(ran.calls.at(-1)).toBe(
-      "gplay / edits delete --package dev.example.hop --edit edit-7 --confirm",
-    );
-    expect(ran.calls.some((call) => call.includes("edits commit"))).toBe(false);
-  });
-
-  it("fails at once with the Console's refusal of the commit, and removes its edit", () => {
-    const ran = run(step, { world: { commits: { fails: 1, exit: 6 } } });
-    expect(ran.status).toBe(6);
-    expect(gplayCalls(ran)).toEqual(["create", "update", "commit", "delete"]);
-    expect(ran.stderr.trim().split("\n").at(-1)).toBe("Error: commit refused");
-  });
-
-  it("tries once more when the commit fails otherwise, as when another edit replaced its own", () => {
-    const ran = run(step, { world: { commits: { fails: 1, exit: 1 } } });
-    expect(ran.status).toBe(0);
-    expect(gplayCalls(ran)).toEqual([
-      "create",
-      "update",
-      "commit",
-      "delete",
-      "create",
-      "update",
-      "commit",
-    ]);
-    const twice = run(step, { world: { commits: { fails: 2, exit: 1 } } });
-    expect(twice.status).toBe(1);
-    expect(gplayCalls(twice)).toEqual([
-      "create",
-      "update",
-      "commit",
-      "delete",
-      "create",
-      "update",
-      "commit",
-      "delete",
-    ]);
-  });
-
-  it("refuses a rollout outside (0, 1] where the pipeline defines it", () => {
-    expect(() => Expo.playPromote({ ...options, rollout: 0 })).toThrow(
-      "play-production: rollout 0 is not above 0 and at most 1",
-    );
-    expect(() => Expo.playPromote({ ...options, rollout: 1.5 })).toThrow("rollout 1.5");
-    expect(() => Expo.playPromote({ ...options, rollout: Number.NaN })).toThrow("rollout NaN");
-  });
-
-  it("runs every time on an agent with gplay, holding a lease named after it", () => {
-    const def = task(step);
-    expect(step.name).toBe("play-production");
-    expect(def.lease).toBe("play-production");
-    expect(def.reuse).toBe("never");
-    expect(def.platform).toBe("x86_64-linux");
-    expect(def.offload).toBe("always");
-    expect(def.inputs).toEqual(Files.of());
-    expect(Object.keys(def.secrets)).toEqual(["GPLAY_SERVICE_ACCOUNT_JSON"]);
-    expect(task(Expo.playPromote({ ...options, name: "play-release" })).lease).toBe("play-release");
   });
 });
 
