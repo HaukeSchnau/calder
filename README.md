@@ -397,7 +397,7 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   const drill = Deploy.trial({ host: "tower", system: broken, name: "drill-tower" });
   ```
 
-Steps wait for a slot of their kind: plans, builds, tasks and actions each have a number the controller's
+Steps wait for a slot of their kind: plans, builds' evaluations, builds, tasks and actions each have a number the controller's
 `jobs.slots` sets. The waiting step expected to finish soonest goes first, minus the time it has waited, in
 a project as across projects: a short step of a newer run passes a long step of an older one, and a long
 step goes once it has waited about as long as it is expected to take. A build that would wait is sized by

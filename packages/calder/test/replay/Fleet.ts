@@ -31,6 +31,8 @@ export interface Fleet {
   readonly slots: {
     /** Plans, and as many build evaluations apart from them (Runs.ts `evaluations`). */
     readonly plans: number;
+    /** As many as plans by default. */
+    readonly evaluations?: number;
     readonly builds: number;
     readonly tasks: number;
     readonly actions: number;
