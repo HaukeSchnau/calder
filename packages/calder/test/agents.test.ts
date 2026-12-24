@@ -2858,6 +2858,48 @@ describe("an agent that admits by its host's memory", () => {
     }),
   );
 
+  it.effect("gives a slot that comes free to an evaluation before jobs that waited longer", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+
+      // 24 Dec, 10:50: the 12 parts of an older t3code run's test-server took each slot as it came free, and
+      // evaluations four projects waited for stood behind them.
+      const agent = yield* connect(agents, {
+        ...devHauke({ free: 14 * GiB, pressure: 0 }),
+        slots: 1,
+        evaluates: true,
+      });
+
+      yield* job(agents, "part-1", 4.24 * GiB);
+      yield* ticks;
+      yield* job(agents, "part-2", 4.24 * GiB);
+      yield* job(agents, "part-3", 4.24 * GiB);
+      yield* later("75 minutes");
+      yield* evaluation(agents, "fleet", 0.4 * GiB);
+      yield* agents.offer(auth("dev-hauke-tasks"), 1, { free: 14 * GiB, pressure: 0 });
+      yield* agents.exited(auth("dev-hauke-tasks"), "part-1", 0);
+      yield* ticks;
+      expect(started(agent)).toEqual(["part-1", "fleet"]);
+      yield* agents.exited(auth("dev-hauke-tasks"), "fleet", 0);
+      yield* ticks;
+      expect(started(agent)).toEqual(["part-1", "fleet", "part-2"]);
+
+      // A background check's evaluation takes its turn like the check's other jobs.
+      yield* Effect.forkChild(
+        agents.run({ id: "check", token: "check" }, "aarch64-linux", {
+          evaluation: true,
+          memory: 0.4 * GiB,
+          rank: { project: "", expected: 0, run: 0, background: true },
+        }),
+      );
+      yield* ticks;
+      yield* agents.offer(auth("dev-hauke-tasks"), 1, { free: 14 * GiB, pressure: 0 });
+      yield* agents.exited(auth("dev-hauke-tasks"), "part-2", 0);
+      yield* ticks;
+      expect(started(agent).at(-1)).toBe("part-3");
+    }),
+  );
+
   it.effect("gives an evaluation more evaluators only from room no other job waits for", () =>
     Effect.gen(function* () {
       const alone = Agents.make("key", 1);
