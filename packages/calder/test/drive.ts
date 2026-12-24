@@ -44,7 +44,7 @@ import {
 import type * as Slots from "#/controller/Slots.ts";
 import * as Statuses from "#/controller/Statuses.ts";
 import { Telemetry } from "#/controller/Telemetry.ts";
-import { Reported } from "#/controller/WorkerServer.ts";
+import { leaseOf, Reported } from "#/controller/WorkerServer.ts";
 import * as Workflow from "#/controller/Workflow.ts";
 import type * as HostMemory from "#/HostMemory.ts";
 import { taskKey } from "#/Keys.ts";
@@ -59,6 +59,7 @@ import {
   type PlannedStep,
   type PlanSpec,
   type Pool,
+  type RunInfo,
 } from "#/Protocol.ts";
 import { config } from "./config.ts";
 import * as forge from "./forge.ts";
@@ -389,12 +390,27 @@ export const drive = ({
       ...extra,
     };
 
+    /** Records the lease a leased task's worker takes before its command runs, as Leases `held` does. */
+    const tookLease = (
+      run: Pick<RunInfo, "project" | "number" | "branch" | "event">,
+      { name, task }: PlannedStep,
+    ) =>
+      Rows.leased(task)
+        ? sql`insert into lease_steps (project, step, run)
+            values (${leaseOf(run, task!.lease).key}, ${name}, ${run.number})
+            on conflict (project, step) do update set run = max(run, excluded.run)`
+        : Effect.void;
+
     yield* seed;
     yield* insertRun("app-1", { at: 1 });
 
     for (const name of passed) {
       yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status, provenance)
         values (${taskKey(name, {}, null)}, 'app-1', ${name}, 'trusted', 'null', '{}', 1, 'passed', 'default-branch')`;
+      yield* tookLease(
+        { project: "app", number: 1, branch: "main", event },
+        planned.find((s) => s.name === name)!,
+      );
     }
 
     for (const s of rerunOf ?? []) {
@@ -1052,6 +1068,14 @@ export const drive = ({
             if (job._tag === "Step" && options.background === true) background.push(jobs.at(-1)!);
 
             if (job._tag !== "Step" || placed(job.step, job)) yield* options.onStart ?? Effect.void;
+
+            if (job._tag === "Step" && job.evaluate === undefined && placed(job.step, job)) {
+              const row = yield* Rows.loadStep(job.run.id, job.step).pipe(
+                Effect.provideService(SqlClient.SqlClient, sql),
+              );
+
+              if (row !== undefined) yield* tookLease(job.run, Rows.spec(row)).pipe(Effect.orDie);
+            }
 
             if (job._tag === "Step") yield* work(job.step, options.onEvent, options.gate, job);
 

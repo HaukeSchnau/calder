@@ -63,7 +63,8 @@ export interface Options<R, O extends { readonly [name: string]: string }, A = v
    * secrets, unless `--force`. `"key"`: the task takes an earlier result with its key also when it runs
    * after an action, which otherwise rules that out: `after` only orders it, and its key covers what it
    * reads, such as a store build that waits for a deploy so its upload never meets an older server.
-   * Steps after it still count the action. A task with a `lease` takes only its step's latest result.
+   * Steps after it still count the action. A task with a `lease` takes a result only from the last run
+   * whose step held that lease, so it runs again after one that failed or was cancelled.
    */
   readonly reuse?: "never" | "key";
   /**
