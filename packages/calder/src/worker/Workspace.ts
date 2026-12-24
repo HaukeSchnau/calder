@@ -45,7 +45,7 @@ const read = (path: string) => (existsSync(path) ? readFileSync(path, "utf8").tr
 
 const btrfs = (args: ReadonlyArray<string>) => Exec.run(["btrfs", ...args]);
 
-const isSubvolume = (path: string) => existsSync(path) && statSync(path).ino === 256;
+const isSubvolume = (path: string) => statSync(path, { throwIfNoEntry: false })?.ino === 256;
 
 const remove = (path: string) =>
   isSubvolume(path)
@@ -73,10 +73,16 @@ const unlinkOther = (path: string) => {
  * recently used snapshots. A snapshot or a slot cloned from one starts with the modification time it
  * was taken with, which can be days old.
  */
-const used = (path: string) => {
-  const now = new Date();
-  utimesSync(path, now, now);
-};
+const used = (path: string) =>
+  Effect.sync(() => {
+    const now = new Date();
+    utimesSync(path, now, now);
+  }).pipe(
+    // Another slot's cleanup may have removed the snapshot.
+    Effect.catchDefect((defect) =>
+      (defect as NodeJS.ErrnoException).code === "ENOENT" ? Effect.void : Effect.die(defect),
+    ),
+  );
 
 /**
  * Opens a slot for a dependency key. A slot set up for another key is replaced by a writable snapshot of
@@ -94,9 +100,11 @@ export const open = (root: string, deps: string | null) =>
     unlinkOther(root);
 
     if (snapshots && snapshot !== null && read(marker) !== deps && existsSync(snapshot)) {
+      // First, so that no other slot's cleanup takes it for an old one meanwhile.
+      yield* used(snapshot);
+
       if (existsSync(root)) yield* remove(root);
       yield* btrfs(["subvolume", "snapshot", snapshot, root]);
-      used(snapshot);
       restored = true;
     } else if (!existsSync(root)) {
       if (snapshots) yield* btrfs(["subvolume", "create", root]);
@@ -113,7 +121,7 @@ export const open = (root: string, deps: string | null) =>
     const fresh = deps !== null && read(marker) !== deps;
 
     if (fresh) rmSync(marker, { force: true });
-    used(root);
+    yield* used(root);
 
     return { root, src, cache, fresh, restored, snapshots } satisfies Slot;
   });
@@ -149,11 +157,17 @@ export const remember = (slot: Slot, deps: string, keep = 3) =>
       if (!won) yield* remove(own);
     }
 
-    used(target);
+    yield* used(target);
 
+    // Another slot's cleanup may remove a snapshot once it is listed.
     const old = readdirSync(dir)
       .filter((name) => !name.includes("."))
-      .map((name) => ({ path: join(dir, name), at: statSync(join(dir, name)).mtimeMs }))
+      .flatMap((name) => {
+        const path = join(dir, name);
+        const at = statSync(path, { throwIfNoEntry: false })?.mtimeMs;
+
+        return at === undefined ? [] : [{ path, at }];
+      })
       .toSorted((a, b) => b.at - a.at)
       .slice(keep);
 
