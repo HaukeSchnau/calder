@@ -1966,7 +1966,8 @@ export const layerCore = Layer.effectContext(
      * fits here. A job whose worker exited here without a result runs once more, on an agent if one has
      * room, unless it holds a deploy lease: studienbuch-1852's runtime-ios and runtime-android died so on
      * srv-2, and their run failed. A job runs once more after a death in all, and ends at the next. One
-     * that no agent took when it was offloaded never started, and waits here without counting.
+     * that no agent took when it was offloaded never started, and waits here without counting. Each of them
+     * waits as if since the first asked (Slots `since`).
      */
     const placed = <E, Q>(
       run: Rows.RunRow,
@@ -1974,8 +1975,10 @@ export const layerCore = Layer.effectContext(
       info: RunInfo,
       platform: string | null,
       shard: number | null,
-      attempt: (placement: Placement) => Effect.Effect<Executed, E, Q>,
+      attempt: (placement: Placement, since: number) => Effect.Effect<Executed, E, Q>,
       options: {
+        /** When the job this one retries first asked for a slot; now by default. */
+        readonly since?: number;
         readonly setup?: boolean;
         readonly here?: boolean;
         readonly systems?: ReadonlyArray<string>;
@@ -1987,11 +1990,13 @@ export const layerCore = Layer.effectContext(
     ) =>
       Effect.gen(function* () {
         const memory = yield* expectedMemory(run, row.name);
+        // Every attempt keeps its place in the queues: the job waited its turn already.
+        const since = options.since ?? Date.now();
 
         const runs = (first: Placement) =>
           Effect.gen(function* () {
             let placement = first;
-            let r = yield* attempt(placement);
+            let r = yield* attempt(placement, since);
 
             // An agent took it from the queue here: it runs there now. Or no agent took it when it was offloaded,
             // since others placed at the same moment took the free slots: it waits here, where an agent that frees
@@ -2010,7 +2015,7 @@ export const layerCore = Layer.effectContext(
                 options.urgent,
                 options.agents,
               );
-              r = yield* attempt(placement);
+              r = yield* attempt(placement, since);
             }
 
             return { r, placement };
@@ -2324,6 +2329,8 @@ export const layerCore = Layer.effectContext(
         readonly prefer?: ReadonlyArray<string>;
         /** Hears the agent that ran it once it passed there, which then holds its prepared workspace. */
         readonly prepared?: (agent: string) => Effect.Effect<void>;
+        /** When the step's job first asked for a slot, for a retry (Slots `since`). */
+        readonly since?: number;
         /** Completes once another run's work waits for this background run's job (Slots `raised`). */
         readonly raised?: Deferred.Deferred<void>;
         /** Completing it takes the job out of the queue if it hasn't started; a started job runs on. */
@@ -2579,6 +2586,7 @@ export const layerCore = Layer.effectContext(
           run: run.created_at,
           background: backgroundOf(run),
           critical: options.critical ?? Rows.spec(row).critical === true,
+          head: (yield* db(Rows.mergeHead(run.project))) === run.id,
           // A task's: a build or evaluation that follows a deploy is shared with work that doesn't.
           follows:
             row.kind === "task" &&
@@ -2592,6 +2600,7 @@ export const layerCore = Layer.effectContext(
           ...(options.action ? {} : { owner: run.id }),
           ...(options.spill === undefined ? {} : { spill: options.spill }),
           ...(options.raised === undefined ? {} : { raised: options.raised }),
+          ...(options.since === undefined ? {} : { since: options.since }),
           memory: options.memory ?? null,
           ...(options.deploy === true ? { deploy: true } : {}),
         };
@@ -4410,7 +4419,7 @@ export const layerCore = Layer.effectContext(
                 info,
                 platform,
                 null,
-                (p) =>
+                (p, since) =>
                   execute(
                     run,
                     row,
@@ -4432,6 +4441,7 @@ export const layerCore = Layer.effectContext(
                       prefer: preferred(run, deps),
                       prepared: prepares(run, deps),
                       raised,
+                      since,
                     },
                     collect,
                   ),
@@ -4932,7 +4942,7 @@ export const layerCore = Layer.effectContext(
                 info,
                 task.platform,
                 sharded ? index : null,
-                (p) =>
+                (p, since) =>
                   execute(
                     run,
                     row,
@@ -4968,6 +4978,7 @@ export const layerCore = Layer.effectContext(
                       prepared: prepares(run, task.deps),
                       withdraw,
                       raised: claimed!.raised,
+                      since,
                     },
                     collect,
                   ),
@@ -5322,6 +5333,9 @@ export const layerCore = Layer.effectContext(
 
         const count = Math.max(...bins.map((b) => b.index));
 
+        // Failed files run again in a job that keeps the place their first ones had in the queues.
+        const since = Date.now();
+
         const job = (files: ReadonlyArray<string>, index: number, total: number, ms: number) =>
           Effect.gen(function* () {
             const mine = { tests: [] as Array<TestRow>, attempts: 0 };
@@ -5332,7 +5346,7 @@ export const layerCore = Layer.effectContext(
               context.info,
               task.platform,
               index,
-              (p) =>
+              (p, since) =>
                 execute(
                   run,
                   row,
@@ -5362,10 +5376,12 @@ export const layerCore = Layer.effectContext(
                     prefer: preferred(run, task.deps),
                     prepared: prepares(run, task.deps),
                     raised: claimed.raised,
+                    since,
                   },
                   mine,
                 ),
               {
+                since,
                 here: task.offload === false,
                 systems: task.systems ?? [],
                 agents: task.agentsOnly === true,

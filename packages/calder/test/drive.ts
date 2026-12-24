@@ -41,6 +41,7 @@ import {
   type RunsCore,
   SpillEvery,
 } from "#/controller/Runs.ts";
+import type * as Slots from "#/controller/Slots.ts";
 import * as Statuses from "#/controller/Statuses.ts";
 import { Telemetry } from "#/controller/Telemetry.ts";
 import { Reported } from "#/controller/WorkerServer.ts";
@@ -578,6 +579,9 @@ export const drive = ({
     /** The agents each step's last job preferred (Jobs `prefer`). */
     const prefers = new Map<string, ReadonlyArray<string>>();
 
+    /** How each step's jobs rank in the queues (Jobs `rank`), in the order they were handed out. */
+    const ranks: Array<{ readonly step: string } & Partial<Slots.Rank>> = [];
+
     /** The timeout the controller enforced on each step's last job (Jobs `timeout`). */
     const timeouts = new Map<string, number | undefined>();
 
@@ -1019,6 +1023,7 @@ export const drive = ({
                 ...(options.reach === undefined ? {} : { reach: options.reach }),
               });
               prefers.set(job.step, options.prefer ?? []);
+              ranks.push({ step: job.step, ...options.rank });
               workspaces.set(job.step, {
                 workspace: job.workspace,
                 workspaces: options.workspaces,
@@ -1183,6 +1188,7 @@ export const drive = ({
       background,
       placements,
       prefers,
+      ranks,
       workspaces,
       stateDir,
       timeouts,

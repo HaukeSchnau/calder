@@ -47,7 +47,7 @@ describe("a step whose worker ended without a result", () => {
       let tries = 0;
       const seen: Array<string> = [];
 
-      const { status, jobs, steps } = yield* drive({
+      const { status, jobs, steps, ranks } = yield* drive({
         steps: [task("knip")],
         before: (name) =>
           Effect.map(Rows.loadStep("app-2", name), (row) => void seen.push(row!.status)),
@@ -58,6 +58,9 @@ describe("a step whose worker ended without a result", () => {
       expect(jobs).toEqual(["knip", "knip"]);
       // t3code-1961's knip showed "running" for 42 minutes while its second attempt waited for a slot.
       expect(seen).toEqual(["queued", "queued"]);
+      // The second attempt keeps the first one's place in the queue.
+      expect(ranks[0]?.since).toBeTypeOf("number");
+      expect(ranks[1]?.since).toBe(ranks[0]?.since);
       expect(steps.get("knip")?.status).toBe("passed");
     }),
   );
@@ -78,6 +81,28 @@ describe("a step whose worker ended without a result", () => {
           message: "the worker exited with 1 on the agent without a result (attempt 3 of 3)",
         },
       });
+    }),
+  );
+});
+
+describe("a step of a pull request the merge queue brought up to date", () => {
+  it.live("goes before other work, since every other merge waits for its run", () =>
+    Effect.gen(function* () {
+      const merging = (status: string) =>
+        drive({
+          steps: [task("test")],
+          event: { _tag: "PullRequest", number: 7, base: "main", head: "x" },
+          pr: 7,
+          seed: Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`insert into merges (project, pr, base, status, requested_at)
+              values ('app', 7, 'main', ${status}, 1)`;
+          }),
+          result: () => undefined,
+        });
+
+      expect((yield* merging("updating")).ranks).toMatchObject([{ step: "test", head: true }]);
+      expect((yield* merging("waiting")).ranks).toMatchObject([{ step: "test", head: false }]);
     }),
   );
 });
