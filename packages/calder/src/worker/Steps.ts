@@ -389,6 +389,10 @@ const published = (
     return result;
   });
 
+/** What the evaluation may hold: what the controller gave it on its agent, else its unit's limit. */
+const given = (what: NonNullable<StepJob["evaluate"]>) =>
+  Resolve.jobMemory(undefined, undefined, what.memory?.toString());
+
 /**
  * The builds a plan left unevaluated, evaluated in the same shards as a plan,
  * recording what they read for the plans after them. The job fails only where Nix does,
@@ -425,7 +429,7 @@ export const evaluate = (job: StepJob, what: NonNullable<StepJob["evaluate"]>) =
       attrs,
       evaluationCache((yield* Job).remote, job.run.trust),
       say,
-      undefined,
+      given(what),
       { recorder },
     ).pipe(
       Effect.provideService(Resolve.Reported, stream.reported),
@@ -633,7 +637,7 @@ export const audit = (job: StepJob, what: NonNullable<StepJob["evaluate"]>, held
 
     const repo = yield* Repo.make(job.run.mirror, job.run.revision);
     yield* say(`checking ${held.evaluations.length} footprint records against a fresh evaluation`);
-    const { mismatches, unchecked } = yield* Resolve.audit(job.run, repo, held, say);
+    const { mismatches, unchecked } = yield* Resolve.audit(job.run, repo, held, say, given(what));
 
     return {
       _tag: "Evaluated",

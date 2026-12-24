@@ -247,7 +247,10 @@ export class Jobs extends Context.Service<
         readonly reach?: ReadonlyArray<string>;
         /** Hears what a job that waits for an agent waits for, whenever that changes. */
         readonly onWaiting?: (reason: string) => Effect.Effect<void>;
-        /** Bytes the job is expected to hold at most on an agent, which reserves it there (Agents `memory`). */
+        /**
+         * Bytes the job, or each evaluator of an evaluation, is expected to hold at most on an agent, which
+         * reserves it there (Agents `memory`).
+         */
         readonly memory?: number | null;
         /** Agents that go first among those that may take it, such as the one with its prepared workspace. */
         readonly prefer?: ReadonlyArray<string>;
@@ -1094,6 +1097,16 @@ export const layer = Layer.effect(Jobs)(
               // context (Resolve.ts `evaluationContext`), which the system is part of.
               assigned: (agent) => {
                 if (job.spec._tag === "Apply") return;
+
+                if (
+                  agent.memory !== null &&
+                  job.spec._tag === "Step" &&
+                  job.spec.evaluate !== undefined
+                )
+                  job.spec = {
+                    ...job.spec,
+                    evaluate: { ...job.spec.evaluate, memory: agent.memory },
+                  };
 
                 if (options.evaluation !== true && agent.platform !== job.spec.run.system)
                   job.spec = { ...job.spec, run: { ...job.spec.run, system: agent.platform } };

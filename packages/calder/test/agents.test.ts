@@ -8,6 +8,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Agents from "#/controller/Agents.ts";
 import * as Slots from "#/controller/Slots.ts";
+import * as Evaluators from "#/Evaluators.ts";
 import * as HostMemory from "#/HostMemory.ts";
 import { agentToken } from "#/Keys.ts";
 import type { AgentOrder, Pool } from "#/Protocol.ts";
@@ -2808,6 +2809,69 @@ describe("an agent that admits by its host's memory", () => {
       yield* job(agents, "b", 5 * GiB);
       yield* ticks;
       expect(started(agent)).toEqual(["a"]);
+    }),
+  );
+
+  /** An evaluation, and the job memory its agent gives it. */
+  const evaluation = (agents: Agents.Agents["Service"], id: string, memory: number) =>
+    Effect.gen(function* () {
+      const given: Array<number | null> = [];
+
+      yield* Effect.forkChild(
+        agents.run({ id, token: id }, "aarch64-linux", {
+          evaluation: true,
+          memory,
+          assigned: (agent) => void given.push(agent.memory),
+        }),
+      );
+
+      yield* ticks;
+
+      return given;
+    });
+
+  it.effect("starts an evaluation beside two jobs once one evaluator fits, and the next job", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+
+      // 24 Dec, 10:27: 22 GiB available, two t3code shards that reserved 4.24 GiB each, fleet's evaluation.
+      // It reserved the 12.3 GiB it had been let grow to, waited, and its drain kept every other job out.
+      const agent = yield* connect(agents, {
+        ...devHauke({ free: 14 * GiB, pressure: 0 }),
+        evaluates: true,
+      });
+
+      yield* job(agents, "t3code-5", 4.24 * GiB);
+      yield* job(agents, "t3code-6", 4.24 * GiB);
+      yield* ticks;
+      const given = yield* evaluation(agents, "fleet", Evaluators.memory);
+      yield* job(agents, "small", 0.2 * GiB);
+      yield* ticks;
+      expect(started(agent)).toEqual(["t3code-5", "t3code-6", "fleet", "small"]);
+      expect(given).toEqual([Evaluators.memory]);
+    }),
+  );
+
+  it.effect("gives an evaluation more evaluators only from room no other job waits for", () =>
+    Effect.gen(function* () {
+      const alone = Agents.make("key", 1);
+      const host = { ...devHauke({ free: 17 * GiB, pressure: 0 }), evaluates: true };
+      yield* connect(alone, host);
+      // Each evaluator may hold `Evaluators.memory`, and is expected to hold 1 GiB.
+      expect(yield* evaluation(alone, "e", GiB)).toEqual([3 * Evaluators.memory]);
+      expect(alone.usage()[0]?.room).toBe(14 * GiB);
+
+      const shared = Agents.make("key", 1);
+      const agent = yield* connect(shared, { ...host, slots: 1 });
+      yield* job(shared, "running", GiB);
+      yield* ticks;
+      const given = yield* evaluation(shared, "e", GiB);
+      yield* job(shared, "waiting", GiB);
+      yield* ticks;
+      yield* shared.offer(auth("dev-hauke-tasks"), 2, { free: 17 * GiB, pressure: 0 });
+      yield* ticks;
+      expect(started(agent)).toEqual(["running", "e"]);
+      expect(given).toEqual([Evaluators.memory]);
     }),
   );
 

@@ -18,6 +18,7 @@ import type * as NodeFs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { vi } from "vite-plus/test";
+import * as Evaluators from "#/Evaluators.ts";
 import * as Agents from "#/controller/Agents.ts";
 import * as Jobs from "#/controller/Jobs.ts";
 import { startUnit } from "#/controller/Jobs.ts";
@@ -799,7 +800,7 @@ describe("a job that waits for an agent that holds it whole", () => {
 
 describe("a build evaluation on an evaluator agent of another platform", () => {
   it.effect(
-    "keeps the controller's system, under whose evaluation context the controller's plans look its records up",
+    "keeps the controller's system, under whose evaluation context the controller's plans look its records up, and learns its memory",
     () =>
       Effect.gen(function* () {
         const { jobs, agents } = yield* controller();
@@ -815,6 +816,7 @@ describe("a build evaluation on an evaluator agent of another platform", () => {
               build: "b1",
               compatibility: 1,
               evaluator: true,
+              memory: 12 * 1024 ** 3,
             },
             0,
           )
@@ -832,7 +834,12 @@ describe("a build evaluation on an evaluator agent of another platform", () => {
         } as unknown as Job;
 
         yield* Effect.forkChild(
-          jobs.run(evaluation, { pool: "trusted", evaluation: true, onEvent: () => Effect.void }),
+          jobs.run(evaluation, {
+            pool: "trusted",
+            evaluation: true,
+            memory: 1024 ** 3,
+            onEvent: () => Effect.void,
+          }),
         );
         yield* ticks;
 
@@ -840,6 +847,8 @@ describe("a build evaluation on an evaluator agent of another platform", () => {
         expect(start?._tag).toBe("Start");
         const spec = jobs.get((start as { job: string }).job)?.spec;
         expect(spec?._tag === "Step" && spec.run.system).toBe("aarch64-linux");
+        // Room for two evaluators, which its worker shares out.
+        expect(spec?._tag === "Step" && spec.evaluate?.memory).toBe(2 * Evaluators.memory);
       }).pipe(Effect.scoped),
   );
 });

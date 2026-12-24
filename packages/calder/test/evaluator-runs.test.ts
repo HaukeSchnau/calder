@@ -3,6 +3,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
+import * as Evaluators from "#/Evaluators.ts";
 import { appAttr, type Job, type JobResult, type PlannedStep } from "#/Protocol.ts";
 import { RunsCore } from "#/controller/Runs.ts";
 import { drive, step } from "./drive.ts";
@@ -117,7 +118,7 @@ describe("evaluating a run's builds with an evaluator agent connected", () => {
   );
 
   it.live(
-    "runs a project's first evaluation alone on its agent, and what it held sizes the next ones",
+    "sizes an evaluation by what one evaluator of the last ones held, at most all it may",
     () =>
       Effect.gen(function* () {
         const GiB = 1024 ** 3;
@@ -130,7 +131,7 @@ describe("evaluating a run's builds with an evaluator agent connected", () => {
             job.evaluate === undefined ? undefined : { ...evaluated, peak: 3 * GiB },
         });
 
-        expect(first.evaluationMemory).toEqual([Number.MAX_SAFE_INTEGER]);
+        expect(first.evaluationMemory).toEqual([Evaluators.memory]);
         expect(first.peaks).toEqual([{ project: "app", run_id: "app-2", peak: 3 * GiB }]);
 
         const next = yield* drive({
@@ -147,6 +148,21 @@ describe("evaluating a run's builds with an evaluator agent connected", () => {
         });
 
         expect(next.evaluationMemory).toEqual([4 * GiB]);
+
+        // Peaks from before compatibility 12 count all of an evaluation's evaluators, as fleet's 12.3 GiB did.
+        const older = yield* drive({
+          steps: [deferred("srv-1")],
+          evaluator: true,
+          valid: () => true,
+          seed: Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`insert into evaluation_peaks (project, run_id, peak, finished_at)
+              values ('app', 'app-0', ${12.3 * GiB}, 1), ('app', 'app-1', ${2 * GiB}, 2)`;
+          }),
+          result: (_step, job) => (job.evaluate === undefined ? undefined : evaluated),
+        });
+
+        expect(older.evaluationMemory).toEqual([Evaluators.memory]);
       }),
   );
 

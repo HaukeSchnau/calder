@@ -6,6 +6,7 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
+import * as Evaluators from "#/Evaluators.ts";
 import type { StepRow } from "./Rows.ts";
 
 /** What we assume for a step that never ran: long enough not to jump ahead of known short ones. */
@@ -94,12 +95,13 @@ export class Estimates extends Context.Service<
      */
     readonly memory: (project: string) => Effect.Effect<ReadonlyMap<string, number>>;
     /**
-     * The most memory in bytes the build evaluations of the project's last ten measured runs held
-     * (`evaluated`), or null for a project none was measured of: what an agent keeps room for when it takes
-     * the next one.
+     * The most memory in bytes one evaluator of the project's last ten measured build evaluations held
+     * (`evaluated`), or null for a project none was measured of: what an agent keeps room for, for each
+     * evaluator of the next one. At most `Evaluators.memory`, since a new evaluator goes on before one holds
+     * more, and since evaluations before compatibility 12 counted all their evaluators together.
      */
     readonly evaluations: (project: string) => Effect.Effect<number | null>;
-    /** Counts what a run's build evaluation held at most (JobResult `Evaluated`'s `peak`). */
+    /** Counts what one evaluator of a run's build evaluation held at most (JobResult `Evaluated`'s `peak`). */
     readonly evaluated: (
       project: string,
       evaluation: { readonly run: string; readonly finishedAt: number; readonly peak: number },
@@ -167,11 +169,13 @@ export const layer = Layer.effect(Estimates)(
       steps: steps.summed,
       shards: shards.summed,
       memory: memory.summed,
-      // One row per run, the most its evaluations held.
+      // One row per run, the most an evaluator of its evaluations held.
       evaluations: (project) =>
         sql<{ readonly peak: number | null }>`select max(peak) as peak from (select peak
           from evaluation_peaks where project = ${project} order by finished_at desc limit 10)`.pipe(
-          Effect.map(([row]) => row?.peak ?? null),
+          Effect.map(([row]) =>
+            row === undefined || row.peak === null ? null : Math.min(row.peak, Evaluators.memory),
+          ),
           Effect.orDie,
         ),
       evaluated: (project, evaluation) =>
