@@ -418,7 +418,7 @@ task or action) and every step whose value it reads, such as the build it deploy
 path; the controller marks it, and a fork's run has none. Among the projects under their share of slots,
 critical steps go first, and they may take one slot beyond the number, so a preview never queues behind a
 long check. The steps of the run a project's merge queue waits for, a train's or an update's, count as having
-waited an hour longer, since every other merge of the project waits for that run, and they join critical work
+waited an hour longer, as does its plan, since every other merge of the project waits for that run, and they join critical work
 in the agents' queue; work that waited still longer keeps its turn. A step that runs again, such as for its
 failed files or after an agent lost it, keeps the place its first job had. Among the jobs that wait for an agent, a run's build evaluation goes before all others, however
 long they waited, unless the run is a background check: it takes minutes, and every build of its run waits
@@ -503,7 +503,7 @@ without `/proc`, PSI or systemd, such as a Mac, leaves those parts out. A pull r
 needs more to evaluate, such as infra, whose srv-2 contract check alone holds 3 GiB, sets
 `largeEvaluations`: its pull requests' plans and build evaluations run in `calder-job-pr-large@` (a fork's in
 `calder-job-fork-large@`), which the host defines with more memory. Plans take plan slots and build evaluations
-evaluation slots, as many as plan slots, each one per project at a time. A plan evaluates only dev shells (infra's
+evaluation slots (`jobs.slots.evaluations`, by default as many as plan slots), each one per project at a time. A plan evaluates only dev shells (infra's
 hold at most 0.3 GiB), so it may run beside its project's build evaluation, which takes minutes, and a pull
 request's plan never waits for another run's builds to evaluate.
 

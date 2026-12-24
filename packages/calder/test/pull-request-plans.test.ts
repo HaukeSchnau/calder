@@ -1,9 +1,15 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Schedule from "effect/Schedule";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
+import { RunsCore } from "#/controller/Runs.ts";
+import * as Waits from "#/controller/Waits.ts";
 import { appAttr, type PlannedStep } from "#/Protocol.ts";
 import { drive, step } from "./drive.ts";
+import { insertRun } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -134,6 +140,65 @@ describe("a pull request's plan", () => {
         expect(planJob?.earlier?.revision).toBe("pr-head");
         expect(read).toEqual([{ attr: "a", evaluation: 1 }]);
       }),
+  );
+});
+
+describe("the plan of a pull request the merge queue brought up to date", () => {
+  it.live("goes before an older pull request's, since every other merge waits for its run", () =>
+    Effect.gen(function* () {
+      const waits = Waits.make();
+      const started = yield* Deferred.make<void>();
+      const queued = yield* Deferred.make<void>();
+      const order: Array<string> = [];
+
+      yield* drive({
+        steps: [],
+        unplanned: true,
+        // The push's plan holds the one slot until both pull requests' wait for it.
+        plans: (job) =>
+          Effect.sync(() => order.push(job.run.id)).pipe(
+            Effect.andThen(Deferred.succeed(started, undefined)),
+            Effect.andThen(Deferred.await(queued)),
+            Effect.as(undefined),
+          ),
+        meanwhile: Effect.gen(function* () {
+          yield* Deferred.await(started);
+          const sql = yield* SqlClient.SqlClient;
+          const runs = yield* RunsCore;
+
+          for (const number of [3, 4]) {
+            const id = `app-${number}`;
+            yield* insertRun(id, {
+              at: number,
+              status: "queued",
+              trust: "pr",
+              event: JSON.stringify({ ...pullRequest(false), number, head: `f${number}` }),
+            });
+            yield* sql`delete from run_plans where run_id = ${id}`;
+            yield* sql`update runs set finished_at = null where id = ${id}`;
+          }
+
+          yield* sql`insert into merges (project, pr, base, status, requested_at)
+            values ('app', 4, 'main', 'updating', 1)`;
+
+          const both = yield* Effect.forkChild(
+            Effect.all([runs.plan("app-3"), runs.plan("app-4")], { concurrency: "unbounded" }),
+          );
+
+          yield* Effect.sync(() => waits.look().lengths).pipe(
+            Effect.repeat({
+              until: (all) => all.some((p) => p.attributes.pool === "plans" && p.value === 2),
+              schedule: Schedule.spaced("10 millis"),
+            }),
+            Effect.timeout("5 seconds"),
+          );
+          yield* Deferred.succeed(queued, undefined);
+          yield* Fiber.join(both);
+        }).pipe(Effect.orDie),
+      }).pipe(Effect.provideService(Waits.Waits, waits));
+
+      expect(order).toEqual(["app-2", "app-4", "app-3"]);
+    }),
   );
 });
 

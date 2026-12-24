@@ -154,6 +154,8 @@ export const ConfigSchema = Schema.Struct({
       builds: Schema.Number,
       tasks: Schema.Number,
       actions: Schema.Number,
+      /** Builds' evaluations that run here, as many as plans by default. One may take gigabytes and half an hour. */
+      evaluations: Schema.optional(Schema.Number),
     }),
     /**
      * Bytes one of this host's jobs may hold, such as its jobs' slice's MemoryHigh. A task whose expected

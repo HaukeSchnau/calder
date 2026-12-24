@@ -382,7 +382,7 @@ export const layerCore = Layer.effectContext(
       // builds to them and holds at most 0.3 GiB, while one on srv-2 took up to 113 minutes, and infra's pull
       // requests' plans waited up to three hours behind them in one slot.
       evaluations: Slots.make({
-        capacity: config.jobs.slots.plans,
+        capacity: config.jobs.slots.evaluations ?? config.jobs.slots.plans,
         waits: waitsIn("evaluations"),
         maxPerProject: 1,
         memory: hostMemory,
@@ -1083,6 +1083,7 @@ export const layerCore = Layer.effectContext(
           // plan that runs, which the timeout bounds.
           critical:
             event._tag === "Push" && event.branch === projects.get(run.project)?.defaultBranch,
+          head: (yield* db(Rows.mergeHead(run.project))) === run.id,
           label: `${run.id}'s plan`,
           owner: run.id,
         };
