@@ -283,7 +283,7 @@ export interface AgentUsage {
   /**
    * Bytes a job may still take there, or null where nothing bounds it: what `memory` leaves beside its
    * running jobs, or for an agent that admits by its host's memory, what its host's memory, said recently,
-   * leaves beside all of what its work reserved.
+   * leaves beside what its work may still take of what it reserved.
    */
   readonly room: number | null;
   /**
@@ -347,7 +347,13 @@ const liveOf = (room: HostMemory.Live | null | undefined): HostMemory.Live | nul
   Number.isFinite(room.free) &&
   Number.isFinite(room.pressure) &&
   room.pressure >= 0
-    ? { free: room.free, pressure: room.pressure }
+    ? {
+        free: room.free,
+        pressure: room.pressure,
+        held: Object.fromEntries(
+          Object.entries(room.held ?? {}).filter(([, held]) => Number.isFinite(held) && held >= 0),
+        ),
+      }
     : null;
 
 /**
@@ -981,6 +987,16 @@ export const make = (
   /** Bytes of the agent's `memory` its running jobs hold places for. */
   const jobsReserved = (agent: string) => slotted(agent).reduce((sum, p) => sum + p.reserves, 0);
 
+  /** Bytes the agent's running jobs may still take of its host's memory as `sample` says it (HostMemory `rest`). */
+  const jobsRest = (agent: string, sample: HostMemory.Live) => {
+    const jobs = new Set(slotted(agent));
+
+    return [...placed].reduce(
+      (sum, [job, p]) => sum + (jobs.has(p) ? HostMemory.rest(sample, job, p.reserves) : 0),
+      0,
+    );
+  };
+
   /** Bytes of the agent's `memory` its running jobs and granted holds hold places for. */
   const reserved = (agent: string) => jobsReserved(agent) + holding(agent, true);
 
@@ -1169,21 +1185,19 @@ export const make = (
       : c.live.sample;
 
   /**
-   * Whether work of `bytes` may start on the agent, which has `memory`, beside its jobs' reservations and
-   * `kept`: what its granted holds, and for a job its waiting holds and drain, keep. An agent that doesn't
-   * say its host's memory fills its `memory`. One that does takes the first work while it runs none and
-   * nothing else waits for it (`first`), whatever its host holds, so CI always moves; beside other work,
-   * only while its host's memory, said recently, has room for all of it.
+   * Whether work of `bytes` may start on the agent, which has `memory`, beside its jobs and `kept`: what its
+   * granted holds, and for a job its waiting holds and drain, keep. An agent that doesn't say its host's
+   * memory fills its `memory`. One that does takes the first work while it runs none and nothing else waits
+   * for it (`first`), whatever its host holds, so CI always moves; beside other work, only while its host's
+   * memory, said recently, has room for all of it and for what its jobs may still take.
    */
   const admitsOn = (c: Connection, kept: number, bytes: number, first: boolean) => {
-    const jobs = jobsReserved(c.name);
-
-    if (c.live === null) return jobs + kept + bytes <= c.memory!;
+    if (c.live === null) return jobsReserved(c.name) + kept + bytes <= c.memory!;
 
     if (first && !busy(c)) return true;
     const sample = sampleOf(c);
 
-    return sample !== null && HostMemory.admits(sample, jobs + kept, bytes);
+    return sample !== null && HostMemory.admits(sample, jobsRest(c.name, sample) + kept, bytes);
   };
 
   /** Whether a job expected to hold `expected` bytes fits beside the agent's running jobs, holds and drain. */
@@ -1205,13 +1219,12 @@ export const make = (
 
   /** Bytes a job may still take on the agent (`fits`) beside its work, its first job aside (`firstOn`). */
   const roomOn = (c: Connection, drain: Drain | null) => {
-    const jobs = jobsReserved(c.name);
     const kept = holding(c.name, true) + waitingOn(c, drain);
 
-    if (c.live === null) return c.memory! - jobs - kept;
+    if (c.live === null) return c.memory! - jobsReserved(c.name) - kept;
     const sample = sampleOf(c);
 
-    return sample === null ? 0 : HostMemory.room(sample, jobs + kept);
+    return sample === null ? 0 : HostMemory.room(sample, jobsRest(c.name, sample) + kept);
   };
 
   /**
@@ -1251,7 +1264,7 @@ export const make = (
       ? `${gib(holdSize(h))} of ${h.agent}'s host, which hasn't said its memory lately`
       : sample.pressure >= HostMemory.pressureLimit
         ? `${gib(holdSize(h))} of ${h.agent}'s host, which stalls on memory (${Math.round(sample.pressure)}%)`
-        : `${gib(holdSize(h))} of ${h.agent}'s host, which has ${gib(Math.max(0, HostMemory.room(sample, reserved(h.agent))))} free beside its work`;
+        : `${gib(holdSize(h))} of ${h.agent}'s host, which has ${gib(Math.max(0, HostMemory.room(sample, jobsRest(h.agent, sample) + holding(h.agent, true))))} free beside its work`;
   };
 
   const grant = (h: Hold, now: number) => {

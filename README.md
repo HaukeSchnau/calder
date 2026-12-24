@@ -930,28 +930,30 @@ held under 2 GiB.
 An agent with `--headroom` (or `CALDER_HEADROOM`) takes jobs by its host's memory now instead of by
 `--memory`, since other work on the host, such as interactive agents, takes from the same memory: every 5
 seconds it tells the controller what MemAvailable holds beyond the headroom and the host's memory pressure
-(PSI's `some`, the larger of avg10 and avg60). The controller then gives it a job beside its running work
-only while the pressure is under 10 % and what is free has room for the job and for all of what the running
-jobs and granted holds reserved, whatever of it they hold already: MemAvailable counts their page cache as
-free, and a finished job's cgroup keeps its charge. The first job, or hold, starts whenever the agent runs
-none, so CI always moves, whatever the host's other work holds; while the agent can't read its host's
-memory, or said it more than 30 seconds ago, only that first one does. `--reach` (or `CALDER_REACH`) then
-places jobs (`holdsWhole`) instead of `--memory`, which stays what a controller without live admission
-fills. Its jobs run in their pool's `calder-job-<pool>-uncapped@` unit, which has no memory limit of its
-own but swaps at most 1 GiB (worker-sandbox.nix), and the kernel kills jobs first when the host runs out
-anyway. An older Calder
-ignores the environment, and agent-follow may run one while the controller advertises it: it starts the
-capped units by `--memory`. Its reach only places jobs: a job reserves all of its expected peak, however
-large. The controller's `jobs.headroom` does the same for every job it runs itself: plans, evaluations,
-builds, tasks and actions, and the jobs that take no slot, a push's branch rules, the audit's and a merge's
-generated files. They share one first job, and a deploy always starts. When the host has room for one
-more, it goes to the job that goes first among all of them: critical work first, background work such as
-the audit last, then the one that waited longest. A job reserves what its own kind last held: a step's
-last ten jobs, an evaluator of a project's last ten evaluations, a Nix build's declared `reserve` (its
-worker's own peak misses the build, which runs under nix-daemon), or else `jobs.memory` over the task slots;
-a job adopted after a restart reserves the same again. An idle live agent takes its first job whatever its size, and its
-room otherwise is what its host's memory has free beside all its work reserved. An agent's `--headroom` is bytes above 0 and needs `--reach` or `--memory`, and `--reach` needs
-`--headroom`.
+(PSI's `some`, the larger of avg10 and avg60). The controller then gives it a job beside its running work only
+while the pressure is under 10 % and what is free has room for the job, for what each running job may still
+take of its reservation, and for all of what granted holds reserved. The agent says with the free memory what
+each job holds that the kernel can't reclaim, which is gone from MemAvailable already; a job past its
+reservation takes no more, and one the agent couldn't read, or any job of an older agent, counts in full,
+since MemAvailable may still count what it holds, such as its page cache. The first job, or hold, starts
+whenever the agent runs none, so CI always moves, whatever the host's other work holds; while the agent can't
+read its host's memory, or said it more than 30 seconds ago, only that first one does. `--reach` (or
+`CALDER_REACH`) then places jobs (`holdsWhole`) instead of `--memory`, which stays what a controller without
+live admission fills. Its jobs run in their pool's `calder-job-<pool>-uncapped@` unit, which has no memory
+limit of its own but swaps at most 1 GiB (worker-sandbox.nix), and the kernel kills jobs first when the host
+runs out anyway. An older Calder ignores the environment, and agent-follow may run one while the controller
+advertises it: it starts the capped units by `--memory`. Its reach only places jobs: a job reserves all of its
+expected peak, however large. The controller's `jobs.headroom` does the same, but counts each running job's
+whole reservation, for every job it runs itself: plans, evaluations, builds, tasks and actions, and the jobs
+that take no slot, a push's branch rules, the audit's and a merge's generated files. They share one first job,
+and a deploy always starts. When the host has room for one more, it goes to the job that goes first among all
+of them: critical work first, background work such as the audit last, then the one that waited longest. A job
+reserves what its own kind last held: a step's last ten jobs, an evaluator of a project's last ten
+evaluations, a Nix build's declared `reserve` (its worker's own peak misses the build, which runs under
+nix-daemon), or else `jobs.memory` over the task slots; a job adopted after a restart reserves the same again.
+An idle live agent takes its first job whatever its size, and its room otherwise is what its host's memory has
+free beside what its work may still take. An agent's `--headroom` is bytes above 0 and needs `--reach` or
+`--memory`, and `--reach` needs `--headroom`.
 
 An agent with `--admission <cmd>` takes each job, deploys aside, only once `<cmd> lease` prints `ready`,
 and holds that admission until it closes the command's stdin, as a Mac's `builder-control` admits its

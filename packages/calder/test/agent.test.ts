@@ -266,4 +266,39 @@ describe("Agent", () => {
 
     expect(overview.agents[0]?.refusingBuilds).toBeNull();
   });
+
+  it("says what its jobs hold to controllers that know it, and its host's memory to all", () => {
+    const room = { free: 6e9, pressure: 1.5, held: { a: 3e9 } };
+    const offer = { token: "t", name: "dev-hauke-tasks", slots: 4 };
+
+    expect(decodeOffer({ ...offer, room }).room).toEqual(room);
+
+    // An agent from before `held`: the controller then counts each job's whole reservation.
+    expect(decodeOffer({ ...offer, room: { free: 6e9, pressure: 1.5 } }).room).toEqual({
+      free: 6e9,
+      pressure: 1.5,
+    });
+
+    // A controller from before `held` drops it and still reads the rest.
+    const olderRoom = Schema.Struct({ free: Schema.Number, pressure: Schema.Number });
+    expect(Schema.decodeSync(olderRoom)(room)).toEqual({ free: 6e9, pressure: 1.5 });
+  });
+
+  it("reads what each job's cgroup holds that the kernel can't reclaim, and leaves out one it can't read", () => {
+    const dir = mkdtempSync(join(tmpdir(), "calder-held-"));
+    writeFileSync(join(dir, "memory.current"), "4000\n");
+    writeFileSync(
+      join(dir, "memory.stat"),
+      "anon 2400\nfile 1500\nshmem 100\nslab_reclaimable 50\n",
+    );
+
+    expect(
+      Agent.heldIn(
+        new Map([
+          ["a", dir],
+          ["ended", join(dir, "gone")],
+        ]),
+      ),
+    ).toEqual({ a: 2550 });
+  });
 });

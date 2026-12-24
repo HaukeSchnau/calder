@@ -30,6 +30,7 @@ import * as Egress from "./controller/Egress.ts";
 import * as Exec from "./Exec.ts";
 import { groupId } from "./Groups.ts";
 import * as HostMemory from "./HostMemory.ts";
+import * as MemoryNeed from "./MemoryNeed.ts";
 import * as Publish from "./Publish.ts";
 import { type AgentOrder, AgentRpcs, compatibility, type Pool, sandboxed } from "./Protocol.ts";
 import * as Roots from "./Roots.ts";
@@ -401,6 +402,25 @@ const unitPools: ReadonlyArray<Pool> = ["pr", "fork", "trusted", "default-branch
 
 const systemctl = (args: ReadonlyArray<string>) => Exec.exec(["systemctl", ...args]);
 
+/** The directory of the unit's cgroup, once systemd has started the unit and says it. */
+const cgroupOf = (unit: string) =>
+  systemctl(["show", "-p", "ControlGroup", "--value", unit]).pipe(
+    Effect.map((shown) => shown.stdout.trim()),
+    Effect.orElseSucceed(() => ""),
+    Effect.repeat({ until: (path) => path !== "", schedule: Schedule.spaced("1 second") }),
+    Effect.map((path) => join("/sys/fs/cgroup", path)),
+  );
+
+/** What each job holds that the kernel can't reclaim, by the jobs' cgroup directories; those it can't read are missing. */
+export const heldIn = (cgroups: ReadonlyMap<string, string>) =>
+  Object.fromEntries(
+    [...cgroups].flatMap(([job, dir]) => {
+      const read = MemoryNeed.reading(dir);
+
+      return read === null ? [] : [[job, read.held]];
+    }),
+  );
+
 /** Sends `signal` to a process group; false once the group is gone. */
 const signalGroup = (group: number, signal: NodeJS.Signals | 0) => {
   try {
@@ -666,7 +686,17 @@ export const run = (options: Options) =>
 
     // Whether it admits by its host's memory, as the controller decides it too.
     const headroom = HostMemory.headroomOf(options.headroom);
-    const room = () => (headroom === null ? null : HostMemory.now(headroom));
+    /** The cgroup directories of the jobs that run in units, by job. */
+    const cgroups = new Map<string, string>();
+
+    const room = (): HostMemory.Live | null => {
+      if (headroom === null) return null;
+      // Read first: what a job takes between the two reads then counts against new work twice, not never.
+      const held = heldIn(cgroups);
+      const live = HostMemory.now(headroom);
+
+      return live === null ? null : { ...live, held };
+    };
 
     // An evaluation's worker in a unit asks the agent to push what it evaluated, since only the agent may
     // read the store's key.
@@ -794,6 +824,14 @@ export const run = (options: Options) =>
             options.units !== null &&
             (host === null || sandboxed(order.pool ?? "trusted"))
           ) {
+            if (headroom !== null && host === null) {
+              yield* Effect.addFinalizer(() => Effect.sync(() => cgroups.delete(job)));
+              yield* cgroupOf(unitOf(order.pool ?? "trusted", job, true)).pipe(
+                Effect.tap((dir) => Effect.sync(() => cgroups.set(job, dir))),
+                Effect.forkScoped,
+              );
+            }
+
             return yield* runInUnit(
               {
                 units: options.units,

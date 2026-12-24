@@ -11,6 +11,12 @@ export interface Live {
   readonly free: number;
   /** The share of the last 10 and 60 seconds some task stalled on memory, the larger of the two, in percent. */
   readonly pressure: number;
+  /**
+   * What each running job held, by its id, that the kernel can't reclaim (MemoryNeed `reading`), read with
+   * `free`, which holds none of it. A job the agent couldn't read is missing, as all are from older agents
+   * and in the controller's own reading.
+   */
+  readonly held?: Readonly<Record<string, number>>;
 }
 
 /**
@@ -67,16 +73,22 @@ export const now = (headroom: number, proc = "/proc"): Live | null => {
 };
 
 /**
- * Bytes free for new work beside work that reserved `reserved` bytes: what is free less all of what the
- * running work reserved. What that work already holds counts twice, once in MemAvailable and once in its
- * reservation, since nothing says which of it MemAvailable still counts: a job's page cache does, and a
- * finished job's cgroup keeps its charge. None while the host stalls on memory.
+ * Bytes a running job that reserved `reserves` may still take: all of it but what it held when `live` was
+ * read. A job without a reading may take all of it, since MemAvailable may still count what it holds, as it
+ * does page cache. One that holds more than it reserved takes no more, and gives no other job's rest away.
+ */
+export const rest = (live: Live, job: string, reserves: number) =>
+  Math.max(0, reserves - (live.held?.[job] ?? 0));
+
+/**
+ * Bytes free for new work beside running work that keeps `reserved` bytes: what its jobs may still take
+ * (`rest`), and all of what holds and unmeasured jobs reserved. None while the host stalls on memory.
  */
 export const room = (live: Live, reserved: number) =>
   live.pressure >= pressureLimit ? 0 : live.free - reserved;
 
 /**
- * Whether work of `bytes` may start now beside work that reserved `reserved` (`room`). Callers let work
+ * Whether work of `bytes` may start now beside work that keeps `reserved` (`room`). Callers let work
  * start whatever this says while none of theirs runs, so CI always moves, however much the host's other
  * work holds.
  */

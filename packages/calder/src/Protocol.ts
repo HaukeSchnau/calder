@@ -748,11 +748,16 @@ const agentAuth = { token: Schema.String, name: Schema.String };
 /**
  * The agent's host's memory now (`calder agent --headroom`, HostMemory `Live`): it takes a job beside its
  * others only while that has room for it. An agent with a headroom sends none while it can't read it;
- * older agents, and agents without a headroom, never send any.
+ * older agents, and agents without a headroom, never send any. Agents from before `held` send none of it,
+ * and controllers from before it drop it: both count each job's whole reservation.
  */
-const room = Schema.NullOr(Schema.Struct({ free: Schema.Number, pressure: Schema.Number })).pipe(
-  Schema.withDecodingDefaultKey(Effect.succeed(null)),
-);
+const room = Schema.NullOr(
+  Schema.Struct({
+    free: Schema.Number,
+    pressure: Schema.Number,
+    held: Schema.optionalKey(Schema.Record(Schema.String, Schema.Number)),
+  }),
+).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null)));
 
 /**
  * Why the agent's host admits no job now (`calder agent --admission`), or null; older agents send none. It
