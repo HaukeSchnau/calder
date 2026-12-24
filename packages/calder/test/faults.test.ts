@@ -667,4 +667,37 @@ describe("a run that a restart interrupted", () => {
       expect(yield* reads(400)).toBe(yield* reads(100));
     }),
   );
+
+  // After the restart the push waits for Gitea. Meanwhile its lint's worker ends, and the pull request comes to
+  // its own lint, which has the same key.
+  it.live("keeps other runs from its work until its step took the result", () =>
+    Effect.gen(function* () {
+      const outcome = yield* simulate({
+        runs: [
+          { id: "app-2", event: push, steps: [task("lint")] },
+          {
+            id: "app-3",
+            event: pullRequest,
+            steps: [
+              task("types"),
+              task("build", { needs: ["types"] }),
+              task("lint", { needs: ["build"] }),
+            ],
+          },
+        ],
+        tasks: 2,
+        duration: (step) => (step === "lint" ? 15 : 5),
+        faults: {
+          // As build starts, beside the push's lint.
+          kill: ({ sql, seen }) =>
+            seen === 3 && /^\s*update steps set status = 'running'/.test(sql) ? "after" : undefined,
+          head: (controller) => (controller === 2 ? 40 : undefined),
+        },
+      });
+
+      expect(outcome.controllers).toBe(2);
+      expect(outcome.started.toSorted()).toEqual(["app-2 lint", "app-3 build", "app-3 types"]);
+      expect(outcome.steps.get("app-3 lint")).toBe("reused");
+    }),
+  );
 });

@@ -64,29 +64,33 @@ class Disconnected extends Schema.TaggedError<Disconnected>("test/Disconnected")
 ) {}
 
 /**
- * systemd as the controller sees it: every worker's unit starts and keeps running, and stopping one never
- * returns, as on srv-2, where the host switch that restarts the controller stops polkit at the same moment.
+ * systemd as the controller sees it: every worker's unit starts and keeps running, and stopping one takes
+ * `stop`.
  */
-const systemd = ChildProcessSpawner.make((command) => {
-  const args = ChildProcess.isStandardCommand(command) ? command.args : [];
-  const stdout = args.includes("ActiveState") ? "ActiveState=active\nResult=success\n" : "";
+const systemd = (stop: (unit: string) => Effect.Effect<void>) =>
+  ChildProcessSpawner.make((command) => {
+    const args = ChildProcess.isStandardCommand(command) ? command.args : [];
+    const stdout = args.includes("ActiveState") ? "ActiveState=active\nResult=success\n" : "";
 
-  return Effect.succeed(
-    ChildProcessSpawner.makeHandle({
-      pid: ChildProcessSpawner.ProcessId(1),
-      exitCode: args[0] === "stop" ? Effect.never : Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-      isRunning: Effect.succeed(false),
-      kill: () => Effect.void,
-      stdin: Sink.drain,
-      stdout: Stream.make(new TextEncoder().encode(stdout)),
-      stderr: Stream.empty,
-      all: Stream.empty,
-      getInputFd: () => Sink.drain,
-      getOutputFd: () => Stream.empty,
-      unref: Effect.succeed(Effect.void),
-    }),
-  );
-});
+    return Effect.succeed(
+      ChildProcessSpawner.makeHandle({
+        pid: ChildProcessSpawner.ProcessId(1),
+        exitCode: Effect.as(
+          args[0] === "stop" ? stop(args[1]!) : Effect.void,
+          ChildProcessSpawner.ExitCode(0),
+        ),
+        isRunning: Effect.succeed(false),
+        kill: () => Effect.void,
+        stdin: Sink.drain,
+        stdout: Stream.make(new TextEncoder().encode(stdout)),
+        stderr: Stream.empty,
+        all: Stream.empty,
+        getInputFd: () => Sink.drain,
+        getOutputFd: () => Stream.empty,
+        unref: Effect.succeed(Effect.void),
+      }),
+    );
+  });
 
 /** Run `run`'s deploy task `name` of project app. */
 const deployStep = (run: number, name: string) =>
@@ -149,6 +153,8 @@ const deployStep = (run: number, name: string) =>
 const controllers = (
   mode: "systemd" | "process",
   agents: () => Agents["Service"] = () => ({}) as unknown as Agents["Service"],
+  // Never, as on srv-2, where the host switch that restarts the controller stops polkit at the same moment.
+  stop: (unit: string) => Effect.Effect<void> = () => Effect.never,
 ) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -205,7 +211,7 @@ const controllers = (
                 jobs: { mode, slots: { plans: 1, builds: 1, tasks: 1, actions: 1 } },
               }),
               Layer.succeed(Agents)(its),
-              Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(systemd),
+              Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(systemd(stop)),
               Layer.succeed(SqlClient.SqlClient)(sql),
             ),
           ),
@@ -260,82 +266,85 @@ const controllers = (
  * Two controllers, one after the other, behind one worker connection: deploy-srv-2 of run 10 holds the
  * lease, deploy-srv-1 waits for it, and deploy-srv-2's switch restarts the controller.
  */
-const restarted = Effect.gen(function* () {
-  const { start, client, runtimeDir, published } = yield* controllers("systemd");
-  const before = yield* start;
+const restartedWith = (stop?: (unit: string) => Effect.Effect<void>) =>
+  Effect.gen(function* () {
+    const { start, client, runtimeDir, published } = yield* controllers("systemd", undefined, stop);
+    const before = yield* start;
 
-  for (const name of ["deploy-srv-2", "deploy-srv-1"]) {
-    const spec = yield* deployStep(10, name);
+    for (const name of ["deploy-srv-2", "deploy-srv-1"]) {
+      const spec = yield* deployStep(10, name);
+      yield* before.jobs
+        .run(spec, {
+          pool: "trusted",
+          adoptable: true,
+          onEvent: () => Effect.void,
+          // What the slot reserved of this host's memory, which the controller after the restart reserves again.
+          reserved: name === "deploy-srv-2" ? 3 * 1024 ** 3 : null,
+        })
+        .pipe(Effect.forkIn(before.scope));
+    }
+
+    // An action, which finishes what it started however its run ends.
     yield* before.jobs
-      .run(spec, {
+      .run(yield* deployStep(10, "promote"), {
         pool: "trusted",
         adoptable: true,
+        uninterruptible: true,
         onEvent: () => Effect.void,
-        // What the slot reserved of this host's memory, which the controller after the restart reserves again.
-        reserved: name === "deploy-srv-2" ? 3 * 1024 ** 3 : null,
       })
       .pipe(Effect.forkIn(before.scope));
-  }
 
-  // An action, which finishes what it started however its run ends.
-  yield* before.jobs
-    .run(yield* deployStep(10, "promote"), {
-      pool: "trusted",
-      adoptable: true,
-      uninterruptible: true,
-      onEvent: () => Effect.void,
-    })
-    .pipe(Effect.forkIn(before.scope));
+    // A plan, with the records it fetches as it starts.
+    const plan = {
+      ...(yield* deployStep(11, "plan")),
+      _tag: "Plan",
+      records: { "packages.x86_64-linux.app": [] },
+    } as unknown as Job;
 
-  // A plan, with the records it fetches as it starts.
-  const plan = {
-    ...(yield* deployStep(11, "plan")),
-    _tag: "Plan",
-    records: { "packages.x86_64-linux.app": [] },
-  } as unknown as Job;
+    yield* before.jobs
+      .run(plan, { pool: "trusted", adoptable: true, onEvent: () => Effect.void })
+      .pipe(Effect.forkIn(before.scope));
+    yield* Effect.yieldNow;
 
-  yield* before.jobs
-    .run(plan, { pool: "trusted", adoptable: true, onEvent: () => Effect.void })
-    .pipe(Effect.forkIn(before.scope));
-  yield* Effect.yieldNow;
+    const job = (name: string) =>
+      before.jobs.active().find((j) => j.spec._tag === "Step" && j.spec.step === name)!.id;
 
-  const job = (name: string) =>
-    before.jobs.active().find((j) => j.spec._tag === "Step" && j.spec.step === name)!.id;
+    const auth = (id: string) => ({
+      job: id,
+      token: readFileSync(join(runtimeDir, "jobs", `${id}.token`), "utf8"),
+    });
 
-  const auth = (id: string) => ({
-    job: id,
-    token: readFileSync(join(runtimeDir, "jobs", `${id}.token`), "utf8"),
+    const srv2 = job("deploy-srv-2");
+    const srv1 = job("deploy-srv-1");
+    expect((yield* client.fleetAcquire({ ...auth(srv2), project: "app" }))._tag).toBe("Held");
+
+    const waiting = yield* reconnecting(
+      client.fleetAcquire({ ...auth(srv1), project: "app" }),
+    ).pipe(Effect.forkChild);
+
+    // Its latest log line before the restart, which `calder status` still shows after it.
+    yield* client.events({
+      ...auth(srv2),
+      events: [{ _tag: "Log", stream: "stdout", text: "building", timestamp: 1_000 }],
+    });
+
+    yield* Effect.yieldNow;
+    process.emit("SIGTERM");
+    // The stop leaves every worker to the next controller instead of waiting for systemd or for the action.
+    const stopped = yield* before.stop.pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    expect(stopped.pollUnsafe()).toBeDefined();
+
+    // The next controller adopts both workers; deploy-srv-2 still holds the lease, and deploy-srv-1 waits again.
+    const after = yield* start;
+    yield* TestClock.adjust("5 seconds");
+    expect(after.leases.holder("app")?.job).toBe(srv2);
+    expect(waiting.pollUnsafe()).toBeUndefined();
+
+    return { client, auth, srv1, srv2, waiting, after, published };
   });
 
-  const srv2 = job("deploy-srv-2");
-  const srv1 = job("deploy-srv-1");
-  expect((yield* client.fleetAcquire({ ...auth(srv2), project: "app" }))._tag).toBe("Held");
-
-  const waiting = yield* reconnecting(client.fleetAcquire({ ...auth(srv1), project: "app" })).pipe(
-    Effect.forkChild,
-  );
-
-  // Its latest log line before the restart, which `calder status` still shows after it.
-  yield* client.events({
-    ...auth(srv2),
-    events: [{ _tag: "Log", stream: "stdout", text: "building", timestamp: 1_000 }],
-  });
-
-  yield* Effect.yieldNow;
-  process.emit("SIGTERM");
-  // The stop leaves every worker to the next controller instead of waiting for systemd or for the action.
-  const stopped = yield* before.stop.pipe(Effect.forkChild);
-  yield* TestClock.adjust("1 second");
-  expect(stopped.pollUnsafe()).toBeDefined();
-
-  // The next controller adopts both workers; deploy-srv-2 still holds the lease, and deploy-srv-1 waits again.
-  const after = yield* start;
-  yield* TestClock.adjust("5 seconds");
-  expect(after.leases.holder("app")?.job).toBe(srv2);
-  expect(waiting.pollUnsafe()).toBeUndefined();
-
-  return { client, auth, srv1, srv2, waiting, after, published };
-});
+const restarted = restartedWith();
 
 describe("a controller restart", () => {
   it.effect(
@@ -418,6 +427,86 @@ describe("a controller restart", () => {
       const reattached = yield* after.jobs.reattach(srv2, () => Effect.void);
 
       expect(reattached.result).toEqual({ _tag: "Died", message: "the adopted worker is gone" });
+    }).pipe(Effect.provide(sqlite), Effect.scoped),
+  );
+
+  it.effect("stops the workers no step took, also when one is taken while another stops", () =>
+    Effect.gen(function* () {
+      const stopped: Array<string> = [];
+      const slow = yield* Deferred.make<void>();
+
+      const { srv1, srv2, after } = yield* restartedWith((unit) =>
+        Effect.andThen(
+          Effect.sync(() => stopped.push(unit)),
+          stopped.length === 0 ? Deferred.await(slow) : Effect.void,
+        ),
+      );
+
+      const others = after.jobs
+        .adopted()
+        .map((a) => a.id)
+        .filter((id) => id !== srv1);
+
+      yield* TestClock.adjust("10 minutes");
+      // The sweep waits for srv2's unit to stop while srv1's step comes, and ends.
+      expect(stopped).toEqual([expect.stringContaining(srv2)]);
+      yield* Deferred.succeed(after.jobs.get(srv1)!.result, {
+        _tag: "Skipped",
+        reason: "deployed",
+      });
+      yield* after.jobs.reattach(srv1, () => Effect.void);
+      yield* Deferred.succeed(slow, undefined);
+      yield* TestClock.adjust("1 second");
+      expect(stopped).toEqual(others.map((id) => expect.stringContaining(id)));
+      expect(after.jobs.adopted()).toEqual([]);
+    }).pipe(Effect.provide(sqlite), Effect.scoped),
+  );
+
+  it.effect(
+    "gives back what a worker held once it finished, before its step takes its result",
+    () =>
+      Effect.gen(function* () {
+        const { client, auth, srv1, srv2, waiting, after } = yield* restarted;
+        const free = yield* after.jobs.settled(srv2).pipe(Effect.forkChild);
+        const released = yield* after.jobs.released(srv2).pipe(Effect.forkChild);
+        yield* TestClock.adjust("1 second");
+        expect(free.pollUnsafe()).toBeUndefined();
+
+        yield* client.finish({
+          ...auth(srv2),
+          result: { _tag: "Passed", value: null, outputs: {}, key: null },
+        });
+        yield* Fiber.join(free);
+        expect((yield* Fiber.join(waiting))._tag).toBe("Held");
+        expect(after.leases.holder("app")?.job).toBe(srv1);
+        expect(released.pollUnsafe()).toBeUndefined();
+
+        expect((yield* after.jobs.reattach(srv2, () => Effect.void)).result._tag).toBe("Passed");
+        yield* Fiber.join(released);
+      }).pipe(Effect.provide(sqlite), Effect.scoped),
+  );
+
+  it.effect("keeps the lease of a worker its step timed out until the worker stopped", () =>
+    Effect.gen(function* () {
+      const stop = yield* Deferred.make<void>();
+      const { srv1, srv2, waiting, after } = yield* restartedWith(() => Deferred.await(stop));
+
+      const reattached = yield* after.jobs
+        .reattach(srv2, () => Effect.void, 60_000)
+        .pipe(Effect.forkChild);
+
+      yield* TestClock.adjust("1 second");
+      yield* TestClock.adjust("7 minutes");
+      expect(after.jobs.get(srv2)).toBeDefined();
+      expect(yield* Deferred.isDone(after.jobs.get(srv2)!.result)).toBe(true);
+      expect(waiting.pollUnsafe()).toBeUndefined();
+      expect(after.leases.holder("app")?.job).toBe(srv2);
+
+      yield* Deferred.succeed(stop, undefined);
+      yield* TestClock.adjust("15 seconds");
+      expect((yield* Fiber.join(reattached)).result).toMatchObject({ tag: "TimedOut" });
+      expect((yield* Fiber.join(waiting))._tag).toBe("Held");
+      expect(after.leases.holder("app")?.job).toBe(srv1);
     }).pipe(Effect.provide(sqlite), Effect.scoped),
   );
 
@@ -884,6 +973,73 @@ describe("a controller restart under an agent's worker", () => {
         result: { _tag: "Passed", value: null, outputs: {}, key: null },
       });
       yield* Fiber.join(reattached);
+    }).pipe(Effect.provide(sqlite), Effect.scoped),
+  );
+
+  it.effect("keeps a result that came after the restart for a step that takes it late", () =>
+    Effect.gen(function* () {
+      const { client, auth, after } = yield* restartedOnM1;
+      const mac = yield* m1(after.agents, [auth.job]);
+      const result = { _tag: "Passed", value: "done", outputs: {}, key: null } as const;
+
+      yield* client.finish({ ...auth, result });
+      // Its run is driven again only after Jobs stopped the workers no step took.
+      yield* TestClock.adjust("25 minutes");
+      expect((yield* after.jobs.reattach(auth.job, () => Effect.void)).result).toEqual(result);
+      expect(mac.orders).toEqual([]);
+    }).pipe(Effect.provide(sqlite), Effect.scoped),
+  );
+
+  it.effect("gives back the lease of a worker that finished while the controller stopped", () =>
+    Effect.gen(function* () {
+      const { auth, after } = yield* restartOnM1((client, auth) =>
+        Effect.andThen(
+          Effect.sync(() => process.emit("SIGTERM")),
+          client.finish({
+            ...auth,
+            result: { _tag: "Passed", value: null, outputs: {}, key: null },
+          }),
+        ),
+      );
+
+      expect(after.jobs.adopted()).toEqual([
+        expect.objectContaining({ id: auth.job, finished: true }),
+      ]);
+      yield* Effect.yieldNow.pipe(Effect.repeat({ times: 20 }));
+      expect(after.leases.holder("app")).toBeUndefined();
+    }).pipe(Effect.provide(sqlite), Effect.scoped),
+  );
+
+  it.effect("lets go of a result no step took once its run ended", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const { client, auth, after } = yield* restartedOnM1;
+      yield* m1(after.agents, [auth.job]);
+
+      yield* client.finish({
+        ...auth,
+        result: { _tag: "Passed", value: null, outputs: {}, key: null },
+      });
+      yield* TestClock.adjust("15 minutes");
+      expect(after.jobs.adopted().map((a) => a.id)).toEqual([auth.job]);
+
+      yield* sql`update runs set status = 'cancelled', finished_at = 2 where id = 'app-10'`;
+      yield* TestClock.adjust("10 minutes");
+      expect(after.jobs.adopted()).toEqual([]);
+      yield* after.jobs.released(auth.job);
+      expect(yield* sql`select id from jobs`).toEqual([]);
+    }).pipe(Effect.provide(sqlite), Effect.scoped),
+  );
+
+  it.effect("stops a worker that still runs once no step took it for 10 minutes", () =>
+    Effect.gen(function* () {
+      const { auth, after } = yield* restartedOnM1;
+      const mac = yield* m1(after.agents, [auth.job]);
+      yield* TestClock.adjust("9 minutes");
+      expect(mac.orders).toEqual([]);
+      yield* TestClock.adjust("1 minute");
+      expect(mac.orders).toEqual([{ _tag: "Stop", job: auth.job }]);
+      expect(after.jobs.adopted()).toEqual([]);
     }).pipe(Effect.provide(sqlite), Effect.scoped),
   );
 

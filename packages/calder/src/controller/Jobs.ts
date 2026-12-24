@@ -312,8 +312,10 @@ export class Jobs extends Context.Service<
       /** An action's, which finishes what it started, as `run`'s `uninterruptible`. */
       uninterruptible?: boolean,
     ) => Effect.Effect<{ readonly result: JobResult; readonly usage: Usage; readonly id: string }>;
-    /** Completes once an adopted worker finished, was stopped, or was given up for lack of a step. */
+    /** Completes once an adopted worker finished or was stopped, and what its job held is free again. */
     readonly settled: (id: string) => Effect.Effect<void>;
+    /** Completes once an adopted job is let go of: its step took its result, or none will. */
+    readonly released: (id: string) => Effect.Effect<void>;
     /** Stops an adopted worker whose job no step takes over, and lets go of it. */
     readonly abandon: (id: string) => Effect.Effect<void>;
     readonly authorize: (id: string, token: string) => Effect.Effect<ActiveJob, Unauthorized>;
@@ -693,6 +695,7 @@ export const layer = Layer.effect(Jobs)(
     >();
 
     const settledOf = new Map<string, Deferred.Deferred<void>>();
+    const releasedOf = new Map<string, Deferred.Deferred<void>>();
 
     const forget = (id: string) =>
       Effect.gen(function* () {
@@ -705,9 +708,9 @@ export const layer = Layer.effect(Jobs)(
         yield* db(sql`delete from jobs where id = ${id} and result is null`);
 
         if (job !== undefined) yield* Scope.close(job.scope, Exit.void);
-        const settled = settledOf.get(id);
 
-        if (settled !== undefined) yield* Deferred.succeed(settled, undefined);
+        for (const done of [settledOf.get(id), releasedOf.get(id)])
+          if (done !== undefined) yield* Deferred.succeed(done, undefined);
       });
 
     const rows = yield* db(
@@ -775,8 +778,11 @@ export const layer = Layer.effect(Jobs)(
       const result = Deferred.makeUnsafe<JobResult>();
 
       if (finished !== null) Deferred.doneUnsafe(result, Effect.succeed(finished));
+      const settled = Deferred.makeUnsafe<void>();
+      const scope = yield* Scope.make();
       sinks.set(row.id, sink);
-      settledOf.set(row.id, Deferred.makeUnsafe<void>());
+      settledOf.set(row.id, settled);
+      releasedOf.set(row.id, Deferred.makeUnsafe<void>());
       adoptable.set(row.id, {
         id: row.id,
         spec,
@@ -799,7 +805,7 @@ export const layer = Layer.effect(Jobs)(
         onEvent: (event) => sink.target?.(event) ?? Effect.sync(() => sink.buffer.push(event)),
         result,
         samples: [],
-        scope: yield* Scope.make(),
+        scope,
         lease: undefined,
         delivering: Semaphore.makeUnsafe(1),
         adopted: true,
@@ -807,6 +813,19 @@ export const layer = Layer.effect(Jobs)(
         ...(batch === 0 ? {} : { batch }),
         ...(row.said === null ? {} : { said: row.said }),
       });
+
+      // Until its step comes, only its result waits: what else it held goes as its worker finishes, such as its
+      // slot and its deploy lease. Its step (`reattach`) lets go of them itself, once a worker that timed out stopped.
+      yield* Deferred.await(result).pipe(
+        Effect.andThen(
+          Effect.suspend(() =>
+            stopping || !adoptable.has(row.id)
+              ? Effect.void
+              : Effect.andThen(Scope.close(scope, Exit.void), Deferred.succeed(settled, undefined)),
+          ),
+        ),
+        Effect.forkScoped,
+      );
 
       // Its agent reports whether it still runs once it connects, and when it exits.
       if (placement !== null)
@@ -861,10 +880,36 @@ export const layer = Layer.effect(Jobs)(
         yield* forget(id);
       });
 
+    /** Whether an adopted job's worker reported a result that its step may still take, since its run goes on. */
+    const awaited = ({ id, spec }: Adopted) =>
+      Effect.gen(function* () {
+        const result = jobs.get(id)?.result;
+
+        // Gone if its step took it, or another let go of it, while the sweep waited for one before.
+        if (result === undefined || spec._tag === "Apply" || !Deferred.isDoneUnsafe(result))
+          return false;
+        const { _tag } = yield* Deferred.await(result);
+
+        if (_tag === "Lost" || _tag === "Died") return false;
+
+        return (
+          (yield* db(sql`select 1 from runs where id = ${spec.run.id} and finished_at is null`))
+            .length > 0
+        );
+      });
+
     if (adoptable.size > 0) yield* Effect.logInfo(`adopted ${adoptable.size} running workers`);
-    // A job reattaches within seconds of the restart; a worker none claims is of no use.
-    yield* Effect.forEach([...adoptable.keys()], abandon, { discard: true }).pipe(
+    // A job reattaches within seconds of the restart; a worker none claims is of no use. A result is: its step
+    // may come later, as on 24 Dec, when srv-2's busy disk held it for 11 minutes, and would run again without it.
+    yield* Effect.suspend(() =>
+      Effect.forEach(
+        [...adoptable.values()],
+        (a) => Effect.flatMap(awaited(a), (keep) => (keep ? Effect.void : abandon(a.id))),
+        { discard: true },
+      ),
+    ).pipe(
       Effect.delay("10 minutes"),
+      Effect.repeat({ while: () => adoptable.size > 0 }),
       Effect.forkScoped,
     );
 
@@ -1282,6 +1327,11 @@ export const layer = Layer.effect(Jobs)(
         const settled = settledOf.get(id);
 
         return settled === undefined ? Effect.void : Deferred.await(settled);
+      },
+      released: (id) => {
+        const released = releasedOf.get(id);
+
+        return released === undefined ? Effect.void : Deferred.await(released);
       },
       authorize: (id, token) => {
         const job = jobs.get(id);

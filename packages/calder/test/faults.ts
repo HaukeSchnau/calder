@@ -100,8 +100,11 @@ export interface Faults {
   readonly slow?: (sql: string) => number;
   /** Milliseconds Gitea takes to take a commit status, or `never` for a Gitea that doesn't answer. */
   readonly gitea?: (context: string, state: string) => number | "never";
-  /** How Gitea answers the `n`th controller's ask for a branch's head, which it gives by default. */
-  readonly head?: (controller: number) => "fails" | "never" | undefined;
+  /**
+   * How Gitea answers the `n`th controller's ask for a branch's head, which it gives at once by default, or
+   * after so many milliseconds.
+   */
+  readonly head?: (controller: number) => "fails" | "never" | number | undefined;
   /**
    * Stops the first controller as systemd stops srv-2's, once a worker's publish runs on it: the SIGTERM
    * reaches the controller's whole cgroup, so the publish's command exits with 143 at once, and the controller
@@ -867,6 +870,7 @@ export const simulate = (scenario: Scenario) =>
                 finished: journaled.get(p.id)!.finished,
                 keepsResult: journaled.get(p.id)!.keepsResult,
                 entry,
+                released: Deferred.makeUnsafe<void>(),
               },
             ] as const;
           }),
@@ -1001,8 +1005,13 @@ export const simulate = (scenario: Scenario) =>
                 : (JSON.parse(row.result as string) as JobResult);
 
             return { result, usage, id };
-          }),
+          }).pipe(
+            Effect.ensuring(
+              Effect.suspend(() => Deferred.succeed(adopted.get(id)!.released, undefined)),
+            ),
+          ),
         settled: (id) => Deferred.await(procs.get(id)!.result).pipe(Effect.asVoid),
+        released: (id) => Deferred.await(adopted.get(id)!.released),
         // Stops the worker: one that keeps its result, such as a deploy, is cut off in what it did.
         abandon: (id) =>
           Effect.sync(() => {
@@ -1010,6 +1019,7 @@ export const simulate = (scenario: Scenario) =>
 
             if (proc === undefined || incarnation.reattached.has(id)) return;
             incarnation.reattached.add(id);
+            Deferred.doneUnsafe(adopted.get(id)!.released, Effect.void);
 
             if (proc.keepsResult) lose(proc, incarnation, "the controller abandoned it");
             else stop(proc, "abandoned");
@@ -1248,7 +1258,7 @@ export const simulate = (scenario: Scenario) =>
                   ? Effect.die(new Error("Gitea is down"))
                   : answer === "never"
                     ? Effect.never
-                    : Effect.succeed(sha);
+                    : Effect.as(Effect.sleep(answer ?? 0), sha);
               }),
             ),
           comment: unused,
