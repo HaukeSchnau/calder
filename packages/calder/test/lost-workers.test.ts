@@ -85,6 +85,24 @@ describe("a step whose worker ended without a result", () => {
   );
 });
 
+describe("a step that queued before a restart", () => {
+  it.live("keeps its place", () =>
+    Effect.gen(function* () {
+      const { ranks } = yield* drive({
+        steps: [task("test")],
+        seed: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`create trigger queued_before after insert on steps begin
+            update steps set status = 'queued', queued_at = 1234 where name = new.name; end`;
+        }),
+        result: () => undefined,
+      });
+
+      expect(ranks).toMatchObject([{ step: "test", since: 1234 }]);
+    }),
+  );
+});
+
 describe("a step of a pull request the merge queue brought up to date", () => {
   it.live("goes before other work, since every other merge waits for its run", () =>
     Effect.gen(function* () {

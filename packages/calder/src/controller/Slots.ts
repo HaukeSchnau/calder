@@ -59,6 +59,8 @@ export interface Claim {
      * so, the claim gets no slot here and waits for an agent (Runs `place`).
      */
     readonly elsewhere?: () => boolean;
+    /** Whether it should wait in the agents' own queue now instead of here (`join`). */
+    readonly joins?: () => boolean;
   };
   /** Bytes the job is expected to hold at most, which a pool with `memory` needs room for here. */
   readonly memory?: number | null;
@@ -799,6 +801,16 @@ export const make = (options: {
       grant();
 
       return { memory: next.spill!.memory ?? null, project: next.project };
+    },
+    /**
+     * Hands the claims that should wait in the agents' own queue (`Claim.spill.joins`) to it: `spill` offers
+     * an agent's room to what fits now, so a large job here would never get any while smaller ones come.
+     */
+    join: () => {
+      for (const w of waiters.filter((w) => away(w) && w.spill?.joins?.() === true)) {
+        leave(w);
+        Deferred.doneUnsafe(w.spill!.signal, Effect.void);
+      }
     },
     /** Grants what may have a slot now, such as a claim an agent elsewhere no longer may take (`elsewhere`). */
     poke: () => grant(),

@@ -696,8 +696,11 @@ export const mergeHead = (project: string) =>
     // The `+` keeps SQLite from walking all of the project's runs: few haven't ended (`runs_status`).
     const rows = yield* sql<{ readonly id: string }>`select id from runs
       where status in ('queued', 'planning', 'running') and +project = ${project}
-        and (branch like 'calder/check/train-%' or (event like ${'{"_tag":"PullRequest",%'}
-          and pr in (select pr from merges where project = ${project} and status = 'updating')))
+        and ((event like ${'{"_tag":"Check",%'} and branch like 'calder/check/train-%')
+          or (event like ${'{"_tag":"PullRequest",%'}
+            and pr in (select pr from merges where project = ${project} and status = 'updating')))
+        and not exists (select 1 from runs as newer where newer.project = ${project}
+          and newer.sha = runs.sha and newer.event = runs.event and newer.created_at > runs.created_at)
       order by +created_at limit 1`;
 
     return rows[0]?.id ?? null;

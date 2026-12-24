@@ -68,6 +68,14 @@ describe("the run a project's merge queue waits for", () => {
       yield* sql`update runs set status = 'passed' where id = 'app-1'`;
       expect(yield* mergeHead("app")).toBe("app-2");
       expect(yield* mergeHead("other")).toBeNull();
+      // Run again as it is, the queue waits for the newer run.
+      yield* run("app-3", 3, { _tag: "Check", ref, base: "live" }, ref, null);
+      yield* sql`update runs set sha = 'same' where id in ('app-2', 'app-3')`;
+      expect(yield* mergeHead("app")).toBe("app-3");
+      // Anybody may name a branch like a train's.
+      yield* sql`update runs set status = 'passed' where id in ('app-2', 'app-3')`;
+      yield* run("app-4", 4, { ...pull(8), head: ref }, ref, 8);
+      expect(yield* mergeHead("app")).toBeNull();
     }).pipe(Effect.provide(sqlite)),
   );
 });

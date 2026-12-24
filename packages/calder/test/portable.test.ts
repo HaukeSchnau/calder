@@ -281,7 +281,41 @@ describe("a task that may run on another Linux system", () => {
 
       expect(status).toBe("passed");
       expect(placements.get("quick-checks")?.remote).toBe(false);
-      expect(placements.get("test-sync")?.remote).toBe(true);
+      // In the agents' own queue, which keeps an agent's room free for its oldest job.
+      expect(placements.get("test-sync")).toMatchObject({ remote: true, offload: false });
+    }),
+  );
+
+  it.live("that is long and waits in the agents' queue comes back once no agent is left", () =>
+    Effect.gen(function* () {
+      const real = Date.now.bind(Date);
+      let later = 0;
+      let gone = false;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => real() + later);
+
+      const remote = (job: { readonly run: { readonly mirror: string } }) =>
+        job.run.mirror.startsWith("http");
+
+      const { status, placements, jobs } = yield* drive({
+        steps: [task("test-sync", ["aarch64-linux"])],
+        seed: insertStep("app-1", "test-sync", { started: 1000, finished: 77_000 }),
+        agents: () => (gone ? [] : [{ ...agent("other", "aarch64-linux", 1), free: 0 }]),
+        meanwhile: Effect.sleep("200 millis").pipe(
+          Effect.andThen(Effect.sync(() => (later = 21 * 60_000))),
+        ),
+        // The agent leaves while the job waits in its queue, so nothing takes it (Agents `withdraw`).
+        placed: (_step, job) => !remote(job),
+        result: (_step, job) => {
+          if (!remote(job)) return undefined;
+          gone = true;
+
+          return { _tag: "Lost", message: "no agent had a free slot" };
+        },
+      }).pipe(Effect.ensuring(Effect.sync(() => clock.mockRestore())));
+
+      expect(status).toBe("passed");
+      expect(jobs).toEqual(["test-sync", "test-sync"]);
+      expect(placements.get("test-sync")?.remote).toBe(false);
     }),
   );
 
