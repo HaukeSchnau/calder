@@ -19,9 +19,13 @@ import * as Schema from "effect/Schema";
  * The app's runtime version policy is `fingerprint`: Expo's hash of its native code, which store
  * builds embed and updates are published to. The store builds interpolate it and read no other files,
  * so Calder keys them by it: a push that changes only JavaScript reuses the last builds and reaches
- * phones as an update alone. The app's fingerprint config should hash `version` and leave build
- * numbers out (`sourceSkips: ["ExpoConfigVersions"]` plus the version as an extra source), since every
- * store build stamps its own. The app config takes them from the environment:
+ * phones as an update alone. The app's fingerprint config should leave out the version and the build
+ * numbers (`sourceSkips: ["ExpoConfigVersions"]`). Every store build stamps its own build number, and App
+ * Store Connect takes no new build of a version that passed review, so each store release raises the
+ * version: hashed, that alone would cut installed apps off from updates until their next store build. A
+ * push that raises only the version then builds nothing. An app that wants a store build for it gives the
+ * store builds the file that holds the version as `inputs`. The app config takes the build numbers from
+ * the environment:
  *
  * ```ts
  * ios: { ...config.ios, buildNumber: process.env.IOS_BUILD_NUMBER ?? config.ios?.buildNumber },
