@@ -2819,8 +2819,9 @@ export const layerCore = Layer.effectContext(
         );
 
         if (pending) {
+          // It queues once its setups ended, also for a controller that restarts meanwhile (`placed`'s `since`).
           yield* db(
-            sql`update steps set status = 'pending', waiting = ${`setup ${setups.join(", ")}`} where run_id = ${run.id} and name = ${row.name}
+            sql`update steps set status = 'pending', queued_at = null, waiting = ${`setup ${setups.join(", ")}`} where run_id = ${run.id} and name = ${row.name}
             and status in ('pending', 'queued', 'running')`,
           );
           yield* publishStep(run.id, row.name);
