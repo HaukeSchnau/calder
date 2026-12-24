@@ -189,7 +189,8 @@ export interface Queued {
 }
 
 /** What a job tells a queue it doesn't wait in from the start, such as the agents', to be ordered there like a claim. */
-export type Rank = Pick<Queued, "project" | "expected" | "run" | "critical" | "follows">;
+export type Rank = Pick<Queued, "project" | "expected" | "run" | "critical" | "follows"> &
+  Pick<Claim, "background">;
 
 /** What the claim is expected to take less what it has waited, and the head start of one that `follows`. */
 const score = (w: Queued, at: number) =>

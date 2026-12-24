@@ -412,7 +412,9 @@ start again. A step that deploys (a task with `lease`, an action with a deploy g
 task or action) and every step whose value it reads, such as the build it deploys, is on the critical
 path; the controller marks it, and a fork's run has none. Among the projects under their share of slots,
 critical steps go first, and they may take one slot beyond the number, so a preview never queues behind a
-long check. A task's `gate`, steps it waits for like `after`, is on its critical path too, with what those
+long check. Among the jobs that wait for an agent, a run's build evaluation goes before all others, however
+long they waited, unless the run is a background check: it takes minutes, and every build of its run waits
+for it. A task's `gate`, steps it waits for like `after`, is on its critical path too, with what those
 read: `Environments.project`'s `previews.after` gates the preview, such as on a smoke test of what it
 deploys. Checks a deploy only waits for (`after`, `afterEnded`) take their turn like any other, so a push's checks don't
 jump the queue, and `Project.alchemy`'s previews wait for their checks that way. A background check

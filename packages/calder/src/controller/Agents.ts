@@ -174,6 +174,8 @@ interface Waiter extends Slots.Queued {
   readonly onLog: (text: string) => Effect.Effect<void>;
   /** Ends its wait (Waits), once it leaves the queue. */
   left?: () => void;
+  /** A run's evaluation, which goes before all other jobs, unless the run is a background check's. */
+  readonly ahead: boolean;
   /** When it asked among the waiters and holds: a hold waits for the evaluations that asked first. */
   readonly order: number;
 }
@@ -897,15 +899,17 @@ export const make = (
     ).length;
 
   /**
-   * The waiters in the order agents take them (Slots `first`), background evaluations last. Each is picked
-   * once those before it were placed or not, so a project's share counts the jobs placed just now.
+   * The waiters in the order agents take them (Slots `first`), runs' evaluations before all others (`ahead`),
+   * since their builds wait for them and they take minutes, and background evaluations last. Each is picked once
+   * those before it were placed or not, so a project's share counts the jobs placed just now.
    */
   function* inTurn(list: ReadonlyArray<Waiter>, at: number) {
     const left = [...list];
 
     while (left.length > 0) {
       const urgent = left.filter((w) => !w.background);
-      const from = urgent.length > 0 ? urgent : left;
+      const ahead = urgent.filter((w) => w.ahead);
+      const from = ahead.length > 0 ? ahead : urgent.length > 0 ? urgent : left;
 
       // A project's share counts on the agents a job may go to only: jobs of other platforms take other slots.
       const w = Slots.fairly(from, at, (w) => load(w.project, w.platform, ...w.also))!;
@@ -1869,6 +1873,10 @@ export const make = (
           onWaiting: options?.onWaiting ?? (() => Effect.void),
           told: null,
           onLog: options?.onLog ?? (() => Effect.void),
+          ahead:
+            options?.evaluation === true &&
+            options.background !== true &&
+            options.rank?.background !== true,
           order: asked,
           seq: asked++,
           since: yield* Clock.currentTimeMillis,
