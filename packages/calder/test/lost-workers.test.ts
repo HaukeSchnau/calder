@@ -92,7 +92,6 @@ describe("a step of a pull request the merge queue brought up to date", () => {
         drive({
           steps: [task("test")],
           event: { _tag: "PullRequest", number: 7, base: "main", head: "x" },
-          pr: 7,
           seed: Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
             yield* sql`insert into merges (project, pr, base, status, requested_at)

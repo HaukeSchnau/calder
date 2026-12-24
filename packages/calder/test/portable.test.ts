@@ -257,6 +257,34 @@ describe("a task that may run on another Linux system", () => {
     }),
   );
 
+  it.live("takes this host's slot after 20 minutes only if it is short", () =>
+    Effect.gen(function* () {
+      let busy = true;
+      let later = 0;
+      const real = Date.now.bind(Date);
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => real() + later);
+
+      const { status, placements } = yield* drive({
+        steps: [task("quick-checks", ["aarch64-linux"]), task("test-sync", ["aarch64-linux"])],
+        // What they took on agents. On srv-2 test-sync ran into its 15-minute limit on 24 Dec.
+        seed: Effect.gen(function* () {
+          yield* insertStep("app-1", "quick-checks", { started: 1000, finished: 34_000 });
+          yield* insertStep("app-1", "test-sync", { started: 1000, finished: 77_000 });
+        }),
+        agents: () => [{ ...agent("other", "aarch64-linux", 1), free: busy ? 0 : 1 }],
+        meanwhile: Effect.sleep("200 millis").pipe(
+          Effect.andThen(Effect.sync(() => (later = 21 * 60_000))),
+          Effect.andThen(Effect.sleep("600 millis")),
+          Effect.andThen(Effect.sync(() => (busy = false))),
+        ),
+      }).pipe(Effect.ensuring(Effect.sync(() => clock.mockRestore())));
+
+      expect(status).toBe("passed");
+      expect(placements.get("quick-checks")?.remote).toBe(false);
+      expect(placements.get("test-sync")?.remote).toBe(true);
+    }),
+  );
+
   it.live("takes this host's slot once the agent that could take it is gone", () =>
     Effect.gen(function* () {
       let gone = false;

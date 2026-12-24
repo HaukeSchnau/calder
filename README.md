@@ -163,7 +163,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   however long. A task that may run on other systems
   (`systems`) gets no controller slot while an agent of them on another host offers slots and holds its
   expected peak: it waits for that agent, so the controller's slots stay for what only the controller
-  runs. It takes one once no such agent is left or after 20 minutes. Critical work, such as a step a
+  runs. It takes one once no such agent is left, or after 20 minutes if it is expected to take a minute at
+  most: from 20 to 24 Dec tasks took six times as long on srv-2 as on dev-hauke, so a longer one ends sooner
+  if it waits. Critical work, such as a step a
   preview or deploy waits for, and a job an agent lost don't wait so. Pull-request
   tasks run on the controller, or on an agent that sandboxes them like it: `--units` starts each job in its
   host's systemd unit of its pool, and on a host without systemd, such as a Mac, `--sandbox <command>` runs
@@ -412,7 +414,10 @@ start again. A step that deploys (a task with `lease`, an action with a deploy g
 task or action) and every step whose value it reads, such as the build it deploys, is on the critical
 path; the controller marks it, and a fork's run has none. Among the projects under their share of slots,
 critical steps go first, and they may take one slot beyond the number, so a preview never queues behind a
-long check. Among the jobs that wait for an agent, a run's build evaluation goes before all others, however
+long check. The steps of the run a project's merge queue waits for, a train's or an update's, count as having
+waited an hour longer, since every other merge of the project waits for that run, and they join critical work
+in the agents' queue; work that waited still longer keeps its turn. A step that runs again, such as for its
+failed files or after an agent lost it, keeps the place its first job had. Among the jobs that wait for an agent, a run's build evaluation goes before all others, however
 long they waited, unless the run is a background check: it takes minutes, and every build of its run waits
 for it. A task's `gate`, steps it waits for like `after`, is on its critical path too, with what those
 read: `Environments.project`'s `previews.after` gates the preview, such as on a smoke test of what it

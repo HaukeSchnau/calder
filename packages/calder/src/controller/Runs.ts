@@ -1857,6 +1857,13 @@ export const layerCore = Layer.effectContext(
     const agentsFirst: Duration.Input = "20 minutes";
 
     /**
+     * The longest a portable task may be expected to take and still run here while an agent may take it
+     * (`placed`). From 20 to 24 Dec tasks took six times as long on srv-2 as on dev-hauke, 4.4 times while it
+     * was quietest: studienbuch's test-sync, 76 s there, ran into its 15-minute limit here.
+     */
+    const longestHere: Duration.Input = "1 minute";
+
+    /**
      * Where a job runs: here, or on an agent, whose workers fetch what local ones read from disk. A job
      * of another platform needs an agent of it. Other jobs go to a connected agent with a free slot that
      * runs their pool's jobs, which is there to take load off this host, unless they are to run `here`:
@@ -1870,7 +1877,8 @@ export const layerCore = Layer.effectContext(
      * here only once no such agent is left or it waited that long, as one too large for the room the agents'
      * smaller jobs leave may. This host's own slots are for what only it runs, such as previews and deploys:
      * on 9 and 10 Dec, 450 portable tasks that waited here ran on srv-2, which shares its CPU with T3's
-     * agents, while the agents' hosts had idle cores. It waits until `until`, which a job's placements after
+     * agents, while the agents' hosts had idle cores. One longer than `longestHere` waits for them however
+     * long, as here it would take longer still. It waits until `until`, which a job's placements after
      * its first keep (`placed`): 0 for a job an agent lost, which a broken agent may lose again, so it takes
      * a slot here as before. A setup another run's critical step waits for (`once`, `urgent`) waits no longer.
      * One that runs on agents only (`agentsOnly`), such as a task that reaches hosts this host's egress proxy
@@ -1979,6 +1987,8 @@ export const layerCore = Layer.effectContext(
       options: {
         /** When the job this one retries first asked for a slot; now by default. */
         readonly since?: number;
+        /** How long the job is expected to take, in ms (`longestHere`). */
+        readonly expected?: number;
         readonly setup?: boolean;
         readonly here?: boolean;
         readonly systems?: ReadonlyArray<string>;
@@ -2051,7 +2061,9 @@ export const layerCore = Layer.effectContext(
             options.systems,
             true,
             memory,
-            undefined,
+            (options.expected ?? 0) > Duration.toMillis(longestHere)
+              ? Number.POSITIVE_INFINITY
+              : undefined,
             options.urgent,
             options.agents,
           ),
@@ -4983,6 +4995,7 @@ export const layerCore = Layer.effectContext(
                     collect,
                   ),
                 {
+                  expected: perShard,
                   here: task.offload === false || preview,
                   systems: task.systems ?? [],
                   agents: reach.length > 0 || task.agentsOnly === true,
@@ -5382,6 +5395,7 @@ export const layerCore = Layer.effectContext(
                 ),
               {
                 since,
+                expected: ms,
                 here: task.offload === false,
                 systems: task.systems ?? [],
                 agents: task.agentsOnly === true,
