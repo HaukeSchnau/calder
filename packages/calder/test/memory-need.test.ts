@@ -152,3 +152,33 @@ describe("what a cgroup holds", () => {
     expect(MemoryNeed.reading("/nonexistent")).toBeNull();
   });
 });
+
+describe("what a cgroup holds that MemAvailable doesn't count", () => {
+  const stat = { inactive_file: 1500, active_file: 300, slab_reclaimable: 50 };
+
+  const taken = (counters: Readonly<Record<string, number | string>>) => {
+    const dir = mkdtempSync(join(tmpdir(), "calder-taken-"));
+    writeFileSync(join(dir, "memory.current"), "4000\n");
+    writeFileSync(
+      join(dir, "memory.stat"),
+      Object.entries(counters)
+        .map(([key, value]) => `${key} ${value}\n`)
+        .join(""),
+    );
+
+    return MemoryNeed.taken(dir);
+  };
+
+  it("is all but the file lists and the reclaimable slab", () => {
+    expect(taken(stat)).toBe(2150);
+  });
+
+  it.each(["inactive_file", "active_file", "slab_reclaimable"] as const)(
+    "is unknown without a readable %s, not larger",
+    (key) => {
+      const { [key]: _, ...others } = stat;
+      expect(taken(others)).toBeNull();
+      expect(taken({ ...stat, [key]: "?" })).toBeNull();
+    },
+  );
+});
