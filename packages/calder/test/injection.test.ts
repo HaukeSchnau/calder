@@ -165,7 +165,8 @@ describe("attribute paths", () => {
   });
 });
 
-describe("an evaluation", () => {
+// Each runs several Nix commands, one of them under strace, which takes over 5 s on a busy host.
+describe("an evaluation", { timeout: 60_000 }, () => {
   it.live.skipIf(spawnSync("nix", ["--version"]).status !== 0)(
     "reads no nix.conf from the job's home, where another pull request's job may have left one",
     () =>
