@@ -203,4 +203,97 @@ describe("Estimates", () => {
       expect(reads).toEqual([20, 20, 10]);
     }).pipe(Effect.provide(Estimates.layer.pipe(Layer.provideMerge(counting))));
   });
+
+  it.effect("a restart reads none of a project's earlier runs, steps or shards again", () => {
+    const reads: Array<string> = [];
+
+    const counting = layerWith({
+      around: (sql, statement) =>
+        Effect.andThen(
+          Effect.sync(() => {
+            if (/ from (runs|steps|shards)\b/.test(sql)) reads.push(sql);
+          }),
+          statement,
+        ),
+    });
+
+    /** What a controller that starts now estimates. */
+    const restarted = Effect.gen(function* () {
+      const estimates = yield* Estimates.Estimates;
+
+      return {
+        step: (yield* estimates.steps("p")).get("test"),
+        shard: (yield* estimates.shards("p")).get("shard"),
+        memory: (yield* estimates.memory("p")).get("test"),
+      };
+    }).pipe(Effect.provide(Estimates.layer));
+
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* history(12);
+      yield* sql`update steps set memory_peak = 1000`;
+      expect(yield* restarted).toEqual({ step: 8000, shard: 8000, memory: 1000 });
+      expect(reads.length).toBeGreaterThan(0);
+
+      // Ten later executions take the places of all those in the window.
+      yield* Effect.gen(function* () {
+        const estimates = yield* Estimates.Estimates;
+
+        for (let i = 13; i <= 22; i++)
+          yield* estimates.stepSettled("p", {
+            run_id: `p-${i}`,
+            name: "test",
+            status: "passed",
+            started_at: i * 100_000,
+            finished_at: i * 100_000 + 60_000,
+            memory_peak: 5000,
+          });
+      }).pipe(Effect.provide(Estimates.layer));
+      reads.length = 0;
+      expect(yield* restarted).toEqual({ step: 60_000, shard: 8000, memory: 5000 });
+      expect(reads).toEqual([]);
+      // Only the windows are kept: ten steps, thirty shards and ten peaks.
+      expect(yield* sql`select count(*) as n from executions`).toEqual([{ n: 50 }]);
+    }).pipe(Effect.provide(counting));
+  });
+
+  it.effect("counts a step that ran again in its run as it ran last, also after a restart", () =>
+    Effect.gen(function* () {
+      const settle = (
+        status: "passed" | "failed",
+        started: number,
+        finished: number,
+        peak: number,
+      ) =>
+        Effect.flatMap(Estimates.Estimates, (estimates) =>
+          estimates.stepSettled("p", {
+            run_id: "p-1",
+            name: "test",
+            status,
+            started_at: started,
+            finished_at: finished,
+            memory_peak: peak,
+          }),
+        );
+
+      const estimated = Effect.gen(function* () {
+        const estimates = yield* Estimates.Estimates;
+
+        return [
+          (yield* estimates.steps("p")).get("test"),
+          (yield* estimates.memory("p")).get("test"),
+        ];
+      });
+
+      yield* Effect.gen(function* () {
+        yield* settle("failed", 0, 1000, 10);
+        yield* settle("passed", 2000, 62_000, 5000);
+        // Settled steps are published more than once.
+        yield* settle("passed", 2000, 62_000, 5000);
+        expect(yield* estimated).toEqual([60_000, 5000]);
+      }).pipe(Effect.provide(Estimates.layer));
+
+      expect(yield* estimated.pipe(Effect.provide(Estimates.layer))).toEqual([60_000, 5000]);
+    }).pipe(Effect.provide(sqlite)),
+  );
 });

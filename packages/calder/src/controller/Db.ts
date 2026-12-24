@@ -580,6 +580,14 @@ export const migrations = {
           (select max(created_at) from runs where project = new.project and event = new.event and created_at < new.created_at);
     end`;
   }),
+  "0052_executions": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // The last executions of each step that Estimates.ts estimates from, per `measure`. In steps their times lie
+    // behind the specs of all of a project's runs, which each restart read from srv-2's busy disk for up to 11
+    // minutes while the project's steps waited.
+    yield* sql`create table executions (project text not null, measure text not null, name text not null, id text not null,
+      finished_at integer not null, value integer not null, primary key (project, measure, name, id)) without rowid`;
+  }),
 };
 
 /**
@@ -650,6 +658,8 @@ export const prune = (days: number, now = Date.now()) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const cutoff = now - days * 86_400_000;
+    // Such as those of a step no pipeline has any more, whose memory a new step would otherwise be expected to need.
+    yield* sql`delete from executions where finished_at < ${cutoff}`;
 
     const old = yield* sql<{
       id: string;

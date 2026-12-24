@@ -7,6 +7,7 @@ import { vi } from "vite-plus/test";
 import { RunsCore } from "#/controller/Runs.ts";
 import * as Workflow from "#/controller/Workflow.ts";
 import { m1, type Outcome, type Scenario, setup, simulate, storePath, task } from "./faults.ts";
+import { insertRun, insertStep } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -622,6 +623,48 @@ describe("a run's progress", () => {
   it.live("reads the plan no more often for more steps", () =>
     Effect.gen(function* () {
       expect(yield* reads(8)).toBe(yield* reads(2));
+    }),
+  );
+});
+
+describe("a run that a restart interrupted", () => {
+  /** How many statements the next controller reads executions of a project's runs with, `earlier` of them. */
+  const reads = (earlier: number) =>
+    Effect.gen(function* () {
+      let inserted = false;
+
+      const outcome = yield* simulate({
+        runs: [
+          { id: "app-1000", event: push, steps: [task("lint"), task("test", { needs: ["lint"] })] },
+        ],
+        meanwhile: Effect.gen(function* () {
+          for (let i = 1; i <= earlier; i++) {
+            yield* insertRun(`app-${i}`, { at: i });
+            yield* insertStep(`app-${i}`, "test", { started: i, finished: i + 1 });
+          }
+
+          inserted = true;
+        }).pipe(Effect.orDie),
+        until: () => inserted,
+        // As lint passed, so the next controller starts test.
+        faults: { kill: once(/^\s*insert into results/) },
+      });
+
+      expect(outcome.controllers).toBe(2);
+      expect(outcome.runs.get("app-1000")).toBe("passed");
+      const died = Number(outcome.killed[0]!.split(":")[0]);
+
+      return outcome.statements
+        .slice(died)
+        .filter((sql) =>
+          /from (steps|shards)\s+where "run_id" in[^]*status in \('passed', 'failed'\)/i.test(sql),
+        ).length;
+    });
+
+  // Each of a project's steps waits for its estimates, which on srv-2 came from thousands of runs.
+  it.live("goes on without reading more for a project with a longer history", () =>
+    Effect.gen(function* () {
+      expect(yield* reads(400)).toBe(yield* reads(100));
     }),
   );
 });
