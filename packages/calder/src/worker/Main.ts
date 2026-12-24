@@ -113,7 +113,10 @@ export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
       steps: [],
     };
 
-    if (planned.steps.length === 0 && unchanged.size > 0) {
+    const filtered =
+      unchanged.size > 0 || project.rules.some((rule) => Calder.leavesOut(rule, spec.run.event));
+
+    if (planned.steps.length === 0 && filtered) {
       yield* checkFiles(project, repo, changed);
 
       return { _tag: "Planned", plan: { ...empty, filtered: true } } satisfies JobResult;

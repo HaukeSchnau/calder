@@ -17,6 +17,11 @@ export type Reuse =
 export interface PullRequestOptions {
   /** Run when the pull request changes any of these files. Without a usable base, run anyway. */
   readonly when?: Files.Files;
+  /**
+   * Leave out pull requests, checks and merge trains into this branch, such as one nothing deploys (`*`
+   * matches within a segment).
+   */
+  readonly notInto?: string;
 }
 
 export interface Options {
@@ -29,13 +34,21 @@ export interface ManualOptions<
   readonly inputs?: I;
 }
 
-const checkPullRequest = strict<PullRequestOptions>("On.pullRequest", { when: true });
+const checkPullRequest = strict<PullRequestOptions>("On.pullRequest", {
+  when: true,
+  notInto: true,
+});
+
 const checkPush = strict<Options>("On.push", { reuse: true });
 const checkSchedule = strict<Options>("On.schedule", { reuse: true });
 const checkManual = strict<ManualOptions>("On.manual", { inputs: true, reuse: true });
 
 export type Trigger =
-  | { readonly _tag: "PullRequest"; readonly when: Files.Files | undefined }
+  | {
+      readonly _tag: "PullRequest";
+      readonly when: Files.Files | undefined;
+      readonly notInto: string | undefined;
+    }
   | { readonly _tag: "Preview" }
   | { readonly _tag: "PullRequestClosed" }
   | { readonly _tag: "Push"; readonly branch: string }
@@ -74,7 +87,9 @@ export const pullRequest: {
 
   checkPullRequest(options);
 
-  return make("pr", { _tag: "PullRequest", when: options.when }, "all", targets);
+  const { when, notInto } = options;
+
+  return make("pr", { _tag: "PullRequest", when, notInto }, "all", targets);
 };
 
 /**

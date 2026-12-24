@@ -14,7 +14,11 @@ import * as RpcClientError from "effect/rpc/RpcClientError";
 /** Manual inputs as a JSON object, such as `{"release":"testflight"}`. */
 const manualInputs = Schema.decodeUnknownOption(Schema.fromJsonString(Event.Manual.fields.inputs));
 
-const readEvent = (kind: string, arg: string | undefined): Event.Event | undefined => {
+const readEvent = (
+  kind: string,
+  arg: string | undefined,
+  base: string,
+): Event.Event | undefined => {
   switch (kind) {
     case "push":
       return arg === "" ? undefined : Event.push(arg ?? "main");
@@ -24,11 +28,13 @@ const readEvent = (kind: string, arg: string | undefined): Event.Event | undefin
 
       if (!Number.isSafeInteger(number) || number <= 0) return undefined;
 
-      return kind === "pr" ? Event.pullRequest({ number }) : Event.pullRequestClosed({ number });
+      return kind === "pr"
+        ? Event.pullRequest({ number, base })
+        : Event.pullRequestClosed({ number, base });
     }
 
     case "check":
-      return arg === "" ? undefined : Event.check({ ref: arg ?? "calder/check/local" });
+      return arg === "" ? undefined : Event.check({ ref: arg ?? "calder/check/local", base });
     case "schedule":
       return arg === undefined || arg === "" ? undefined : Event.schedule(arg);
     case "manual":
@@ -40,14 +46,14 @@ const readEvent = (kind: string, arg: string | undefined): Event.Event | undefin
   }
 };
 
-/** Reads `calder plan --event`. */
-export const parseEvent = (text: string): Effect.Effect<Event.Event, Error> => {
+/** Reads `calder plan --event`, and `--base` for a pull request or check. */
+export const parseEvent = (text: string, base = "main"): Effect.Effect<Event.Event, Error> => {
   const colon = text.indexOf(":");
 
   const event =
     colon === -1
-      ? readEvent(text, undefined)
-      : readEvent(text.slice(0, colon), text.slice(colon + 1));
+      ? readEvent(text, undefined, base)
+      : readEvent(text.slice(0, colon), text.slice(colon + 1), base);
 
   return event === undefined
     ? Effect.fail(

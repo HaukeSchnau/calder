@@ -284,19 +284,29 @@ export const layer = Layer.effect(Gitea)(
           Effect.orDie,
         ),
       openPulls: (repo) =>
-        get(`/repos/${repo}/pulls?state=open&limit=50`, Schema.Array(OpenPull)).pipe(
-          Effect.map((pulls) =>
-            pulls.map((p) => ({
-              number: p.number,
-              base: p.base.ref,
-              head: Trust.head(p.number, p.head),
-              sha: p.head.sha,
-              fork: p.head.repo?.full_name !== p.base.repo?.full_name,
-              offered: true,
-            })),
-          ),
-          Effect.orDie,
-        ),
+        Effect.gen(function* () {
+          const found: Array<PullHead> = [];
+
+          for (let page = 1; ; page++) {
+            const batch = yield* get(
+              `/repos/${repo}/pulls?state=open&limit=50&page=${page}`,
+              Schema.Array(OpenPull),
+            );
+
+            found.push(
+              ...batch.map((p) => ({
+                number: p.number,
+                base: p.base.ref,
+                head: Trust.head(p.number, p.head),
+                sha: p.head.sha,
+                fork: p.head.repo?.full_name !== p.base.repo?.full_name,
+                offered: true,
+              })),
+            );
+
+            if (batch.length < 50) return found;
+          }
+        }).pipe(Effect.orDie),
       closedPulls: (repo, since) =>
         Effect.gen(function* () {
           const found: Array<Closing> = [];

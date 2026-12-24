@@ -22,7 +22,14 @@ import { Runs } from "#/controller/Workflow.ts";
 import { config } from "./config.ts";
 import * as forge from "./forge.ts";
 import { unused } from "./drive.ts";
-import { insertRun, insertStep, layer as sqlite } from "./sqlite.ts";
+import { insertRun as insertRunOf, insertStep, layer as sqlite } from "./sqlite.ts";
+
+const pullRequest = (number: number, base = "main") =>
+  JSON.stringify({ _tag: "PullRequest", number, base, head: "feature", fork: false });
+
+/** A run of the pull request its id ends in, into main unless `event` says otherwise. */
+const insertRun: typeof insertRunOf = (id, options) =>
+  insertRunOf(id, { event: pullRequest(Number(id.slice(id.lastIndexOf("-") + 1))), ...options });
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -1166,7 +1173,7 @@ describe("the merge queue", () => {
           ('app', 2, 'main', 'dropped', 'merging main conflicts in a', 2, 'sha-2', '["a"]'),
           ('app', 3, 'main', 'waiting', 'set aside: merged into main alone', 3, 'sha-3', null)`;
 
-      const again = yield* Effect.gen(function* () {
+      const { again, before } = yield* Effect.gen(function* () {
         const queue = yield* Merges;
         yield* TestClock.adjust("1 second");
         expect((yield* queue.list("app")).map((r) => r.status)).toEqual([
@@ -1179,8 +1186,11 @@ describe("the merge queue", () => {
 
         const again = yield* queue.request("app", 1);
         yield* TestClock.adjust("30 seconds");
+        const before = [...merged];
+        yield* insertRun("app-4", { at: 4, sha: "sha-1", event: pullRequest(1, "release") });
+        yield* TestClock.adjust("30 seconds");
 
-        return again;
+        return { again, before };
       }).pipe(Effect.provide(layer));
 
       const why = (pr: number) =>
@@ -1190,8 +1200,9 @@ describe("the merge queue", () => {
         [1, 2, 3].map((pr) => `#${pr}: Calder didn't merge this: ${why(pr)}`),
       );
       expect(generated).toEqual([]);
-      // Asked again, it merges into the base it has then.
+      // Asked again, it merges into the base it has then, once a run into that base passed.
       expect(again).toMatchObject({ status: "waiting", refused: why(1) });
+      expect(before).toEqual([]);
       expect(merged).toEqual([1]);
       expect(yield* sql`select base, status from merges where pr = 1`).toEqual([
         { base: "release", status: "merged" },
