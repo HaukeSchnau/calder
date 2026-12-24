@@ -423,6 +423,8 @@ describe("the merge queue", () => {
         values ('app', 1, 'main', 'failed', 'Gitea refused the merge: not allowed', 1, null),
           ('app', 2, 'main', 'waiting', 'set aside: merged into main alone, it fails app-t1', 2, 'sha-2'),
           ('app', 3, 'main', 'waiting', 'its run app-3 failed; Calder merges this once a rerun of it or a run of a new push passes', 3, null)`;
+        // The queue's own pass, which may come first, says the same of it then.
+        yield* insertRun("app-3", { at: 1, status: "failed", sha: "sha-3" });
 
         const requests = yield* Effect.gen(function* () {
           const queue = yield* Merges;
