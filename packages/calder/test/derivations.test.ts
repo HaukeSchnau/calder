@@ -1032,9 +1032,16 @@ describe("evaluating within the job's memory", () => {
     expect(named).toBeGreaterThan(0.8 * (7 * GiB - process.memoryUsage().rss - GiB / 4));
 
     // What an agent gives an evaluation runs as many evaluators as it was given room for.
+    // A worker holds less than this test's runner may.
+    const usage = vi
+      .spyOn(process, "memoryUsage")
+      .mockReturnValue({ ...process.memoryUsage(), rss: GiB / 4 });
+
     for (const count of [1, 2, 3, 4]) {
       const given = jobMemory(root, self, String(count * Evaluators.memory));
       expect(shardPlan(86, given, 24).count).toBe(count);
     }
+
+    usage.mockRestore();
   });
 });

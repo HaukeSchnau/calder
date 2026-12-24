@@ -298,6 +298,24 @@ export interface AgentUsage {
   readonly stale: boolean;
 }
 
+/** What keeps an agent's memory from its next job: who reserved how much, and for which waiting job it keeps room. */
+export interface Reservations {
+  readonly agent: string;
+  /** Whether it admits by its host's memory (`calder agent --headroom`), or fills its `memory`. */
+  readonly live: boolean;
+  /** Bytes its host has free past its headroom, null while it hasn't said so lately; else its `memory`. */
+  readonly free: number | null;
+  /** The jobs that reserved some of it, by id. */
+  readonly jobs: ReadonlyArray<{ readonly job: string; readonly bytes: number }>;
+  readonly holds: ReadonlyArray<{
+    readonly label: string;
+    readonly bytes: number;
+    readonly granted: boolean;
+  }>;
+  /** The waiting job it keeps room for against the jobs behind it (`drainFor`), or null. */
+  readonly drain: { readonly job: string; readonly bytes: number } | null;
+}
+
 /**
  * Bytes a job holds a place for on an agent: its expected peak, or without one the agent's `each`, or its
  * memory over the slots it offers now. On an agent that `memory` bounds, at most all of it, so a job larger
@@ -571,6 +589,8 @@ export class Agents extends Context.Service<
       allowsReservedBuilds?: boolean,
     ) => Effect.Effect<void, Unauthorized>;
     readonly usage: () => ReadonlyArray<AgentUsage>;
+    /** The reservations of the connected agents that count memory. */
+    readonly reservations: Effect.Effect<ReadonlyArray<Reservations>>;
     /** How many of the project's jobs take slots of agents of `platforms` now, for queues that spill to agents (Slots `spill`). */
     readonly load: (project: string, ...platforms: ReadonlyArray<string>) => number;
     /**
@@ -1109,6 +1129,7 @@ export const make = (
   /** Room one agent keeps for the oldest job that waits for it (`drainFor`). */
   interface Drain {
     readonly agent: string;
+    readonly job: string;
     readonly bytes: number;
   }
 
@@ -1150,7 +1171,9 @@ export const make = (
             w,
           );
 
-    return agent === undefined ? null : { agent: agent.name, bytes: reserve(agent, w.memory) };
+    return agent === undefined
+      ? null
+      : { agent: agent.name, job: w.job.id, bytes: reserve(agent, w.memory) };
   };
 
   /**
@@ -1179,8 +1202,8 @@ export const make = (
     slotted(c.name).length > 0 || holds.some((h) => h.agent === c.name && since(h) !== null);
 
   /** The agent's host's memory as it last said it, while that is recent enough (HostMemory `freshFor`). */
-  const sampleOf = (c: Connection) =>
-    c.live === null || c.live.sample === null || clock - c.live.at > HostMemory.freshFor
+  const sampleOf = (c: Connection, now = clock) =>
+    c.live === null || c.live.sample === null || now - c.live.at > HostMemory.freshFor
       ? null
       : c.live.sample;
 
@@ -2486,6 +2509,24 @@ export const make = (
         };
       });
     },
+    reservations: Effect.map(Clock.currentTimeMillis, (now) => {
+      const drain = drained();
+
+      return [...connections.values()]
+        .filter((c) => c.memory !== null || c.live !== null)
+        .map((c) => ({
+          agent: c.name,
+          live: c.live !== null,
+          free: c.live === null ? c.memory : (sampleOf(c, now)?.free ?? null),
+          jobs: [...placed]
+            .filter(([, p]) => p.agent === c.name && p.reserves > 0)
+            .map(([job, p]) => ({ job, bytes: p.reserves })),
+          holds: holds
+            .filter((h) => h.agent === c.name && holdSize(h) > 0)
+            .map((h) => ({ label: h.label, bytes: holdSize(h), granted: since(h) !== null })),
+          drain: drain?.agent === c.name ? { job: drain.job, bytes: drain.bytes } : null,
+        }));
+    }),
     evaluating: (pool) => Effect.map(Clock.currentTimeMillis, (now) => evaluatorAround(now, pool)),
     started: Effect.flatMap(Clock.currentTimeMillis, (now) => evaluatorGone(now)),
     agentOf: (job) => placed.get(job)?.agent,
