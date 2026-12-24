@@ -2116,6 +2116,7 @@ export const make = (
               background: taken.background,
               evaluation: taken.evaluation,
               reserves: taken.reserves,
+              ...(taken.grant === undefined ? {} : { grant: taken.grant }),
               ...(taken.project === undefined ? {} : { project: taken.project }),
               ...(taken.records === undefined ? {} : { records: taken.records }),
             }) ?? Effect.void

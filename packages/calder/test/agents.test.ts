@@ -4262,9 +4262,15 @@ describe("agents that evaluate beside their jobs", () => {
   describe("beside a hold, on an agent that says its host's memory", () => {
     const name = "dev-hauke-tasks";
 
-    const live = (agents: Agents.Agents["Service"], room: HostMemory.Live, slots = 4) =>
+    const live = (
+      agents: Agents.Agents["Service"],
+      room: HostMemory.Live,
+      slots = 4,
+      running: ReadonlyArray<string> = [],
+    ) =>
       connect(agents, {
         name,
+        running,
         platform: "x86_64-linux",
         slots,
         memory: 5 * GiB,
@@ -4349,6 +4355,31 @@ describe("agents that evaluate beside their jobs", () => {
         const drill = yield* holding(agents, 5.5 * GiB);
         expect(drill.hold.granted).toBe(false);
         yield* says(agents, { free: 21.25 * GiB, pressure: 0 });
+        expect(drill.hold.granted).toBe(true);
+      }),
+    );
+
+    it.effect("a restarted controller knows what an evaluation got memory for", () =>
+      Effect.gen(function* () {
+        const before = Agents.make("key", 1);
+        const journal: Array<string> = [];
+        yield* live(before, { free: 11 * GiB, pressure: 0 });
+
+        yield* Effect.forkChild(
+          before.run({ id: "eval", token: "eval" }, "aarch64-linux", {
+            evaluation: true,
+            pool: "pr",
+            memory: 1 * GiB,
+            placing: (p) => Effect.sync(() => void journal.push(JSON.stringify(p))),
+          }),
+        );
+        yield* ticks;
+
+        const after = Agents.make("key", 1);
+        const placement = JSON.parse(journal[0]!) as Agents.Placement;
+        yield* Effect.forkChild(yield* after.adopt("eval", placement));
+        yield* live(after, { free: 11 * GiB, pressure: 0 }, 4, ["eval"]);
+        const drill = yield* holding(after, 5.5 * GiB);
         expect(drill.hold.granted).toBe(true);
       }),
     );
