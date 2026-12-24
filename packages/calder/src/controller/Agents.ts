@@ -11,6 +11,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import { readFileSync } from "node:fs";
+import * as Evaluators from "#/Evaluators.ts";
 import * as Exec from "#/Exec.ts";
 import * as HostMemory from "#/HostMemory.ts";
 import { agentToken, sha256 } from "#/Keys.ts";
@@ -120,6 +121,8 @@ export interface Assigned {
   readonly name: string;
   readonly platform: string;
   readonly workspace: string | null;
+  /** Bytes of job memory an evaluation may use there (`evaluatorsOn`), or null for another job, or where nothing bounds it. */
+  readonly memory: number | null;
 }
 
 /** A job that waits for an agent. Agents take the waiting jobs in the order the controller's pools take claims (Slots `first`). */
@@ -150,8 +153,13 @@ interface Waiter extends Slots.Queued {
   readonly build: string | null;
   /** Hosts a sandboxed job reaches beside the controller's allowlist (EgressPolicy `reach`). */
   readonly reach: ReadonlyArray<string>;
-  /** Bytes it is expected to hold at most, or null when its step has no recorded peak. */
+  /**
+   * Bytes it is expected to hold at most, for an evaluation each of its evaluators, or null when its step has
+   * no recorded peak.
+   */
   readonly memory: number | null;
+  /** The most evaluators an evaluation can use at once (`evaluatorsOn`). */
+  readonly evaluators: number;
   /** Agents that go first among those that may take it. */
   readonly prefer: ReadonlyArray<string>;
   readonly placed: Deferred.Deferred<Placed>;
@@ -438,9 +446,13 @@ export class Agents extends Context.Service<
         readonly host?: string;
         /**
          * Bytes the job is expected to hold at most: an agent with `memory` takes it only while that fits
-         * beside its running jobs' (`reservation`). Null for a step without a recorded peak.
+         * beside its running jobs' (`reservation`). Null for a step without a recorded peak. For an
+         * evaluation, what one evaluator is: it gets in with room for one, and may run more only where the
+         * agent has room no other job waits for (`evaluatorsOn`).
          */
         readonly memory?: number | null;
+        /** The most evaluators the evaluation can use at once; one unless given. */
+        readonly evaluators?: number;
         /** Agents that go first among those that may take it, such as the one with its prepared workspace. */
         readonly prefer?: ReadonlyArray<string>;
         /** How it goes among the waiting jobs, as a claim in the controller's pools; as if expected to take no time otherwise. */
@@ -1198,6 +1210,18 @@ export const make = (
     return sample === null ? 0 : HostMemory.room(sample, jobs + kept);
   };
 
+  /**
+   * How many evaluators at once the evaluation, which the agent takes now, gets room for there. One is what
+   * it needs, since a new one goes on before it outgrows its share (Resolve.ts `evaluate`). More only make it
+   * faster, so they take only room for all each may hold that no waiting job could use there.
+   */
+  const evaluatorsOn = (c: Connection, w: Waiter, drain: Drain | null) =>
+    waiters.some(
+      (o) => o !== w && !o.background && o.host === null && o.build === null && runsKind(c, o),
+    )
+      ? 1
+      : Math.max(1, Math.min(w.evaluators, Math.floor(roomOn(c, drain) / Evaluators.memory)));
+
   /** Whether the agent takes its first job whatever its size (`admitsOn`). */
   const firstOn = (c: Connection, drain: Drain | null) =>
     c.live !== null && !busy(c) && waitingOn(c, drain) === 0;
@@ -1496,11 +1520,24 @@ export const make = (
 
       leave(waiter);
 
+      const evaluators =
+        waiter.evaluation && (agent.memory !== null || agent.live !== null)
+          ? evaluatorsOn(agent, waiter, drain)
+          : null;
+
       const reserves =
-        waiter.host === null && waiter.build === null ? reserve(agent, waiter.memory) : 0;
+        waiter.host === null && waiter.build === null
+          ? reserve(agent, waiter.memory) * (evaluators ?? 1)
+          : 0;
 
       const workspace = waiter.workspaces === null ? null : slotOn(agent.name, waiter.workspaces);
-      waiter.assigned({ name: agent.name, platform: agent.platform, workspace });
+
+      waiter.assigned({
+        name: agent.name,
+        platform: agent.platform,
+        workspace,
+        memory: evaluators === null ? null : evaluators * Evaluators.memory,
+      });
 
       const p: Placed = {
         agent: agent.name,
@@ -1825,6 +1862,7 @@ export const make = (
           build: options?.build ?? null,
           reach: options?.reach ?? [],
           memory: options?.memory ?? null,
+          evaluators: options?.evaluators ?? 1,
           prefer: options?.prefer ?? [],
           placed: Deferred.makeUnsafe<Placed>(),
           abandoned: Deferred.makeUnsafe<void>(),

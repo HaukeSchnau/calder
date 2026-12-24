@@ -12,6 +12,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Evaluators from "#/Evaluators.ts";
 import { sha256 } from "#/Keys.ts";
 import type { RunInfo } from "#/Protocol.ts";
 import { askedAttrs, reportTag } from "./expression.ts";
@@ -583,7 +584,7 @@ describe("evaluating within the job's memory", () => {
       return { result, errors, tooLarge, logged };
     });
 
-  it.live("reserves the sum of shard peaks and only rejects attributes above the full budget", () =>
+  it.live("reports the most one shard held and only rejects attributes above the full budget", () =>
     Effect.gen(function* () {
       const fake = nix(() => true, {
         attrs: { a: { bytes: GiB }, c: { bytes: 2 * GiB }, d: { bytes: GiB } },
@@ -597,7 +598,7 @@ describe("evaluating within the job's memory", () => {
         fake.memory(16 * GiB),
       ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake.spawner));
 
-      expect(result.peak).toBe(5 * GiB);
+      expect(result.peak).toBe(2.25 * GiB);
 
       let attempts = 0;
 
@@ -1029,5 +1030,11 @@ describe("evaluating within the job's memory", () => {
     const named = jobMemory(root, self, String(7 * GiB)).budget!;
     expect(named).toBeLessThan(0.8 * 7 * GiB);
     expect(named).toBeGreaterThan(0.8 * (7 * GiB - process.memoryUsage().rss - GiB / 4));
+
+    // What an agent gives an evaluation runs as many evaluators as it was given room for.
+    for (const count of [1, 2, 3, 4]) {
+      const given = jobMemory(root, self, String(count * Evaluators.memory));
+      expect(shardPlan(86, given, 24).count).toBe(count);
+    }
   });
 });

@@ -17,6 +17,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, join } from "node:path";
+import * as Evaluators from "#/Evaluators.ts";
 import * as Exec from "#/Exec.ts";
 import * as HostMemory from "#/HostMemory.ts";
 import { nixSettings } from "#/NixSettings.ts";
@@ -2818,7 +2819,7 @@ export const layerCore = Layer.effectContext(
             workspace: false,
             critical,
             evaluates: true,
-            // What the project's last evaluations held, which this host's memory needs room for.
+            // What an evaluator of the project's last evaluations held, which this host's memory needs room for.
             memory,
           },
           { tests: [], attempts: 0 },
@@ -2826,13 +2827,13 @@ export const layerCore = Layer.effectContext(
       );
 
     /**
-     * Bytes a run's build evaluation is expected to hold, which the agent that takes it keeps room for: the
-     * most the project's last ones held. One of a project never measured runs alone on its agent.
+     * Bytes one evaluator of the project's next build evaluation is expected to hold, which the agent that
+     * takes it keeps room for: the most one of the last ones held, or all it may for a project never measured.
      */
-    const evaluationMemory = (run: Rows.RunRow) =>
-      Effect.map(estimates.evaluations(run.project), (peak) => peak ?? Number.MAX_SAFE_INTEGER);
+    const evaluationMemory = (project: string) =>
+      Effect.map(estimates.evaluations(project), (peak) => peak ?? Evaluators.memory);
 
-    /** Counts what an evaluation held at most toward the project's next ones (`evaluationMemory`). */
+    /** Counts what an evaluator of an evaluation held at most toward the project's next ones (`evaluationMemory`). */
     const measured = (run: Rows.RunRow, result: JobResult) =>
       result._tag === "Evaluated" && result.peak !== undefined && result.peak > 0
         ? estimates.evaluated(run.project, {
@@ -3052,7 +3053,7 @@ export const layerCore = Layer.effectContext(
               critical,
               remote: true,
               evaluation: true,
-              memory: yield* evaluationMemory(run),
+              memory: yield* evaluationMemory(run.project),
             },
             { tests: [], attempts: 0 },
           );
@@ -6413,7 +6414,7 @@ export const layerCore = Layer.effectContext(
                   pool: "default-branch",
                   evaluation: true,
                   background: true,
-                  memory: (yield* estimates.evaluations(project)) ?? Number.MAX_SAFE_INTEGER,
+                  memory: yield* evaluationMemory(project),
                   timeout: Duration.toMillis(evaluationTimeout),
                   onEvent: told("evaluating on an agent"),
                   onAgent: (name) => Effect.sync(() => (placed = name)),

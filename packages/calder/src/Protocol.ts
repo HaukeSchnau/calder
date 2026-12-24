@@ -387,6 +387,11 @@ export const StepJob = Schema.TaggedStruct("Step", {
        * settings differ from `controller`, the settings the records were picked under, checks none.
        */
       audit: Schema.optional(Records),
+      /**
+       * For an agent's evaluation: bytes of job memory it was given there (Agents `evaluatorsOn`), which its
+       * evaluators share. Absent, its unit's own limit counts, as on the controller.
+       */
+      memory: Schema.optional(Schema.Number),
     }),
   ),
 });
@@ -506,8 +511,8 @@ export const JobResult = Schema.Union([
     /** An audit's evaluation: the attributes whose records it couldn't check, since Nix gave no answer. */
     unchecked: Schema.optional(Schema.Array(Schema.String)),
     /**
-     * Peak bytes summed across concurrent evaluators, plus the worker's own. The project's later
-     * evaluations reserve what its last ones held on the agent that takes them (Estimates `evaluations`).
+     * The most bytes one of its evaluators held, plus the worker's own, however many ran at once. The
+     * project's later evaluations reserve it for each evaluator they run (Estimates `evaluations`).
      */
     peak: Schema.optional(Schema.Number),
   }),
@@ -682,7 +687,7 @@ export class WorkerRpcs extends RpcGroup.make(
  * controller computes every key. Changes an older worker only fails on, such as a ci.ts that needs a
  * newer SDK, need no bump: failed steps are not reused.
  */
-export const compatibility = 11;
+export const compatibility = 12;
 
 /**
  * Who a job runs as. Forks' pull requests get a pool of their own, so nothing a fork's job leaves in its

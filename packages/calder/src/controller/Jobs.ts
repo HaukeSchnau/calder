@@ -24,12 +24,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import * as Evaluators from "#/Evaluators.ts";
 import * as Exec from "#/Exec.ts";
 import { groupId } from "#/Groups.ts";
 import { sha256 } from "#/Keys.ts";
 import * as MemoryNeed from "#/MemoryNeed.ts";
 import type { Job, JobEvent, JobResult, Pool } from "#/Protocol.ts";
-import { compatibility, sandboxed, Unauthorized } from "#/Protocol.ts";
+import { appAttr, compatibility, sandboxed, Unauthorized } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
 import { Agents, type Placement } from "./Agents.ts";
 import type * as Slots from "./Slots.ts";
@@ -55,6 +56,13 @@ export interface Lease {
   /** The targets' systems, whose releases a promotion may publish. */
   readonly systems?: ReadonlyArray<string>;
 }
+
+/** How many attributes an evaluation evaluates together: its builds', or the audit's records' but the app's. */
+const attributes = (spec: Job) =>
+  spec._tag !== "Step" || spec.evaluate === undefined
+    ? 0
+    : (spec.evaluate.audit?.evaluations.filter((e) => e.attr !== appAttr).length ??
+      new Set(spec.evaluate.builds.map((b) => b.attr)).size);
 
 export interface ActiveJob {
   readonly id: string;
@@ -247,7 +255,10 @@ export class Jobs extends Context.Service<
         readonly reach?: ReadonlyArray<string>;
         /** Hears what a job that waits for an agent waits for, whenever that changes. */
         readonly onWaiting?: (reason: string) => Effect.Effect<void>;
-        /** Bytes the job is expected to hold at most on an agent, which reserves it there (Agents `memory`). */
+        /**
+         * Bytes the job, or each evaluator of an evaluation, is expected to hold at most on an agent, which
+         * reserves it there (Agents `memory`).
+         */
         readonly memory?: number | null;
         /** Agents that go first among those that may take it, such as the one with its prepared workspace. */
         readonly prefer?: ReadonlyArray<string>;
@@ -1095,6 +1106,16 @@ export const layer = Layer.effect(Jobs)(
               assigned: (agent) => {
                 if (job.spec._tag === "Apply") return;
 
+                if (
+                  agent.memory !== null &&
+                  job.spec._tag === "Step" &&
+                  job.spec.evaluate !== undefined
+                )
+                  job.spec = {
+                    ...job.spec,
+                    evaluate: { ...job.spec.evaluate, memory: agent.memory },
+                  };
+
                 if (options.evaluation !== true && agent.platform !== job.spec.run.system)
                   job.spec = { ...job.spec, run: { ...job.spec.run, system: agent.platform } };
 
@@ -1108,6 +1129,7 @@ export const layer = Layer.effect(Jobs)(
               ...(options.build === undefined ? {} : { build: options.build }),
               ...((options.reach?.length ?? 0) === 0 ? {} : { reach: options.reach }),
               memory: options.memory ?? null,
+              evaluators: Evaluators.most(attributes(job.spec)),
               prefer: options.prefer ?? [],
               ...(options.withdraw === undefined ? {} : { withdraw: options.withdraw }),
               ...(options.rank === undefined ? {} : { rank: options.rank }),

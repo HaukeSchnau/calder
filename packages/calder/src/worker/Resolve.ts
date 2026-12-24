@@ -21,6 +21,7 @@ import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { randomBytes } from "node:crypto";
+import * as Evaluators from "#/Evaluators.ts";
 import * as Exec from "#/Exec.ts";
 import { sha256 } from "#/Keys.ts";
 import { nixSettings } from "#/NixSettings.ts";
@@ -568,7 +569,7 @@ export interface Evaluated {
   readonly tooLarge: ReadonlyMap<string, TooLarge>;
   /** The footprints its evaluators recorded, when it had a recorder. */
   readonly recorded?: Records;
-  /** Peak resident bytes summed across concurrent shards, absent for cache hits. */
+  /** The most resident bytes one evaluator held, absent for cache hits. */
   readonly peak?: number;
 }
 
@@ -1050,7 +1051,8 @@ export interface Memory {
  * 80% of what the job's cgroup lets it use before systemd throttles it, less what this worker holds: the
  * smallest `memory.high`, else `memory.max`, of the cgroup and its ancestors. In a pull request's job
  * (MemoryHigh 3.5G) that is about 2.6 GiB. A unit without memory limits names its own (`named`,
- * worker-sandbox.nix), so its evaluator still goes on in a new one before it grows past it.
+ * worker-sandbox.nix), so its evaluator still goes on in a new one before it grows past it; an evaluation
+ * on an agent uses what it was given there instead (StepJob `evaluate.memory`).
  */
 export const jobMemory = (
   root = "/sys/fs/cgroup",
@@ -1581,13 +1583,11 @@ export class TooLarge extends Schema.TaggedError<TooLarge>("calder/TooLarge")("T
 /** What outgrew the budget when the evaluator hadn't loaded the flake yet. */
 const loadingTheFlake = "loading the flake";
 
-/** Leave each evaluator enough space for a host configuration, even when the jobs slice is busy. */
+/** Shards the evaluation gets memory for, each with an evaluator's whole budget, even when the jobs slice is busy. */
 export const shardPlan = (size: number, memory: Memory, cpus: number) => {
-  if (size < 4 || cpus < 2) return { count: 1, memory };
-
   const room = memory.room?.() ?? Infinity;
-  const fits = Math.floor(Math.min(memory.budget ?? Infinity, room) / (4 * 2 ** 30));
-  const count = Math.max(1, Math.min(4, cpus, fits));
+  const fits = Math.floor(Math.min(memory.budget ?? Infinity, room) / Evaluators.budget);
+  const count = Math.max(1, Math.min(Evaluators.most(size), cpus, fits));
 
   if (count === 1) return { count, memory };
 
@@ -1832,15 +1832,17 @@ const evaluate = (
       { concurrency: plan.count },
     );
 
-    let peak = shards.reduce((sum, shard) => sum + shard.peak, 0);
+    let together = shards.reduce((sum, shard) => sum + shard.peak, 0);
     const retry = shards.flatMap((s) => s.retry);
 
     if (retry.length > 0) {
       yield* log(`retrying ${retry.length} attributes with the full job budget`);
       const last = yield* evaluateShard(flake, retry, memory, log, cadence, recorder, false);
-      peak = Math.max(peak, last.peak);
+      together = Math.max(together, last.peak);
       shards.push(last);
     }
+
+    const peak = Math.max(...shards.map((s) => s.peak));
 
     const derivations = new Map(shards.flatMap((s) => [...s.derivations]));
     const errors = new Map(shards.flatMap((s) => [...s.errors]));
@@ -1851,7 +1853,7 @@ const evaluate = (
     const budget = memory.budget === null ? "" : ` of ${gib(memory.budget)}`;
     const slice = forRoom === 0 ? "" : `, ${forRoom} of them for want of room in the jobs slice`;
     yield* log(
-      `evaluated ${derivations.size} attributes of the flake in ${Date.now() - started} ms with ${evaluators} evaluators${parallel}${slice}, holding at most ${gib(peak)}${budget}`,
+      `evaluated ${derivations.size} attributes of the flake in ${Date.now() - started} ms with ${evaluators} evaluators${parallel}${slice}, holding at most ${gib(together)}${budget}`,
     );
 
     const passes = shards.flatMap((s) => s.passes);
@@ -3152,7 +3154,7 @@ const appName = (run: RunInfo) =>
  * Returns the records the evaluation contradicts, each with what a recorded evaluation of its attribute
  * read that the record didn't, and the attributes Nix gave no answer for, whose records it didn't check.
  */
-export const audit = (run: RunInfo, repo: RepoAt, held: Records, log: Log) =>
+export const audit = (run: RunInfo, repo: RepoAt, held: Records, log: Log, memory?: Memory) =>
   Effect.gen(function* () {
     const records = new Map(
       held.evaluations.filter((e) => e.attr !== appAttr).map((e) => [e.attr, e] as const),
@@ -3163,7 +3165,7 @@ export const audit = (run: RunInfo, repo: RepoAt, held: Records, log: Log) =>
     const fresh =
       records.size === 0
         ? new Map<string, Derivation | null>()
-        : (yield* derivations(run, [...records.keys()], null, log)).derivations;
+        : (yield* derivations(run, [...records.keys()], null, log, memory)).derivations;
 
     const wrong = [...records].flatMap(([attr, record]) => {
       const evaluated = fresh.get(attr);
@@ -3190,7 +3192,7 @@ export const audit = (run: RunInfo, repo: RepoAt, held: Records, log: Log) =>
               wrong.map((w) => w.attr),
               null,
               log,
-              undefined,
+              memory,
               { recorder: r },
             );
 

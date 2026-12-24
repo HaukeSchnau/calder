@@ -945,9 +945,9 @@ builds, tasks and actions, and the jobs that take no slot, a push's branch rules
 generated files. They share one first job, and a deploy always starts. When the host has room for one
 more, it goes to the job that goes first among all of them: critical work first, background work such as
 the audit last, then the one that waited longest. A job reserves what its own kind last held: a step's
-last ten jobs, a project's last ten evaluations, a Nix build's declared `reserve` (its worker's own peak
-misses the build, which runs under nix-daemon), or else `jobs.memory` over the task slots; a job adopted
-after a restart reserves the same again. An idle live agent takes its first job whatever its size, and its
+last ten jobs, an evaluator of a project's last ten evaluations, a Nix build's declared `reserve` (its
+worker's own peak misses the build, which runs under nix-daemon), or else `jobs.memory` over the task slots;
+a job adopted after a restart reserves the same again. An idle live agent takes its first job whatever its size, and its
 room otherwise is what its host's memory has free beside all its work reserved. An agent's `--headroom` is bytes above 0 and needs `--reach` or `--memory`, and `--reach` needs
 `--headroom`.
 
@@ -972,14 +972,18 @@ is the run's code, and Nix's pure evaluation still reads any file its user can a
 (`fetchTree` with a wrong hash), so a pull request's runs in its pull-request unit, where neither the
 agent's token nor the store's key is, and its records count for pull requests only. An evaluator agent runs
 its workers as its own user, beside its credentials, so it takes no pull request's. An agent takes an
-evaluation only while it fits its `--memory` like a job: it holds what the project's last ten evaluations
-held at most (an evaluation reports its largest evaluator's memory and its worker's), and a project's first
-runs alone. Unlike a task it also goes to an agent too small for all of it, whose memory its evaluators
-then start over within. The oldest evaluation no agent has room for keeps it, like the oldest such job, on
-the agent with the most left, of those it fits whole first, since everything else in its run waits for it.
-It goes to an agent it fits whole first, then to an evaluator agent, then to a Linux one, whose evaluations
-record their footprints. Hosts that sleep
-aren't woken for one. The worker runs no `.calder/ci.ts`: only Calder's evaluator and `nix eval`, with the
+evaluation only while it fits its `--memory` like a job. One evaluator is all it needs, since a new one goes
+on before it outgrows its share, so it gets in with room for what one evaluator of the project's last ten
+evaluations held at most (an evaluation reports its largest evaluator's memory and its worker's), and never
+waits for more than the 5.25 GiB one may take. More evaluators, up to four for four attributes or more,
+only make it faster: it gets them where the agent has 5.25 GiB for each that no waiting job could use,
+reserves what each is expected to hold, and learns from its job how many it got memory for. Unlike a task
+it also goes to an agent too small for all of it, whose memory its evaluators then start over within. The
+oldest evaluation no agent has room for keeps it, like the oldest such job, on the agent with the most
+left, of those it fits whole first, since everything else in its run waits for it. It goes to an agent it
+fits whole first, then to an evaluator agent, then to a Linux one, whose evaluations record their
+footprints. Hosts that sleep aren't woken for one. The worker runs no `.calder/ci.ts`: only Calder's
+evaluator and `nix eval`, with the
 builds an import from a derivation needs. Only report lines carrying a tag the evaluator draws for each
 `nix eval` count, so the flake's own code can't trace one. Its memory budget is its unit's, so
 `--evaluation-store` needs `--units` and no `--sandbox` (a Mac's default-branch jobs run outside a unit, and an
