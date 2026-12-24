@@ -538,8 +538,12 @@ export const make = (options: {
     if (mine === undefined && eligible(claim) && fits(claim.project) && !waiters.some(eligible))
       return null;
 
-    if (away(claim))
-      return `none for it while an agent of ${claim.spill!.to.slice(1).join(" or ")} may take it`;
+    if (away(claim)) {
+      const { to, memory = null } = claim.spill!;
+      const room = memory === null ? "" : ` and room for its ${gib(memory)}`;
+
+      return `none for it while an agent of ${to.slice(1).join(" or ")} may take it, once it has a free slot${room}`;
+    }
 
     if (waitsForRecovery(claim)) return "a reserved build to reclaim this host's memory";
     // The waiters the queue's order puts first: critical ones, then by `before`.

@@ -436,7 +436,7 @@ describe("Slots", () => {
         yield* Effect.yieldNow;
         expect(order).toEqual([]);
         expect(slots.waitsFor({ project: "t3code", expected: 0, run: 0, spill })).toBe(
-          "none for it while an agent of x86_64-linux may take it",
+          "none for it while an agent of x86_64-linux may take it, once it has a free slot",
         );
         // Background work starts beside it, and a later claim sees nothing ahead of it.
         yield* job("check", { project: "t3code", expected: 0, run: 1, background: true });

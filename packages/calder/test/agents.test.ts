@@ -2386,6 +2386,42 @@ describe("an agent with memory", () => {
       }),
   );
 
+  it.effect("a task of several systems says whose agents it waits for, and the room it needs", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      yield* connect(agents, {
+        name: "dev-hauke-tasks",
+        platform: "x86_64-linux",
+        portableOnly: true,
+        slots: 4,
+        memory: 32 * GiB,
+        headroom: 8 * GiB,
+        room: { free: 1 * GiB, pressure: 0 },
+      });
+      yield* Effect.forkChild(
+        agents.run({ id: "busy", token: "busy" }, "aarch64-linux", {
+          also: ["x86_64-linux"],
+          memory: 1 * GiB,
+        }),
+      );
+      yield* ticks;
+      const reasons: Array<string> = [];
+
+      yield* Effect.forkChild(
+        agents.run({ id: "test", token: "test" }, "aarch64-linux", {
+          also: ["x86_64-linux"],
+          memory: 4 * GiB,
+          onWaiting: (reason) => Effect.sync(() => void reasons.push(reason)),
+        }),
+      );
+
+      yield* ticks;
+      expect(reasons).toEqual([
+        "an agent of aarch64-linux or x86_64-linux with room for its 4.0 GiB to take it",
+      ]);
+    }),
+  );
+
   it.effect(
     "a job waits for a busy agent that holds it whole instead of running alone on a free smaller one",
     () =>
