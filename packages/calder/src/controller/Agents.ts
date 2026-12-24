@@ -95,6 +95,12 @@ export interface Placement {
   readonly evaluation: boolean;
   /** Bytes of the agent's `memory` the job holds a place for. */
   readonly reserves: number;
+  /**
+   * An evaluation's: the bytes its evaluators may hold together, which can be more than it reserves, and
+   * which it keeps beside a hold (`jobsRest`). Unknown for one placed before it was recorded, which counts
+   * as the largest there is.
+   */
+  readonly grant?: number;
   /** Whose job it is, for the project's share of the agents (`load`). Unknown for one placed before it was recorded. */
   readonly project?: string;
   /** A host deploy's: whether its agent's worker writes the host's record of switches (Deploy `reading`). */
@@ -849,18 +855,21 @@ export const make = (
         c.refusing === null &&
         !jobs.some((p) => p.stopping) &&
         (jobs.some((p) => now - p.at < Duration.toMillis(evaluationCap)) ||
-          holdsBack(c.name, Number.POSITIVE_INFINITY).some((h) => {
+          holds.some((h) => {
             const at = since(h);
 
-            return at !== null && now - at < Duration.toMillis(holdCap);
+            return (
+              at !== null &&
+              now - at < Duration.toMillis(holdCap) &&
+              evaluatorsBeside(h.agent).includes(c.name)
+            );
           }))
       );
     });
 
   /**
    * The agents on the agent's host that evaluate, by the hostnames they announce, the agent itself among
-   * them. Their evaluations share the host's memory with the agent's jobs and its holds: an evaluator
-   * agent's in memory the agent doesn't count, and any may hold more than it reserved. An agent not seen
+   * them. Their evaluations share the host's memory with the agent's jobs and its holds. An agent not seen
    * since the start may be on any host, such as the one of a build adopted at the start.
    */
   const evaluatorsBeside = (agent: string) => {
@@ -875,14 +884,24 @@ export const make = (
   };
 
   /**
-   * The holds that keep an evaluation that asked at `order` from an agent that evaluates: those on agents
-   * of its host that are granted, and those that asked before it and wait only for the evaluations there.
+   * Those of `evaluatorsBeside` whose evaluations never run beside the agent's holds, since nothing counts
+   * both: an evaluator agent's are in memory the agent doesn't count, and any may hold more than it reserved.
+   * An agent that says its host's memory counts its own evaluations' whole grants beside its holds
+   * (`jobsRest`), so there memory alone decides.
+   */
+  const evaluatorsApart = (agent: string) =>
+    evaluatorsBeside(agent).filter((name) => name !== agent || seen.get(agent)?.live !== true);
+
+  /**
+   * The holds that keep an evaluation that asked at `order` from an agent that evaluates, however much memory
+   * is free (`evaluatorsApart`): the granted ones, and those that asked before it and wait only for the
+   * evaluations there.
    */
   const holdsBack = (evaluator: string, order: number) =>
     holds.filter(
       (h) =>
         (since(h) !== null || (h.state === "draining" && h.order < order)) &&
-        evaluatorsBeside(h.agent).includes(evaluator),
+        evaluatorsApart(h.agent).includes(evaluator),
     );
 
   /** An agent whose background evaluations `on` leaves out, to see whether a job would fit without them. */
@@ -1007,12 +1026,26 @@ export const make = (
   /** Bytes of the agent's `memory` its running jobs hold places for. */
   const jobsReserved = (agent: string) => slotted(agent).reduce((sum, p) => sum + p.reserves, 0);
 
-  /** Bytes the agent's running jobs may still take of its host's memory as `sample` says it (HostMemory `rest`). */
+  /**
+   * Bytes the agent's running jobs may still take of its host's memory as `sample` says it (HostMemory
+   * `rest`). While the agent has a hold, granted or waiting, an evaluation counts with its whole grant: the
+   * drill's VMs lock their memory, so nothing gives way to an evaluation that outgrows what it was expected
+   * to hold (fleet-751).
+   */
   const jobsRest = (agent: string, sample: HostMemory.Live) => {
     const jobs = new Set(slotted(agent));
+    const beside = holding(agent, true) + awaited(agent) > 0;
+
+    const takes = (p: Placed) =>
+      beside && p.evaluation
+        ? Math.max(
+            p.reserves,
+            p.grant ?? Evaluators.most(Number.POSITIVE_INFINITY) * Evaluators.memory,
+          )
+        : p.reserves;
 
     return [...placed].reduce(
-      (sum, [job, p]) => sum + (jobs.has(p) ? HostMemory.rest(sample, job, p.reserves) : 0),
+      (sum, [job, p]) => sum + (jobs.has(p) ? HostMemory.rest(sample, job, takes(p)) : 0),
       0,
     );
   };
@@ -1126,6 +1159,9 @@ export const make = (
     );
   };
 
+  /** What of a waiter decides the room it needs. */
+  type Asking = Pick<Waiter, "evaluation" | "background" | "memory" | "order">;
+
   /** Room one agent keeps for the oldest job that waits for it (`drainFor`). */
   interface Drain {
     readonly agent: string;
@@ -1154,7 +1190,10 @@ export const make = (
               c.compatibility === version &&
               c.slots > 0 &&
               c.refusing === null &&
-              holdsBack(c.name, w.order).length === 0,
+              holdsBack(c.name, w.order).length === 0 &&
+              // Nor where a hold that asked first waits: it may wait for an older evaluation (`evaluationBefore`),
+              // which the drain would keep off the agent.
+              (c.live === null || awaited(c.name, w.order) === 0),
           ),
           w,
         )
@@ -1171,9 +1210,7 @@ export const make = (
             w,
           );
 
-    return agent === undefined
-      ? null
-      : { agent: agent.name, job: w.job.id, bytes: reserve(agent, w.memory) };
+    return agent === undefined ? null : { agent: agent.name, job: w.job.id, bytes: need(agent, w) };
   };
 
   /**
@@ -1193,6 +1230,25 @@ export const make = (
   /** Bytes a job expected to hold `expected` reserves on the agent (`reservation`). */
   const reserve = (c: Connection, expected: number | null) =>
     reservation({ ...c, live: c.live !== null }, expected);
+
+  /** Bytes the agent's holds keep from a waiter: the granted ones, and the waiting ones (`awaited`). */
+  const heldFrom = (c: Connection, w: Asking) =>
+    holding(c.name, true) +
+    awaited(
+      c.name,
+      // A background evaluation leaves every hold its room: a hold short of room stops it (`grantHolds`).
+      w.evaluation && !w.background ? w.order : Number.POSITIVE_INFINITY,
+    );
+
+  /**
+   * Bytes the waiter needs on the agent: what it reserves, or for an evaluation beside a hold, on an agent
+   * that says its host's memory, at least all one evaluator may take (`jobsRest`).
+   */
+  const need = (c: Connection, w: Asking) =>
+    Math.max(
+      reserve(c, w.memory),
+      w.evaluation && c.live !== null && heldFrom(c, w) > 0 ? Evaluators.memory : 0,
+    );
 
   /** When the controller last looked at the clock, for how old an agent's host memory is (`sampleOf`). */
   let clock = 0;
@@ -1223,17 +1279,13 @@ export const make = (
     return sample !== null && HostMemory.admits(sample, jobsRest(c.name, sample) + kept, bytes);
   };
 
-  /** Whether a job expected to hold `expected` bytes fits beside the agent's running jobs, holds and drain. */
-  const fits = (
-    c: Connection,
-    expected: number | null,
-    drain: Drain | null,
-    before = Number.POSITIVE_INFINITY,
-  ) => {
+  /** Whether the waiter fits beside the agent's running jobs, holds and drain. */
+  const fits = (c: Connection, w: Asking, drain: Drain | null) => {
     if (c.memory === null && c.live === null) return true;
-    const waiting = awaited(c.name, before) + (drain?.agent === c.name ? drain.bytes : 0);
+    const kept = heldFrom(c, w) + (drain?.agent === c.name ? drain.bytes : 0);
 
-    return admitsOn(c, holding(c.name, true) + waiting, reserve(c, expected), waiting === 0);
+    // Granted holds make the agent busy, so only waiting ones and the drain keep it from being the first.
+    return admitsOn(c, kept, need(c, w), kept === holding(c.name, true));
   };
 
   /** Bytes the holds that wait for the agent and its drain keep. */
@@ -1267,15 +1319,32 @@ export const make = (
     c.live !== null && !busy(c) && waitingOn(c, drain) === 0;
 
   /**
+   * A run's evaluation (`ahead`) that asked before the hold and may run on its agent, if that says its host's
+   * memory: the hold leaves it room, or holds that follow each other would keep it waiting for good. A
+   * background check's takes its turn like the check's other jobs, behind the holds.
+   */
+  const evaluationBefore = (h: Hold) => {
+    const c = connections.get(h.agent)!;
+
+    return c.live === null || c.compatibility !== version || c.slots === 0 || c.refusing !== null
+      ? undefined
+      : waiters.find((w) => w.evaluation && w.ahead && w.order < h.order && runsKind(c, w));
+  };
+
+  /** Bytes a hold on an agent that says its host's memory leaves for others: granted holds and `evaluationBefore`. */
+  const keptFrom = (h: Hold) =>
+    holding(h.agent, true) + (evaluationBefore(h) === undefined ? 0 : Evaluators.memory);
+
+  /**
    * Whether the hold fits beside the agent's jobs and granted holds: in its `memory`, or for an agent
-   * that says its host's memory, there (`admitsOn`).
+   * that says its host's memory, there (`admitsOn`), beside `evaluationBefore` too.
    */
   const holdFits = (h: Hold) => {
     const c = connections.get(h.agent)!;
 
     return c.live === null
       ? c.memory === null || reserved(h.agent) + holdSize(h) <= c.memory
-      : admitsOn(c, holding(h.agent, true), holdSize(h), true);
+      : admitsOn(c, keptFrom(h), holdSize(h), evaluationBefore(h) === undefined);
   };
 
   /** What a hold waits for on an agent that says its host's memory (`holdFits`). */
@@ -1287,7 +1356,7 @@ export const make = (
       ? `${gib(holdSize(h))} of ${h.agent}'s host, which hasn't said its memory lately`
       : sample.pressure >= HostMemory.pressureLimit
         ? `${gib(holdSize(h))} of ${h.agent}'s host, which stalls on memory (${Math.round(sample.pressure)}%)`
-        : `${gib(holdSize(h))} of ${h.agent}'s host, which has ${gib(Math.max(0, HostMemory.room(sample, jobsRest(h.agent, sample) + holding(h.agent, true))))} free beside its work`;
+        : `${gib(holdSize(h))} of ${h.agent}'s host, which has ${gib(Math.max(0, HostMemory.room(sample, jobsRest(h.agent, sample) + keptFrom(h))))} free beside its work${evaluationBefore(h) === undefined ? "" : " and an evaluation that asked first"}`;
   };
 
   const grant = (h: Hold, now: number) => {
@@ -1355,8 +1424,10 @@ export const make = (
 
       h.state = "waiting";
 
-      // Background evaluations on its host stop first: one may hold the room the hold waits for.
-      if (memory !== undefined) preempt(evaluatorsBeside(h.agent));
+      // Background evaluations on its host stop first, unless the hold fits beside them: one may hold the
+      // room the hold waits for.
+      if (memory !== undefined)
+        preempt(holdFits(h) ? evaluatorsApart(h.agent) : evaluatorsBeside(h.agent));
 
       // Only a connected agent has said which workers it runs: one away for its grace lost its jobs here,
       // but their workers may still hold its memory.
@@ -1367,12 +1438,12 @@ export const make = (
         reason =
           c!.live === null || behind.has(h.agent) ? holdReason(h, memory ?? 0) : hostReasonFor(h);
       else {
-        // An evaluation on the host may take more than it reserved, and an evaluator agent's reserves
-        // nothing here: dev-hauke's evaluator was OOM-killed beside a rebuild drill's locked VMs
-        // (fleet-751). So the hold waits for the running ones, and for those that asked first, and no
-        // later one starts meanwhile. One running longer than `evaluationCap` counts as hung, as for the
-        // evaluations waiting behind it. Background ones stopped above.
-        const evaluators = evaluatorsBeside(h.agent);
+        // An evaluation no memory here counts in full (`evaluatorsApart`) may take what the hold needs:
+        // dev-hauke's evaluator was OOM-killed beside a rebuild drill's locked VMs (fleet-751). So the
+        // hold waits for the running ones, and for those that asked first, and no later one starts
+        // meanwhile. One running longer than `evaluationCap` counts as hung, as for the evaluations
+        // waiting behind it. Background ones stopped above.
+        const evaluators = evaluatorsApart(h.agent);
 
         const running = evaluators.filter((name) =>
           on(name).some(
@@ -1456,8 +1527,8 @@ export const make = (
       runsKind(c, waiter) &&
       c.compatibility === version &&
       slotted(c.name).length < c.slots &&
-      // A hold stops background evaluations on its host whatever it waits for (`grantHolds`), so none
-      // starts there while one is held or waits.
+      // A hold stops background evaluations no memory counts beside it whatever it waits for
+      // (`grantHolds`), so none starts there while one is held or waits.
       (!waiter.evaluation ||
         (waiter.background
           ? // One that may hold memory already counts wherever its agent may be; one that waits only
@@ -1467,10 +1538,10 @@ export const make = (
                 h.state !== "disk" &&
                 diskWait(h) === null &&
                 (since(h) !== null || seen.has(h.agent)) &&
-                evaluatorsBeside(h.agent).includes(c.name),
+                evaluatorsApart(h.agent).includes(c.name),
             )
           : holdsBack(c.name, waiter.order).length === 0)) &&
-      fits(c, waiter.memory, drain, waiter.evaluation ? waiter.order : Number.POSITIVE_INFINITY) &&
+      fits(c, waiter, drain) &&
       !jobs.some((p) => p.stopping)
     );
   };
@@ -1588,6 +1659,7 @@ export const make = (
         background: waiter.background,
         evaluation: waiter.evaluation,
         reserves,
+        ...(evaluators === null ? {} : { grant: evaluators * Evaluators.memory }),
         // An unranked job (Waiter `rank`) counts for no project.
         ...(waiter.project === "" ? {} : { project: waiter.project }),
         ...(workspace === null ? {} : { workspace }),

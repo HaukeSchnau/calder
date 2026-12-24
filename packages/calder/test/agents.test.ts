@@ -4258,6 +4258,236 @@ describe("agents that evaluate beside their jobs", () => {
         expect(started(agent.orders)).toEqual(["eval-1", "eval-2", "eval-3"]);
       }),
   );
+
+  describe("beside a hold, on an agent that says its host's memory", () => {
+    const name = "dev-hauke-tasks";
+
+    const live = (agents: Agents.Agents["Service"], room: HostMemory.Live, slots = 4) =>
+      connect(agents, {
+        name,
+        platform: "x86_64-linux",
+        slots,
+        memory: 5 * GiB,
+        each: 2.5 * GiB,
+        headroom: 8 * GiB,
+        reach: 31.5 * GiB,
+        evaluates: true,
+        pools,
+        host: "dev-hauke",
+        room,
+      });
+
+    const says = (agents: Agents.Agents["Service"], room: HostMemory.Live, slots = 4) =>
+      agents.offer(auth(name), slots, room).pipe(Effect.andThen(ticks));
+
+    const exits = (agents: Agents.Agents["Service"], job: string) =>
+      agents.exited(auth(name), job, 0).pipe(Effect.andThen(ticks));
+
+    const background = (agents: Agents.Agents["Service"], id = "audit") =>
+      Effect.forkChild(
+        agents.run({ id, token: id }, "aarch64-linux", {
+          evaluation: true,
+          background: true,
+          pool: "default-branch",
+          memory: 1 * GiB,
+        }),
+      ).pipe(Effect.andThen(ticks));
+
+    it.effect("an evaluation starts while the drill holds its memory, once both fit whole", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const agent = yield* live(agents, { free: 10.7 * GiB, pressure: 0 });
+        const drill = yield* holding(agents, 5.5 * GiB);
+        expect(drill.hold.granted).toBe(true);
+
+        // Expected to hold 1 GiB, it may take 5.25, which 10.7 GiB don't have beside the drill's 5.5.
+        yield* evaluation(agents, "eval", { memory: 1 * GiB });
+        expect(started(agent.orders)).toEqual([]);
+        yield* says(agents, { free: 10.75 * GiB, pressure: 0 });
+        expect(started(agent.orders)).toEqual(["eval"]);
+        // A job counts all the evaluation may take too.
+        expect(agents.usage()[0]?.room).toBe(0);
+      }),
+    );
+
+    it.effect("fleet-751: the drill waits while a running evaluation may take what it needs", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const agent = yield* live(agents, { free: 10 * GiB, pressure: 0 });
+        yield* evaluation(agents, "eval", { memory: 1 * GiB });
+        expect(started(agent.orders)).toEqual(["eval"]);
+
+        // By what the evaluation is expected to hold both fit; by what it may take they don't, and the
+        // drill's VMs lock their memory.
+        const drill = yield* holding(agents, 5.5 * GiB);
+        expect(drill.hold.granted).toBe(false);
+        expect(drill.hold.reasons).toEqual([
+          "5.5 GiB of dev-hauke-tasks's host, which has 4.8 GiB free beside its work",
+        ]);
+
+        // What it holds already is gone from the free memory, and counts once.
+        yield* says(agents, { free: 7.75 * GiB, pressure: 0, held: { eval: 3 * GiB } });
+        expect(drill.hold.granted).toBe(true);
+      }),
+    );
+
+    it.effect("a drill counts all the evaluators an evaluation got memory for", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        yield* live(agents, { free: 17 * GiB, pressure: 0 });
+
+        yield* Effect.forkChild(
+          agents.run({ id: "eval", token: "eval" }, "aarch64-linux", {
+            evaluation: true,
+            pool: "pr",
+            memory: 1 * GiB,
+            evaluators: 4,
+          }),
+        );
+        yield* ticks;
+        // Three evaluators may take 15.75 GiB.
+        const drill = yield* holding(agents, 5.5 * GiB);
+        expect(drill.hold.granted).toBe(false);
+        yield* says(agents, { free: 21.25 * GiB, pressure: 0 });
+        expect(drill.hold.granted).toBe(true);
+      }),
+    );
+
+    it.effect("neither starts beside the other while the host stalls or its reading is old", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const agent = yield* live(agents, { free: 30 * GiB, pressure: HostMemory.pressureLimit });
+        const drill = yield* holding(agents, 5.5 * GiB);
+        yield* evaluation(agents, "eval");
+        expect(started(agent.orders)).toEqual([]);
+        yield* says(agents, { free: 30 * GiB, pressure: 0 });
+        expect(started(agent.orders)).toEqual(["eval"]);
+        yield* drill.release;
+
+        yield* later(HostMemory.freshFor + 1000);
+        const second = yield* holding(agents, 5.5 * GiB);
+        expect(second.hold.granted).toBe(false);
+        yield* says(agents, { free: 30 * GiB, pressure: 0 });
+        expect(second.hold.granted).toBe(true);
+      }),
+    );
+
+    it.effect("evaluations that keep coming don't keep the drill waiting", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const agent = yield* live(agents, { free: 12 * GiB, pressure: 0 });
+        yield* evaluation(agents, "eval-1");
+        yield* evaluation(agents, "eval-2");
+        expect(started(agent.orders)).toEqual(["eval-1", "eval-2"]);
+        const drill = yield* holding(agents, 5.5 * GiB);
+
+        // The next fits beside the one left, but not beside the drill's room too.
+        yield* evaluation(agents, "eval-3");
+        yield* exits(agents, "eval-1");
+        expect(drill.hold.granted).toBe(true);
+        expect(started(agent.orders)).toEqual(["eval-1", "eval-2"]);
+        yield* exits(agents, "eval-2");
+        expect(started(agent.orders)).toEqual(["eval-1", "eval-2", "eval-3"]);
+      }),
+    );
+
+    it.effect("drills that follow each other don't keep an evaluation waiting", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        // Room for one of them at a time, or, by the first job's rule, for none.
+        const agent = yield* live(agents, { free: 6 * GiB, pressure: 0 });
+        const first = yield* holding(agents, 5.5 * GiB);
+        yield* evaluation(agents, "eval");
+        const second = yield* holding(agents, 5.5 * GiB);
+        expect([first.hold.granted, second.hold.granted]).toEqual([true, false]);
+        expect(second.hold.reasons).toEqual([
+          "5.5 GiB of dev-hauke-tasks's host, which has 0.0 GiB free beside its work and an evaluation that asked first",
+        ]);
+
+        yield* first.release;
+        expect(started(agent.orders)).toEqual(["eval"]);
+        expect(second.hold.granted).toBe(false);
+        yield* exits(agents, "eval");
+        expect(second.hold.granted).toBe(true);
+      }),
+    );
+
+    it.effect("an evaluation that asked later doesn't keep the older one a drill waits for", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        // The host has nothing free, so only the first job or hold starts.
+        const agent = yield* live(agents, { free: 0, pressure: 0 }, 1);
+        yield* task(agents, "t", 1 * GiB);
+        yield* ticks;
+
+        const evaluate = (id: string, project: string) =>
+          Effect.forkChild(
+            agents.run({ id, token: id }, "aarch64-linux", {
+              evaluation: true,
+              pool: "pr",
+              memory: 1 * GiB,
+              rank: { project, expected: 0, run: project === "critical" ? 0 : 1 },
+            }),
+          ).pipe(Effect.andThen(ticks));
+
+        yield* evaluate("older", "busy");
+        const drill = yield* holding(agents, 5.5 * GiB);
+        yield* evaluate("later", "critical");
+        yield* exits(agents, "t");
+        yield* exits(agents, started(agent.orders)[1]!);
+        // The older one goes first of the three, then the drill.
+        expect(started(agent.orders)).toEqual(["t", "older"]);
+        expect(drill.hold.granted).toBe(true);
+        yield* drill.release;
+        expect(started(agent.orders)).toEqual(["t", "older", "later"]);
+      }),
+    );
+
+    it.effect(
+      "a background evaluation runs beside a drill, and stops for one it leaves no room",
+      () =>
+        Effect.gen(function* () {
+          const agents = Agents.make("key", 1);
+          const agent = yield* live(agents, { free: 11 * GiB, pressure: 0 });
+          yield* background(agents);
+          const first = yield* holding(agents, 5.5 * GiB);
+          expect(first.hold.granted).toBe(true);
+          expect(agent.orders.map((o) => `${o._tag} ${o.job}`)).toEqual(["Start audit"]);
+
+          const second = yield* holding(agents, 5.5 * GiB);
+          expect(agent.orders.at(-1)).toEqual({ _tag: "Stop", job: "audit" });
+          yield* exits(agents, "audit");
+          expect(second.hold.granted).toBe(true);
+          yield* background(agents, "again");
+          expect(started(agent.orders)).toEqual(["audit"]);
+          yield* second.release;
+          expect(started(agent.orders)).toEqual(["audit", "again"]);
+        }),
+    );
+
+    it.effect(
+      "an evaluator agent on the same host, whose memory it doesn't count, still waits",
+      () =>
+        Effect.gen(function* () {
+          const agents = Agents.make("key", 1);
+          yield* live(agents, { free: 40 * GiB, pressure: 0 }, 0);
+
+          const evaluator = yield* connect(agents, {
+            name: "dev-hauke",
+            platform: "x86_64-linux",
+            evaluator: true,
+            host: "dev-hauke",
+          });
+
+          const drill = yield* holding(agents, 5.5 * GiB);
+          expect(drill.hold.granted).toBe(true);
+          yield* evaluation(agents, "eval", { pool: "trusted" });
+          expect(started(evaluator.orders)).toEqual([]);
+          yield* drill.release;
+          expect(started(evaluator.orders)).toEqual(["eval"]);
+        }),
+    );
+  });
 });
 
 describe("a job's placement, which the journal keeps for the next controller", () => {

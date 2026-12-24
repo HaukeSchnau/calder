@@ -66,12 +66,14 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   and once its memory fits it has its slot back at once, even past the pool's capacity: on 11 Dec four
   drills that took turns on one agent held all of fleet's x86_64-linux build slots for hours. While a reserve waits, the agent takes no
   job that would leave too little for it, and two reserves that don't fit together take turns. An
-  evaluation on the same host may hold more than it reserved, and an evaluator agent's (`--evaluator`)
-  reserves nothing in the agent's memory: on 4 Dec dev-hauke's evaluator was OOM-killed five times beside
-  the drill's VMs. So once its memory fits, a reserve also waits for the evaluations running on the agent's
-  host (agents send their hostname) and those that asked before it, and that host's agents start no later
-  one until the reserve is released. Evaluations waiting for them keep waiting meanwhile instead of moving
-  to the controller. Nix, not Calder, picks the builder, so a build with
+  evaluation may hold more than it reserved: on 4 Dec dev-hauke's evaluator was OOM-killed five times beside
+  the drill's VMs. On an agent with `--headroom`, a reserve and an evaluation run side by side while the
+  host's memory has room for all of both, the evaluation counted with all its evaluators may take. When they
+  don't both fit, the one that asked first goes first, and a background evaluation gives way. Elsewhere
+  nothing counts both, such as for an evaluator agent (`--evaluator`) on the host: once its memory fits, a
+  reserve also waits for the evaluations running on the agent's host (agents send their hostname) and those
+  that asked before it, and that host's agents start no later one until the reserve is released.
+  Evaluations waiting for them keep waiting meanwhile instead of moving to the controller. Nix, not Calder, picks the builder, so a build with
   `reserve` must be one only the agent's host takes, such as one that requires a system feature only that
   builder offers.
   A build that fails because Nix couldn't reach or use a builder or its store, such as a remote builder
