@@ -114,24 +114,8 @@ export const handlers = UiRpcs.toLayer(
         return value;
       });
 
-    /** The app the project's latest planned release deploys as. */
-    const appOf = (project: string) =>
-      Effect.map(
-        db(
-          sql<{
-            app: string | null;
-          }>`select runs.app from runs join run_plans on run_plans.run_id = runs.id where project = ${project}
-          order by created_at desc, number desc limit 1`,
-        ),
-        (rows) => rows[0]?.app ?? project,
-      );
-
     const deployments = (project: Project) =>
-      Effect.gen(function* () {
-        const app = yield* appOf(project.name);
-
-        return yield* fleet.targets(project, app);
-      }).pipe(
+      fleet.targets(project).pipe(
         Effect.flatMap((targets) =>
           Effect.forEach(
             targets,

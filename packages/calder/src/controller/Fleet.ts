@@ -80,20 +80,17 @@ export class Fleet extends Context.Service<
     ) => Effect.Effect<void, FleetBusy | FleetRejected>;
     readonly status: (target: string, project: string) => Effect.Effect<Status | null>;
     /**
-     * The promotion endpoints that run `app`, in the fleet's deploy order: the project's configured targets,
-     * or every endpoint whose `/health` lists the app. Endpoints that never answered are left out.
+     * The promotion endpoints that run the project, in the fleet's deploy order: its configured targets, or
+     * every endpoint whose `/health` lists an app of its name. Endpoints that never answered are left out.
      */
-    readonly targets: (project: Project, app: string) => Effect.Effect<ReadonlyArray<string>>;
+    readonly targets: (project: Project) => Effect.Effect<ReadonlyArray<string>>;
     /**
      * `targets` for a deploy, with the system each one's `/health` reports (the controller's when it reports
      * none or, for a project's configured targets, doesn't answer). It asks every endpoint afresh, as
      * `patiently` does. Those that don't answer are `unreachable`: they might run the app, so the deploy
      * must not go on without them. Optional ones that don't answer are left out instead.
      */
-    readonly deployTargets: (
-      project: Project,
-      app: string,
-    ) => Effect.Effect<{
+    readonly deployTargets: (project: Project) => Effect.Effect<{
       readonly targets: ReadonlyArray<DeployTarget>;
       readonly unreachable: ReadonlyArray<string>;
     }>;
@@ -285,15 +282,17 @@ export const layer = Layer.effect(Fleet)(
             }),
           ),
         ),
-      targets: (project, app) =>
+      targets: (project) =>
         project.targets !== null
           ? Effect.succeed(project.targets)
           : Effect.map(
               ask((e) => healthOf.cached(e.url), endpoints),
               (found) =>
-                found.filter((f) => f.health?.apps.includes(app) === true).map((f) => f.url),
+                found
+                  .filter((f) => f.health?.apps.includes(project.name) === true)
+                  .map((f) => f.url),
             ),
-      deployTargets: (project, app) =>
+      deployTargets: (project) =>
         Effect.gen(function* () {
           // Configured targets run the app, and one that doesn't answer fails its preflight; /health only tells the system.
           if (project.targets !== null) {
@@ -323,7 +322,7 @@ export const layer = Layer.effect(Fleet)(
 
           return {
             targets: found.flatMap((f) =>
-              f.health?.apps.includes(app) === true
+              f.health?.apps.includes(project.name) === true
                 ? [{ url: f.url, system: f.health.system ?? config.system }]
                 : [],
             ),

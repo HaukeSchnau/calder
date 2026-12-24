@@ -557,7 +557,12 @@ export class Unauthorized extends Schema.TaggedError<Unauthorized>("calder/Unaut
   {
     reason: Schema.String,
   },
-) {}
+) {
+  /** A step it fails shows the message in its log. */
+  override get message() {
+    return this.reason;
+  }
+}
 
 export class FleetBusy extends Schema.TaggedError<FleetBusy>("calder/FleetBusy")("FleetBusy", {
   target: Schema.String,

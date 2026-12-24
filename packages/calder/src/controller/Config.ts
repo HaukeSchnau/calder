@@ -11,14 +11,15 @@ export const ProjectConfig = Schema.Struct({
     Schema.TemplateLiteral(["did:", Schema.String]),
     Schema.TemplateLiteral([Schema.String, "/", Schema.String]),
   ]),
-  defaultBranch: Schema.optional(Schema.String),
+  /** What its releases, `defaultBranchSecrets` and derived placement token go by, so its forge doesn't decide it. */
+  defaultBranch: Schema.String,
   /** Promotion endpoints in deploy order, instead of asking the fleet which hosts run the app. */
   targets: Schema.optional(Schema.Array(Schema.String)),
   /** Secrets steps of this project may be granted: name to a file the controller can read. */
   secrets: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   /**
    * Secrets only runs of the default branch get (its pushes, schedules and manual runs, `Rows.ofDefaultBranch`),
-   * like `secrets` otherwise. A name in both maps counts as this map's. Needs `defaultBranch`.
+   * like `secrets` otherwise. A name in both maps counts as this map's.
    */
   defaultBranchSecrets: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   /**
@@ -34,15 +35,7 @@ export const ProjectConfig = Schema.Struct({
    * must cover.
    */
   reach: Schema.optional(Schema.Array(Schema.String)),
-}).check(
-  Schema.makeFilter(
-    (p) =>
-      // Without it Calder takes `main` until it has asked Gitea, which may never answer.
-      p.defaultBranch !== undefined ||
-      Object.keys(p.defaultBranchSecrets ?? {}).length === 0 ||
-      "a project with defaultBranchSecrets names its defaultBranch",
-  ),
-);
+});
 
 export type ProjectConfig = typeof ProjectConfig.Type;
 
@@ -118,7 +111,7 @@ export const ConfigSchema = Schema.Struct({
   /**
    * The key of the fleet's placement tokens. A project's token, HMAC-SHA256(key, project), is its
    * secret `placement-token` unless it configures one: the release's host accepts it for that
-   * project's placement only.
+   * project's placement only. Only runs of the default branch get it, like `defaultBranchSecrets`.
    */
   placementKeyFile: Schema.optional(Schema.NullOr(Schema.String)),
   /** The fleet's binary cache, which the hosts substitute from. */

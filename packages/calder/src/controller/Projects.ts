@@ -84,14 +84,12 @@ export const layer = Layer.effect(Projects)(
         targets: null,
         secrets: {},
       });
-    const branchFromRepo = new Set<string>();
 
     for (const [name, p] of Object.entries(config.projects)) {
-      if (p.defaultBranch === undefined) branchFromRepo.add(name);
       add({
         name,
         repo: p.repo,
-        defaultBranch: p.defaultBranch ?? "main",
+        defaultBranch: p.defaultBranch,
         targets: p.targets ?? null,
         secrets: p.secrets ?? {},
         defaultBranchSecrets: p.defaultBranchSecrets ?? {},
@@ -267,8 +265,6 @@ export const layer = Layer.effect(Projects)(
             const known = find(repo);
 
             if (known === undefined) return byRepo(repo, { found });
-
-            if (branchFromRepo.has(known.name)) add({ ...known, defaultBranch });
 
             // One that enrolled itself kept the default branch its first webhook named, before Calder
             // asked Gitea, and whose runs are the default branch's is Gitea's to say.
