@@ -68,6 +68,25 @@ export const reading = (dir: string): Samples | null => {
   };
 };
 
+/**
+ * What the cgroup in directory `dir` holds that MemAvailable doesn't count as free: all it is charged less
+ * the pages on the kernel's file lists and its reclaimable slab. Unlike `reading`'s `held`, that leaves out
+ * pages freed with MADV_FREE, which memory.stat's `anon` still counts and `file` doesn't. Null where any of
+ * the counters can't be read, since the cgroup would seem to hold more than it does.
+ */
+export const taken = (dir: string): number | null => {
+  const current = number(join(dir, "memory.current"));
+  const stat = read(join(dir, "memory.stat")) ?? "";
+
+  const free = ["inactive_file", "active_file", "slab_reclaimable"].map((key) =>
+    Number(new RegExp(`^${key} (\\d+)$`, "m").exec(stat)?.[1] ?? Number.NaN),
+  );
+
+  const held = (current ?? Number.NaN) - free.reduce((sum, bytes) => sum + bytes, 0);
+
+  return Number.isNaN(held) ? null : Math.max(0, held);
+};
+
 /** `samples` with a `reading` added, or as they were without one. */
 export const add = (samples: Samples | null, now: Samples | null): Samples | null =>
   now === null

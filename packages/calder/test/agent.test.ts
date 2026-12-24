@@ -266,4 +266,74 @@ describe("Agent", () => {
 
     expect(overview.agents[0]?.refusingBuilds).toBeNull();
   });
+
+  it("says what its jobs hold to controllers that know it, and its host's memory to all", () => {
+    const room = { free: 6e9, pressure: 1.5, held: { a: 3e9 } };
+    const offer = { token: "t", name: "dev-hauke-tasks", slots: 4 };
+
+    expect(decodeOffer({ ...offer, room }).room).toEqual(room);
+
+    // An agent from before `held`: the controller then counts each job's whole reservation.
+    expect(decodeOffer({ ...offer, room: { free: 6e9, pressure: 1.5 } }).room).toEqual({
+      free: 6e9,
+      pressure: 1.5,
+    });
+
+    // A controller from before `held` drops it and still reads the rest.
+    const olderRoom = Schema.Struct({ free: Schema.Number, pressure: Schema.Number });
+    expect(Schema.decodeSync(olderRoom)(room)).toEqual({ free: 6e9, pressure: 1.5 });
+  });
+
+  /** A job's cgroup directory that holds `anon` bytes, `lazy` of them given back with MADV_FREE, and `cache`. */
+  const cgroup = (dir: string, anon: number, lazy = 0, cache = 0) => {
+    writeFileSync(join(dir, "memory.current"), `${anon + cache + 50}\n`);
+    // The kernel keeps MADV_FREE pages in `anon` but on the inactive file list, and `file` knows none of them.
+    writeFileSync(
+      join(dir, "memory.stat"),
+      `anon ${anon}\nfile ${cache}\nshmem 0\ninactive_file ${lazy + cache}\nactive_file 0\nslab_reclaimable 50\n`,
+    );
+  };
+
+  const live = { free: 6000, pressure: 0 };
+
+  it("says of each job only what MemAvailable no longer counts, and nothing of one it can't read", () => {
+    const dir = mkdtempSync(join(tmpdir(), "calder-held-"));
+    cgroup(dir, 2400, 400, 1500);
+
+    const jobs = new Map([
+      ["a", dir],
+      ["ended", join(dir, "gone")],
+    ]);
+
+    expect(Agent.roomOf(jobs, () => live)).toEqual({ ...live, held: { a: 2000 } });
+    expect(Agent.roomOf(jobs, () => null)).toBeNull();
+  });
+
+  it("says the less a job held before and after it read the host's memory", () => {
+    const dir = mkdtempSync(join(tmpdir(), "calder-held-"));
+    const jobs = new Map([["a", dir]]);
+
+    const during = (before: number, after: number) => {
+      cgroup(dir, before);
+
+      return Agent.roomOf(jobs, () => {
+        cgroup(dir, after);
+
+        return live;
+      })?.held;
+    };
+
+    // What it gave back is in the free memory already; what it took may not be gone from it yet.
+    expect(during(4000, 1000)).toEqual({ a: 1000 });
+    expect(during(1000, 4000)).toEqual({ a: 1000 });
+
+    cgroup(dir, 4000);
+    expect(
+      Agent.roomOf(jobs, () => {
+        rmSync(dir, { recursive: true });
+
+        return live;
+      })?.held,
+    ).toEqual({});
+  });
 });

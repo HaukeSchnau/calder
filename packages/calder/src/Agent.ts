@@ -30,6 +30,7 @@ import * as Egress from "./controller/Egress.ts";
 import * as Exec from "./Exec.ts";
 import { groupId } from "./Groups.ts";
 import * as HostMemory from "./HostMemory.ts";
+import * as MemoryNeed from "./MemoryNeed.ts";
 import * as Publish from "./Publish.ts";
 import { type AgentOrder, AgentRpcs, compatibility, type Pool, sandboxed } from "./Protocol.ts";
 import * as Roots from "./Roots.ts";
@@ -401,6 +402,39 @@ const unitPools: ReadonlyArray<Pool> = ["pr", "fork", "trusted", "default-branch
 
 const systemctl = (args: ReadonlyArray<string>) => Exec.exec(["systemctl", ...args]);
 
+/** The directory of the unit's cgroup, once systemd has started the unit and says it. */
+const cgroupOf = (unit: string) =>
+  systemctl(["show", "-p", "ControlGroup", "--value", unit]).pipe(
+    Effect.map((shown) => shown.stdout.trim()),
+    Effect.orElseSucceed(() => ""),
+    Effect.repeat({ until: (path) => path !== "", schedule: Schedule.spaced("1 second") }),
+    Effect.map((path) => join("/sys/fs/cgroup", path)),
+  );
+
+/**
+ * The host's memory as `now` reads it, with what each job holds that it no longer counts as free (MemoryNeed
+ * `taken`), by the jobs' cgroup directories. Read before and after it, and the less of the two: memory a job
+ * gave back in between is free already. A job it can't read both times is missing.
+ */
+export const roomOf = (
+  cgroups: ReadonlyMap<string, string>,
+  now: () => HostMemory.Live | null,
+): HostMemory.Live | null => {
+  const before = new Map([...cgroups].map(([job, dir]) => [job, MemoryNeed.taken(dir)]));
+  const live = now();
+
+  if (live === null) return null;
+
+  const held = [...cgroups].flatMap(([job, dir]) => {
+    const first = before.get(job) ?? null;
+    const last = MemoryNeed.taken(dir);
+
+    return first === null || last === null ? [] : [[job, Math.min(first, last)] as const];
+  });
+
+  return { ...live, held: Object.fromEntries(held) };
+};
+
 /** Sends `signal` to a process group; false once the group is gone. */
 const signalGroup = (group: number, signal: NodeJS.Signals | 0) => {
   try {
@@ -666,7 +700,10 @@ export const run = (options: Options) =>
 
     // Whether it admits by its host's memory, as the controller decides it too.
     const headroom = HostMemory.headroomOf(options.headroom);
-    const room = () => (headroom === null ? null : HostMemory.now(headroom));
+    /** The cgroup directories of the jobs that run in units, by job. */
+    const cgroups = new Map<string, string>();
+
+    const room = () => (headroom === null ? null : roomOf(cgroups, () => HostMemory.now(headroom)));
 
     // An evaluation's worker in a unit asks the agent to push what it evaluated, since only the agent may
     // read the store's key.
@@ -794,6 +831,14 @@ export const run = (options: Options) =>
             options.units !== null &&
             (host === null || sandboxed(order.pool ?? "trusted"))
           ) {
+            if (headroom !== null && host === null) {
+              yield* Effect.addFinalizer(() => Effect.sync(() => cgroups.delete(job)));
+              yield* cgroupOf(unitOf(order.pool ?? "trusted", job, true)).pipe(
+                Effect.tap((dir) => Effect.sync(() => cgroups.set(job, dir))),
+                Effect.forkScoped,
+              );
+            }
+
             return yield* runInUnit(
               {
                 units: options.units,

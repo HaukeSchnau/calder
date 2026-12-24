@@ -2799,14 +2799,123 @@ describe("an agent that admits by its host's memory", () => {
     }),
   );
 
-  it.effect("counts what its jobs reserved in full, whatever they hold already", () =>
+  it.effect("counts in full what a job reserved that its agent says no held memory of", () =>
     Effect.gen(function* () {
       const agents = Agents.make("key", 1);
-      // Sol's case: 6 GiB available, a running job that reserved 4 GiB and holds it only as page cache,
-      // which MemAvailable counts too. A 5 GiB job doesn't fit.
+      // Sol's case, and every older agent's: 6 GiB available, a running job that reserved 4 GiB and holds it
+      // only as page cache, which MemAvailable counts too. A 5 GiB job doesn't fit.
       const agent = yield* connect(agents, devHauke({ free: 6 * GiB, pressure: 0 }));
       yield* job(agents, "a", 4 * GiB);
       yield* job(agents, "b", 5 * GiB);
+      yield* ticks;
+      expect(started(agent)).toEqual(["a"]);
+      // An agent that couldn't read this job, though it read another.
+      yield* offer(agents, { free: 6 * GiB, pressure: 0, held: { gone: 4 * GiB } });
+      yield* ticks;
+      expect(started(agent)).toEqual(["a"]);
+      expect(agents.usage()[0]).toMatchObject({ room: 0 });
+    }),
+  );
+
+  it.effect("counts a running job's memory once: what it holds is gone from the free memory", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      const agent = yield* connect(agents, devHauke({ free: 9 * GiB, pressure: 0 }));
+      yield* job(agents, "a", 4 * GiB);
+      yield* ticks;
+      // a took 3.5 of its 4 GiB, so 5.5 of the 9 GiB are left, of which it may still take 0.5.
+      yield* offer(agents, { free: 5.5 * GiB, pressure: 0, held: { a: 3.5 * GiB } });
+      yield* job(agents, "b", 5 * GiB);
+      yield* ticks;
+      expect(started(agent)).toEqual(["a", "b"]);
+    }),
+  );
+
+  it.effect("keeps the rest of a job's expected peak free while it grows", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      const agent = yield* connect(agents, devHauke({ free: 9 * GiB, pressure: 0 }));
+      yield* job(agents, "a", 4 * GiB);
+      yield* ticks;
+      // a took 1 GiB and may take 3 more of the 8 GiB left, so only 5 are free for others.
+      yield* offer(agents, { free: 8 * GiB, pressure: 0, held: { a: 1 * GiB } });
+      yield* job(agents, "b", 5.5 * GiB);
+      yield* ticks;
+      expect(started(agent)).toEqual(["a"]);
+    }),
+  );
+
+  it.effect("counts all of a job that started after the agent last said its memory", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      const agent = yield* connect(agents, devHauke({ free: 9 * GiB, pressure: 0 }));
+      yield* job(agents, "a", 4 * GiB);
+      yield* ticks;
+      yield* offer(agents, { free: 6 * GiB, pressure: 0, held: { a: 3 * GiB } });
+      yield* job(agents, "b", 3 * GiB);
+      yield* job(agents, "c", 3 * GiB);
+      yield* ticks;
+      // Of the 6 GiB, a may take 1 and b, not in the report, 3.
+      expect(started(agent)).toEqual(["a", "b"]);
+    }),
+  );
+
+  it.effect("lets a job past its expected peak give no other job's room away", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      const agent = yield* connect(agents, devHauke({ free: 20 * GiB, pressure: 0 }));
+      yield* job(agents, "a", 2 * GiB);
+      yield* job(agents, "b", 4 * GiB);
+      yield* ticks;
+      // a holds 3 GiB more than it reserved, and b may still take 4 of the 6 GiB left.
+      yield* offer(agents, { free: 6 * GiB, pressure: 0, held: { a: 5 * GiB, b: 0 } });
+      yield* job(agents, "c", 3 * GiB);
+      yield* ticks;
+      expect(started(agent)).toEqual(["a", "b"]);
+      // a gave its memory back, but may take what it reserved again: 1.5 for a, 3 for b, and 3 for c.
+      yield* offer(agents, { free: 7 * GiB, pressure: 0, held: { a: 0.5 * GiB, b: 1 * GiB } });
+      yield* ticks;
+      expect(started(agent)).toEqual(["a", "b"]);
+      yield* offer(agents, { free: 7.5 * GiB, pressure: 0, held: { a: 0.5 * GiB, b: 1 * GiB } });
+      yield* ticks;
+      expect(started(agent)).toEqual(["a", "b", "c"]);
+    }),
+  );
+
+  it.effect("takes no held memory from a report that is too old, or that no number is", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      const agent = yield* connect(agents, devHauke({ free: 9 * GiB, pressure: 0 }));
+      yield* job(agents, "a", 4 * GiB);
+      yield* ticks;
+      yield* offer(agents, {
+        free: 6 * GiB,
+        pressure: 0,
+        held: { a: Number.POSITIVE_INFINITY },
+      });
+      expect(agents.usage()[0]).toMatchObject({ room: 2 * GiB });
+      yield* offer(agents, { free: 6 * GiB, pressure: 0, held: { a: 4 * GiB } });
+      expect(agents.usage()[0]).toMatchObject({ room: 6 * GiB });
+      yield* TestClock.adjust(HostMemory.freshFor + 1000);
+      yield* job(agents, "b", 1 * GiB);
+      yield* ticks;
+      expect(started(agent)).toEqual(["a"]);
+      expect(agents.usage()[0]).toMatchObject({ room: 0, stale: true });
+    }),
+  );
+
+  it.effect("starts nothing beside others while the host stalls, whatever its jobs hold", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      const agent = yield* connect(agents, devHauke({ free: 9 * GiB, pressure: 0 }));
+      yield* job(agents, "a", 4 * GiB);
+      yield* ticks;
+      yield* offer(agents, {
+        free: 20 * GiB,
+        pressure: HostMemory.pressureLimit,
+        held: { a: 4 * GiB },
+      });
+      yield* job(agents, "b", 1 * GiB);
       yield* ticks;
       expect(started(agent)).toEqual(["a"]);
     }),
