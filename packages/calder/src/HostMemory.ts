@@ -73,9 +73,10 @@ export const now = (headroom: number, proc = "/proc"): Live | null => {
 };
 
 /**
- * Bytes a running job that reserved `reserves` may still take: all of it but what it held when `live` was
- * read. A job without a reading may take all of it, since MemAvailable may still count what it holds, as it
- * does page cache. One that holds more than it reserved takes no more, and gives no other job's rest away.
+ * Bytes to keep for a running job that reserved `reserves`: all of it but what it held when `live` was
+ * read. A job without a reading keeps all of it, since MemAvailable may still count what it holds, as it
+ * does page cache. One that holds more than it reserved keeps no more room, though it can still grow, and
+ * gives no other job's rest away.
  */
 export const rest = (live: Live, job: string, reserves: number) =>
   Math.max(0, reserves - (live.held?.[job] ?? 0));
