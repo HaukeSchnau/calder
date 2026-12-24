@@ -171,6 +171,8 @@ interface Waiter extends Slots.Queued {
   readonly evaluators: number;
   /** Agents that go first among those that may take it. */
   readonly prefer: ReadonlyArray<string>;
+  /** Whether it is a build that still waits for a build slot of one it prefers (`preferFor`). */
+  patient: boolean;
   readonly placed: Deferred.Deferred<Placed>;
   /**
    * Completes when the job stops waiting without an agent: the last agent that evaluates left, or for a
@@ -237,6 +239,13 @@ export const wakeTimeout = "3 minutes";
 
 /** How often a waiting job checks whether a sleeper's host is due for another wake. */
 const wakeCheck = "15 seconds";
+
+/**
+ * How long a build waits for a build slot of the agent it prefers before another takes it. On 24 Dec
+ * fleet's `tower` step went to dev-hauke 13 times: the tower had a slot free 10 times and within 1.2
+ * minutes the other 3, and built the step in 1.7 minutes at the median, dev-hauke in 5.3.
+ */
+const preferFor = "5 minutes";
 
 /**
  * How long a sleeper's agent must be away before its host is woken. Agents lose the controller for a few
@@ -1550,11 +1559,28 @@ export const make = (
   };
 
   /**
+   * Whether only an agent the build prefers may take it now: one is connected and takes builds, though it
+   * may have no build slot free.
+   */
+  const awaitsPreferred = (w: Waiter) =>
+    w.patient &&
+    [...connections.values()].some(
+      (c) =>
+        w.prefer.includes(c.name) &&
+        c.refusing === null &&
+        c.refusingBuilds === null &&
+        c.compatibility === version &&
+        runsKind(c, w),
+    );
+
+  /**
    * The agents that take the waiter now. While `holders` has one, only those that hold all of it: a job
    * runs alone on a smaller one only while none is there.
    */
   const candidates = (w: Waiter, drain: Drain | null) => {
     const able = [...connections.values()].filter((c) => takes(c, w, drain));
+
+    if (awaitsPreferred(w)) return able.filter((c) => w.prefer.includes(c.name));
 
     return holders(w).length > 0 ? able.filter((c) => holdsWhole(c, w.memory)) : able;
   };
@@ -1610,6 +1636,21 @@ export const make = (
       ? "memory"
       : "slot";
   };
+
+  /**
+   * Tells a job what it waits for when that changed. Looked at only now: an agent may have taken the job, or
+   * the reason changed, while others were told.
+   */
+  const retell = (w: Waiter) =>
+    Effect.suspend(() => {
+      if (w.told === null || !waiters.includes(w)) return Effect.void;
+      const why = reason(w);
+
+      if (why === w.told) return Effect.void;
+      w.told = why;
+
+      return w.onWaiting(why);
+    });
 
   const assign = Effect.gen(function* () {
     // Read once, so nothing runs between seeing an agent's room and taking it.
@@ -1696,14 +1737,11 @@ export const make = (
     // The jobs placed just now change what the waiting holds wait for.
     yield* grantHolds;
 
-    // And the holds what the waiting evaluations wait for.
-    for (const waiter of waiters.filter((w) => w.evaluation && w.told !== null)) {
-      const why = reason(waiter);
-
-      if (why === waiter.told) continue;
-      waiter.told = why;
-      yield* waiter.onWaiting(why);
-    }
+    // And the holds what the waiting evaluations wait for. A build that prefers an agent may wait for another now.
+    for (const waiter of waiters.filter(
+      (w) => w.evaluation || (w.build !== null && w.prefer.length > 0),
+    ))
+      yield* retell(waiter);
   });
 
   /**
@@ -1819,6 +1857,8 @@ export const make = (
     const systems = systemsOf(w);
     const build = w.build !== null;
 
+    const first = awaitsPreferred(w) ? `, for its first ${preferFor} ${w.prefer.join(" or ")}` : "";
+
     const able = build
       ? " that builds"
       : // So a job that waits beside free slots says why.
@@ -1827,7 +1867,7 @@ export const make = (
         : ` with room for its ${gib(w.memory)}`;
 
     return [
-      `an agent of ${systems.join(" or ")}${able} to take it`,
+      `an agent of ${systems.join(" or ")}${able} to take it${first}`,
       ...sleepers.flatMap((s) => {
         const wake = wakes.get(s.name);
 
@@ -1866,7 +1906,7 @@ export const make = (
       (w) =>
         Effect.suspend(() =>
           // A job an agent took meanwhile no longer waits.
-          waiters.includes(w) ? Effect.andThen(w.onLog(text), w.onWaiting(reason(w))) : Effect.void,
+          waiters.includes(w) ? Effect.andThen(w.onLog(text), retell(w)) : Effect.void,
         ),
       { discard: true },
     );
@@ -1961,6 +2001,10 @@ export const make = (
   return {
     run: (job, platform, options) =>
       Effect.gen(function* () {
+        const asking = yield* Clock.currentTimeMillis;
+        const since = options?.rank?.since ?? asking;
+        const patience = since + Duration.toMillis(preferFor) - asking;
+
         const waiter: Waiter = {
           job,
           platform,
@@ -1976,6 +2020,11 @@ export const make = (
           memory: options?.memory ?? null,
           evaluators: options?.evaluators ?? 1,
           prefer: options?.prefer ?? [],
+          patient:
+            options?.build !== undefined &&
+            options.wait !== false &&
+            (options.prefer?.length ?? 0) > 0 &&
+            patience > 0,
           placed: Deferred.makeUnsafe<Placed>(),
           abandoned: Deferred.makeUnsafe<void>(),
           onWaiting: options?.onWaiting ?? (() => Effect.void),
@@ -1987,7 +2036,7 @@ export const make = (
             options.rank?.background !== true,
           order: asked,
           seq: asked++,
-          since: options?.rank?.since ?? (yield* Clock.currentTimeMillis),
+          since,
           project: options?.rank?.project ?? "",
           expected: options?.rank?.expected ?? 0,
           run: options?.rank?.run ?? 0,
@@ -2019,13 +2068,26 @@ export const make = (
           waiter.told = waiter.host !== null ? hostReason(waiter.host) : reason(waiter);
         }
 
+        // Then others may take it. `assign` gets its own fiber: it may place this very job, whose end must not
+        // stop it halfway.
+        const impatient = waiter.patient
+          ? Effect.sleep(patience).pipe(
+              Effect.andThen(Effect.sync(() => (waiter.patient = false))),
+              Effect.andThen(Effect.forkDetach(assign)),
+              Effect.andThen(Effect.never),
+            )
+          : Effect.never;
+
         // While the job waits, no connected agent of its platforms has a free slot. An evaluation wakes no
         // sleeper, which evaluates only while it is up anyway, and a deploy waits for its host to wake by
         // itself: it deploys once the host is up.
         const rousing =
           waiter.evaluation || waiter.host !== null
             ? Effect.never
-            : rouse(waiter).pipe(Effect.andThen(Effect.sleep(wakeCheck)), Effect.forever);
+            : Effect.suspend(() => (awaitsPreferred(waiter) ? Effect.void : rouse(waiter))).pipe(
+                Effect.andThen(Effect.sleep(wakeCheck)),
+                Effect.forever,
+              );
 
         // An evaluation gives up only once the evaluators stalled for `within`: connected ones ran no job, such
         // as ones that offer no slots. Behind a busy one it waits, since its own turn there comes sooner than
@@ -2069,7 +2131,10 @@ export const make = (
                 .pipe(
                   Effect.andThen(
                     Effect.raceFirst(
-                      Effect.raceFirst(Deferred.await(waiter.placed), rousing),
+                      Effect.raceFirst(
+                        Deferred.await(waiter.placed),
+                        Effect.raceFirst(rousing, impatient),
+                      ),
                       given,
                     ),
                   ),
@@ -2425,6 +2490,10 @@ export const make = (
                   if (evaluates(connection) && connection.compatibility === version)
                     yield* evaluatorGone(now, connection);
                   yield* away(auth.name, generation);
+
+                  // A build that waited for this agent goes to another.
+                  if (waiters.some((w) => w.patient && w.prefer.includes(auth.name)))
+                    yield* Effect.forkDetach(assign);
                 }),
               );
 

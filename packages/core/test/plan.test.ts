@@ -322,6 +322,18 @@ describe("Calder.plan", () => {
       );
 
       expect(names(ok)).toEqual(["projectRelease", "t"]);
+
+      // Not ones that would go to different agents.
+      const elsewhere = Nix.build(flake.packages.projectRelease, { prefer: "tower" });
+
+      const both = yield* Effect.exit(
+        Calder.plan(
+          Calder.project({ rules: [On.push("main", [r1, elsewhere])] }),
+          Event.push("main"),
+        ),
+      );
+
+      expect(String(both)).toContain("two different steps are named");
     }),
   );
 

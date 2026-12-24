@@ -1298,7 +1298,7 @@ describe("what a record may be trusted with", () => {
         } satisfies RunInfo;
 
         const project = Calder.project({
-          rules: [On.push("main", [Nix.build(Flake.attr(attr), { name: "app" })])],
+          rules: [On.push("main", [Nix.build(Flake.attr(attr), { name: "app", prefer: "tower" })])],
         });
 
         const spawning = Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner);
@@ -1310,6 +1310,7 @@ describe("what a record may be trusted with", () => {
         }).pipe(spawning);
 
         expect(taken.derivations?.[attr]).toEqual(recordedDrv);
+        expect(taken.steps.find((s) => s.name === "app")?.build?.prefer).toBe("tower");
         expect(taken.fromRecords).toEqual({ [attr]: 7, [appAttr]: 8 });
         expect(evaluated).toEqual([]);
         // The audit's plan picks the same records, and evaluates nothing.

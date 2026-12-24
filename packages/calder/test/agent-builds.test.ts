@@ -258,6 +258,25 @@ describe("a build on an agent", () => {
     }),
   );
 
+  it.live("hears which agent the build prefers", () =>
+    Effect.gen(function* () {
+      const { cache, built } = cacheOf();
+      const tower = build("tower", "aarch64-linux");
+
+      const { status, prefers } = yield* drive({
+        steps: [{ ...tower, build: { ...tower.build!, prefer: "tower" } }],
+        agents: () => [builder("tower", "aarch64-linux", 2)],
+        cache,
+        publishes: true,
+        work: () => built,
+        value: () => tower.build!.out,
+      });
+
+      expect(status).toBe("passed");
+      expect(prefers.get("tower")).toEqual(["tower"]);
+    }),
+  );
+
   it.live("isn't for a build with a reserve, whose builder Nix picks", () =>
     Effect.gen(function* () {
       const mac = build("m1", "aarch64-darwin");

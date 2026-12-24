@@ -76,6 +76,10 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   Evaluations waiting for them keep waiting meanwhile instead of moving to the controller. Nix, not Calder, picks the builder, so a build with
   `reserve` must be one only the agent's host takes, such as one that requires a system feature only that
   builder offers.
+  `prefer: "tower"` names the agent that should build it, such as fleet's build of the tower's own system,
+  which dev-hauke built 13 times on 24 Dec, though only the tower keeps it. While that agent is connected and takes builds, the build
+  waits up to 5 minutes for one of its build slots, then goes to any agent that builds its system. An agent
+  that is away or refuses builds isn't waited for.
   A build that fails because Nix couldn't reach or use a builder or its store, such as a remote builder
   whose SSH connection failed or dropped in the middle of the build (Nix then says its daemon disconnected,
   and the build hook exits 1 after it) or a derivation the store lost, fails with `Infrastructure` and the cause

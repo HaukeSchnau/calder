@@ -2898,6 +2898,7 @@ export const resolve = (
                   out: derivation?.out ?? null,
                   system,
                   ...(def.reserve === undefined ? {} : { reserve: def.reserve }),
+                  ...(def.prefer === undefined ? {} : { prefer: def.prefer }),
                 },
               };
             }
