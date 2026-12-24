@@ -24,6 +24,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import * as Evaluators from "#/Evaluators.ts";
 import * as Exec from "#/Exec.ts";
 import { groupId } from "#/Groups.ts";
 import { sha256 } from "#/Keys.ts";
@@ -55,6 +56,13 @@ export interface Lease {
   /** The targets' systems, whose releases a promotion may publish. */
   readonly systems?: ReadonlyArray<string>;
 }
+
+/** How many attributes an evaluation evaluates: its builds', or the audit's records'. */
+const attributes = (spec: Job) =>
+  spec._tag !== "Step" || spec.evaluate === undefined
+    ? 0
+    : (spec.evaluate.audit?.evaluations.length ??
+      new Set(spec.evaluate.builds.map((b) => b.attr)).size);
 
 export interface ActiveJob {
   readonly id: string;
@@ -1121,6 +1129,7 @@ export const layer = Layer.effect(Jobs)(
               ...(options.build === undefined ? {} : { build: options.build }),
               ...((options.reach?.length ?? 0) === 0 ? {} : { reach: options.reach }),
               memory: options.memory ?? null,
+              evaluators: Evaluators.most(attributes(job.spec)),
               prefer: options.prefer ?? [],
               ...(options.withdraw === undefined ? {} : { withdraw: options.withdraw }),
               ...(options.rank === undefined ? {} : { rank: options.rank }),

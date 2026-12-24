@@ -2813,7 +2813,12 @@ describe("an agent that admits by its host's memory", () => {
   );
 
   /** An evaluation, and the job memory its agent gives it. */
-  const evaluation = (agents: Agents.Agents["Service"], id: string, memory: number) =>
+  const evaluation = (
+    agents: Agents.Agents["Service"],
+    id: string,
+    memory: number,
+    evaluators = 4,
+  ) =>
     Effect.gen(function* () {
       const given: Array<number | null> = [];
 
@@ -2821,6 +2826,7 @@ describe("an agent that admits by its host's memory", () => {
         agents.run({ id, token: id }, "aarch64-linux", {
           evaluation: true,
           memory,
+          evaluators,
           assigned: (agent) => void given.push(agent.memory),
         }),
       );
@@ -2860,6 +2866,12 @@ describe("an agent that admits by its host's memory", () => {
       // Each evaluator may hold `Evaluators.memory`, and is expected to hold 1 GiB.
       expect(yield* evaluation(alone, "e", GiB)).toEqual([3 * Evaluators.memory]);
       expect(alone.usage()[0]?.room).toBe(14 * GiB);
+
+      // One of too few attributes to share out takes no room it couldn't use.
+      const few = Agents.make("key", 1);
+      yield* connect(few, host);
+      expect(yield* evaluation(few, "e", GiB, 1)).toEqual([Evaluators.memory]);
+      expect(few.usage()[0]?.room).toBe(16 * GiB);
 
       const shared = Agents.make("key", 1);
       const agent = yield* connect(shared, { ...host, slots: 1 });

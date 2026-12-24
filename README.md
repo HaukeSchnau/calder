@@ -975,14 +975,15 @@ its workers as its own user, beside its credentials, so it takes no pull request
 evaluation only while it fits its `--memory` like a job. One evaluator is all it needs, since a new one goes
 on before it outgrows its share, so it gets in with room for what one evaluator of the project's last ten
 evaluations held at most (an evaluation reports its largest evaluator's memory and its worker's), and never
-waits for more than the 5.25 GiB one may take. More evaluators, up to four, only make it faster: it gets
-them where the agent has 5.25 GiB for each that no waiting job could use, reserves what each is expected to
-hold, and learns from its job how many it got memory for. Unlike a task it also goes to an agent too small
-for all of it, whose memory its evaluators then start over within. The oldest evaluation no agent has room
-for keeps it, like the oldest such job, on the agent with the most left, of those it fits whole first,
-since everything else in its run waits for it. It goes to an agent it fits whole first, then to an
-evaluator agent, then to a Linux one, whose evaluations record their footprints. Hosts that sleep aren't
-woken for one. The worker runs no `.calder/ci.ts`: only Calder's evaluator and `nix eval`, with the
+waits for more than the 5.25 GiB one may take. More evaluators, up to four for four attributes or more,
+only make it faster: it gets them where the agent has 5.25 GiB for each that no waiting job could use,
+reserves what each is expected to hold, and learns from its job how many it got memory for. Unlike a task
+it also goes to an agent too small for all of it, whose memory its evaluators then start over within. The
+oldest evaluation no agent has room for keeps it, like the oldest such job, on the agent with the most
+left, of those it fits whole first, since everything else in its run waits for it. It goes to an agent it
+fits whole first, then to an evaluator agent, then to a Linux one, whose evaluations record their
+footprints. Hosts that sleep aren't woken for one. The worker runs no `.calder/ci.ts`: only Calder's
+evaluator and `nix eval`, with the
 builds an import from a derivation needs. Only report lines carrying a tag the evaluator draws for each
 `nix eval` count, so the flake's own code can't trace one. Its memory budget is its unit's, so
 `--evaluation-store` needs `--units` and no `--sandbox` (a Mac's default-branch jobs run outside a unit, and an

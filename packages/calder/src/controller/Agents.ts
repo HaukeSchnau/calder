@@ -158,6 +158,8 @@ interface Waiter extends Slots.Queued {
    * no recorded peak.
    */
   readonly memory: number | null;
+  /** The most evaluators an evaluation can use at once (`evaluatorsOn`). */
+  readonly evaluators: number;
   /** Agents that go first among those that may take it. */
   readonly prefer: ReadonlyArray<string>;
   readonly placed: Deferred.Deferred<Placed>;
@@ -449,6 +451,8 @@ export class Agents extends Context.Service<
          * agent has room no other job waits for (`evaluatorsOn`).
          */
         readonly memory?: number | null;
+        /** The most evaluators the evaluation can use at once; one unless given. */
+        readonly evaluators?: number;
         /** Agents that go first among those that may take it, such as the one with its prepared workspace. */
         readonly prefer?: ReadonlyArray<string>;
         /** How it goes among the waiting jobs, as a claim in the controller's pools; as if expected to take no time otherwise. */
@@ -1216,7 +1220,7 @@ export const make = (
       (o) => o !== w && !o.background && o.host === null && o.build === null && runsKind(c, o),
     )
       ? 1
-      : Math.max(1, Math.min(Evaluators.most, Math.floor(roomOn(c, drain) / Evaluators.memory)));
+      : Math.max(1, Math.min(w.evaluators, Math.floor(roomOn(c, drain) / Evaluators.memory)));
 
   /** Whether the agent takes its first job whatever its size (`admitsOn`). */
   const firstOn = (c: Connection, drain: Drain | null) =>
@@ -1858,6 +1862,7 @@ export const make = (
           build: options?.build ?? null,
           reach: options?.reach ?? [],
           memory: options?.memory ?? null,
+          evaluators: options?.evaluators ?? 1,
           prefer: options?.prefer ?? [],
           placed: Deferred.makeUnsafe<Placed>(),
           abandoned: Deferred.makeUnsafe<void>(),

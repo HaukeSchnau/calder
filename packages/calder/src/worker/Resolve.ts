@@ -1585,11 +1585,9 @@ const loadingTheFlake = "loading the flake";
 
 /** Shards the evaluation gets memory for, each with an evaluator's whole budget, even when the jobs slice is busy. */
 export const shardPlan = (size: number, memory: Memory, cpus: number) => {
-  if (size < 4 || cpus < 2) return { count: 1, memory };
-
   const room = memory.room?.() ?? Infinity;
   const fits = Math.floor(Math.min(memory.budget ?? Infinity, room) / Evaluators.budget);
-  const count = Math.max(1, Math.min(Evaluators.most, cpus, fits));
+  const count = Math.max(1, Math.min(Evaluators.most(size), cpus, fits));
 
   if (count === 1) return { count, memory };
 

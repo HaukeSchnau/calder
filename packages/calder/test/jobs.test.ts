@@ -830,7 +830,10 @@ describe("a build evaluation on an evaluator agent of another platform", () => {
         const evaluation = {
           ...testServer,
           run: { ...(testServer as { run: object }).run, system: "aarch64-linux" },
-          evaluate: { builds: [], planned: [] },
+          evaluate: {
+            builds: ["a", "b", "c", "d"].map((name) => ({ name, attr: name })),
+            planned: [],
+          },
         } as unknown as Job;
 
         yield* Effect.forkChild(

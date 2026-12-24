@@ -1,5 +1,8 @@
-/** The most evaluators one evaluation runs at once, each with a shard of its attributes (Resolve.ts `shardPlan`). */
-export const most = 4;
+/**
+ * The most evaluators an evaluation of `attrs` attributes runs at once, each with a shard of them (Resolve.ts
+ * `shardPlan`): a few attributes share too much to be worth a second one.
+ */
+export const most = (attrs: number) => (attrs < 4 ? 1 : 4);
 
 /** What one evaluator may hold before a new one goes on: enough for the largest host configuration. */
 export const budget = 4 * 1024 ** 3;
