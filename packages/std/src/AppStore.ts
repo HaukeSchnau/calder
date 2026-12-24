@@ -92,17 +92,20 @@ const run = (args, errors = "inherit") => {
   if (ran.error) throw ran.error
   return ran
 }
+let fail = (status) => process.exit(status || 1)
 const asc = (...args) => {
   const ran = run(args)
-  if (ran.status !== 0) process.exit(ran.status || 1)
+  if (ran.status !== 0) fail(ran.status)
   return JSON.parse(ran.stdout)
 }
 if (!/^[0-9.]+$/.test(build)) stop("the build is " + JSON.stringify(build) + ", not a build number")
-const builds = asc("builds", "list", "--app", app, "--build-number", build, "--platform", "IOS")
-if (builds.data.length !== 1) stop("app " + app + " has " + builds.data.length + " iOS builds numbered " + build)
-const train = builds.data[0].relationships.preReleaseVersion.data.id
-const name = builds.included.find(({ type, id }) => type === "preReleaseVersions" && id === train).attributes.version
-const find = () => asc("versions", "list", "--app", app, "--platform", "IOS", "--version", name).data
+const versionName = () => {
+  const { data, included } = asc("builds", "list", "--app", app, "--build-number", build, "--platform", "IOS")
+  if (data.length !== 1) stop("app " + app + " has " + data.length + " iOS builds numbered " + build)
+  const train = data[0].relationships.preReleaseVersion.data.id
+  return included.find(({ type, id }) => type === "preReleaseVersions" && id === train).attributes.version
+}
+const find = (name) => asc("versions", "list", "--app", app, "--platform", "IOS", "--version", name).data
   .find(({ attributes }) => attributes.versionString === name)
 const stateOf = ({ attributes }) => attributes.appVersionState || attributes.appStoreState
 const attachedTo = (version) => asc("versions", "view", "--version-id", version.id, "--include-build").buildVersion || "none"
@@ -111,7 +114,7 @@ const phasedOf = (version) => {
   // asc exits with 4 for what App Store Connect doesn't have.
   if (ran.status === 4) return undefined
   process.stderr.write(ran.stderr)
-  if (ran.status !== 0) process.exit(ran.status || 1)
+  if (ran.status !== 0) fail(ran.status)
   const { data } = JSON.parse(ran.stdout)
   return data && data.id ? data : undefined
 }
@@ -131,10 +134,11 @@ for (const [locale, text] of notes) if (text === "") stop("the release notes for
 // asc reads a value that starts with @env: or @file: from there, and @@ as a plain @.
 const literal = (text) => (text.startsWith("@") ? "@" + text : text)
 
-let version = find()
+const name = versionName()
+let version = find(name)
 if (version === undefined) {
   asc("versions", "create", "--app", app, "--platform", "IOS", "--version", name, "--release-type", "MANUAL")
-  version = find()
+  version = find(name)
   if (version === undefined) {
     console.error("App Store Connect doesn't list " + name + " yet, which this step just created")
     process.exit(1)
@@ -182,7 +186,8 @@ const released = `const released = [
  */
 const releaseScript = `${common}
 const resume = rest[0] === "resume"
-const version = find()
+const name = versionName()
+const version = find(name)
 if (version === undefined) stop("build " + build + " was never submitted: the App Store has no version " + name)
 const attached = attachedTo(version)
 if (attached !== build) stop(name + " holds build " + attached + ", not " + build)
@@ -204,30 +209,41 @@ asc("versions", "release", "--version-id", version.id, "--confirm")
 console.log("released " + name + " with build " + build + ", in phases")`;
 
 /**
- * Reads, pauses and reads again until App Store Connect shows the phased release paused. A write that
- * failed, such as beside another change, thus gets another try instead of ending the stop.
+ * Reads, pauses and reads again until App Store Connect shows the phased release paused. A call that failed,
+ * such as beside another change, thus gets another try instead of ending the stop. The last round only reads.
  */
 const pauseScript = `${common}
 let paused = false
-let seen
-for (let tries = 0; tries < 5; tries++) {
-  if (tries > 0) spawnSync("sleep", ["5"])
-  const version = find()
+let seen = "unknown, since asc failed"
+fail = () => { throw new Error("asc failed") }
+const round = (last) => {
+  const name = versionName()
+  const version = find(name)
   if (version === undefined) done("nothing to pause: the App Store has no version " + name)
   const state = stateOf(version)
   ${released}
   if (state === "REPLACED_WITH_NEW_VERSION") stop("a newer version replaced " + name + ". Pause that one, by its build")
+  if (!released) done("nothing to pause: " + name + " is " + state + ". A release after this still goes out")
+  const attached = attachedTo(version)
+  if (attached !== build) stop(name + " went out with build " + attached + ", not " + build + ". Pause that one, by its number")
   const phased = phasedOf(version)
   const phase = phased === undefined ? undefined : phased.attributes.phasedReleaseState
   if (phase === "PAUSED") done((paused ? "paused" : "nothing to do: someone paused") + " the phased release of " + name)
-  if (!released) done("nothing to pause: " + name + " is " + state + ". A release after this still goes out")
   if (phase === undefined || phase === "COMPLETE") done("nothing to pause: everyone can get " + name + " already")
   seen = phase
-  if (phase !== "ACTIVE") continue
+  if (last || phase !== "ACTIVE") return
   run(["versions", "phased-release", "update", "--id", phased.id, "--state", "PAUSED"])
   paused = true
 }
-console.error("THE ROLLOUT GOES ON: the phased release of " + name + " is still " + seen + ". Pause it in App Store Connect, or run this again")
+for (let tries = 0; tries <= 5; tries++) {
+  if (tries > 0) spawnSync("sleep", ["5"])
+  try {
+    round(tries === 5)
+  } catch (error) {
+    console.error(error.message)
+  }
+}
+console.error("THE ROLLOUT GOES ON: the phased release with build " + build + " is " + seen + ". Pause it in App Store Connect, or run this again")
 process.exit(1)`;
 
 /**

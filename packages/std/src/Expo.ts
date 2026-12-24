@@ -459,14 +459,15 @@ const checkTestflight = strict<TestflightOptions & Pick<Host, "platform">>("Expo
 const buildNumberFile = ".calder-expo-build-number.json";
 
 /**
- * `node -e <script> <group> <app>` reads `asc testflight groups list` and fails unless the group suits a
- * channel.
+ * `node -e <script> <group> <app>` reads `asc testflight groups list` and prints the group's id, or fails
+ * when the group doesn't suit a channel.
  */
 const groupCheck = `
 const [name, app] = process.argv.slice(1)
-const group = JSON.parse(require("fs").readFileSync(0, "utf8")).data.find(({ attributes }) => attributes.name === name)
-const problem = group === undefined
-  ? "app " + app + " has no such group"
+const groups = JSON.parse(require("fs").readFileSync(0, "utf8")).data.filter(({ attributes }) => attributes.name === name)
+const [group] = groups
+const problem = groups.length !== 1
+  ? "app " + app + " has " + groups.length + " groups of that name"
   : group.attributes.isInternalGroup !== true
     ? "it is external, so its builds need a beta review"
     : group.attributes.hasAccessToAllBuilds === true
@@ -475,7 +476,8 @@ const problem = group === undefined
 if (problem !== undefined) {
   console.error("the TestFlight group " + JSON.stringify(name) + " cannot take this build: " + problem)
   process.exit(1)
-}`;
+}
+console.log(group.id)`;
 
 /**
  * `node -e <script> <wanted>` reads the signed app's entitlements as JSON and fails unless it has the
@@ -509,18 +511,24 @@ fi
   group:
     options.group === undefined
       ? ""
-      : `asc testflight groups list --app "$app" --name "$6" --output json | node -e '${groupCheck}' "$6" "$app"
+      : `group=$(asc testflight groups list --app "$app" --name "$6" --output json | node -e '${groupCheck}' "$6" "$app")
 `,
   signed:
     options.entitlements === undefined
       ? ""
-      : `codesign -d --entitlements - --xml "\${apps[0]}" | plutil -convert json -o - - | node -e '${entitlementsCheck}' "$7"
+      : `# The archive is signed for development; only the export signs for the App Store. So this exports once
+# as the upload will, but to a file, and reads that app's entitlements.
+signed=$(mktemp -d)
+plutil -replace destination -string export -o "$signed/export.plist" "$options"
+xcodebuild -exportArchive -quiet -archivePath "$archive" -exportPath "$signed" -exportOptionsPlist "$signed/export.plist" "\${auth[@]}"
+ditto -x -k "$signed"/*.ipa "$signed/ipa"
+codesign -d --entitlements - --xml "$signed"/ipa/Payload/*.app | plutil -convert json -o - - | node -e '${entitlementsCheck}' "$7"
 `,
   end:
     options.group === undefined
       ? ""
       : `
-asc builds add-groups --app "$app" --version "$version" --build-number "$IOS_BUILD_NUMBER" --platform IOS --group "$6"
+asc builds add-groups --app "$app" --version "$version" --build-number "$IOS_BUILD_NUMBER" --platform IOS --group "$group"
 printf '"%s"\\n' "$IOS_BUILD_NUMBER" >"$value"`,
 });
 
@@ -600,7 +608,7 @@ if [ ! -f "$fingerprint" ]; then
 fi
 embedded=$(<"$fingerprint")
 same_runtime "the build" "$embedded" "$expected"
-${channel.signed}
+
 # App Store Connect, not internal-only: internal testers get every build without beta review, and the
 # same build can go to the App Store.
 options=$(mktemp -d)/export.plist
@@ -618,7 +626,7 @@ cat >"$options" <<PLIST
 </dict>
 </plist>
 PLIST
-calder-pass
+${channel.signed}calder-pass
 xcodebuild -exportArchive -quiet -archivePath "$archive" -exportPath ios/build/upload -exportOptionsPlist "$options" "\${auth[@]}"
 asc builds wait --app "$app" --version "$version" --build-number "$IOS_BUILD_NUMBER" --platform IOS --timeout 45m --fail-on-invalid${channel.end}`;
 

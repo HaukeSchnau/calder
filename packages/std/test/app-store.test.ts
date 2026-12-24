@@ -245,6 +245,35 @@ describe("Expo.appStorePause", slow, () => {
     expect(ran.said).toContain("THE ROLLOUT GOES ON");
   });
 
+  it("never pauses another build of the version, and fails while that one goes on", async () => {
+    const other = { ...live, build: "202612260010" };
+    const connect = store({ builds: [...builds, "202612260010"], version: other });
+    const ran = await connect.run(pause);
+    expect(ran.status).toBe(6);
+    expect(ran.said).toContain("1.2.0 went out with build 202612260010, not 202612250010");
+    expect(connect.read().version).toEqual(other);
+  });
+
+  it("goes on after any call that failed, also when only its last write works", async () => {
+    for (const call of [
+      "builds list",
+      "versions list",
+      "versions view",
+      "versions phased-release view",
+    ]) {
+      const connect = store({ builds, version: live });
+      const ran = await connect.run(pause, { fail: { call, codes: [60, "killed"] } });
+      expect(ran.status).toBe(0);
+      expect(connect.read().version.phased).toBe("PAUSED");
+    }
+
+    const connect = store({ builds, version: live });
+    const call = "versions phased-release update";
+    const ran = await connect.run(pause, { fail: { call, codes: [5, 5, 5, 5] } });
+    expect(ran.status).toBe(0);
+    expect(ran.said).toContain("paused the phased release of 1.2.0");
+  });
+
   it("holds no lease, which would skip it once its branch moved on", async () => {
     expect(task(pause).lease).toBeUndefined();
     expect(task(pause).reuse).toBe("never");

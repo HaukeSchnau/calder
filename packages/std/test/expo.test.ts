@@ -82,15 +82,19 @@ esac`,
   if [ -n "\${EXPO_UPDATES_FINGERPRINT_OVERRIDE:-}" ]; then printf %s "$EXPO_UPDATES_FINGERPRINT_OVERRIDE" > "$FAKE/embedded-ios"; fi
   cp "$FAKE/embedded-ios" "$app/EXUpdates.bundle/fingerprint"
 else
-  cp "$(echo "$@" | sed 's/.*-exportOptionsPlist \\([^ ]*\\).*/\\1/')" "$FAKE/export.plist"
+  options=$(echo "$@" | sed 's/.*-exportOptionsPlist \\([^ ]*\\).*/\\1/')
+  if grep -q '<string>export</string>' "$options"; then touch "$(dirname "$options")/Hop.ipa"; exit; fi
+  cp "$options" "$FAKE/export.plist"
 fi`,
   asc: `echo "$ASC_KEY_ID $ASC_ISSUER_ID $(cat "$ASC_PRIVATE_KEY_PATH")" > "$FAKE/asc-auth"
 case "$1 $2" in
   "versions list") cat "$FAKE/versions.json" ;;
   "testflight groups") cat "$FAKE/groups.json" ;;
 esac`,
-  codesign: `cat "$FAKE/entitlements.json"`,
-  plutil: "cat",
+  codesign: `case "$*" in *ipa/Payload/Hop.app) cat "$FAKE/entitlements.json" ;; *) echo '{"aps-environment":"development"}' ;; esac`,
+  // The export's app is signed for the App Store, the archive's for development.
+  ditto: `mkdir -p "$4/Payload/Hop.app"`,
+  plutil: `if [ "$1" = -replace ]; then sed 's/<string>upload</<string>export</' "$7" > "$6"; else cat; fi`,
   unzip: `cat "$FAKE/embedded-android"`,
   keytool: `echo "Owner: CN=upload"; echo "SHA256: AA:BB"`,
   gplay: `echo "$GPLAY_SERVICE_ACCOUNT_JSON" > "$FAKE/gplay-account"
@@ -194,7 +198,7 @@ const run = (
   writeFileSync(join(fake, "gplay-exit"), String(world.gplay ?? 0));
   writeFileSync(
     join(fake, "groups.json"),
-    JSON.stringify({ data: (world.groups ?? []).map((attributes) => ({ attributes })) }),
+    JSON.stringify({ data: (world.groups ?? []).map((attributes) => ({ id: "g-1", attributes })) }),
   );
   writeFileSync(join(fake, "entitlements.json"), JSON.stringify(world.entitlements ?? {}));
   writeFileSync(join(fake, "releases.json"), JSON.stringify({ releases: world.releases }));
@@ -601,7 +605,7 @@ describe("Expo.testflight for a channel", scripts, () => {
       `asc / builds wait --app 456 --version 1.2.0 --build-number ${build}`,
     );
     expect(ran.calls.at(-1)).toBe(
-      `asc / builds add-groups --app 456 --version 1.2.0 --build-number ${build} --platform IOS --group Release`,
+      `asc / builds add-groups --app 456 --version 1.2.0 --build-number ${build} --platform IOS --group g-1`,
     );
     const value = task(step).value!;
     expect(Schema.decodeUnknownSync(value.schema)(JSON.parse(ran.read(value.path)!))).toBe(build);
@@ -610,7 +614,7 @@ describe("Expo.testflight for a channel", scripts, () => {
 
   it("builds nothing for a group that doesn't exist, is external or gets every channel's builds", () => {
     for (const [group, problem] of [
-      [{ name: "Beta", isInternalGroup: true }, "app 456 has no such group"],
+      [{ name: "Beta", isInternalGroup: true }, "app 456 has 0 groups of that name"],
       [{ name: "Release" }, "it is external"],
       [
         { name: "Release", isInternalGroup: true, hasAccessToAllBuilds: true },
@@ -642,7 +646,8 @@ describe("Expo.testflight for a channel", scripts, () => {
       const ran = run(step, { values, world: { groups, entitlements: signed } });
       expect(ran.status).toBe(1);
       expect(ran.stderr).toContain(`but the channel needs ["TEAM42.shared"]`);
-      expect(ran.calls.some((call) => call.includes("-exportArchive"))).toBe(false);
+      expect(ran.calls.some((call) => call.includes("-exportPath ios/build/upload"))).toBe(false);
+      expect(ran.calls.some((call) => call.startsWith("calder-pass"))).toBe(false);
     }
   });
 });

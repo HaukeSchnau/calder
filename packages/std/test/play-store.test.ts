@@ -136,6 +136,14 @@ describe("Expo.playPromote", slow, () => {
     expect(refused.read().edit).toBeUndefined();
   });
 
+  it("commits nothing when writing the track was killed", async () => {
+    const track = store({ releases: [old] });
+    const fail = { call: "tracks update", codes: ["killed", "killed"] } as const;
+    expect((await track.run(promote, { fail })).status).toBe(1);
+    expect(track.read().releases).toEqual([old]);
+    expect(track.read().commits).toBeUndefined();
+  });
+
   it("takes the versionCode from a step, and refuses one that isn't a number", async () => {
     const chosen = Task.make("version-code", {
       run: cmd`true`,
@@ -159,7 +167,7 @@ describe("Expo.playPromote", slow, () => {
       Expo.playPromote({ ...play, releaseNotes: { "de-DE": "long.txt" } }),
     );
 
-    expect(ran.status).toBe(1);
+    expect(ran.status).toBe(6);
     expect(ran.said).toContain(
       "the release notes for de-DE have 501 characters; Play takes 1 to 500",
     );
@@ -252,6 +260,36 @@ describe("Expo.playHalt", slow, () => {
 
     expect(refused.status).toBe(6);
     expect(refused.said).toContain("Halt 101 in the Play Console");
+  });
+
+  it("never halts the build that users get beside a newer rollout", async () => {
+    const fallback = Expo.playHalt({ ...play, versionCode: 100 });
+
+    for (const [release, status, message] of [
+      [staged, 1, "THE ROLLOUT GOES ON: 101 is rolling out on production, not 100"],
+      [halted, 6, "Play cannot halt 100, which users get since 101 was halted"],
+    ] as const) {
+      const track = store({ releases: [old, release] });
+      const ran = await track.run(fallback);
+      expect(ran.status).toBe(status);
+      expect(ran.said).toContain(message);
+      expect(track.read().releases).toEqual([old, release]);
+    }
+  });
+
+  it("goes on after any call that failed, also when only its last commit works", async () => {
+    for (const [call, codes] of [
+      ["edits create", [63, "killed"]],
+      ["tracks get", [63, "killed"]],
+      ["tracks update", [63, "killed"]],
+      ["edits commit", [10, 10, 10, 10]],
+    ] as const) {
+      const track = store({ releases: [old, staged] });
+      const ran = await track.run(halt, { fail: { call, codes } });
+      expect(ran.status).toBe(0);
+      expect(ran.said).toContain("halted 101 on production");
+      expect(of(track.read().releases, "101")).toEqual(halted);
+    }
   });
 
   it("holds no lease, which would skip it once its branch moved on", async () => {

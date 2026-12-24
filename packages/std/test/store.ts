@@ -11,8 +11,8 @@ interface Interruptions {
   readonly dieAfter?: number;
   /** What another run does to the store just before the first call that starts so. */
   readonly before?: { readonly call: string; readonly set: object };
-  /** The first calls that start so fail with these codes, having done nothing. */
-  readonly fail?: { readonly call: string; readonly codes: ReadonlyArray<number> };
+  /** The first calls that start so fail with these codes, or die, having done nothing. */
+  readonly fail?: { readonly call: string; readonly codes: ReadonlyArray<number | "killed"> };
 }
 
 /**
@@ -38,7 +38,11 @@ const answer = (value) => {
 }
 const refuse = (code, message) => { save(); process.stderr.write("Error: " + message + "\\n"); process.exit(code) }
 if (state.before && call.startsWith(state.before.call)) { Object.assign(state, state.before.set); delete state.before }
-if (state.fail && call.startsWith(state.fail.call) && state.fail.codes.length > 0) refuse(state.fail.codes.shift(), "refused")
+if (state.fail && call.startsWith(state.fail.call) && state.fail.codes.length > 0) {
+  const code = state.fail.codes.shift()
+  if (code === "killed") { save(); process.kill(process.pid, "SIGKILL") }
+  refuse(code, "refused")
+}
 ${body}
 refuse(2, "the stand-in doesn't know: " + call)
 `;

@@ -29,7 +29,7 @@ const readNotes = `const readNotes = (files) => {
     const length = [...text].length
     if (length > 0 && length <= ${notesLimit}) continue
     console.error("the release notes for " + language + " have " + length + " characters; Play takes 1 to ${notesLimit}")
-    process.exit(1)
+    process.exit(${needsPerson})
   }
   return notes
 }`;
@@ -93,7 +93,8 @@ if (!/^[0-9]+$/.test(code)) {
 const gplay = (args, quiet) => {
   const ran = spawnSync("gplay", args, { encoding: "utf8", stdio: ["ignore", "pipe", quiet ? "ignore" : "inherit"] })
   if (ran.error) throw ran.error
-  return ran
+  // A call that a signal ended has no status, and it failed.
+  return { status: ran.status === null ? 1 : ran.status, stdout: ran.stdout }
 }
 let edit
 const inEdit = (...args) => gplay([...args, "--package", app, "--edit", edit])
@@ -131,7 +132,7 @@ const notes = readNotes(files)
 const attempt = () => {
   if (!open()) return 1
   const read = inEdit("tracks", "get", "--track", track)
-  if (read.status !== 0) return read.status || 1
+  if (read.status !== 0) return read.status
   const releases = JSON.parse(read.stdout).releases || []
   const newer = releases.find((release) =>
     release.status !== "draft" && !holds(release) && (release.versionCodes || []).some((other) => Number(other) > Number(code)))
@@ -163,16 +164,16 @@ if (status !== 0 && status !== ${needsPerson}) {
   status = attempt()
   if (status !== 0) drop()
 }
-process.exit(status === null ? 1 : status)`;
+process.exit(status)`;
 
 /**
  * Halts and reads the track again until it shows the rollout halted. It tries more often than a promotion
- * does, whose edits can replace this one's.
+ * does, whose edits can replace this one's. The last round only reads.
  */
 const haltScript = `${common}
 let wrote = false
 let seen = "unknown, since gplay failed"
-for (let tries = 0; tries < 5; tries++) {
+for (let tries = 0; tries <= 5; tries++) {
   if (tries > 0) spawnSync("sleep", ["5"])
   drop()
   if (!open()) continue
@@ -181,14 +182,17 @@ for (let tries = 0; tries < 5; tries++) {
   const releases = JSON.parse(read.stdout).releases || []
   const release = releases.find(holds)
   const other = releases.find((one) => one !== release && one.status === "inProgress")
-  if (release === undefined || release.status === "draft" || release.status === "halted") {
-    if (other !== undefined)
-      end(1, "THE ROLLOUT GOES ON: " + codes(other) + " is rolling out on " + track + ", not " + code + ". Halt that one, by its versionCode")
-    if (release === undefined) end(0, "nothing to halt: " + track + " has no release of " + code)
-    if (release.status === "draft") end(0, "nothing to halt: " + code + " is a draft. A release after this still goes out")
+  if (other !== undefined)
+    end(1, "THE ROLLOUT GOES ON: " + codes(other) + " is rolling out on " + track + ", not " + code + ". Halt that one, by its versionCode")
+  if (release === undefined) end(0, "nothing to halt: " + track + " has no release of " + code)
+  if (release.status === "draft") end(0, "nothing to halt: " + code + " is a draft. A release after this still goes out")
+  if (release.status === "halted")
     end(0, wrote ? "halted " + code + " on " + track : "nothing to do: someone halted " + code + " on " + track)
-  }
+  const halted = releases.find(({ status }) => status === "halted")
+  if (halted !== undefined)
+    end(${needsPerson}, "Play cannot halt " + code + ", which users get since " + codes(halted) + " was halted. Release a fixed build")
   seen = release.status
+  if (tries === 5) break
   if (write({ ...release, status: "halted" }) !== 0) continue
   const committed = inEdit("edits", "commit").status
   if (committed === ${needsPerson})
