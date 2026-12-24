@@ -562,7 +562,9 @@ export const provenanceOf = (
 
 /**
  * Keeps what a plan or build of a run of `provenance`'s pool recorded, if that pool records (Trust `records`), except records an
- * audit blocked, and the newest three records per attribute of the project with them.
+ * audit blocked, and the newest records per attribute of the project with them: three, whose footprints may
+ * take a megabyte, or 20 of an attribute that read little, as dev shells do. A plan without a dev shell's
+ * record evaluates it itself, and the branches a project has open at once easily bring more than three versions.
  */
 export const keepRecords = (
   run: Pick<RunRow, "project" | "trust" | "id">,
@@ -605,8 +607,10 @@ export const keepRecords = (
         }
 
         yield* sql`delete from evaluations where project = ${run.project} and id not in (select id from (
-        select id, row_number() over (partition by attr order by created_at desc, id desc) as n from evaluations
-        where project = ${run.project}) where n <= 3)`;
+        select evaluations.id, octet_length(entries) as size,
+          row_number() over (partition by attr order by evaluations.created_at desc, evaluations.id desc) as n
+        from evaluations join footprints on footprints.id = footprint
+        where evaluations.project = ${run.project}) where n <= 3 or (n <= 20 and size <= 2000))`;
         yield* sql`delete from footprints where project = ${run.project} and id not in (select footprint from evaluations
         where project = ${run.project})`;
       }),

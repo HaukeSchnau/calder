@@ -453,6 +453,39 @@ describe("records", () => {
         ]);
       }).pipe(Effect.provide(sqlite)),
   );
+
+  it.effect("of what read little stay for 20 versions, of what read much for three", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const files = Array.from({ length: 100 }, (_, i) => [`src/file-${i}.ts`, "read"] as const);
+
+      for (let version = 1; version <= 22; version++) {
+        yield* Rows.keepRecords({ project: "app", id: `app-${version}`, trust: "pr" }, "pr", {
+          footprints: [
+            { id: "shell", revision: "a", entries: [["flake.nix", "read"]] },
+            { id: "build", revision: "a", entries: files },
+          ],
+          evaluations: ["shell", "build"].map((attr) => ({
+            attr,
+            footprint: attr,
+            count: 1,
+            digest: `${attr} ${version}`,
+            derivation: null,
+          })),
+        });
+      }
+
+      const kept = (attr: string) =>
+        Effect.map(
+          sql<{ run_id: string }>`select run_id from evaluations where attr = ${attr} order by id`,
+          (rows) => rows.map((r) => r.run_id),
+        );
+
+      expect(yield* kept("shell")).toEqual(Array.from({ length: 20 }, (_, i) => `app-${i + 3}`));
+      expect(yield* kept("build")).toEqual(["app-20", "app-21", "app-22"]);
+      expect(yield* sql`select id from footprints`).toHaveLength(23);
+    }).pipe(Effect.provide(sqlite)),
+  );
 });
 
 describe("evaluation order", () => {
