@@ -25,7 +25,7 @@ const fileResult = (runId: string, key: string, status: string, at: number) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* sql`insert into file_results (key, project, step, file, run_id, trust, status, duration_ms, created_at)
-      values (${key}, 'p', 'test', ${key}, ${runId}, 'trusted', ${status}, 1, ${at})`;
+      values (${key}, ${runId.split("-")[0]}, 'test', ${key}, ${runId}, 'trusted', ${status}, 1, ${at})`;
   });
 
 /** What is left of a run: its plan, steps and results, or nothing. */
@@ -253,6 +253,20 @@ describe("prune", () => {
       }).pipe(Effect.provide(layer)),
     );
   });
+
+  it.live("keeps a result when only another project has a newer one with its key", () =>
+    Effect.gen(function* () {
+      yield* insertRun("p-1", { at: 1 * day });
+      yield* result("p-1", "key", 1 * day);
+      yield* fileResult("p-1", "file", "passed", 1 * day);
+      yield* insertRun("q-1", { at: 80 * day });
+      yield* result("q-1", "key", 80 * day);
+      yield* fileResult("q-1", "file", "passed", 80 * day);
+      yield* insertRun("p-2", { at: 81 * day });
+      yield* pruned;
+      expect(yield* left("p-1")).toMatchObject({ results: ["key", "file"] });
+    }).pipe(Effect.provide(layer)),
+  );
 
   it.live("looks at a run again whose result was superseded while it was pruned", () => {
     const looked = Deferred.makeUnsafe<void>();

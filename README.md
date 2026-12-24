@@ -236,9 +236,12 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   the lease is the pull request's own, so its previews and their removal take turns beside the project's
   deploys, and a preview deploys only while the pull request is open at the run's revision. `lease: "<name>"`
   holds the project's lease of that name instead, `<project>#<name>`, with the same rules, for a deploy that
-  neither waits for the project's others nor holds them up, such as an app store build. `artifacts: { ENV: step }` names store paths a task
+  neither waits for the project's others nor holds them up, such as an app store build. Another branch than the
+  default one holds leases of its own, `<project>@<branch>`, so none of its deploys holds up or replaces one
+  of the default branch. `artifacts: { ENV: step }` names store paths a task
   deploys: it waits for those steps, gets each path in its variable, and holding the lease publishes them
-  to the binary cache first, in the default branch's runs each pinned as `<project>-<step>-<variable>`, and
+  to the binary cache first, in the default branch's runs each pinned as `<project>-<step>-<variable>`
+  unless its lease has a name, and
   looks at the head once more. Publishing signs what this host's store holds, so a path the step reused from
   the binary cache, such as one this store lost to its nightly collection, comes back from there first and
   stays until the run ends; one neither has fails the step, saying so. A promotion's release does the same.

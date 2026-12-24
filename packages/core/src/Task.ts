@@ -85,12 +85,14 @@ export interface Options<R, O extends { readonly [name: string]: string }, A = v
   readonly artifacts?: { readonly [env: string]: Step<string, any, any, any> };
   /**
    * `true`: the task holds the deploy lease while its command runs, like `Release.promote`: the project's,
-   * or in a pull request's run the pull request's own, so its previews and their removal take turns.
+   * in another branch's run the branch's own, or in a pull request's the pull request's, so its previews
+   * and their removal take turns.
    * One deploy at a time, and once the same task of a newer run held the lease, this one is skipped
    * instead of running. Trusted runs only.
    *
-   * A name holds a lease of the project's own instead, `<project>#<name>`, with the same rules, for
-   * deploys that neither wait for the project's others nor hold them up, such as an app store build.
+   * A name holds a lease of that name instead, with the same rules, for deploys that neither wait for
+   * the project's others nor hold them up, such as an app store build. In a pull request's run it holds
+   * the pull request's all the same.
    */
   readonly lease?: true | string;
   /**
