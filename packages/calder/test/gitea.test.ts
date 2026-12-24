@@ -338,31 +338,44 @@ describe("Gitea's open pull requests", () => {
     base: { ref: "main", repo: { full_name: "o/app" } },
   });
 
+  const answering = (pulls: ReadonlyArray<object>) => {
+    const client = HttpClient.make((request, url) => {
+      const page = Number(url.searchParams.get("page") ?? 1);
+      const batch = pulls.slice((page - 1) * 50, page * 50);
+
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(request, new Response(JSON.stringify(batch))),
+      );
+    });
+
+    return Effect.provide(
+      Effect.service(Gitea),
+      layer.pipe(
+        Layer.provide(Layer.mergeAll(config(), Layer.succeed(HttpClient.HttpClient)(client))),
+      ),
+    );
+  };
+
+  it.effect("come from every page, so an old one that gets a new base gets a run into it", () =>
+    Effect.gen(function* () {
+      const pulls = Array.from({ length: 51 }, (_, i) => pull(51 - i, { ref: "feature" }));
+      const gitea = yield* answering(pulls);
+
+      expect((yield* gitea.openPulls("o/app")).map((p) => p.number)).toEqual(
+        pulls.map((p) => p.number),
+      );
+    }),
+  );
+
   it.effect(
     "name an AGit pull request's head by its ref, also when a branch has its topic's name",
     () =>
       Effect.gen(function* () {
-        const client = HttpClient.make((request) =>
-          Effect.succeed(
-            HttpClientResponse.fromWeb(
-              request,
-              new Response(
-                JSON.stringify([
-                  pull(7, { ref: "feature", label: "" }),
-                  pull(8, { ref: "refs/pull/8/head", label: "" }),
-                  pull(9, { ref: "feature", label: "feature" }),
-                ]),
-              ),
-            ),
-          ),
-        );
-
-        const gitea = yield* Effect.provide(
-          Effect.service(Gitea),
-          layer.pipe(
-            Layer.provide(Layer.mergeAll(config(), Layer.succeed(HttpClient.HttpClient)(client))),
-          ),
-        );
+        const gitea = yield* answering([
+          pull(7, { ref: "feature", label: "" }),
+          pull(8, { ref: "refs/pull/8/head", label: "" }),
+          pull(9, { ref: "feature", label: "feature" }),
+        ]);
 
         expect((yield* gitea.openPulls("o/app")).map((p) => [p.number, p.head])).toEqual([
           [7, "refs/pull/7/head"],

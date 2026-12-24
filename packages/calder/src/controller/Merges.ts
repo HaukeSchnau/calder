@@ -227,8 +227,11 @@ export const layer = Layer.effect(Merges)(
           where project = ${row.project} and pr = ${row.pr}`);
         const holds = `${row.project}/${pull.base}`;
 
+        // A run into another base may have left out rules (`notInto`). After a retarget, Intake's sweep starts
+        // one into the new base.
         const runs = yield* db(sql<{ id: string; status: string }>`select id, status from runs
-        where project = ${row.project} and pr = ${row.pr} and sha = ${pull.sha} order by created_at desc limit 1`);
+        where project = ${row.project} and pr = ${row.pr} and sha = ${pull.sha}
+          and json_extract(event, '$.base') = ${pull.base} order by created_at desc limit 1`);
 
         const run = runs[0];
         const pending = run === undefined || ["queued", "planning", "running"].includes(run.status);

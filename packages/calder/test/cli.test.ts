@@ -48,6 +48,9 @@ describe("calder plan --event", () => {
     Effect.gen(function* () {
       expect(yield* Cli.parseEvent("push")).toEqual(Event.push("main"));
       expect(yield* Cli.parseEvent("pr:12")).toEqual(Event.pullRequest({ number: 12 }));
+      expect(yield* Cli.parseEvent("pr", "production")).toEqual(
+        Event.pullRequest({ number: 1, base: "production" }),
+      );
       expect(yield* Cli.parseEvent("schedule:0 3 * * *")).toEqual(Event.schedule("0 3 * * *"));
       expect(yield* Cli.parseEvent("check")).toEqual(Event.check({ ref: "calder/check/local" }));
       expect(yield* Cli.parseEvent(`manual:{"url":"https://example.com"}`)).toEqual(

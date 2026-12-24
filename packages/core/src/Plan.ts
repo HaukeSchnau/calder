@@ -70,6 +70,13 @@ export interface Options {
 
 const fail = (message: string) => PlanError.make({ message });
 
+/** Whether a pull request rule's `notInto` leaves the event out. */
+export const leavesOut = ({ trigger }: Rule<any, any>, event: Event): boolean =>
+  (event._tag === "PullRequest" || event._tag === "Check") &&
+  trigger._tag === "PullRequest" &&
+  trigger.notInto !== undefined &&
+  matchesBranch(trigger.notInto, event.base);
+
 const matches = (rule: Rule<any, any>, event: Event, options: Options): boolean => {
   const t = rule.trigger;
 
@@ -78,7 +85,11 @@ const matches = (rule: Rule<any, any>, event: Event, options: Options): boolean 
     case "Check":
       if (t._tag === "Preview") return event._tag === "PullRequest" && event.fork === false;
 
-      return t._tag === "PullRequest" && (t.when === undefined || !options.unchanged?.has(t.when));
+      return (
+        t._tag === "PullRequest" &&
+        !leavesOut(rule, event) &&
+        (t.when === undefined || !options.unchanged?.has(t.when))
+      );
     case "PullRequestClosed":
       return t._tag === "PullRequestClosed";
     case "Push":

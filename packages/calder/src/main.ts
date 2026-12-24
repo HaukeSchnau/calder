@@ -355,6 +355,10 @@ const plan = Command.make(
       ),
       Flag.withDefault("push:main"),
     ),
+    base: Flag.String("base").pipe(
+      Flag.withDescription("The branch a pull request or check goes into"),
+      Flag.withDefault("main"),
+    ),
     json: Flag.Boolean("json").pipe(
       Flag.withDescription(
         "Print the plan as JSON, such as for the checks a branch protection should require",
@@ -362,9 +366,9 @@ const plan = Command.make(
       Flag.withDefault(false),
     ),
   },
-  ({ dir, event, json }) =>
+  ({ dir, event, base, json }) =>
     Effect.gen(function* () {
-      const parsed = yield* Cli.parseEvent(event);
+      const parsed = yield* Cli.parseEvent(event, base);
       const pipelineDir = resolve(dir, ".calder");
 
       // A link from an older `calder gen` may point at a Calder that is gone; planning repairs it.

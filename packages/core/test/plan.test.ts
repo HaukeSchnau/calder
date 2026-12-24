@@ -52,6 +52,25 @@ describe("Calder.plan", () => {
     }),
   );
 
+  it.effect("leaves a rule out of pull requests and merge trains into its notInto branch", () =>
+    Effect.gen(function* () {
+      const pipeline = Calder.project({
+        rules: [On.pullRequest([qa]), On.pullRequest({ notInto: "main" }, [release])],
+      });
+
+      const events = (base: string) => [
+        Event.pullRequest({ number: 1, base }),
+        Event.check({ ref: "calder/check/train", base }),
+      ];
+
+      for (const event of events("main"))
+        expect(names(yield* Calder.plan(pipeline, event))).toEqual(["qa"]);
+
+      for (const event of [...events("production"), ...events("feat/main")])
+        expect(names(yield* Calder.plan(pipeline, event))).toEqual(["qa", "release"]);
+    }),
+  );
+
   it.effect("rejects even optional pull request filters with only exclusions", () =>
     Effect.gen(function* () {
       const when = Files.optional(Files.glob("!docs/**"));

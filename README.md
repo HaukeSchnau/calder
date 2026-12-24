@@ -577,9 +577,11 @@ The controller logs each run it doesn't trust.
 `On.pullRequest({ when: Files.glob("boot/**") }, [drill])` runs `drill` when a pull request,
 `calder check` or a merge train changes a file under `boot/` since the merge base. Deletions and
 both sides of a rename count. Other rules can still request the same step. Without a usable diff,
-including in `calder plan --event pr`, Calder includes every pull request rule. A step omitted from
-the plan has no commit status, so keep it out of branch protection's required checks. If the filters
-omit every step, the run still reports success as `calder`.
+including in `calder plan --event pr`, Calder includes every rule with a `when`.
+`On.pullRequest({ notInto: "main" }, [release])` leaves `release` out of pull requests, checks and merge
+trains into `main`, such as when production runs another branch. A step omitted from the plan has no
+commit status, so keep it out of branch protection's required checks. If the filters omit every step,
+the run still reports success as `calder`.
 
 `On.preview` rules run next to the pull-request rules, but only for pull requests from a branch of the
 same repository that isn't a bot's, never for forks or `calder check`. Their tasks may read the project's
@@ -864,8 +866,9 @@ calder gen [dir]                       # writes .calder/flake.ts, .calder/tsconf
                                      # (`vp`) when there is a root vite.config.ts and vite-plus
 calder plan [dir] --event push:main    # what push[:branch], pr[:n], check[:ref], schedule:<cron> or
                                      # manual[:<json object>] would run; exits 1 when a path or pattern
-                                     # matches no file of the working copy (jj or git); --json prints
-                                     # the steps with their kind and edges
+                                     # matches no file of the working copy (jj or git); --base is the
+                                     # branch a pull request or check goes into (default main); --json
+                                     # prints the steps with their kind and edges
 calder check [dir]                     # runs the working copy (jj or git) like a pull request, before pushing
 calder trigger <project> [--branch b]  # runs a branch head on the controller, follows it, and exits 1 unless
   [--inputs '{"release":"ios"}']     # it passes; with --inputs a manual run of the On.manual rules they match

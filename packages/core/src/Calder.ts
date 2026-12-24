@@ -219,4 +219,4 @@ export const project = <ROut = never, E = never>(options: ProjectOptions<ROut, E
   };
 };
 
-export { plan, PlanError, type Plan, type PlannedStep, universe } from "./Plan.ts";
+export { leavesOut, plan, PlanError, type Plan, type PlannedStep, universe } from "./Plan.ts";

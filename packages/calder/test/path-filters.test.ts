@@ -169,6 +169,27 @@ describe("pull request file filters", () => {
     }).pipe(Effect.provide(processes)),
   );
 
+  it.effect("passes a pull request into the branch its only rule leaves out", () =>
+    Effect.gen(function* () {
+      const { write, commit, plan } = yield* fixture;
+      write(
+        ".calder/ci.ts",
+        `
+        import { Calder, On, Task, cmd } from ${core};
+        const vm = Task.make("vm", { run: cmd\`true\` });
+        export default Calder.project({ rules: [On.pullRequest({ notInto: "trunk" }, [vm])] });
+      `,
+      );
+      const head = commit();
+
+      expect(yield* plan(head, pr)).toMatchObject({ plan: { steps: [], filtered: true } });
+      expect(yield* plan(head, Event.push("trunk"))).not.toHaveProperty("plan.filtered");
+      expect(yield* plan(head, Event.pullRequest({ number: 1, base: "other" }))).toMatchObject({
+        plan: { steps: [{ name: "vm" }] },
+      });
+    }).pipe(Effect.provide(processes)),
+  );
+
   it.effect.each(["boot/**", "booot/**"])(
     "validates %s even when every rule is filtered out",
     (pattern) =>
