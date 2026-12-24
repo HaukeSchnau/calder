@@ -286,6 +286,26 @@ describe("a task that may run on another Linux system", () => {
     }),
   );
 
+  it.live("counts those 20 minutes from before a restart of the controller", () =>
+    Effect.gen(function* () {
+      const { status, placements } = yield* drive({
+        steps: [task("quick-checks", ["aarch64-linux"])],
+        // 24 Dec, 17:54: a restart began the wait of 50 steps anew, and srv-2 stood idle for 26 minutes.
+        seed: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* insertStep("app-1", "quick-checks", { started: 1000, finished: 34_000 });
+          yield* sql.unsafe(`create trigger queued_before after insert on steps when new.run_id = 'app-2' begin
+            update steps set status = 'queued', queued_at = ${Date.now() - 21 * 60_000}
+            where run_id = new.run_id and name = new.name; end`);
+        }),
+        agents: () => [{ ...agent("other", "aarch64-linux", 1), free: 0 }],
+      });
+
+      expect(status).toBe("passed");
+      expect(placements.get("quick-checks")?.remote).toBe(false);
+    }),
+  );
+
   it.live("that is long and waits in the agents' queue comes back once no agent is left", () =>
     Effect.gen(function* () {
       const real = Date.now.bind(Date);
