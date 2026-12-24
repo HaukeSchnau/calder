@@ -1987,12 +1987,13 @@ export const make = (
             options.rank?.background !== true,
           order: asked,
           seq: asked++,
-          since: yield* Clock.currentTimeMillis,
+          since: options?.rank?.since ?? (yield* Clock.currentTimeMillis),
           project: options?.rank?.project ?? "",
           expected: options?.rank?.expected ?? 0,
           run: options?.rank?.run ?? 0,
           critical: options?.rank?.critical,
           follows: options?.rank?.follows,
+          head: options?.rank?.head,
         };
 
         waiters.push(waiter);

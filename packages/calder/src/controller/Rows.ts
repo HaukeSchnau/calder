@@ -685,6 +685,27 @@ export const loadSteps = (runId: string) =>
     return yield* sql<StepRow>`select * from steps where run_id = ${runId} order by position`;
   }).pipe(Effect.orDie);
 
+/**
+ * The run the project's merge queue waits for: a train's, or that of a pull request Calder brought up to date
+ * with its base (Merges `update`). At most one, the oldest, also where the project merges into two branches.
+ */
+export const mergeHead = (project: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    // The `+` keeps SQLite from walking all of the project's runs: few haven't ended (`runs_status`).
+    const rows = yield* sql<{ readonly id: string }>`select id from runs
+      where status in ('queued', 'planning', 'running') and +project = ${project}
+        and ((event like ${'{"_tag":"Check",%'} and branch like 'calder/check/train-%')
+          or (event like ${'{"_tag":"PullRequest",%'}
+            and pr in (select pr from merges where project = ${project} and status = 'updating')))
+        and not exists (select 1 from runs as newer where newer.project = ${project}
+          and newer.sha = runs.sha and newer.event = runs.event and newer.created_at > runs.created_at)
+      order by +created_at limit 1`;
+
+    return rows[0]?.id ?? null;
+  }).pipe(Effect.orDie);
+
 export const loadStep = (runId: string, name: string) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;

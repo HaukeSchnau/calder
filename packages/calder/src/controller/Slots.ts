@@ -31,6 +31,14 @@ export interface Claim {
    * newer pull requests' tests on 3 Dec, and TestFlight waited for it.
    */
   readonly follows?: boolean;
+  /**
+   * Of the run its project's merge queue waits for (Rows `mergeHead`), such as a train's: every other merge
+   * of the project waits for it, so it scores as if it had waited `followsHeadStart` longer too, and agents
+   * take it with critical and overdue work (`fairly`).
+   */
+  readonly head?: boolean;
+  /** When its job first asked for a slot, for one that asks again, such as a retry: its wait counts from then. */
+  readonly since?: number;
   /** Who asks, such as `studienbuch-21 lint`, for the reason others wait. */
   readonly label?: string;
   /** The run it waits for, whose claims `withdraw` takes out of the queue when the run is superseded. */
@@ -51,6 +59,8 @@ export interface Claim {
      * so, the claim gets no slot here and waits for an agent (Runs `place`).
      */
     readonly elsewhere?: () => boolean;
+    /** Whether it should wait in the agents' own queue now instead of here (`join`). */
+    readonly joins?: () => boolean;
   };
   /** Bytes the job is expected to hold at most, which a pool with `memory` needs room for here. */
   readonly memory?: number | null;
@@ -168,7 +178,7 @@ export const hostGate = (options: {
 export type HostGate = ReturnType<typeof hostGate>;
 
 /**
- * How much longer a claim that follows a deploy counts as having waited, a credit toward its queue age: it
+ * How much longer a claim that follows a deploy, or whose run a merge queue waits for, counts as having waited, a credit toward its queue age: it
  * goes before another claim that waited less than an hour longer than it, give or take what the two are
  * expected to take. A release's tail doesn't queue behind newer pull requests' steps, nor do they wait for
  * it without end.
@@ -182,6 +192,7 @@ export interface Queued {
   readonly run: number;
   readonly critical?: boolean | undefined;
   readonly follows?: boolean | undefined;
+  readonly head?: boolean | undefined;
   /** When it queued. */
   readonly since: number;
   /** Counts the claims as they queue: the last tie-break. */
@@ -189,12 +200,12 @@ export interface Queued {
 }
 
 /** What a job tells a queue it doesn't wait in from the start, such as the agents', to be ordered there like a claim. */
-export type Rank = Pick<Queued, "project" | "expected" | "run" | "critical" | "follows"> &
-  Pick<Claim, "background">;
+export type Rank = Pick<Queued, "project" | "expected" | "run" | "critical" | "follows" | "head"> &
+  Pick<Claim, "background" | "since">;
 
-/** What the claim is expected to take less what it has waited, and the head start of one that `follows`. */
+/** What the claim is expected to take less what it has waited, and the head start of one that `follows` or is a merge's. */
 const score = (w: Queued, at: number) =>
-  w.expected - (at - w.since) - (w.follows === true ? followsHeadStart : 0);
+  w.expected - (at - w.since) - (w.follows === true || w.head === true ? followsHeadStart : 0);
 
 /** Lower goes first: the score, then the older run. */
 const before = (a: Queued, b: Queued, at: number) =>
@@ -249,7 +260,7 @@ export const overdue = 60 * 60_000;
 
 /**
  * The waiting claim that goes first where no project has a fixed share, as for agents' slots: critical
- * work and claims that waited `overdue` first, then the claims whose project runs the fewest jobs where
+ * work, merges' heads and claims that waited `overdue` first, then the claims whose project runs the fewest jobs where
  * they may go (`load`), then by `first`. A project with few jobs running goes before one that holds most
  * of the slots.
  */
@@ -258,7 +269,7 @@ export const fairly = <W extends Queued>(
   at: number,
   load: (claim: W) => number,
 ): W | undefined => {
-  const late = (w: W) => at - w.since - w.expected > overdue;
+  const late = (w: W) => w.head === true || at - w.since - w.expected > overdue;
   const urgent = waiting.filter((w) => w.critical === true || late(w));
   const from = urgent.length > 0 ? urgent : waiting;
   const loads = new Map(from.map((w) => [w, load(w)]));
@@ -466,7 +477,7 @@ export const make = (options: {
         ...claim,
         claim,
         seq: gate === undefined ? seq++ : gate.queued++,
-        since: now(),
+        since: claim.since ?? now(),
         granted: Deferred.makeUnsafe<void>(),
       };
 
@@ -790,6 +801,16 @@ export const make = (options: {
       grant();
 
       return { memory: next.spill!.memory ?? null, project: next.project };
+    },
+    /**
+     * Hands the claims that should wait in the agents' own queue (`Claim.spill.joins`) to it: `spill` offers
+     * an agent's room to what fits now, so a large job here would never get any while smaller ones come.
+     */
+    join: () => {
+      for (const w of waiters.filter((w) => away(w) && w.spill?.joins?.() === true)) {
+        leave(w);
+        Deferred.doneUnsafe(w.spill!.signal, Effect.void);
+      }
     },
     /** Grants what may have a slot now, such as a claim an agent elsewhere no longer may take (`elsewhere`). */
     poke: () => grant(),

@@ -162,7 +162,7 @@ describe("a build that failed for an infrastructure reason", () => {
     Effect.gen(function* () {
       let tries = 0;
 
-      const { status, jobs, steps } = yield* drive({
+      const { status, jobs, steps, ranks } = yield* drive({
         steps: [m1],
         value: () => "/nix/store/00000000000000000000000000000000-m1",
         result: () => (++tries === 1 ? unreachable : undefined),
@@ -171,6 +171,9 @@ describe("a build that failed for an infrastructure reason", () => {
       expect(status).toBe("passed");
       expect(jobs).toEqual(["m1", "m1"]);
       expect(steps.get("m1")?.attempts).toBe(2);
+      // The second attempt keeps the first one's place in the queue.
+      expect(ranks[0]?.since).toBeTypeOf("number");
+      expect(ranks[1]?.since).toBe(ranks[0]?.since);
     }),
   );
 

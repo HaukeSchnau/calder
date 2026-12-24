@@ -257,6 +257,88 @@ describe("a task that may run on another Linux system", () => {
     }),
   );
 
+  it.live("takes this host's slot after 20 minutes only if it is short", () =>
+    Effect.gen(function* () {
+      let busy = true;
+      let later = 0;
+      const real = Date.now.bind(Date);
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => real() + later);
+
+      const { status, placements } = yield* drive({
+        steps: [task("quick-checks", ["aarch64-linux"]), task("test-sync", ["aarch64-linux"])],
+        // What they took on agents. On srv-2 test-sync ran into its 15-minute limit on 24 Dec.
+        seed: Effect.gen(function* () {
+          yield* insertStep("app-1", "quick-checks", { started: 1000, finished: 34_000 });
+          yield* insertStep("app-1", "test-sync", { started: 1000, finished: 77_000 });
+        }),
+        agents: () => [{ ...agent("other", "aarch64-linux", 1), free: busy ? 0 : 1 }],
+        meanwhile: Effect.sleep("200 millis").pipe(
+          Effect.andThen(Effect.sync(() => (later = 21 * 60_000))),
+          Effect.andThen(Effect.sleep("600 millis")),
+          Effect.andThen(Effect.sync(() => (busy = false))),
+        ),
+      }).pipe(Effect.ensuring(Effect.sync(() => clock.mockRestore())));
+
+      expect(status).toBe("passed");
+      expect(placements.get("quick-checks")?.remote).toBe(false);
+      // In the agents' own queue, which keeps an agent's room free for its oldest job.
+      expect(placements.get("test-sync")).toMatchObject({ remote: true, offload: false });
+    }),
+  );
+
+  it.live("counts those 20 minutes from before a restart of the controller", () =>
+    Effect.gen(function* () {
+      const { status, placements } = yield* drive({
+        steps: [task("quick-checks", ["aarch64-linux"])],
+        // 24 Dec, 17:54: a restart began the wait of 50 steps anew, and srv-2 stood idle for 26 minutes.
+        seed: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* insertStep("app-1", "quick-checks", { started: 1000, finished: 34_000 });
+          yield* sql.unsafe(`create trigger queued_before after insert on steps when new.run_id = 'app-2' begin
+            update steps set status = 'queued', queued_at = ${Date.now() - 21 * 60_000}
+            where run_id = new.run_id and name = new.name; end`);
+        }),
+        agents: () => [{ ...agent("other", "aarch64-linux", 1), free: 0 }],
+      });
+
+      expect(status).toBe("passed");
+      expect(placements.get("quick-checks")?.remote).toBe(false);
+    }),
+  );
+
+  it.live("that is long and waits in the agents' queue comes back once no agent is left", () =>
+    Effect.gen(function* () {
+      const real = Date.now.bind(Date);
+      let later = 0;
+      let gone = false;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => real() + later);
+
+      const remote = (job: { readonly run: { readonly mirror: string } }) =>
+        job.run.mirror.startsWith("http");
+
+      const { status, placements, jobs } = yield* drive({
+        steps: [task("test-sync", ["aarch64-linux"])],
+        seed: insertStep("app-1", "test-sync", { started: 1000, finished: 77_000 }),
+        agents: () => (gone ? [] : [{ ...agent("other", "aarch64-linux", 1), free: 0 }]),
+        meanwhile: Effect.sleep("200 millis").pipe(
+          Effect.andThen(Effect.sync(() => (later = 21 * 60_000))),
+        ),
+        // The agent leaves while the job waits in its queue, so nothing takes it (Agents `withdraw`).
+        placed: (_step, job) => !remote(job),
+        result: (_step, job) => {
+          if (!remote(job)) return undefined;
+          gone = true;
+
+          return { _tag: "Lost", message: "no agent had a free slot" };
+        },
+      }).pipe(Effect.ensuring(Effect.sync(() => clock.mockRestore())));
+
+      expect(status).toBe("passed");
+      expect(jobs).toEqual(["test-sync", "test-sync"]);
+      expect(placements.get("test-sync")?.remote).toBe(false);
+    }),
+  );
+
   it.live("takes this host's slot once the agent that could take it is gone", () =>
     Effect.gen(function* () {
       let gone = false;
@@ -564,6 +646,31 @@ describe("a setup whose tasks may run on another Linux system", () => {
         systems: ["aarch64-linux"],
       });
       expect(prefers.get("test")).toEqual(["agent"]);
+    }),
+  );
+
+  it.live("runs once more here after it failed on an agent, also one it waited for", () =>
+    Effect.gen(function* () {
+      const real = Date.now.bind(Date);
+      let later = 0;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => real() + later);
+
+      const { status, placements } = yield* drive({
+        steps: [install, { ...task("test"), needs: ["install"] }],
+        seed: insertStep("app-1", "install", { started: 1000, finished: 121_000 }),
+        agents: () => [{ ...agent("m1-linux", "aarch64-linux", 1, true), free: 0 }],
+        meanwhile: Effect.sleep("200 millis").pipe(
+          Effect.andThen(Effect.sync(() => (later = 21 * 60_000))),
+        ),
+        value,
+        result: (name, job) =>
+          name === "install" && job.run.mirror.startsWith("http")
+            ? { _tag: "Failed", error: null, tag: "TaskFailed", message: "exit code 1", key: null }
+            : undefined,
+      }).pipe(Effect.ensuring(Effect.sync(() => clock.mockRestore())));
+
+      expect(status).toBe("passed");
+      expect(placements.get("install")?.remote).toBe(false);
     }),
   );
 
