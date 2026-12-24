@@ -130,6 +130,64 @@ describe("Slots", () => {
   );
 
   it.effect(
+    "gives a step of the run a merge queue waits for the next slot, but not before all",
+    () =>
+      Effect.gen(function* () {
+        let at = 0;
+        const slots = Slots.make({ capacity: 1, now: () => at });
+        const { order, hold, job } = yield* harness(slots);
+        yield* job("busy", { project: "calder", expected: 0, run: 0 });
+        yield* Effect.yieldNow;
+        yield* job("overdue", { project: "igs", expected: minutes(1), run: 1 });
+        yield* Effect.yieldNow;
+        at = minutes(40);
+        yield* job("test-sync", { project: "studienbuch", expected: minutes(1), run: 5 });
+        yield* job("lint", { project: "t3code", expected: minutes(1), run: 6 });
+        yield* Effect.yieldNow;
+        // 24 Dec: studienbuch's train had one step left, whose retry took 32 s after 28 minutes in this queue.
+        at = minutes(68);
+        yield* job("train test-server", {
+          project: "studienbuch",
+          expected: 0,
+          run: 9,
+          head: true,
+        });
+        yield* job("deploy", { project: "infra", expected: minutes(5), run: 10, critical: true });
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(hold, undefined);
+        yield* Effect.yieldNow;
+        // Work that waited over an hour longer keeps its turn.
+        expect(order).toEqual([
+          "busy",
+          "deploy",
+          "overdue",
+          "train test-server",
+          "test-sync",
+          "lint",
+        ]);
+      }),
+  );
+
+  it.effect("counts a retry's wait from when its step first asked", () =>
+    Effect.gen(function* () {
+      let at = 0;
+      const slots = Slots.make({ capacity: 1, now: () => at });
+      const { order, hold, job } = yield* harness(slots);
+      yield* job("busy", { project: "calder", expected: 0, run: 0 });
+      yield* Effect.yieldNow;
+      at = minutes(20);
+      yield* job("newer", { project: "calder", expected: minutes(1), run: 2 });
+      yield* Effect.yieldNow;
+      at = minutes(30);
+      yield* job("retry", { project: "calder", expected: minutes(1), run: 1, since: minutes(5) });
+      yield* Effect.yieldNow;
+      yield* Deferred.succeed(hold, undefined);
+      yield* Effect.yieldNow;
+      expect(order).toEqual(["busy", "retry", "newer"]);
+    }),
+  );
+
+  it.effect(
     "runs a newer run's short step of a project before an older run's long one, and the older run first when they score the same",
     () =>
       Effect.gen(function* () {
