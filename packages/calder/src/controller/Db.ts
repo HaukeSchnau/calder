@@ -805,6 +805,8 @@ export const layer = Layer.unwrap(
         Effect.andThen(Outputs.sweepDeploys(config.stateDir, config.retention.days)),
         Effect.catchCause((cause) => Effect.logWarning("pruning history failed", cause)),
         Effect.repeat(Schedule.spaced("6 hours")),
+        // Not at once: its cold reads slowed the runs that go on after a restart for up to 13 minutes on srv-2.
+        Effect.delay("15 minutes"),
         Effect.forkScoped,
       ),
     );
