@@ -12,9 +12,9 @@ export interface Live {
   /** The share of the last 10 and 60 seconds some task stalled on memory, the larger of the two, in percent. */
   readonly pressure: number;
   /**
-   * What each running job held, by its id, that the kernel can't reclaim (MemoryNeed `reading`), read with
-   * `free`, which holds none of it. A job the agent couldn't read is missing, as all are from older agents
-   * and in the controller's own reading.
+   * What each running job held, by its id, that `free` counts none of (MemoryNeed `taken`), read around it.
+   * A job the agent couldn't read is missing, as all are from older agents and in the controller's own
+   * reading.
    */
   readonly held?: Readonly<Record<string, number>>;
 }

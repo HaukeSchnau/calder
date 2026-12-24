@@ -411,15 +411,29 @@ const cgroupOf = (unit: string) =>
     Effect.map((path) => join("/sys/fs/cgroup", path)),
   );
 
-/** What each job holds that the kernel can't reclaim, by the jobs' cgroup directories; those it can't read are missing. */
-export const heldIn = (cgroups: ReadonlyMap<string, string>) =>
-  Object.fromEntries(
-    [...cgroups].flatMap(([job, dir]) => {
-      const read = MemoryNeed.reading(dir);
+/**
+ * The host's memory as `now` reads it, with what each job holds that it no longer counts as free (MemoryNeed
+ * `taken`), by the jobs' cgroup directories. Read before and after it, and the less of the two: memory a job
+ * gave back in between is free already. A job it can't read both times is missing.
+ */
+export const roomOf = (
+  cgroups: ReadonlyMap<string, string>,
+  now: () => HostMemory.Live | null,
+): HostMemory.Live | null => {
+  const before = new Map([...cgroups].map(([job, dir]) => [job, MemoryNeed.taken(dir)]));
+  const live = now();
 
-      return read === null ? [] : [[job, read.held]];
-    }),
-  );
+  if (live === null) return null;
+
+  const held = [...cgroups].flatMap(([job, dir]) => {
+    const first = before.get(job) ?? null;
+    const last = MemoryNeed.taken(dir);
+
+    return first === null || last === null ? [] : [[job, Math.min(first, last)] as const];
+  });
+
+  return { ...live, held: Object.fromEntries(held) };
+};
 
 /** Sends `signal` to a process group; false once the group is gone. */
 const signalGroup = (group: number, signal: NodeJS.Signals | 0) => {
@@ -689,14 +703,7 @@ export const run = (options: Options) =>
     /** The cgroup directories of the jobs that run in units, by job. */
     const cgroups = new Map<string, string>();
 
-    const room = (): HostMemory.Live | null => {
-      if (headroom === null) return null;
-      // Read first: what a job takes between the two reads then counts against new work twice, not never.
-      const held = heldIn(cgroups);
-      const live = HostMemory.now(headroom);
-
-      return live === null ? null : { ...live, held };
-    };
+    const room = () => (headroom === null ? null : roomOf(cgroups, () => HostMemory.now(headroom)));
 
     // An evaluation's worker in a unit asks the agent to push what it evaluated, since only the agent may
     // read the store's key.
