@@ -317,6 +317,7 @@ describe("a superseded run's running job", () => {
 
         const cache = {
           has: () => Effect.sync(() => built),
+          keep: () => Effect.void,
           publish: () => Effect.void,
           pin: unused,
         };

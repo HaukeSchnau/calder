@@ -389,7 +389,7 @@ export const handlers = WorkerRpcs.toLayer(
               Effect.mapError(
                 (e) =>
                   new Error(
-                    `${path} isn't in this store, and fetching it from the binary cache failed: ${e.message}`,
+                    `${path} isn't in this store, and fetching it from the binary cache failed; \`calder rerun ${active.spec.run.id}\` builds it again: ${e.message}`,
                   ),
               ),
               Effect.orDie,

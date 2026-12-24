@@ -1673,7 +1673,7 @@ export const fetchArtifacts = (self: Job["Service"], paths: ReadonlyArray<string
             "calder",
             r.exitCode === 0
               ? `fetched ${path} from the binary cache`
-              : `${path} isn't in this store, and fetching it from the binary cache failed: ${r.stderr.trim().split("\n").at(-1) || `exit code ${r.exitCode}`}`,
+              : `${path} isn't in this store, and fetching it from the binary cache failed; a rerun of the run builds it again: ${r.stderr.trim().split("\n").at(-1) || `exit code ${r.exitCode}`}`,
           ),
         ),
       ),

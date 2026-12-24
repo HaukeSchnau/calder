@@ -272,9 +272,11 @@ export const timings = (steps: ReadonlyArray<Domain.StepRun>, now: number) =>
           ? whereRuns(s.workers!, now)
           : s.error !== null && s.status !== "passed"
             ? s.error.message.split("\n")[0]!
-            : s.attempts > 1
-              ? `${s.attempts} attempts; \`calder logs\` says why`
-              : "",
+            : typeof s.publishError === "string"
+              ? `not in the binary cache: ${s.publishError.split("\n")[0]}`
+              : s.attempts > 1
+                ? `${s.attempts} attempts; \`calder logs\` says why`
+                : "",
     ]);
 
 /** The steps that made a run fail: those that failed or died, not those blocked behind them. */

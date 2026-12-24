@@ -147,6 +147,7 @@ const publish = (fetch: "substitutes" | "fails" | "stalls") =>
       Layer.succeed(Projects)({} as unknown as Projects["Service"]),
       Layer.succeed(Cache)({
         has: (path) => Effect.succeed(published.includes(path)),
+        keep: unused,
         publish: (path) => Effect.sync(() => void published.push(path)),
         pin: unused,
       }),
@@ -199,7 +200,7 @@ describe("publishing an artifact", () => {
         const { published, why } = yield* publish("fails");
         expect(published).toEqual([]);
         expect(why).toContain(
-          `${bundle} isn't in this store, and fetching it from the binary cache failed`,
+          `${bundle} isn't in this store, and fetching it from the binary cache failed; \`calder rerun studienbuch-987\` builds it again`,
         );
         expect(why).toContain("there is no substituter that can build it");
       }),

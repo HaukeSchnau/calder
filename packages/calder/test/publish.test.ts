@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { vi } from "vite-plus/test";
+import * as Workflow from "#/controller/Workflow.ts";
 import { CommandFailed } from "#/Exec.ts";
 import type { PlannedStep } from "#/Protocol.ts";
 import { drive, step, unused } from "./drive.ts";
@@ -32,6 +33,21 @@ const rejected = CommandFailed.make({
     `error: cannot add path '${out}' because it lacks a signature by a trusted key`,
     "",
   ].join("\n"),
+});
+
+const build = (name: string): PlannedStep => ({
+  ...app,
+  name,
+  build: { ...app.build!, out: `/nix/store/2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e-${name}` },
+});
+
+const action = (name: string, needs: ReadonlyArray<string> = []): PlannedStep => ({
+  ...step,
+  name,
+  kind: "action",
+  needs,
+  detail: name,
+  action: { deploy: false, secrets: [], preview: false },
 });
 
 describe("publishing", () => {
@@ -74,6 +90,47 @@ describe("publishing", () => {
       expect(status).toBe("passed");
       expect(published).toEqual([out]);
       expect(steps.get("app")?.publishError).toBeNull();
+    }),
+  );
+
+  it.live("a run keeps in the cache what its later steps read, until it ends", () =>
+    Effect.gen(function* () {
+      const kept: Array<string> = [];
+      let after = 0;
+
+      const { status, steps } = yield* drive({
+        steps: [
+          app,
+          build("unread"),
+          build("done-with"),
+          build("checked"),
+          action("quick", ["done-with"]),
+          { ...action("promote", ["app", "quick"]), exits: ["checked"] },
+        ],
+        cache: {
+          has: () => Effect.succeed(true),
+          keep: (paths) => Effect.sync(() => void kept.push(...paths)),
+          publish: () => Effect.void,
+          pin: unused,
+        },
+        renewEvery: "20 millis",
+        work: (name) => (name === "promote" ? Effect.sleep("500 millis") : Effect.void),
+        meanwhile: Effect.gen(function* () {
+          yield* Effect.sleep("150 millis");
+          kept.length = 0;
+          yield* Effect.sleep("150 millis");
+          yield* (yield* Workflow.Runs).cancel("app-2", "superseded");
+          yield* Effect.sleep("50 millis");
+          after = kept.length;
+          yield* Effect.sleep("200 millis");
+        }).pipe(Effect.orDie),
+      });
+
+      expect(status).toBe("cancelled");
+      expect(steps.get("app")?.status).toBe("reused");
+      expect(kept.length).toBeGreaterThan(2);
+      expect(new Set(kept)).toEqual(new Set([out, build("checked").build!.out]));
+      expect(kept.length).toBe(after);
     }),
   );
 });

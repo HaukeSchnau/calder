@@ -87,7 +87,7 @@ describe("a task's artifacts on the controller's host", () => {
     Effect.gen(function* () {
       const { logged } = yield* fetched([bundle], "fails");
       expect(logged).toEqual([
-        `${bundle} isn't in this store, and fetching it from the binary cache failed: error: path '${bundle}' is required, but there is no substituter that can build it`,
+        `${bundle} isn't in this store, and fetching it from the binary cache failed; a rerun of the run builds it again: error: path '${bundle}' is required, but there is no substituter that can build it`,
       ]);
     }),
   );
@@ -96,7 +96,7 @@ describe("a task's artifacts on the controller's host", () => {
     Effect.gen(function* () {
       const { logged } = yield* fetched([bundle], "stalls");
       expect(logged).toEqual([
-        `${bundle} isn't in this store, and fetching it from the binary cache failed: timed out after 5 minutes`,
+        `${bundle} isn't in this store, and fetching it from the binary cache failed; a rerun of the run builds it again: timed out after 5 minutes`,
       ]);
     }),
   );
