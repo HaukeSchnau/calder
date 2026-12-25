@@ -106,6 +106,171 @@ describe("following a run", () => {
   );
 });
 
+describe("waiting for a run", () => {
+  const step = (name: string, status: Domain.StepStatus, error: string | null = null) =>
+    ({
+      runId: queued.id,
+      name,
+      kind: "task",
+      status,
+      error: error === null ? null : { tag: "Failure", message: error, excerpt: "" },
+    }) as Domain.StepRun;
+
+  const detail = (run: Domain.Run, steps: ReadonlyArray<Domain.StepRun>, seq = 1) =>
+    ({ seq, run, steps, failingTests: [], retried: [], siblings: [] }) as Domain.RunDetail;
+
+  const running: Domain.Run = { ...queued, status: "running" };
+
+  it.effect("ends at once when a newer run had replaced it, and says so", () =>
+    Effect.gen(function* () {
+      const replaced = {
+        ...queued,
+        status: "cancelled" as const,
+        error: "superseded by #8",
+      };
+
+      const client = {
+        changes: () => Stream.never,
+        run: () => Effect.succeed(detail(replaced, [step("test", "cancelled")])),
+      };
+
+      expect(yield* Cli.wait(client, { run: "calder-7" })).toEqual({
+        passed: false,
+        line: "calder-7 cancelled: superseded by #8",
+      });
+    }).pipe(Effect.provide(connection().layer)),
+  );
+
+  it.effect("asks for the run once and names the steps that failed on the change feed", () =>
+    Effect.gen(function* () {
+      let asked = 0;
+
+      const client = {
+        changes: () =>
+          Stream.fromIterable<Domain.Change>([
+            { _tag: "StepChanged", seq: 2, step: step("lint", "failed"), failingTests: [] },
+            {
+              _tag: "StepChanged",
+              seq: 3,
+              step: { ...step("other", "failed"), runId: "calder-8" },
+              failingTests: [],
+            },
+            { _tag: "RunChanged", seq: 4, run: { ...running, id: "calder-8", status: "passed" } },
+            { _tag: "RunChanged", seq: 5, run: { ...running, status: "failed" } },
+          ]).pipe(Stream.mapEffect((c) => Effect.sleep("1 second").pipe(Effect.as(c)))),
+        run: () =>
+          Effect.sync(() => {
+            asked++;
+
+            return detail(running, [step("lint", "running"), step("test", "passed")]);
+          }),
+      };
+
+      const fiber = yield* Cli.wait(client, { run: "calder-7" }).pipe(Effect.forkChild);
+      yield* TestClock.adjust("4 seconds");
+      expect(yield* Fiber.join(fiber)).toEqual({ passed: false, line: "calder-7 failed: lint" });
+      expect(asked).toBe(1);
+    }).pipe(Effect.provide(connection().layer)),
+  );
+
+  it.effect("learns the steps once the plan is ready, when it started before", () =>
+    Effect.gen(function* () {
+      let asked = 0;
+
+      const client = {
+        changes: () =>
+          Stream.fromEffect(Effect.sleep("1 second")).pipe(
+            Stream.map((): Domain.Change => ({ _tag: "RunChanged", seq: 2, run: running })),
+            Stream.concat(Stream.never),
+          ),
+        run: () =>
+          Effect.sync(() =>
+            ++asked === 1
+              ? detail({ ...queued, status: "planning" }, [])
+              : detail(running, [step("test", "pending")], 2),
+          ),
+      };
+
+      const fiber = yield* Cli.wait(client, { run: "calder-7", step: "tset" }).pipe(
+        Effect.flip,
+        Effect.forkChild,
+      );
+
+      yield* TestClock.adjust("1 second");
+      expect(String(yield* Fiber.join(fiber))).toContain("has no step tset; try test");
+      expect(asked).toBe(2);
+    }).pipe(Effect.provide(connection().layer)),
+  );
+
+  it.effect("hears of the run's end before its steps, and still says how the step ended", () =>
+    Effect.gen(function* () {
+      const client = {
+        changes: () =>
+          Stream.concat(
+            Stream.make<[Domain.Change]>({
+              _tag: "RunChanged",
+              seq: 2,
+              run: { ...running, status: "failed" },
+            }),
+            Stream.never,
+          ),
+        run: () =>
+          Effect.sleep("1 second").pipe(
+            Effect.as(detail(running, [step("test", "passed"), step("lint", "failed")])),
+          ),
+      };
+
+      const ends = yield* Effect.forkChild(
+        Effect.all(
+          [
+            Cli.wait(client, { run: "calder-7", step: "test" }),
+            Cli.wait(client, { run: "calder-7" }),
+          ],
+          { concurrency: 2 },
+        ),
+      );
+
+      yield* TestClock.adjust("1 second");
+      expect((yield* Fiber.join(ends)).map((e) => e.line)).toEqual([
+        "calder-7 test passed",
+        "calder-7 failed: lint",
+      ]);
+    }).pipe(Effect.provide(connection().layer)),
+  );
+
+  it.effect("ends with a step while the run goes on, also over a dropped connection", () =>
+    Effect.gen(function* () {
+      let opened = 0;
+
+      const client = {
+        changes: () =>
+          ++opened === 1
+            ? Stream.fromEffect(Effect.sleep("1 second")).pipe(
+                Stream.flatMap(() => Stream.fail(dropped)),
+              )
+            : Stream.never,
+        // The restarted controller counts from 1 again.
+        run: () =>
+          Effect.sync(() =>
+            opened === 1
+              ? detail(running, [step("test", "running")], 90)
+              : detail(running, [step("test", "reused"), step("deploy", "running")]),
+          ),
+      };
+
+      const fiber = yield* Cli.wait(client, { run: "calder-7", step: "test" }).pipe(
+        Effect.forkChild,
+      );
+
+      yield* TestClock.adjust("3 seconds");
+      expect(yield* Fiber.join(fiber)).toEqual({ passed: true, line: "calder-7 test reused" });
+
+      const mistyped = yield* Effect.flip(Cli.wait(client, { run: "calder-7", step: "tset" }));
+      expect(String(mistyped)).toContain("calder-7 has no step tset; try test");
+    }).pipe(Effect.provide([TestConsole.layer, connection().layer])),
+  );
+});
+
 describe("the steps a failed run names", () => {
   const step = (name: string, kind: Domain.StepKind, status: Domain.StepStatus) =>
     ({ name, kind, status }) as Domain.StepRun;
