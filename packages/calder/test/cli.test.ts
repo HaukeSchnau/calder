@@ -788,6 +788,17 @@ describe("a run's status for people", () => {
     expect(
       Cli.reservationLine({
         ...line,
+        room: 1.2 * 1024 ** 3,
+      }),
+    ).toContain(
+      "23.4 GiB free on its host past its headroom, 1.2 GiB of it for the next job, 5.0 GiB reserved",
+    );
+    expect(Cli.reservationLine({ ...line, room: -3 * 1024 ** 3 })).toContain(
+      ", none of it for the next job,",
+    );
+    expect(
+      Cli.reservationLine({
+        ...line,
         slots: { taken: 0, of: 4 },
         evaluations: { taken: 1, of: 3 },
         stalls: true,
