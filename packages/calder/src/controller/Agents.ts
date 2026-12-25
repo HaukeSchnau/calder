@@ -1780,6 +1780,9 @@ export const make = (
     // In turn, from a copy, since assigning a waiter takes it out of the list; background evaluations
     // only while no other evaluation waits.
     for (const waiter of inTurn(waiters, now)) {
+      // One that left since the copy, such as a cancelled run's.
+      if (!waiters.includes(waiter)) continue;
+
       if (waiter.background && waiters.some((w) => w.evaluation && !w.background)) continue;
 
       const agent = pick(candidates(waiter, drains), waiter);
@@ -2128,174 +2131,178 @@ export const make = (
     });
 
   return {
+    // Only while it waits, and once its agent heard of it, may it be interrupted: in between nobody else would give
+    // back what it got.
     run: (job, platform, options) =>
-      Effect.gen(function* () {
-        const asking = yield* Clock.currentTimeMillis;
-        const since = options?.rank?.since ?? asking;
-        const patience = since + Duration.toMillis(preferFor) - asking;
+      Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const asking = yield* Clock.currentTimeMillis;
+          const since = options?.rank?.since ?? asking;
+          const patience = since + Duration.toMillis(preferFor) - asking;
 
-        const waiter: Waiter = {
-          job,
-          platform,
-          pool: options?.pool ?? "trusted",
-          also: options?.also ?? [],
-          assigned: options?.assigned ?? (() => {}),
-          workspaces: options?.workspaces ?? null,
-          evaluation: options?.evaluation === true,
-          background: options?.evaluation === true && options.background === true,
-          host: options?.host ?? null,
-          build: options?.build ?? null,
-          reach: options?.reach ?? [],
-          memory: options?.memory ?? null,
-          evaluators: options?.evaluators ?? 1,
-          prefer: options?.prefer ?? [],
-          patient:
-            options?.build !== undefined &&
-            options.wait !== false &&
-            (options.prefer?.length ?? 0) > 0 &&
-            patience > 0,
-          placed: Deferred.makeUnsafe<Placed>(),
-          abandoned: Deferred.makeUnsafe<void>(),
-          onWaiting: options?.onWaiting ?? (() => Effect.void),
-          told: null,
-          onLog: options?.onLog ?? (() => Effect.void),
-          ahead:
-            options?.evaluation === true &&
-            options.background !== true &&
-            options.rank?.background !== true,
-          order: asked,
-          seq: asked++,
-          since,
-          project: options?.rank?.project ?? "",
-          expected: options?.rank?.expected ?? 0,
-          run: options?.rank?.run ?? 0,
-          critical: options?.rank?.critical,
-          follows: options?.rank?.follows,
-          head: options?.rank?.head,
-          main: options?.rank?.main,
-        };
+          const waiter: Waiter = {
+            job,
+            platform,
+            pool: options?.pool ?? "trusted",
+            also: options?.also ?? [],
+            assigned: options?.assigned ?? (() => {}),
+            workspaces: options?.workspaces ?? null,
+            evaluation: options?.evaluation === true,
+            background: options?.evaluation === true && options.background === true,
+            host: options?.host ?? null,
+            build: options?.build ?? null,
+            reach: options?.reach ?? [],
+            memory: options?.memory ?? null,
+            evaluators: options?.evaluators ?? 1,
+            prefer: options?.prefer ?? [],
+            patient:
+              options?.build !== undefined &&
+              options.wait !== false &&
+              (options.prefer?.length ?? 0) > 0 &&
+              patience > 0,
+            placed: Deferred.makeUnsafe<Placed>(),
+            abandoned: Deferred.makeUnsafe<void>(),
+            onWaiting: options?.onWaiting ?? (() => Effect.void),
+            told: null,
+            onLog: options?.onLog ?? (() => Effect.void),
+            ahead:
+              options?.evaluation === true &&
+              options.background !== true &&
+              options.rank?.background !== true,
+            order: asked,
+            seq: asked++,
+            since,
+            project: options?.rank?.project ?? "",
+            expected: options?.rank?.expected ?? 0,
+            run: options?.rank?.run ?? 0,
+            critical: options?.rank?.critical,
+            follows: options?.rank?.follows,
+            head: options?.rank?.head,
+            main: options?.rank?.main,
+          };
 
-        waiters.push(waiter);
-        yield* assign;
-        const now = yield* Clock.currentTimeMillis;
-        const waits = waiters.includes(waiter);
+          waiters.push(waiter);
+          yield* assign;
+          const now = yield* Clock.currentTimeMillis;
+          const waits = waiters.includes(waiter);
 
-        // An evaluation that no agent that evaluates is around for runs on the controller instead of
-        // waiting, unless the last one left less than `evaluatorAbsence` ago.
-        if (
-          waits &&
-          (options?.wait === false ||
-            (waiter.evaluation && !evaluatorAround(now, waiter.pool)) ||
-            (waiter.build !== null && !buildable(waiter)))
-        ) {
-          leave(waiter);
+          // An evaluation that no agent that evaluates is around for runs on the controller instead of
+          // waiting, unless the last one left less than `evaluatorAbsence` ago.
+          if (
+            waits &&
+            (options?.wait === false ||
+              (waiter.evaluation && !evaluatorAround(now, waiter.pool)) ||
+              (waiter.build !== null && !buildable(waiter)))
+          ) {
+            leave(waiter);
 
-          return -2;
-        }
+            return -2;
+          }
 
-        if (waits) {
-          waiter.left = tracker.begin({ pool: "agents", platform }, () => waitsFor(waiter));
-          waiter.told = waiter.host !== null ? hostReason(waiter.host) : reason(waiter);
-        }
+          if (waits) {
+            waiter.left = tracker.begin({ pool: "agents", platform }, () => waitsFor(waiter));
+            waiter.told = waiter.host !== null ? hostReason(waiter.host) : reason(waiter);
+          }
 
-        // Then others may take it. `assign` gets its own fiber: it may place this very job, whose end must not
-        // stop it halfway.
-        const impatient = waiter.patient
-          ? Effect.sleep(patience).pipe(
-              Effect.andThen(Effect.sync(() => (waiter.patient = false))),
-              Effect.andThen(Effect.forkDetach(assign)),
-              Effect.andThen(Effect.never),
-            )
-          : Effect.never;
+          // Then others may take it. `assign` gets its own fiber: it may place this very job, whose end must not
+          // stop it halfway.
+          const impatient = waiter.patient
+            ? Effect.sleep(patience).pipe(
+                Effect.andThen(Effect.sync(() => (waiter.patient = false))),
+                Effect.andThen(Effect.forkDetach(assign)),
+                Effect.andThen(Effect.never),
+              )
+            : Effect.never;
 
-        // While the job waits, no connected agent of its platforms has a free slot. An evaluation wakes no
-        // sleeper, which evaluates only while it is up anyway, and a deploy waits for its host to wake by
-        // itself: it deploys once the host is up.
-        const rousing =
-          waiter.evaluation || waiter.host !== null
-            ? Effect.never
-            : Effect.suspend(() => (awaitsPreferred(waiter) ? Effect.void : rouse(waiter))).pipe(
-                Effect.andThen(Effect.sleep(wakeCheck)),
-                Effect.forever,
-              );
+          // While the job waits, no connected agent of its platforms has a free slot. An evaluation wakes no
+          // sleeper, which evaluates only while it is up anyway, and a deploy waits for its host to wake by
+          // itself: it deploys once the host is up.
+          const rousing =
+            waiter.evaluation || waiter.host !== null
+              ? Effect.never
+              : Effect.suspend(() => (awaitsPreferred(waiter) ? Effect.void : rouse(waiter))).pipe(
+                  Effect.andThen(Effect.sleep(wakeCheck)),
+                  Effect.forever,
+                );
 
-        // An evaluation gives up only once the evaluators stalled for `within`: connected ones ran no job, such
-        // as ones that offer no slots. Behind a busy one it waits, since its own turn there comes sooner than
-        // the controller's evaluation: infra-1036 gave up after 2 minutes behind another run's 5-minute
-        // evaluation, and srv-2 then took 10. Only time between two looks that saw the same connection counts:
-        // while none stays connected, `evaluatorAbsence` decides, as for a new evaluation.
-        const stalled = (within: Duration.Input) =>
-          Effect.gen(function* () {
-            let idle = 0;
-            let at = yield* Clock.currentTimeMillis;
-            let before = new Set(evaluators(waiter.pool));
+          // An evaluation gives up only once the evaluators stalled for `within`: connected ones ran no job, such
+          // as ones that offer no slots. Behind a busy one it waits, since its own turn there comes sooner than
+          // the controller's evaluation: infra-1036 gave up after 2 minutes behind another run's 5-minute
+          // evaluation, and srv-2 then took 10. Only time between two looks that saw the same connection counts:
+          // while none stays connected, `evaluatorAbsence` decides, as for a new evaluation.
+          const stalled = (within: Duration.Input) =>
+            Effect.gen(function* () {
+              let idle = 0;
+              let at = yield* Clock.currentTimeMillis;
+              let before = new Set(evaluators(waiter.pool));
 
-            while (true) {
-              yield* Effect.sleep(wakeCheck);
-              const now = yield* Clock.currentTimeMillis;
+              while (true) {
+                yield* Effect.sleep(wakeCheck);
+                const now = yield* Clock.currentTimeMillis;
 
-              if (!evaluatorAround(now, waiter.pool)) return;
+                if (!evaluatorAround(now, waiter.pool)) return;
 
-              const present = evaluators(waiter.pool);
+                const present = evaluators(waiter.pool);
 
-              if (evaluatorBusy(now, waiter.pool)) idle = 0;
-              // A connection that is the same as at the last look stayed connected since.
-              else if (present.some((c) => before.has(c))) idle += now - at;
+                if (evaluatorBusy(now, waiter.pool)) idle = 0;
+                // A connection that is the same as at the last look stayed connected since.
+                else if (present.some((c) => before.has(c))) idle += now - at;
 
-              if (idle >= Duration.toMillis(within)) return;
-              at = now;
-              before = new Set(present);
-            }
-          });
+                if (idle >= Duration.toMillis(within)) return;
+                at = now;
+                before = new Set(present);
+              }
+            });
 
-        const given = Deferred.await(waiter.abandoned).pipe(
-          options?.within === undefined ? (e) => e : Effect.raceFirst(stalled(options.within)),
-          Effect.raceFirst(options?.withdraw ?? Effect.never),
-          Effect.as(undefined),
-        );
+          const given = Deferred.await(waiter.abandoned).pipe(
+            options?.within === undefined ? (e) => e : Effect.raceFirst(stalled(options.within)),
+            Effect.raceFirst(options?.withdraw ?? Effect.never),
+            Effect.as(undefined),
+          );
 
-        const p = yield* (
-          waits
-            ? waiter
-                .onWaiting(waiter.told!)
-                .pipe(
-                  Effect.andThen(
-                    Effect.raceFirst(
+          const p = yield* restore(
+            waits
+              ? waiter
+                  .onWaiting(waiter.told!)
+                  .pipe(
+                    Effect.andThen(
                       Effect.raceFirst(
-                        Deferred.await(waiter.placed),
-                        Effect.raceFirst(rousing, impatient),
+                        Effect.raceFirst(
+                          Deferred.await(waiter.placed),
+                          Effect.raceFirst(rousing, impatient),
+                        ),
+                        given,
                       ),
-                      given,
                     ),
-                  ),
-                )
-            : Deferred.await(waiter.placed)
-        ).pipe(
-          // The jobs it held back (`drainFor`) go on.
-          Effect.onInterrupt(() =>
-            Effect.suspend(() => {
-              if (!waiters.includes(waiter)) return Effect.void;
-              leave(waiter);
+                  )
+              : Deferred.await(waiter.placed),
+          ).pipe(
+            // The jobs it held back (`drainFor`) go on, and so do those behind it when it got a place already.
+            Effect.onInterrupt(() =>
+              Effect.suspend(() => {
+                if (placed.has(job.id)) return finish(job.id, -1);
 
-              return assign;
-            }),
-          ),
-        );
+                if (waiters.includes(waiter)) leave(waiter);
 
-        // It gave up without an agent, unless one took it in the same instant: then it runs after all.
-        if (p === undefined && waiters.includes(waiter)) {
-          leave(waiter);
+                return assign;
+              }),
+            ),
+          );
 
-          return -2;
-        }
+          // It gave up without an agent or was stopped, unless one took it in the same instant: then it runs after all.
+          if (p === undefined && !placed.has(job.id)) {
+            if (waiters.includes(waiter)) leave(waiter);
+            yield* assign;
 
-        const taken = p ?? (yield* Deferred.await(waiter.placed));
+            return -2;
+          }
 
-        // Journaled before the agent hears of it, and both or neither. A stop that comes meanwhile keeps it
-        // from starting: the agent answers that it doesn't run it. One the journal didn't take never
-        // starts, and gives its slot back as lost.
-        const journaled = yield* Effect.uninterruptible(
-          (
+          const taken = p ?? (yield* Deferred.await(waiter.placed));
+
+          // Journaled before the agent hears of it, and both or neither. A stop that comes meanwhile keeps it
+          // from starting: the agent answers that it doesn't run it. One the journal didn't take never
+          // starts, and gives its slot back as lost.
+          const journaled = yield* (
             options?.placing?.({
               agent: taken.agent,
               at: taken.at,
@@ -2312,15 +2319,17 @@ export const make = (
             Effect.andThen(start(waiter, taken)),
             Effect.as(true),
             Effect.catchCause(() => Effect.as(finish(waiter.job.id, -1), false)),
-          ),
-        );
+          );
 
-        if (!journaled) return -1;
+          if (!journaled) return -1;
 
-        if (options?.onPlaced !== undefined) yield* options.onPlaced(taken.agent);
-
-        return yield* Deferred.await(taken.exited);
-      }),
+          return yield* restore(
+            (options?.onPlaced?.(taken.agent) ?? Effect.void).pipe(
+              Effect.andThen(Deferred.await(taken.exited)),
+            ),
+          );
+        }),
+      ),
     adopt: (job, placement) =>
       Effect.gen(function* () {
         const p: Placed = { ...placement, exited: Deferred.makeUnsafe<number>(), stopping: false };
@@ -2403,10 +2412,21 @@ export const make = (
         );
       }),
     stop: (job) =>
-      Effect.sync(() => {
+      Effect.suspend(() => {
         const p = placed.get(job);
+        const waiter = waiters.find((w) => w.job.id === job);
 
         if (p !== undefined) stopJob(job, p);
+
+        if (waiter === undefined) return Effect.void;
+        // At once: a cancelled run's jobs end one by one, and one that still waited would get what another left. Its
+        // `run` passes on what it held back, after the stops that come with this one.
+        leave(waiter);
+
+        return Effect.yieldNow.pipe(
+          Effect.andThen(Deferred.succeed(waiter.abandoned, undefined)),
+          Effect.forkDetach,
+        );
       }),
     connect: (auth, agent, socket) => {
       const at = ++arrivals;
