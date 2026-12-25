@@ -175,8 +175,10 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   runs. It takes one only once no such agent is left: from 20 to 24 Dec tasks took six times as long on srv-2
   as on dev-hauke, and tests that take seconds there ran into their timeouts. After 20 minutes, or at
   once for a push to the default branch, it joins the agents' own queue, where an agent keeps room for the
-  job that goes first. Critical work, such as a step a
-  preview or deploy waits for, and a job an agent lost don't wait so. Pull-request
+  job that goes first. An agent that left less than 5 minutes ago still counts, so a job it lost as it restarted
+  waits for it; only its third and last attempt may run on the controller at once. Critical work, such as a step a
+  preview or deploy waits for, doesn't wait so. A task that usually takes 5 minutes or more always does, and for
+  30 minutes after the last agent for it left. Then it runs on the controller, and its log says so. Pull-request
   tasks run on the controller, or on an agent that sandboxes them like it: `--units` starts each job in its
   host's systemd unit of its pool, and on a host without systemd, such as a Mac, `--sandbox <command>` runs
   it through the host's command (`<command> run <pool> <job> <dir> <calder...>`, then `<command> stop <pool>

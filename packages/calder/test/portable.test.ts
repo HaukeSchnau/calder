@@ -469,28 +469,121 @@ describe("a task that may run on another Linux system", () => {
     }),
   );
 
-  it.live("that an agent lost runs again here while that agent stays busy", () =>
+  const lost = { _tag: "Lost", message: "the agent lost the worker" } as const;
+
+  it.live("that an agent lost as it restarted waits for it, though this host has a slot free", () =>
     Effect.gen(function* () {
       let tries = 0;
 
       const { status, jobs, placements } = yield* drive({
+        event: branchPush,
         steps: [task("test", ["aarch64-linux"])],
+        // Gone for a second as its worker is lost.
         agents: () => [
           tries === 0
             ? agent("m1-linux", "aarch64-linux", 1)
-            : { ...agent("m1-linux", "aarch64-linux", 1), running: 1, free: 0 },
+            : { ...agent("m1-linux", "aarch64-linux", 1), connected: false, graced: true, free: 0 },
         ],
-        result: () =>
-          tries++ === 0
-            ? { _tag: "Lost", message: "the worker exited with 1 on the agent without a result" }
-            : undefined,
+        result: () => (tries++ === 0 ? lost : undefined),
       });
 
       expect(status).toBe("passed");
       expect(jobs).toEqual(["test", "test"]);
-      expect(placements.get("test")).toEqual({ remote: false, offload: false, systems: [] });
+      expect(placements.get("test")).toMatchObject({ remote: true, systems: ["aarch64-linux"] });
     }),
   );
+
+  it.live("that agents lost twice may run its last attempt here at once", () =>
+    Effect.gen(function* () {
+      const remote: Array<boolean> = [];
+
+      const { status, placements, lines } = yield* drive({
+        event: branchPush,
+        steps: [task("test", ["aarch64-linux"])],
+        agents: () => [{ ...agent("m1-linux", "aarch64-linux", 1), running: 1, free: 0 }],
+        meanwhile: Effect.void,
+        result: (_step, job) => {
+          remote.push(job.run.mirror.startsWith("http"));
+
+          return remote.length < 3 ? lost : undefined;
+        },
+        seed: insertStep("app-1", "test", { started: 1000, finished: 7000 }),
+        resume: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`update steps set queued_at = ${Date.now() - 21 * 60_000}, status = 'queued' where run_id = 'app-2'`;
+        }),
+      });
+
+      expect(status).toBe("passed");
+      expect(remote).toEqual([true, true, false]);
+      expect(lines.filter((l) => l.startsWith("running on"))).toEqual([
+        "running on test, the controller's host",
+      ]);
+      expect(placements.get("test")?.remote).toBe(false);
+    }),
+  );
+
+  describe("and usually takes long", () => {
+    const usual = insertStep("app-1", "test", { started: 60_000, finished: 11 * 60_000 });
+
+    const left = (minutes: number) => ({
+      ...agent("m1-linux", "aarch64-linux", 1),
+      connected: false,
+      leftAt: Date.now() - minutes * 60_000,
+      free: 0,
+    });
+
+    it.live("waits for an agent that left up to half an hour ago, also a critical one", () =>
+      Effect.gen(function* () {
+        const { placements, lines } = yield* drive({
+          event: branchPush,
+          steps: [{ ...task("test", ["aarch64-linux"]), critical: true }],
+          seed: usual,
+          agents: () => [left(20)],
+        });
+
+        expect(placements.get("test")).toMatchObject({ remote: true, systems: ["aarch64-linux"] });
+        expect(lines.filter((l) => l.includes("may take much longer"))).toEqual([]);
+      }),
+    );
+
+    it.live("runs here once none was around for that long, and says so", () =>
+      Effect.gen(function* () {
+        const { status, placements, lines } = yield* drive({
+          event: branchPush,
+          steps: [task("test", ["aarch64-linux"])],
+          seed: usual,
+          agents: () => [left(31)],
+        });
+
+        expect(status).toBe("passed");
+        expect(placements.get("test")?.remote).toBe(false);
+        expect(lines.filter((l) => l.includes("may take much longer"))).toEqual([
+          expect.stringContaining("than its usual 10 minutes"),
+        ]);
+      }),
+    );
+
+    it.live("stays off this host in its last attempt too", () =>
+      Effect.gen(function* () {
+        const remote: Array<boolean> = [];
+
+        yield* drive({
+          event: branchPush,
+          steps: [task("test", ["aarch64-linux"])],
+          seed: usual,
+          agents: () => [{ ...agent("m1-linux", "aarch64-linux", 1), running: 1, free: 0 }],
+          result: (_step, job) => {
+            remote.push(job.run.mirror.startsWith("http"));
+
+            return remote.length < 3 ? lost : undefined;
+          },
+        });
+
+        expect(remote).toEqual([true, true, true]);
+      }),
+    );
+  });
 
   it.live("of this system alone doesn't wait for a busy agent of it", () =>
     Effect.gen(function* () {

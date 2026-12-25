@@ -459,6 +459,8 @@ export const drive = ({
     const applied: Array<ApplyJob> = [];
     /** The lines the hosts' reconcilers wrote into promotions' steps' logs, as `<run> <step>: <text>`. */
     const logs: Array<string> = [];
+    /** What the steps' own logs say. */
+    const lines: Array<string> = [];
     /** Every command Calder ran, with its arguments. */
     const commands: Array<ReadonlyArray<string>> = [];
 
@@ -907,7 +909,7 @@ export const drive = ({
       }),
       Layer.succeed(Telemetry)({
         exportSpan: () => Effect.void,
-        log: () => Effect.void,
+        log: (record) => Effect.sync(() => void lines.push(record.text)),
         gauge: () => Effect.void,
         histogram: () => Effect.void,
         span: (_parent, _name, _attributes, effect) => effect,
@@ -1217,6 +1219,7 @@ export const drive = ({
       jobs,
       applied,
       logs,
+      lines,
       handed,
       statuses,
       history,
