@@ -214,9 +214,8 @@ let
         description = "Gitea repository as owner/name, or the DID of a repository on `tangled.knot`.";
       };
       defaultBranch = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        description = "Branch whose head schedules and manual runs use, instead of the repository's default.";
+        type = lib.types.str;
+        description = "Branch whose head schedules and manual runs use, and whose runs alone release and get defaultBranchSecrets and the derived placement token.";
       };
       targets = lib.mkOption {
         type = lib.types.nullOr (lib.types.listOf lib.types.str);
@@ -231,7 +230,7 @@ let
       defaultBranchSecrets = lib.mkOption {
         type = lib.types.attrsOf lib.types.str;
         default = { };
-        description = "Secrets only runs of the default branch (its pushes, schedules and manual runs) get, like secrets otherwise. A name in both counts as this one's. Needs defaultBranch.";
+        description = "Secrets only runs of the default branch (its pushes, schedules and manual runs) get, like secrets otherwise. A name in both counts as this one's.";
       };
       largeEvaluations = lib.mkOption {
         type = lib.types.bool;
@@ -620,11 +619,7 @@ in
   config = lib.mkIf cfg.enable {
     # Calder refuses to start otherwise; this fails the build instead of the deploy.
     assertions =
-      lib.mapAttrsToList (name: p: {
-        assertion = p.defaultBranchSecrets == { } || p.defaultBranch != null;
-        message = "services.calder.controller.projects.${name} has defaultBranchSecrets, so it needs defaultBranch";
-      }) cfg.projects
-      ++ map (secret: {
+      map (secret: {
         assertion = cfg.secretFiles ? ${secret};
         message = "services.calder.controller.secretFiles has no file for the secret ${secret}, which projects name";
       }) projectSecrets

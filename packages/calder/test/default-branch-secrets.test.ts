@@ -7,6 +7,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProjectConfig } from "#/controller/Config.ts";
+import { placementToken } from "#/Keys.ts";
 import type { PlannedStep } from "#/Protocol.ts";
 import { drive, step } from "./drive.ts";
 
@@ -54,6 +55,7 @@ const granted = (
   event: Domain.Event,
   steps: ReadonlyArray<PlannedStep>,
   passed: ReadonlyArray<string> = [],
+  drives: Pick<Parameters<typeof drive>[0], "project" | "placementKey"> = { project },
 ) =>
   Effect.gen(function* () {
     const handed = new Map<string, Record<string, string>>();
@@ -61,7 +63,7 @@ const granted = (
     const ran = yield* drive({
       steps,
       event,
-      project,
+      ...drives,
       passed,
       result: (name, job) => {
         handed.set(name, job.secrets);
@@ -154,13 +156,74 @@ describe("a default-branch secret", () => {
       }),
   );
 
-  it("needs the project's default branch configured, which Calder would otherwise guess until Gitea answers", () => {
+  it("needs the project's default branch configured, as every declared project does", () => {
     const decode = Schema.decodeUnknownExit(ProjectConfig);
-    const secrets = { defaultBranchSecrets: { "app-store-connect": "/run/key" } };
-    expect(decode({ repo: "schnau/app", ...secrets })._tag).toBe("Failure");
-    expect(decode({ repo: "schnau/app", defaultBranch: "main", ...secrets })._tag).toBe("Success");
     expect(decode({ repo: "schnau/app", secrets: { cloudflare: "/run/env" } })._tag).toBe(
-      "Success",
+      "Failure",
     );
+    expect(decode({ repo: "schnau/app", defaultBranch: "main" })._tag).toBe("Success");
   });
+});
+
+describe("the placement token Calder derives", () => {
+  const derives = { project, placementKey: "placement-key" };
+  const derived = placementToken("placement-key", "app");
+
+  const preview = {
+    _tag: "PullRequest",
+    number: 5,
+    base: "main",
+    head: "feature",
+    fork: false,
+  } as const;
+
+  it.live("goes to a run of the default branch", () =>
+    Effect.gen(function* () {
+      const { handed } = yield* granted(
+        { _tag: "Push", branch: "main" },
+        [task("placement", ["placement-token"])],
+        [],
+        derives,
+      );
+
+      expect(handed.get("placement")).toEqual({ "placement-token": derived });
+    }),
+  );
+
+  const others: ReadonlyArray<[string, Domain.Event, boolean]> = [
+    ["a push to another branch", { _tag: "Push", branch: "feature" }, false],
+    ["a pull request's preview", preview, true],
+  ];
+
+  it.live.each(others)("is refused to %s", ([, event, previews]) =>
+    Effect.gen(function* () {
+      const { handed, steps } = yield* granted(
+        event,
+        [task("placement", ["placement-token"], previews)],
+        [],
+        derives,
+      );
+
+      expect(handed.has("placement")).toBe(false);
+      expect(steps.get("placement")).toMatchObject({
+        status: "died",
+        error: {
+          message: expect.stringContaining(
+            'the secret "placement-token", which only runs of main get',
+          ),
+        },
+      });
+    }),
+  );
+
+  it.live("gives way to one the project configures, which goes where its other secrets go", () =>
+    Effect.gen(function* () {
+      const { handed } = yield* granted(preview, [task("preview", ["placement-token"], true)], [], {
+        ...derives,
+        project: { secrets: { "placement-token": file("placement-token", "its-own") } },
+      });
+
+      expect(handed.get("preview")).toEqual({ "placement-token": "its-own" });
+    }),
+  );
 });

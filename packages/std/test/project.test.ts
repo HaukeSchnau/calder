@@ -76,18 +76,19 @@ describe("Project.standard", () => {
       expect(plan.get("placement")?.after).toEqual(["artifact", "projectRelease", "qa"]);
       expect(plan.get("promote")?.after).toEqual(["artifact", "projectRelease", "qa", "placement"]);
 
-      // A same-repo pull request plans the placement without deploying it; a fork's doesn't plan.
+      // A pull request neither deploys the placement nor plans it, so it needs none of its secrets.
       const pr = yield* Calder.plan(project, Event.pullRequest({ number: 1 }));
       expect(pr.get("placement")).toBeUndefined();
-      expect(pr.get("placement-plan")?.preview).toBe(true);
+      expect(pr.get("placement-plan")).toBeUndefined();
+      // With `planDeploys` a same-repo pull request plans it; a fork's doesn't.
+      const planning = Project.standard({ flake, checks: [qa], placement, planDeploys: true });
+      const planned = yield* Calder.plan(planning, Event.pullRequest({ number: 1 }));
+      expect(planned.get("placement")).toBeUndefined();
+      expect(planned.get("placement-plan")?.preview).toBe(true);
       expect(
-        (yield* Calder.plan(project, Event.pullRequest({ number: 1, fork: true }))).get(
+        (yield* Calder.plan(planning, Event.pullRequest({ number: 1, fork: true }))).get(
           "placement-plan",
         ),
-      ).toBeUndefined();
-      const optedOut = Project.standard({ flake, checks: [qa], placement, planDeploys: false });
-      expect(
-        (yield* Calder.plan(optedOut, Event.pullRequest({ number: 1 }))).get("placement-plan"),
       ).toBeUndefined();
     }),
   );
@@ -266,7 +267,6 @@ describe("Project.alchemy", () => {
       expect(same.steps.map((s) => s.name).toSorted()).toEqual([
         "artifact",
         "install",
-        "plan-prod",
         "preview",
         "preview-url",
       ]);
@@ -307,14 +307,21 @@ describe("Project.alchemy", () => {
     }),
   );
 
-  it.effect("without previews, pull requests check and plan production", () =>
+  it.effect("without previews, pull requests check, and plan production when asked to", () =>
     Effect.gen(function* () {
       const plan = yield* Calder.plan(
         Project.alchemy({ flake: site, stack }),
         Event.pullRequest({ number: 8 }),
       );
 
-      expect(plan.steps.map((s) => s.name)).toEqual(["artifact", "install", "plan-prod"]);
+      expect(plan.steps.map((s) => s.name)).toEqual(["artifact"]);
+
+      const planning = yield* Calder.plan(
+        Project.alchemy({ flake: site, stack, planDeploys: true }),
+        Event.pullRequest({ number: 8 }),
+      );
+
+      expect(planning.steps.map((s) => s.name)).toEqual(["artifact", "install", "plan-prod"]);
 
       const closed = yield* Calder.plan(
         Project.alchemy({ flake: site, stack }),

@@ -39,7 +39,10 @@ const projects = (files: ReadonlyArray<string>, repos?: ReadonlyArray<Found>) =>
   Projects.layer.pipe(
     Layer.provide([
       gitea(files, repos),
-      config({ owners: ["schnau"], projects: { configured: { repo: "schnau/configured" } } }),
+      config({
+        owners: ["schnau"],
+        projects: { configured: { repo: "schnau/configured", defaultBranch: "main" } },
+      }),
     ]),
   );
 

@@ -38,7 +38,7 @@ system. `release` always builds the controller's system, so listing it is allowe
 `release-<system>` builds the same derivation, and the promotion deploys `release`. Pull requests build them all, and the promotion gives each host the release of the system its
 `/health` reports. A host whose system has none fails the promotion before any host is deployed. The
 binary cache keeps the controller's system's release pinned as `<project>` and another system's as
-`<project>-<system>`. With `placement`, an Alchemy stack with the release's `Fleet.Placement` (`@schnau/fleet`: its hostname, secret bindings and limits on its host, within the grant the host's configuration gives it), the default branch deploys that stack before the promotion. The stack reads the project's token from `FLEET_TOKEN_FILE` when its `secrets` map it to `placement-token`, which Calder derives for every project when the controller has a `placementKeyFile`. `afterDeploy` adds steps that run after the release is live. With `planDeploys: true`, a same-repo pull request also runs `placement-plan`, `alchemy plan` of the placement's production stage, which changes nothing, so a pull request whose deploy can't work fails before it merges; `Environments.project` and `Project.alchemy` take it too and plan each stage that pushes to the default branch deploy (`plan-<stage>`). It is off by default while Alchemy's state store fails every plan. A pipeline beyond
+`<project>-<system>`. With `placement`, an Alchemy stack with the release's `Fleet.Placement` (`@schnau/fleet`: its hostname, secret bindings and limits on its host, within the grant the host's configuration gives it), the default branch deploys that stack before the promotion. The stack reads the project's token from `FLEET_TOKEN_FILE` when its `secrets` map it to `placement-token`, which Calder derives for every project when the controller has a `placementKeyFile` and gives only to runs of the default branch. `afterDeploy` adds steps that run after the release is live. With `planDeploys: true`, a same-repo pull request also runs `placement-plan`, `alchemy plan` of the placement's production stage, which changes nothing, so a pull request whose deploy can't work fails before it merges; `Environments.project` and `Project.alchemy` take it too and plan each stage that pushes to the default branch deploy (`plan-<stage>`). It is off by default, since the plan reads the secrets the deploy reads, and a pull request's run would have to get them too: a placement's plan needs a `placement-token` in the project's own `secrets`. A pipeline beyond
 that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci/std` `Project.ts`).
 
 - **build** (`Nix.build`): a derivation of the repository's flake. Its value is the output path.
@@ -219,8 +219,8 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   restart cancels an unfinished one whose commit isn't, and a rerun of one is refused. An unfinished one that
   Gitea can't vouch for within 2 minutes of a restart starts nothing new until Gitea does, while the workers
   it had running finish, and a "no" then cancels it. A repository Calder
-  enrols by itself takes its default branch from Gitea, not from the webhook. A project with them names its `defaultBranch`,
-  since Calder otherwise takes it to be `main` until Gitea told it. The worker replaces the job's secrets and its token
+  enrols by itself takes its default branch from Gitea, not from the webhook. One the configuration declares names its
+  `defaultBranch`, which its releases go by too. The worker replaces the job's secrets and its token
   with `***` in what leaves it, also where JSON, a URL, a form or base64 encodes them: logs, test messages,
   pull-request comments and why a step failed or was skipped. A secret counts from 4
   characters. Of one with several, such as a dotenv file, a key or a service account's JSON, each line,
@@ -238,7 +238,7 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   holds the project's lease of that name instead, `<project>#<name>`, with the same rules, for a deploy that
   neither waits for the project's others nor holds them up, such as an app store build. `artifacts: { ENV: step }` names store paths a task
   deploys: it waits for those steps, gets each path in its variable, and holding the lease publishes them
-  to the binary cache first, outside a pull request each pinned as `<project>-<step>-<variable>`, and
+  to the binary cache first, in the default branch's runs each pinned as `<project>-<step>-<variable>`, and
   looks at the head once more. Publishing signs what this host's store holds, so a path the step reused from
   the binary cache, such as one this store lost to its nightly collection, comes back from there first and
   stays until the run ends; one neither has fails the step, saying so. A promotion's release does the same.

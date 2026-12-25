@@ -84,7 +84,7 @@ const start = <A, E>(
       gitea: { url: `file://${options.gitea ?? "/forge"}`, tokenFile: "", webhookSecretFile: "" },
       projects: {
         app: { repo: options.repo, defaultBranch: "main" },
-        other: { repo: "schnau/other" as const },
+        other: { repo: "schnau/other" as const, defaultBranch: "main" },
       },
     };
 

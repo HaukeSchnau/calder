@@ -5783,7 +5783,15 @@ export const layerCore = Layer.effectContext(
       const own = (map: { readonly [name: string]: string } | undefined, name: string) =>
         map !== undefined && Object.hasOwn(map, name) ? map[name] : undefined;
 
-      const only = names.filter((name) => own(project?.defaultBranchSecrets, name) !== undefined);
+      /** Calder's own placement token, which a project that configures the secret itself doesn't get. */
+      const derived = (name: string) =>
+        name === "placement-token" &&
+        config.placementKey !== null &&
+        own(project?.secrets, name) === undefined;
+
+      const only = names.filter(
+        (name) => own(project?.defaultBranchSecrets, name) !== undefined || derived(name),
+      );
 
       if (
         project !== undefined &&
@@ -5808,7 +5816,7 @@ export const layerCore = Layer.effectContext(
 
             if (file !== undefined) return [[name, readFileSync(file, "utf8")]];
 
-            if (name === "placement-token" && config.placementKey !== null)
+            if (project !== undefined && name === "placement-token" && config.placementKey !== null)
               return [[name, placementToken(config.placementKey, run.project)]];
 
             return [];
