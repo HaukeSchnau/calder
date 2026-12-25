@@ -67,6 +67,8 @@ interface Connection {
   live: { sample: HostMemory.Live | null; at: number } | null;
   /** Builds of its platform it runs at once, beside `slots` (`calder agent --builds`). */
   readonly builds: number;
+  /** Build evaluations it runs at once beside `slots` (`calder agent --evaluations`); with 0 they take slots. */
+  readonly evaluations: number;
   /** Why its host admits no job now (`calder agent --admission`), or null: it then takes only deploys. */
   refusing: string | null;
   /** Why its host takes no new Nix builds now (`calder agent --build-min-free`), or null: other jobs still run there. */
@@ -332,6 +334,11 @@ export interface Reservations {
   }>;
   /** The waiting job it keeps room for against the jobs behind it (`drainFor`), or null. */
   readonly drain: { readonly job: string; readonly bytes: number } | null;
+  /** The slots its jobs take, of those it has, and apart from them its evaluations', where they have their own. */
+  readonly slots: { readonly taken: number; readonly of: number };
+  readonly evaluations: { readonly taken: number; readonly of: number } | null;
+  /** Whether its host stalls on memory, which keeps jobs from starting beside others however much is free. */
+  readonly stalls: boolean;
 }
 
 /**
@@ -575,6 +582,7 @@ export class Agents extends Context.Service<
         readonly reach?: number | null;
         readonly room?: HostMemory.Live | null;
         readonly builds?: number;
+        readonly evaluations?: number;
         readonly refusing?: string | null;
         readonly refusingBuilds?: string | null;
         readonly allowsReservedBuilds?: boolean;
@@ -748,6 +756,7 @@ export const make = (
       readonly host: string | null;
       readonly live: boolean;
       readonly builds: number;
+      readonly evaluations: number;
       refusing: string | null;
       refusingBuilds: string | null;
       allowsReservedBuilds: boolean;
@@ -924,6 +933,25 @@ export const make = (
 
   /** The jobs that take the agent's slots: all but deploys and builds. */
   const slotted = (agent: string) => on(agent).filter((p) => !p.deploy && !p.build);
+
+  /** Those in its `slots`, so without evaluations where they have slots of their own. */
+  const inSlots = (c: Pick<Connection, "name" | "evaluations">) =>
+    slotted(c.name).filter((p) => c.evaluations === 0 || !p.evaluation);
+
+  /**
+   * How many evaluations, or other jobs, the agent has slots free for. An evaluation holds memory for minutes and
+   * one or two cores: on 25 Dec three of them held three of dev-hauke's four slots at 13 of 24 load, while steps of
+   * seconds waited for 26 minutes.
+   */
+  const slotsLeft = (
+    c: Pick<Connection, "name" | "slots" | "evaluations">,
+    evaluation: boolean,
+  ) => {
+    // One that offers no slots takes no evaluations either, as while its host's memory gate closes it.
+    if (!evaluation || c.evaluations === 0 || c.slots === 0) return c.slots - inSlots(c).length;
+
+    return c.evaluations - (slotted(c.name).length - inSlots(c).length);
+  };
 
   /**
    * The lowest slot in `dir` that none of the agent's placed jobs holds, a stopping one's included, whose
@@ -1538,7 +1566,7 @@ export const make = (
     return (
       runsKind(c, waiter) &&
       c.compatibility === version &&
-      slotted(c.name).length < c.slots &&
+      slotsLeft(c, waiter.evaluation) > 0 &&
       // A hold stops background evaluations no memory counts beside it whatever it waits for
       // (`grantHolds`), so none starts there while one is held or waits.
       (!waiter.evaluation ||
@@ -1632,9 +1660,7 @@ export const make = (
 
     if (fit.length === 0) return "agent";
 
-    return w.build === null && fit.some((c) => slotted(c.name).length < c.slots)
-      ? "memory"
-      : "slot";
+    return w.build === null && fit.some((c) => slotsLeft(c, w.evaluation) > 0) ? "memory" : "slot";
   };
 
   /**
@@ -1651,6 +1677,20 @@ export const make = (
 
       return w.onWaiting(why);
     });
+
+  const retelling = Semaphore.makeUnsafe(1);
+
+  /**
+   * Tells all jobs of an agent that came or left for good, in its own fiber: up to 150 wait, each a database
+   * write. One pass at a time, so an older reason never lands after a newer one.
+   */
+  const retellAll = Effect.suspend(() =>
+    Effect.forEach(
+      waiters.filter((w) => w.host === null),
+      retell,
+      { discard: true },
+    ),
+  ).pipe(retelling.withPermits(1), Effect.forkDetach);
 
   const assign = Effect.gen(function* () {
     // Read once, so nothing runs between seeing an agent's room and taking it.
@@ -1803,6 +1843,7 @@ export const make = (
           if (!deploys && graced.delete(agent)) {
             yield* unbuildable;
             yield* assign;
+            yield* retellAll;
           }
         });
 
@@ -1826,7 +1867,8 @@ export const make = (
     [...seen].flatMap(([name, a]) =>
       !of(a)
         ? []
-        : !connections.has(name)
+        : // Not while it may just be reconnecting, as agents do many times an hour: each change is told to every job.
+          !connections.has(name) && !graced.has(name)
           ? sleepers.some((s) => s.name === name)
             ? []
             : [`${name} is away`]
@@ -1838,8 +1880,8 @@ export const make = (
     );
 
   /**
-   * What a waiting job waits for: an agent of a system it may run on, how the wakes of those systems'
-   * sleepers went, and their agents that take nothing; an evaluation, an agent with room for it, the holds
+   * What a waiting job waits for: the agents that may take it, or one of a system it may run on, how the
+   * wakes of those systems' sleepers went, and their agents that take nothing; an evaluation, an agent with room for it, the holds
    * that keep it from one, and the agents that evaluate but take nothing.
    */
   const reason = (w: Waiter) => {
@@ -1866,8 +1908,14 @@ export const make = (
         ? ""
         : ` with room for its ${gib(w.memory)}`;
 
+    // Named where some are there: "an agent of aarch64-linux" sent people looking for a missing machine.
+    const whole = holders(w);
+    const names = whole.length > 0 ? whole : ofKind(w, false);
+
     return [
-      `an agent of ${systems.join(" or ")}${able} to take it${first}`,
+      names.length === 0
+        ? `an agent of ${systems.join(" or ")}${able} to take it${first}`
+        : `a slot of ${names.join(" or ")}${able}`,
       ...sleepers.flatMap((s) => {
         const wake = wakes.get(s.name);
 
@@ -2331,6 +2379,7 @@ export const make = (
               const each = bytes(agent.each);
               const host = agent.host ?? null;
               const builds = Math.max(0, agent.builds ?? 0);
+              const evaluations = evaluating ? Math.max(0, agent.evaluations ?? 0) : 0;
               const refusing = agent.refusing ?? null;
               const refusingBuilds = agent.refusingBuilds ?? null;
 
@@ -2360,6 +2409,7 @@ export const make = (
                 host,
                 live,
                 builds,
+                evaluations,
                 refusing,
                 refusingBuilds,
                 allowsReservedBuilds,
@@ -2400,6 +2450,7 @@ export const make = (
                 host,
                 live: live !== null,
                 builds,
+                evaluations,
                 refusing,
                 refusingBuilds,
                 allowsReservedBuilds,
@@ -2431,7 +2482,9 @@ export const make = (
 
               yield* Effect.logInfo(
                 `agent ${auth.name} (${agent.platform}, ${agent.slots} slots${memory === null ? "" : ` in ${gib(memory)}`}${evaluator ? ", evaluations only" : portableOnly ? ", other systems' tasks only" : ""}${
-                  evaluating ? ", evaluates" : ""
+                  evaluating
+                    ? `, evaluates${evaluations === 0 ? "" : ` ${evaluations} at once`}`
+                    : ""
                 }${builds === 0 ? "" : `, ${builds} builds`}${pools.some(sandboxed) ? ", pull requests sandboxed" : ""}${
                   deploys === null ? "" : `, deploys ${deploys}`
                 }) connected${connection.refusing === null ? "" : `; its host admits no jobs: ${connection.refusing}`}${
@@ -2496,6 +2549,8 @@ export const make = (
                     yield* Effect.forkDetach(assign);
                 }),
               );
+
+              yield* retellAll;
 
               // After the finalizer, so an agent that drops while this writes still leaves.
               if (onNewestSocket)
@@ -2611,9 +2666,8 @@ export const make = (
       const drain = drained();
 
       return [...seen].map(([name, a]) => {
-        const { allowsReservedBuilds: _, ...summary } = a;
+        const { allowsReservedBuilds: _, evaluations: __, ...summary } = a;
         const jobs = on(name);
-        const slots = slotted(name);
 
         const taking =
           connections.has(name) &&
@@ -2625,11 +2679,12 @@ export const make = (
           name,
           ...summary,
           leftAt: connections.has(name) ? null : (leftAt.get(name) ?? null),
-          running: jobs.length,
+          // As its `slots` count them: evaluations beside them don't.
+          running: a.evaluations === 0 ? jobs.length : jobs.filter((p) => !p.evaluation).length,
           connected: connections.has(name),
           graced: graced.has(name),
           current: a.compatibility === version,
-          free: taking ? Math.max(0, a.slots - slots.length) : 0,
+          free: taking ? Math.max(0, slotsLeft({ ...a, name }, false)) : 0,
           freeBuilds:
             taking && a.refusingBuilds === null ? Math.max(0, a.builds - building(name)) : 0,
           // As `fits` sees it: what the waiting holds and the oldest waiting job keep is no job's room.
@@ -2660,6 +2715,12 @@ export const make = (
             .filter((h) => h.agent === c.name && holdSize(h) > 0)
             .map((h) => ({ label: h.label, bytes: holdSize(h), granted: since(h) !== null })),
           drain: drain?.agent === c.name ? { job: drain.job, bytes: drain.bytes } : null,
+          slots: { taken: inSlots(c).length, of: c.slots },
+          evaluations:
+            c.evaluations === 0
+              ? null
+              : { taken: slotted(c.name).length - inSlots(c).length, of: c.evaluations },
+          stalls: (sampleOf(c, now)?.pressure ?? 0) >= HostMemory.pressureLimit,
         }));
     }),
     evaluating: (pool) => Effect.map(Clock.currentTimeMillis, (now) => evaluatorAround(now, pool)),

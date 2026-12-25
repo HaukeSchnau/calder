@@ -45,6 +45,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   Builds for another system than the controller's, which Nix sends to remote builders, take build
   slots of their own per system, as many per builder host of it (`/etc/nix/machines`) as the
   controller has, so a remote builder that admits nothing stalls only its system's builds.
+  An agent with `--evaluations n` runs up to `n` build evaluations beside its `--slots`, each only while its host's memory has
+  room for it; without it they take slots. An evaluation holds up to 5.25 GiB for minutes and one or two cores: on 25 Dec
+  three of them held three of dev-hauke's four slots, while steps of seconds waited for 26 minutes.
   An agent with `--builds n` builds too: up to `n` builds of its platform at once, beside its `--slots`,
   since its host's Nix daemon builds them outside the jobs' units and `--memory`. A build of another
   system than the controller's waits for such an agent while one that takes its run's pool is connected,
@@ -953,7 +956,7 @@ calder worker <job>                    # started by the controller in a systemd 
 calder agent --url <controller> --token-file <f> --name <n> --workspaces <dir> [--slots n] [--admission cmd]
   [--memory <bytes> [--each <bytes>]]  # takes a job only while its expected peak fits beside the running jobs'
   [--headroom <bytes> [--reach <bytes>]]  # by the host's free memory instead, in uncapped units
-  [--evaluation-store <store>]       # also evaluates builds for the controller, pushing to its store
+  [--evaluation-store <store>] [--evaluations <n>]       # also evaluates builds for the controller, pushing to its store
   [--evaluator <store>]              # with --evaluator, evaluates builds for the controller instead
   [--units <dir> [--sandbox <cmd>] [--pools pr,trusted]]  # also pull requests' jobs, sandboxed
   [--deploys <host> --switch <cmd>]  # also this host's deploys (Deploy.host); --slots 0 only deploys

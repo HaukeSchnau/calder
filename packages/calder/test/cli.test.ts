@@ -709,4 +709,51 @@ describe("a run's status for people", () => {
       ),
     ).toBe("running: waits for mbp (offline since at least 10 Dec 21:30); nothing else failed");
   });
+
+  it("says what fills an agent, and that its host's stalls keep jobs from starting", () => {
+    const line = {
+      agent: "dev-hauke-tasks",
+      live: true,
+      free: 23.4 * 1024 ** 3,
+      by: [{ what: "fleet-3933 evaluation", bytes: 5 * 1024 ** 3 }],
+      waiting: [],
+    };
+
+    expect(Cli.reservationLine(line)).toBe(
+      "dev-hauke-tasks's jobs: 23.4 GiB free on its host past its headroom, 5.0 GiB reserved by fleet-3933 evaluation 5.0 GiB",
+    );
+    expect(
+      Cli.reservationLine({
+        ...line,
+        slots: { taken: 0, of: 4 },
+        evaluations: { taken: 1, of: 3 },
+        stalls: true,
+      }),
+    ).toBe(
+      "dev-hauke-tasks's jobs: 0 of 4 slots taken, 1 of 3 evaluations, 23.4 GiB free on its host past its headroom, 5.0 GiB reserved by fleet-3933 evaluation 5.0 GiB; starts no job beside others while its host stalls on memory",
+    );
+  });
+
+  it("shows the agents a run's steps wait for", () => {
+    const all = ["dev", "dev-hauke-tasks", "tower"].map((agent) => ({
+      agent,
+      live: true,
+      free: 0,
+      by: [],
+      waiting: [],
+    }));
+
+    const shown = (...waits: ReadonlyArray<string>) => Cli.awaited(waits, all).map((r) => r.agent);
+
+    expect(shown("a slot of dev-hauke-tasks or tower with room for its 3.8 GiB")).toEqual([
+      "dev-hauke-tasks",
+      "tower",
+    ]);
+    expect(shown("a slot of tower; waking dev")).toEqual(["tower"]);
+    expect(shown("an agent with room to evaluate it")).toHaveLength(3);
+    expect(
+      shown("a task slot: none for it while an agent of x86_64-linux may take it"),
+    ).toHaveLength(3);
+    expect(["a task slot: 2 of 2 busy", "setup install", ""].filter(Cli.waitsForAgent)).toEqual([]);
+  });
 });

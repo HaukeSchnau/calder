@@ -39,6 +39,7 @@ const connect = (
     reach = null,
     room = null,
     builds,
+    evaluations,
     refusing = null,
     refusingBuilds = null,
     allowsReservedBuilds,
@@ -46,6 +47,7 @@ const connect = (
   }: {
     records?: boolean;
     builds?: number;
+    evaluations?: number;
     refusing?: string | null;
     refusingBuilds?: string | null;
     allowsReservedBuilds?: boolean;
@@ -93,6 +95,7 @@ const connect = (
           reach,
           room,
           ...(builds === undefined ? {} : { builds }),
+          ...(evaluations === undefined ? {} : { evaluations }),
           refusing,
           refusingBuilds,
           ...(allowsReservedBuilds === undefined ? {} : { allowsReservedBuilds }),
@@ -460,7 +463,7 @@ describe("Agents", () => {
 
         const b = yield* waitFor(agents, "b");
         expect(woken.count).toBe(1);
-        expect(b.reasons.at(-1)).toBe(waking);
+        expect(b.reasons.at(-1)).toBe("a slot of srv-x; waking tower");
       }),
   );
 
@@ -2613,6 +2616,134 @@ describe("an agent with memory", () => {
       }),
   );
 
+  it.effect("runs evaluations beside its slots, as many as it says, and none in them", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+
+      const dev = yield* connect(agents, {
+        name: "dev",
+        platform: "x86_64-linux",
+        evaluates: true,
+        slots: 1,
+        evaluations: 2,
+        memory: 32 * GiB,
+      });
+
+      const run = (id: string, evaluation: boolean) =>
+        Effect.forkChild(
+          agents.run({ id, token: id }, "x86_64-linux", { evaluation, memory: 1 * GiB }),
+        ).pipe(Effect.andThen(ticks));
+
+      const started = () => dev.orders.flatMap((o) => (o._tag === "Start" ? [o.job] : []));
+
+      for (const id of ["e1", "e2", "e3"]) yield* run(id, true);
+      yield* run("t1", false);
+      yield* run("t2", false);
+      expect(started()).toEqual(["e1", "e2", "t1"]);
+      expect(agents.usage().find((a) => a.name === "dev")?.free).toBe(0);
+      expect(yield* agents.reservations).toMatchObject([
+        { agent: "dev", slots: { taken: 1, of: 1 }, evaluations: { taken: 2, of: 2 } },
+      ]);
+
+      // A slot that frees goes to a task, though an evaluation waits, and an evaluation's to it.
+      yield* agents.exited(auth("dev"), "t1", 0);
+      yield* ticks;
+      expect(started()).toEqual(["e1", "e2", "t1", "t2"]);
+      yield* agents.exited(auth("dev"), "e1", 0);
+      yield* ticks;
+      expect(started()).toEqual(["e1", "e2", "t1", "t2", "e3"]);
+    }),
+  );
+
+  it.effect("offers no evaluation slots without slots, and counts none as a job in its slots", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      const on = { platform: "x86_64-linux", evaluates: true, evaluations: 2 };
+      const shut = yield* connect(agents, { ...on, name: "shut", slots: 0 });
+
+      const run = (id: string) =>
+        Effect.forkChild(agents.run({ id, token: id }, "x86_64-linux", { evaluation: true })).pipe(
+          Effect.andThen(ticks),
+        );
+
+      yield* run("e1");
+      expect(shut.orders).toEqual([]);
+      const dev = yield* connect(agents, { ...on, name: "dev", slots: 4 });
+      expect(dev.orders).toHaveLength(1);
+      expect(agents.usage().find((a) => a.name === "dev")).toMatchObject({ running: 0, free: 4 });
+      // One that offers no slots still counts right.
+      yield* connect(agents, { ...on, name: "gate", slots: 0, memory: GiB });
+      expect((yield* agents.reservations).find((r) => r.agent === "gate")).toMatchObject({
+        slots: { taken: 0, of: 0 },
+        evaluations: { taken: 0, of: 2 },
+      });
+      // An agent that doesn't evaluate has none.
+      yield* connect(agents, { ...on, name: "other", evaluates: false, slots: 1, memory: GiB });
+      expect((yield* agents.reservations).find((r) => r.agent === "other")?.evaluations).toBeNull();
+    }),
+  );
+
+  it.effect(
+    "names the agents a job waits for through a short absence, and says when none is left",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        // Without `memory`, as m1's.
+        const mac = yield* connect(agents, { name: "m1", slots: 1 });
+        const reasons: Array<string> = [];
+        yield* Effect.forkChild(agents.run({ id: "busy", token: "b" }, "aarch64-darwin", {}));
+        yield* ticks;
+        yield* Effect.forkChild(
+          agents.run({ id: "job", token: "j" }, "aarch64-darwin", {
+            memory: 2 * GiB,
+            onWaiting: (reason) => Effect.sync(() => void reasons.push(reason)),
+          }),
+        );
+        yield* ticks;
+        yield* Fiber.interrupt(mac.fiber);
+        yield* later("1 minute");
+        expect(reasons).toEqual(["a slot of m1 with room for its 2.0 GiB"]);
+        yield* later("5 minutes");
+        expect(reasons.slice(1)).toEqual([
+          "an agent of aarch64-darwin with room for its 2.0 GiB to take it; m1 is away",
+        ]);
+
+        // One that refuses jobs says why through a short absence too, and nothing is told twice.
+        const m2 = yield* connect(agents, { name: "m2", slots: 1, refusing: "overheated" });
+        yield* later("1 minute");
+        const told = reasons.length;
+        expect(reasons.at(-1)).toContain("m2's host admits no jobs: overheated");
+        yield* Fiber.interrupt(m2.fiber);
+        yield* connect(agents, { name: "other", platform: "x86_64-linux" });
+        yield* later("1 minute");
+        expect(reasons).toHaveLength(told);
+      }),
+  );
+
+  it.effect("says that its host's stalls keep jobs from starting, however much is free", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+
+      const dev = yield* connect(agents, {
+        name: "dev",
+        platform: "x86_64-linux",
+        slots: 4,
+        memory: 32 * GiB,
+        headroom: 8 * GiB,
+        room: { free: 23 * GiB, pressure: 34 },
+      });
+
+      for (const id of ["a", "b"])
+        yield* Effect.forkChild(
+          agents.run({ id, token: id }, "x86_64-linux", { memory: 2 * GiB }),
+        ).pipe(Effect.andThen(ticks));
+      expect(dev.orders).toHaveLength(1);
+      expect(yield* agents.reservations).toMatchObject([
+        { slots: { taken: 1, of: 4 }, evaluations: null, stalls: true },
+      ]);
+    }),
+  );
+
   it.effect("a task of several systems says whose agents it waits for, and the room it needs", () =>
     Effect.gen(function* () {
       const agents = Agents.make("key", 1);
@@ -2643,9 +2774,7 @@ describe("an agent with memory", () => {
       );
 
       yield* ticks;
-      expect(reasons).toEqual([
-        "an agent of aarch64-linux or x86_64-linux with room for its 4.0 GiB to take it",
-      ]);
+      expect(reasons).toEqual(["a slot of dev-hauke-tasks with room for its 4.0 GiB"]);
     }),
   );
 
@@ -2671,9 +2800,7 @@ describe("an agent with memory", () => {
 
         yield* ticks;
         expect(small.orders).toEqual([]);
-        expect(reasons).toEqual([
-          "an agent of aarch64-darwin with room for its 6.0 GiB to take it",
-        ]);
+        expect(reasons).toEqual(["a slot of large with room for its 6.0 GiB"]);
 
         // A job that queued after it would fit beside `busy`, but the large agent keeps its room for `big`.
         yield* Effect.forkChild(
@@ -3289,6 +3416,9 @@ describe("an agent that admits by its host's memory", () => {
           jobs: [{ job: "a", bytes: 4 * GiB }],
           holds: [],
           drain: { job: "b", bytes: 5 * GiB },
+          slots: { taken: 1, of: 4 },
+          evaluations: null,
+          stalls: false,
         },
       ]);
 
@@ -3962,6 +4092,44 @@ describe("a hold on an agent's memory", () => {
         });
 
         expect(started(elsewhere.orders)).toEqual(["a"]);
+      }),
+  );
+
+  it.effect(
+    "tells a job of agents that connect together one reason at a time, the newest last",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const gate = yield* Deferred.make<void>();
+        const written: Array<string> = [];
+
+        // Each agent's only slot goes to one of these.
+        for (const id of ["first", "second"])
+          yield* Effect.forkChild(agents.run({ id, token: id }, "x86_64-linux"));
+
+        yield* Effect.forkChild(
+          agents.run({ id: "waits", token: "waits" }, "x86_64-linux", {
+            onWaiting: (reason) =>
+              Effect.gen(function* () {
+                // The first agent's write is slow, so the second agent connects meanwhile.
+                if (reason.includes("a1") && !reason.includes("a2")) yield* Deferred.await(gate);
+
+                written.push(reason);
+              }),
+          }),
+        );
+        yield* ticks;
+
+        yield* connect(agents, { name: "a1", platform: "x86_64-linux" });
+        yield* connect(agents, { name: "a2", platform: "x86_64-linux" });
+        yield* Deferred.succeed(gate, undefined);
+        yield* ticks;
+
+        expect(written).toEqual([
+          "an agent of x86_64-linux to take it",
+          "a slot of a1",
+          "a slot of a1 or a2",
+        ]);
       }),
   );
 
