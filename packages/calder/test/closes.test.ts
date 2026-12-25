@@ -124,6 +124,7 @@ const world = (
                     sha: `sha-${p.number}`,
                     fork: false,
                     offered: true,
+                    draft: false,
                   })),
               ),
             closedPulls: (_repo, since) =>

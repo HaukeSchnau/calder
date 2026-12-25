@@ -5,6 +5,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import { readlinkSync } from "node:fs";
 import * as Exec from "#/Exec.ts";
@@ -24,7 +25,7 @@ import * as Rows from "./Rows.ts";
 import type { Regenerated } from "#/Protocol.ts";
 import { Runs } from "./Workflow.ts";
 
-export type MergeStatus = "waiting" | "updating" | "dropped" | "merged" | "failed" | "closed";
+export type MergeStatus = Domain.MergeRequest["status"];
 
 export interface MergeRequest {
   readonly project: string;
@@ -51,7 +52,8 @@ export interface MergeRequest {
  * pull request, until a rerun of it or the run of a new push passes. A head that conflicts with its base is
  * dropped, with one comment naming the files, until a push moves it, or `calder merge` finds the conflict
  * gone. A refused merge ends the request with a comment, and so does a change of the pull request's base: it
- * merges only into the one it had when it was requested. Any other error, such as a branch or repository
+ * merges only into the one it had when it was requested. So does a pull request that becomes a draft, and
+ * `cancel` takes a request back; a train that has the pull request then runs again without it. Any other error, such as a branch or repository
  * that is gone, ends only that request, with a comment, and the queue goes on.
  */
 export class MergeRefused extends Schema.TaggedError<MergeRefused>("calder/MergeRefused")(
@@ -66,6 +68,11 @@ export class Merges extends Context.Service<
       project: string,
       pr: number,
     ) => Effect.Effect<Domain.MergeRequested, MergeRefused>;
+    /**
+     * Ends a request, with a comment, and leaves the pull request's runs alone. Refused once it ended or its
+     * head landed; after this returns, Calder merges it only when asked again.
+     */
+    readonly cancel: (project: string, pr: number) => Effect.Effect<MergeRequest, MergeRefused>;
     readonly list: (project: string) => Effect.Effect<ReadonlyArray<MergeRequest>>;
     readonly queue: (project: string) => Effect.Effect<Domain.MergeQueue>;
   }
@@ -155,10 +162,45 @@ export const layer = Layer.effect(Merges)(
       if (made !== undefined) making.set(key, { ...made, ...at });
     };
 
-    /** A request that already ended keeps its outcome. */
+    /**
+     * Sets a request's outcome, or says false for one that already ended, which keeps its own: nobody hears
+     * more of a request that was taken back.
+     */
     const settle = (row: Row, status: MergeStatus, message: string | null) =>
       db(sql`update merges set status = ${status}, message = ${message}
-      where project = ${row.project} and pr = ${row.pr} and status in ('waiting', 'updating', 'dropped')`);
+      where project = ${row.project} and pr = ${row.pr} and status in ('waiting', 'updating', 'dropped')
+      returning pr`).pipe(Effect.map((rows) => rows.length > 0));
+
+    /** Held by what moves a branch for a request, so that `cancel` ends the request before or after it, not during. */
+    const landing = Semaphore.makeUnsafe(1);
+
+    /** Whether every one of these pull requests still has an open request. */
+    const asked = (project: string, prs: ReadonlyArray<number>) =>
+      db(sql<{ pr: number }>`select pr from merges
+        where project = ${project} and status in ('waiting', 'updating', 'dropped')`).pipe(
+        Effect.map((rows) => prs.every((pr) => rows.some((row) => row.pr === pr))),
+      );
+
+    /** Whether these pull requests are still to merge as they are: requested, and open on the base at these heads. */
+    const stand = (project: string, repo: Repo, base: string, heads: ReadonlyArray<TrainHead>) =>
+      Effect.gen(function* () {
+        const now = yield* Effect.forEach(heads, (h) => pulls.get(repo, h.pr));
+
+        return (
+          (yield* asked(
+            project,
+            heads.map((h) => h.pr),
+          )) &&
+          now.every(
+            (pull, i) =>
+              pull.state === "open" &&
+              !pull.draft &&
+              pull.base === base &&
+              pull.sha === heads[i]!.sha &&
+              barred(pull) === undefined,
+          )
+        );
+      });
 
     const contains = (project: string, ancestor: string, head: string) =>
       Exec.exec([
@@ -221,8 +263,7 @@ export const layer = Layer.effect(Merges)(
 
         const fail = (message: string) =>
           Effect.gen(function* () {
-            yield* settle(row, "failed", message);
-            yield* tellFailed(repo, row.pr, message);
+            if (yield* settle(row, "failed", message)) yield* tellFailed(repo, row.pr, message);
 
             return null;
           });
@@ -231,6 +272,11 @@ export const layer = Layer.effect(Merges)(
         if (pull.base !== row.base)
           return yield* fail(
             `its base changed from ${row.base} to ${pull.base} since it was requested; \`calder merge ${row.project} ${row.pr}\` merges it into ${pull.base}`,
+          );
+
+        if (pull.draft)
+          return yield* fail(
+            `it became a draft; once it is ready, \`calder merge ${row.project} ${row.pr}\` merges it`,
           );
 
         if (row.aside === pull.sha) return null;
@@ -258,9 +304,8 @@ export const layer = Layer.effect(Merges)(
           const held = `its run ${run.id} ${run.status}; Calder merges this once a rerun of it or a run of a new push passes`;
 
           if (row.message === held && row.status === "waiting") return null;
-          yield* settle(row, "waiting", held);
 
-          if (row.message !== held)
+          if ((yield* settle(row, "waiting", held)) && row.message !== held)
             yield* pulls.comment(repo, row.pr, `Calder didn't merge this yet: ${held}.`, null);
 
           return null;
@@ -283,9 +328,8 @@ export const layer = Layer.effect(Merges)(
           const held = `its head ${pull.sha.slice(0, 12)} has no .calder/ci.ts, so no run checks it; Calder merges this once a push brings one`;
 
           if (row.message === held && row.status === "waiting") return null;
-          yield* settle(row, "waiting", held);
 
-          if (row.message !== held)
+          if ((yield* settle(row, "waiting", held)) && row.message !== held)
             yield* pulls
               .comment(repo, row.pr, `Calder didn't merge this yet: ${held}.`, null)
               .pipe(Effect.catchCause((cause) => Effect.logWarning("commenting failed", cause)));
@@ -313,13 +357,23 @@ export const layer = Layer.effect(Merges)(
 
         if (pending) return row.status === "updating" ? { holds, run: run?.id ?? null } : null;
 
-        const merged = yield* pulls
-          .land(repo, pull)
-          .pipe(Effect.catch((refused) => Effect.succeed({ refused })));
+        const merged = yield* landing.withPermits(1)(
+          Effect.gen(function* () {
+            // Taken back since this tick read it.
+            if (!(yield* asked(row.project, [row.pr]))) return false;
+
+            return yield* pulls
+              .land(repo, pull)
+              .pipe(Effect.catch((refused) => Effect.succeed({ refused })));
+          }),
+        );
 
         if (typeof merged === "object") return yield* fail(merged.refused);
 
-        return merged ? yield* landed(row, repo, pull) : null;
+        if (merged) return yield* landed(row, repo, pull);
+
+        // Not yet: an update keeps its base, or the others would merge first and make it stale.
+        return row.status === "updating" ? { holds, run: run?.id ?? null } : null;
       });
 
     /**
@@ -478,9 +532,12 @@ export const layer = Layer.effect(Merges)(
       Effect.gen(function* () {
         const { row, repo } = stale;
         const message = dropped(row.base, conflicts);
-        yield* db(sql`update merges set status = 'dropped', aside = ${stale.head.sha},
+
+        const open = yield* db(sql`update merges set status = 'dropped', aside = ${stale.head.sha},
           conflicts = ${JSON.stringify(conflicts)}, message = ${message}
-        where project = ${row.project} and pr = ${row.pr} and status in ('waiting', 'updating')`);
+        where project = ${row.project} and pr = ${row.pr} and status in ('waiting', 'updating') returning pr`);
+
+        if (open.length === 0) return;
         yield* pulls.comment(
           repo,
           row.pr,
@@ -500,8 +557,7 @@ export const layer = Layer.effect(Merges)(
 
         const fail = (message: string) =>
           Effect.gen(function* () {
-            yield* settle(row, "failed", message);
-            yield* tellFailed(repo, row.pr, message);
+            if (yield* settle(row, "failed", message)) yield* tellFailed(repo, row.pr, message);
           });
 
         const base = yield* hosting.head(repo, row.base);
@@ -519,9 +575,7 @@ export const layer = Layer.effect(Merges)(
           .pipe(Effect.orDie);
 
         // Building took a while: a pull request closed, retargeted or pushed to since is the next tick's.
-        const now = yield* pulls.get(repo, row.pr);
-
-        if (now.state !== "open" || now.base !== row.base || now.sha !== head.sha) return;
+        if (!(yield* stand(row.project, repo, row.base, [head]))) return;
 
         if ("conflicts" in merged) return yield* drop(stale, merged.conflicts);
 
@@ -529,12 +583,21 @@ export const layer = Layer.effect(Merges)(
           return yield* fail(`merging ${row.base} into it failed: ${merged.refused}`);
 
         // Only onto the head whose run passed: a push or a deletion since makes it fail.
-        const pushed = yield* mirror
-          .push(row.project, merged.sha, `refs/heads/${branch}`, { lease: head.sha })
-          .pipe(
-            Effect.as(null),
-            Effect.catch((e) => Effect.succeed(e.message)),
-          );
+        const pushed = yield* landing.withPermits(1)(
+          Effect.gen(function* () {
+            // Taken back while Calder merged, so its branch stays as it is.
+            if (!(yield* asked(row.project, [row.pr]))) return undefined;
+
+            return yield* mirror
+              .push(row.project, merged.sha, `refs/heads/${branch}`, { lease: head.sha })
+              .pipe(
+                Effect.as(null),
+                Effect.catch((e) => Effect.succeed(e.message)),
+              );
+          }),
+        );
+
+        if (pushed === undefined) return;
 
         if (pushed !== null) {
           // The branch moved, and the new head's own run goes first.
@@ -609,25 +672,16 @@ export const layer = Layer.effect(Merges)(
 
     /**
      * Whether a train is still what it merged: the base is where it started or at one of its merges, and its
-     * members still to land are open on the base at the heads it merged.
+     * members still to land `stand`.
      */
-    const current = (repo: Repo, base: string, train: Train) =>
+    const current = (project: string, repo: Repo, base: string, train: Train) =>
       Effect.gen(function* () {
         const landed = landedOf(train, yield* hosting.head(repo, base));
 
         if (landed === null) return false;
         const rest = train.heads.slice(landed);
 
-        return (
-          rest.length > 0 &&
-          (yield* Effect.forEach(rest, (h) => pulls.get(repo, h.pr))).every(
-            (pull, i) =>
-              pull.state === "open" &&
-              pull.base === base &&
-              pull.sha === rest[i]!.sha &&
-              barred(pull) === undefined,
-          )
-        );
+        return rest.length > 0 && (yield* stand(project, repo, base, rest));
       });
 
     /**
@@ -670,11 +724,14 @@ export const layer = Layer.effect(Merges)(
         )
           return null;
 
-        const still = yield* current(repo, base, train);
+        const still = yield* current(project, repo, base, train);
 
         if (pending) {
           if (still) return train;
-          yield* runs.cancel(train.id, "the base or a pull request in the train moved");
+          yield* runs.cancel(
+            train.id,
+            "the base or a pull request in the train moved, or one is no longer to merge",
+          );
 
           return null;
         }
@@ -694,9 +751,16 @@ export const layer = Layer.effect(Merges)(
 
         // The push only moves the base forward, so it fails if the base moved since; then the next tick
         // builds a new train. Anything else, such as a protected branch, means no trains for this base.
-        const refused = yield* mirror.push(project, train.sha, `refs/heads/${base}`).pipe(
-          Effect.as(null),
-          Effect.catch((e) => Effect.succeed(e)),
+        const refused = yield* landing.withPermits(1)(
+          Effect.gen(function* () {
+            // A request taken back since, for one: then the next tick makes a train without it.
+            if (!(yield* current(project, repo, base, train))) return null;
+
+            return yield* mirror.push(project, train.sha, `refs/heads/${base}`).pipe(
+              Effect.as(null),
+              Effect.catch((e) => Effect.succeed(e)),
+            );
+          }),
         );
 
         if (refused !== null && (yield* hosting.head(repo, base)) === train.base) {
@@ -768,9 +832,12 @@ export const layer = Layer.effect(Merges)(
 
         const runsSaid = `train run${ran.length === 1 ? "" : "s"} ${ran.toReversed().join(", ")}`;
         const again = `\`calder merge ${stale.row.project} ${pr}\``;
-        yield* db(sql`update merges set aside = ${sha},
+
+        const open = yield* db(sql`update merges set aside = ${sha},
           message = ${`set aside: merged ${merged}, it fails ${runsSaid}; a push or ${again} queues it again`}
-        where project = ${stale.row.project} and pr = ${pr} and status in ('waiting', 'updating')`);
+        where project = ${stale.row.project} and pr = ${pr} and status in ('waiting', 'updating') returning pr`);
+
+        if (open.length === 0) return;
         yield* pulls.comment(
           stale.repo,
           pr,
@@ -855,13 +922,26 @@ export const layer = Layer.effect(Merges)(
               );
           const other = built.conflicts.find((c) => "refused" in c.refusal);
 
-          return other === undefined
-            ? undefined
-            : yield* update(stale.find((s) => s.head.pr === other.pr)!);
+          if (other === undefined) return;
+          const next = stale.find((s) => s.head.pr === other.pr)!;
+
+          return (yield* stand(project, repo, base, [next.head])) ? yield* update(next) : undefined;
         }
 
-        const run = yield* runTrain(project, base, built.sha);
         const members = stale.filter((s) => !built.conflicts.some((c) => c.pr === s.head.pr));
+
+        // Building took a while: where a member changed or was taken back since, the next tick makes another.
+        if (
+          !(yield* stand(
+            project,
+            repo,
+            base,
+            members.map((s) => s.head),
+          ))
+        )
+          return;
+
+        const run = yield* runTrain(project, base, built.sha);
 
         // What Calder said of a member before, such as a train leaving it out, is past, and asking again
         // keeps it (`request`).
@@ -904,8 +984,11 @@ export const layer = Layer.effect(Merges)(
           const message = `a train left it out: ${why}`;
 
           if (s.row.message === message) continue;
-          yield* db(sql`update merges set message = ${message}
-          where project = ${project} and pr = ${pr} and status in ('waiting', 'updating')`);
+
+          const open = yield* db(sql`update merges set message = ${message}
+          where project = ${project} and pr = ${pr} and status in ('waiting', 'updating') returning pr`);
+
+          if (open.length === 0) continue;
           yield* pulls.comment(repo, pr, `Calder left this out of train ${run.id}: ${why}.`, null);
         }
       });
@@ -959,9 +1042,26 @@ export const layer = Layer.effect(Merges)(
         sql<Row>`select * from merges where status in ('waiting', 'updating', 'dropped') order by requested_at`,
       );
 
-      for (const key of new Set(pending.map((row) => `${row.project}/${row.base}`))) {
-        const row = pending.find((r) => `${r.project}/${r.base}` === key)!;
-        const repo = projects.get(row.project)?.repo;
+      // Also of a base whose requests were all taken back, so that its train doesn't run on.
+      const running = yield* db(sql<{
+        project: string;
+        branch: string;
+      }>`select project, branch from runs
+        where status in ('queued', 'planning', 'running') and event like ${'{"_tag":"Check",%'}
+          and branch like 'calder/check/train-%'`);
+
+      const bases = new Map(
+        [
+          ...pending,
+          ...running.map((run) => ({
+            project: run.project,
+            base: run.branch.slice("calder/check/train-".length),
+          })),
+        ].map(({ project, base }) => [`${project}/${base}`, { project, base }]),
+      );
+
+      for (const [key, { project, base }] of bases) {
+        const repo = projects.get(project)?.repo;
 
         if (repo === undefined) continue;
 
@@ -972,7 +1072,7 @@ export const layer = Layer.effect(Merges)(
           continue;
         }
 
-        const train = yield* stepTrain(row.project, repo, row.base).pipe(
+        const train = yield* stepTrain(project, repo, base).pipe(
           Effect.catchDefect((defect) =>
             Effect.logWarning(`the merge train for ${key} failed`, defect).pipe(Effect.as(null)),
           ),
@@ -994,11 +1094,11 @@ export const layer = Layer.effect(Merges)(
             Effect.gen(function* () {
               yield* Effect.logWarning(`merging ${row.project}#${row.pr} failed`, defect);
               const message = defect instanceof Error ? defect.message : String(defect);
-              yield* settle(row, "failed", message);
+              const open = yield* settle(row, "failed", message);
               const repo = projects.get(row.project)?.repo;
 
               // The forge may be what failed.
-              if (repo !== undefined)
+              if (open && repo !== undefined)
                 yield* tellFailed(repo, row.pr, message).pipe(
                   Effect.catchCause((cause) => Effect.logWarning("commenting failed", cause)),
                 );
@@ -1053,6 +1153,9 @@ export const layer = Layer.effect(Merges)(
 
           if (bar !== undefined) return yield* MergeRefused.make({ reason: bar });
 
+          if (pull.draft)
+            return yield* MergeRefused.make({ reason: `pull request #${pr} is a draft` });
+
           const before = (yield* db(
             sql<Row>`select * from merges where project = ${project} and pr = ${pr}`,
           ))[0];
@@ -1099,6 +1202,56 @@ export const layer = Layer.effect(Merges)(
               : undefined;
 
           return { ...toRequest(rows[0]!), ...(refused === undefined ? {} : { refused }) };
+        }),
+      cancel: (project, pr) =>
+        Effect.gen(function* () {
+          const repo = projects.get(project)?.repo;
+
+          if (repo === undefined)
+            return yield* MergeRefused.make({ reason: `no project ${project}` });
+
+          const cancelled = yield* landing.withPermits(1)(
+            Effect.gen(function* () {
+              const row = (yield* db(
+                sql<Row>`select * from merges where project = ${project} and pr = ${pr}`,
+              ))[0];
+
+              if (row === undefined || !["waiting", "updating", "dropped"].includes(row.status))
+                return yield* MergeRefused.make({
+                  reason: `pull request #${pr} isn't in the merge queue${row === undefined ? "" : `: its request ended as ${row.status}`}`,
+                });
+
+              // A train may have landed it since the last tick, which is when its request ends as merged.
+              const pull = yield* pulls.get(repo, pr);
+              const head = yield* hosting.head(repo, row.base);
+              yield* mirror.fetch(project).pipe(Effect.ignore);
+
+              if (pull.state === "closed")
+                return yield* MergeRefused.make({
+                  reason: `pull request #${pr} is closed, which ends its request`,
+                });
+
+              if (pull.state === "merged" || (yield* contains(project, pull.sha, head)))
+                return yield* MergeRefused.make({
+                  reason: `pull request #${pr} is in ${row.base} already`,
+                });
+
+              yield* settle(row, "cancelled", null);
+
+              return { ...toRequest(row), status: "cancelled" as const, message: null };
+            }),
+          );
+
+          yield* pulls
+            .comment(
+              repo,
+              pr,
+              `This is out of the merge queue: its request was taken back with \`calder merge --cancel\`. \`calder merge ${project} ${pr}\` queues it again.`,
+              null,
+            )
+            .pipe(Effect.catchCause((cause) => Effect.logWarning("commenting failed", cause)));
+
+          return cancelled;
         }),
       queue: (project) =>
         Effect.gen(function* () {

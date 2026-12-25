@@ -634,7 +634,7 @@ The controller logs each run it doesn't trust.
 `On.pullRequest({ notInto: "main" }, [release])` leaves `release` out of pull requests, checks and merge
 trains into `main`, such as when production runs another branch. A step omitted from the plan has no
 commit status, so keep it out of branch protection's required checks. If that omits every step,
-the run still reports success as `calder`. No rule filters by changed files: a step whose key or derivation is
+a pull request's run still reports success as `calder`. No rule filters by changed files: a step whose key or derivation is
 unchanged is reused anyway, and a list of paths misses some of what the step depends on.
 
 `On.preview` rules run next to the pull-request rules, but only for pull requests from a branch of the
@@ -658,6 +658,8 @@ Each step of a run sets its own commit status, `calder/<step>`, and the run sets
 fails as soon as a step fails or dies, since the run can no longer pass, while its other steps run on: it reads
 `failed: lint; 3 steps left` and then `failed: lint` once the run ended. A skipped step doesn't fail it. A rerun
 sets it back to pending, unless a step it doesn't run again still failed, and to success once the run passes. A run a newer one superseded doesn't fail it early.
+A `calder check` and a train of the merge queue set none, so neither changes what a pull request's own run said of
+the same commit; that run reuses their results and sets its statuses itself.
 
 Gitea doesn't send a webhook again that the controller missed, such as while a host switch restarted it.
 30 s after it starts and every 5 minutes, the controller catches up. Each default branch head and open
@@ -994,6 +996,7 @@ calder merge <project> <pr>            # merges the pull request once its run on
                                      # it was dropped because main conflicts with it, in which files; one it
                                      # queues again it had refused or set aside says why it had; it ends
                                      # by saying to watch the pull request, which hears the rest
+calder merge --cancel <project> <pr>   # takes the pull request out of the merge queue; its own run goes on
 calder merge <project>                 # lists the merge queue: each base, what holds it, its requests in order
 calder cancel <run>                    # run ids look like studienbuch-12
 calder audit <project>                 # checks the footprint records the default branch head's plan would take
@@ -1226,7 +1229,7 @@ use `https://ci.schnau.dev` on the Tailnet (`$CALDER_URL`).
 
 ### The operator token
 
-`calder merge`, `check`, `trigger`, `rerun`, `cancel` and `audit` carry the operator token. The controller reads its
+`calder merge` (also with `--cancel`), `check`, `trigger`, `rerun`, `cancel` and `audit` carry the operator token. The controller reads its
 own from the file `operator.tokenFile` names, and the CLI from `$CALDER_OPERATOR_TOKEN_FILE`, else
 `~/.config/calder/token`, anew for each call. In the app the sign-in stands for it. `operator.calls` says what
 becomes of a call on `listen` without it, or with another one:
@@ -1336,7 +1339,9 @@ key or a run inside the window reused it, and its run keeps a row without its pl
 and pull request keeps its row too, so the catch-up after a restart doesn't start it again. Each project's newest
 planned run stays whole. Extracted `.calder/` directories go after a day without use. Task outputs have GC roots in
 `gcroots/` under the controller's state directory while a step of a run inside the window or a passed result names
-them, so Nix's garbage collector leaves them alone; reuse skips a result whose outputs left the store anyway.
+them, so Nix's garbage collector leaves them alone; reuse skips a result whose outputs left the store anyway. A day after its end, a run's tasks give up their lists of input and test
+files, most of what a run takes, one run at a time while nothing else uses the database: its plan has the same
+lists, and a rerun in place takes them back from there.
 
 ## When the default branch fails
 
@@ -1410,9 +1415,13 @@ request: Calder says so once on the pull request and merges it once a rerun of t
 a new push does. Meanwhile the request doesn't hold its base, so other requests merge. A head the base
 conflicts with is dropped: `calder merge` lists it as `dropped`, with the files, and one comment on the pull
 request says so. A push to it queues it again. Asked to merge it again at the same head, Calder checks the
-conflict anew and keeps it dropped while the base still conflicts in one of those files. A merge Gitea refuses
+conflict anew and keeps it dropped while the base still conflicts in one of those files. While Gitea hasn't
+taken all statuses of the head, the merge waits for them for up to 10 minutes. A merge Gitea refuses
 ends the request with a comment. So does a change of the pull request's base, which whoever opened it may make
-without write access: Calder merges only into the base it had when the merge was requested. `calder merge` on a
+without write access: Calder merges only into the base it had when the merge was requested. And so does a pull
+request that becomes a draft, which `calder merge` also refuses to queue. `calder merge --cancel` takes a request
+back: the pull request's own run goes on, a train that has it is made again without it, and one that landed
+already is refused. `calder merge` on a
 pull request Calder dropped, set aside or refused queues
 it again and first says what Calder said then; asked again for one that waits, it keeps its place and what
 Calder said of it. A pull request from a fork is refused at once. How a request ends reaches its pull request:

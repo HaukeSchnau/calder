@@ -5,6 +5,7 @@ import * as HttpClientError from "effect/http/HttpClientError";
 import { Config } from "#/controller/Config.ts";
 import { Hosting, Moved, NoBranch, Pulls } from "#/controller/Forge.ts";
 import * as Gitea from "#/controller/Gitea.ts";
+import { Statuses } from "#/controller/Statuses.ts";
 
 const found = ({ repo, defaultBranch }: Gitea.Found) => ({
   repo,
@@ -97,6 +98,7 @@ const movedForGood = (error: unknown) =>
 export const pulls = Layer.effect(Pulls)(
   Effect.gen(function* () {
     const gitea = yield* Gitea.Gitea;
+    const statuses = yield* Statuses;
 
     return {
       get: (repo, number) => gitea.pull(repo, number),
@@ -117,6 +119,9 @@ export const pulls = Layer.effect(Pulls)(
         Effect.gen(function* () {
           // Gitea checks the head as it merges, but takes whatever base the pull request has by then.
           if ((yield* gitea.pull(repo, pull.number)).base !== pull.base) return false;
+
+          // Where the base requires the run's result, Gitea refuses the merge until it has it.
+          if (yield* statuses.unsent(repo, pull.sha)) return false;
 
           yield* gitea
             .mergePull(repo, pull.number, pull.sha)

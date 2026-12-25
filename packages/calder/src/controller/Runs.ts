@@ -802,11 +802,15 @@ export const layerCore = Layer.effectContext(
     /**
      * Sends Gitea a status of the run's commit, without waiting for it (Statuses.ts). A run whose project is
      * gone, which the driver cancels and finishes, has no repository to send it to, and Tangled takes none.
+     * A check is a trial, so it says nothing of its commit: a pull request with that head has its own run's
+     * result, which branch rules read by name and other readers together with every status of the commit.
      */
     const status = (run: Rows.RunRow, context: string, state: StatusState, description: string) => {
       const project = projects.get(run.project);
 
-      return project === undefined || isTangled(project.repo)
+      return project === undefined ||
+        isTangled(project.repo) ||
+        (JSON.parse(run.event) as Domain.Event)._tag === "Check"
         ? Effect.void
         : statuses.post(project.repo, run.sha, {
             context,
@@ -6398,6 +6402,7 @@ export const layerCore = Layer.effectContext(
           where id = ${runId} and status != 'cancelled' returning id`;
 
               if (reopened.length === 0) return [];
+              yield* Rows.thicken(runId);
               const picked = rows.map((r) => r.name);
               // A build counts its infrastructure attempts on from `attempts` (`step`), so one that runs again gets them all again.
               yield* sql`update steps set status = 'pending', started_at = null, finished_at = null, queued_at = null, waiting = null,

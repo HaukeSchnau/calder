@@ -577,7 +577,8 @@ export const make = (options: {
       const { to, memory = null } = claim.spill!;
       const room = memory === null ? "" : ` and room for its ${gib(memory)}`;
 
-      return `none for it while an agent of ${to.slice(1).join(" or ")} may take it, once it has a free slot${room}`;
+      // One of this host's system alone waits so when it is too large for this host.
+      return `none for it while an agent of ${(to.length > 1 ? to.slice(1) : to).join(" or ")} may take it, once it has a free slot${room}`;
     }
 
     if (waitsForRecovery(claim)) return "a reserved build to reclaim this host's memory";

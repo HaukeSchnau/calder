@@ -8,6 +8,7 @@ import { mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { vi } from "vite-plus/test";
+import { thinNext } from "#/controller/Db.ts";
 import { retryable, RunsCore } from "#/controller/Runs.ts";
 import * as Workflow from "#/controller/Workflow.ts";
 import type { JobResult, PlannedStep } from "#/Protocol.ts";
@@ -133,6 +134,77 @@ describe("a rerun in place", () => {
         expect(jobs.filter((j) => j === "a" || j === "d").toSorted()).toEqual(["a", "d"]);
         expect(jobs.at(-1)).toBe("c");
         expect(steps.get("c")?.status).toBe("passed");
+      }),
+  );
+
+  it.live(
+    "of a run whose steps gave up their lists of files runs them as it would have before",
+    () =>
+      Effect.gen(function* () {
+        const listed = (name: string, needs: ReadonlyArray<string> = []): PlannedStep => {
+          const of = task(name, needs);
+
+          return { ...of, task: { ...of.task!, inputs: [`${name}/src`, `${name}/test`] } };
+        };
+
+        const files = listed("files", ["b"]);
+
+        const each = ["a", "b"].map((f) => ({
+          file: `${f}.test.ts`,
+          key: `key-${f}`,
+          always: false,
+        }));
+
+        const steps = [listed("a"), listed("b"), { ...files, task: { ...files.task!, each } }];
+
+        const run = (thinned: boolean) =>
+          Effect.gen(function* () {
+            const jobs: Array<unknown> = [];
+            const fails = failingOnce("b");
+            let sizes: ReadonlyArray<number> = [];
+
+            const driven = yield* drive({
+              steps,
+              result: (name, job) => {
+                jobs.push({ name, shard: job.shard, files: job.files, inputs: job.inputs });
+
+                return fails(name);
+              },
+              meanwhile: Effect.gen(function* () {
+                const sql = yield* SqlClient.SqlClient;
+
+                const specs = sql<{
+                  spec: string;
+                }>`select spec from steps where run_id = 'app-2' order by position`.pipe(
+                  Effect.map((rows) => rows.map((r) => r.spec)),
+                  Effect.orDie,
+                );
+
+                yield* until(runOf, (r) => r.status === "failed");
+                const before = yield* specs;
+
+                // Two days later.
+                if (thinned) {
+                  yield* thinNext(Date.now() + 2 * 86_400_000).pipe(Effect.orDie);
+                  sizes = (yield* specs).map((s, i) => before[i]!.length - s.length);
+                }
+
+                yield* rerun;
+                expect(yield* specs).toEqual(before);
+                yield* until(runOf, (r) => r.status === "passed");
+              }),
+            });
+
+            const keys = [...driven.steps].map(([name, s]) => [name, s.status, s.key]);
+
+            return { jobs, keys, sizes };
+          });
+
+        const asBefore = yield* run(false);
+        const after = yield* run(true);
+        expect(after.jobs).toEqual(asBefore.jobs);
+        expect(after.keys).toEqual(asBefore.keys);
+        expect(after.sizes.every((size) => size > 0)).toBe(true);
       }),
   );
 
