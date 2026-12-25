@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Layer from "effect/Layer";
@@ -706,6 +707,22 @@ export const layerCore = Layer.effectContext(
     // Runs that ended while the controller was down keep no roots for their derivations.
     const active = yield* db(
       sql<{ id: string }>`select id from runs where ${sql.in("status", activeStatuses)}`,
+    );
+
+    // A while after the first prune (Db `retention`), whose cold reads take the disk. A mirror without a branch at all
+    // is one that isn't there yet.
+    yield* Outputs.sweep(config.stateDir, (project, branch) =>
+      Effect.map(
+        mirror.branches(project),
+        (branches) => branches === null || branches.size === 0 || branches.has(branch),
+      ),
+    ).pipe(
+      Effect.provideService(SqlClient.SqlClient, sql),
+      Effect.provideService(Exec.SpawnerTag, spawner),
+      Effect.catchCause((cause) => Effect.logWarning("sweeping task outputs failed", cause)),
+      Effect.repeat(Schedule.spaced("6 hours")),
+      Effect.delay("25 minutes"),
+      Effect.forkScoped,
     );
 
     yield* Outputs.sweepDerivations(config.stateDir, new Set(active.map((r) => r.id))).pipe(

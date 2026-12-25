@@ -209,6 +209,10 @@ describe("Mirror", () => {
         const mirror = yield* Mirror.Mirror;
         yield* mirror.fetch("app");
 
+        // One that isn't cloned has none to tell.
+        expect(yield* mirror.branches("app")).toEqual(new Set(["main"]));
+        expect(yield* mirror.branches("other")).toBeNull();
+
         return yield* Effect.forEach(
           ["refs/calder/check/x", "refs/calder/check/y", "refs/calder/check/x~1", "--help"],
           (name) => mirror.ref("app", name),

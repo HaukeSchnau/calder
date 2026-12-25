@@ -1209,6 +1209,7 @@ export const simulate = (scenario: Scenario) =>
           fetch: () => Effect.void,
           hasPipeline: () => Effect.succeed(true),
           mergeBase: unused,
+          branches: () => Effect.succeed(null),
           ref: unused,
           join: unused,
           pipelineTree: () => Effect.succeed("tree"),

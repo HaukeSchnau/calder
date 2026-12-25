@@ -167,7 +167,7 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   `/outputs/fleet-latest/pages/explorer/index.html` is main's newest page, its relative links included.
   `keepOutputs: "7 days"` gives the outputs an end, such as an app's package of every release, which would
   otherwise stay for good, since a later run may reuse each. They go that long after the run that made or
-  reused them ended, but never the newest that passed on each branch. The default branch's pipeline says so for
+  reused them ended, but never the newest that passed on each branch that still exists. The default branch's pipeline says so for
   the project, and a pull request's only for its own outputs. A path that another step names too stays for
   that. A step whose outputs are gone runs again, also when a rerun in place needs them.
   `value: { path, schema }` gives a task a value like an action's: the JSON file the command wrote at `path`, decoded with

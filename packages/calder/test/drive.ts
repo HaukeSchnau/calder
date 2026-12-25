@@ -892,6 +892,7 @@ export const drive = ({
         fetch: () => Effect.sync(() => void (fetched = true)),
         hasPipeline: () => Effect.succeed(true),
         mergeBase: unused,
+        branches: () => Effect.succeed(null),
         ref: unused,
         join: unused,
         pipelineTree: () =>

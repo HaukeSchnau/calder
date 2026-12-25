@@ -223,6 +223,9 @@ export const kept = (
         on conflict do update set outputs = excluded.outputs, run = excluded.run where excluded.run >= run`;
   });
 
+/** Whether a project's branch still exists, or may: the newest outputs of one that doesn't are like any others. */
+export type Living = (project: string, branch: string) => Effect.Effect<boolean>;
+
 /** A step or a result that names outputs a limit counts for (`kept`), and its run. */
 interface Limited {
   readonly source: "steps" | "results";
@@ -242,12 +245,21 @@ interface Limited {
 
 /**
  * The rows of `steps` and `results` whose outputs the store no longer keeps for them, by their limit (`kept`): those
- * of runs that ended longer ago. A branch's newest that passed stay, and so do those of its newest passed run, which
- * `<project>-latest` stands for (`latestRun`).
+ * of runs that ended longer ago. A living branch's newest that passed stay, and so do those of its newest passed run,
+ * which `<project>-latest` stands for (`latestRun`).
  */
-const expired = (now: number) =>
+const expired = (now: number, living: Living) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+
+    const branches = yield* sql<{
+      project: string;
+      branch: string;
+    }>`select distinct project, branch from newest_outputs`;
+
+    for (const { project, branch } of branches)
+      if (!(yield* living(project, branch)))
+        yield* sql`delete from newest_outputs where project = ${project} and branch = ${branch}`;
 
     const limits = yield* sql<{
       project: string;
@@ -289,8 +301,8 @@ const expired = (now: number) =>
         1000,
       );
 
-    /** Runs whose outputs stay, by project, step and branch: of the newest of `from`. */
-    const newest = (from: ReadonlyArray<Limited>) => {
+    /** Runs whose outputs stay, by project, step and branch: of the newest of `from`, on branches that exist. */
+    const newest = Effect.fnUntraced(function* (from: ReadonlyArray<Limited>) {
       const found = new Map<string, Limited>();
 
       for (const r of from) {
@@ -300,10 +312,12 @@ const expired = (now: number) =>
           found.set(of, r);
       }
 
-      return new Set([...found.values()].map((r) => JSON.stringify([r.run, r.step])));
-    };
+      const stays = yield* Effect.filter([...found.values()], (r) => living(r.project, r.branch!));
 
-    const stays = newest(rows).union(newest(rows.filter((r) => r.runPassed === 1)));
+      return new Set(stays.map((r) => JSON.stringify([r.run, r.step])));
+    });
+
+    const stays = (yield* newest(rows)).union(yield* newest(rows.filter((r) => r.runPassed === 1)));
     const used = new Set(rows.map((r) => JSON.stringify([r.project, r.step, r.pr])));
 
     // Such as a pull request's, once its runs are pruned.
@@ -322,12 +336,12 @@ const expired = (now: number) =>
 
 /**
  * The outputs that steps name, and passed results, which later runs may reuse, but for those past their limit
- * (`kept`), and each branch's newest.
+ * (`kept`), and each living branch's newest.
  */
-export const named = (now = Date.now()) =>
+export const named = (living: Living, now = Date.now()) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const gone = yield* expired(now);
+    const gone = yield* expired(now, living);
 
     const ids = (source: Limited["source"]) =>
       JSON.stringify(gone.filter((r) => r.source === source).map((r) => r.id));
@@ -347,18 +361,21 @@ export const named = (now = Date.now()) =>
  * Drops the roots of outputs nothing names any more, after the retention prune, or longer than their limit allows, and
  * roots the named ones still in the store that have none, such as outputs from before Calder kept roots.
  */
-export const sweep = (stateDir: string, now?: number) =>
+export const sweep = (stateDir: string, living: Living, now?: number) =>
   Effect.gen(function* () {
     // A step roots its outputs before its rows name them, holding a permit of `rooting` until they commit
     // (Runs.ts `settle`): with all of them, no root comes between this look and the removal.
     const keep = yield* rooting.withPermits(rootingPermits)(
       Effect.gen(function* () {
         const rooted = existsSync(roots(stateDir)) ? readdirSync(roots(stateDir)) : [];
-        const named_ = yield* named(now);
+        const named_ = yield* named(living, now);
 
-        for (const name of rooted)
-          if (!named_.has(`/nix/store/${name}`))
-            rmSync(join(roots(stateDir), name), { force: true });
+        const dropped = rooted.filter((name) => !named_.has(`/nix/store/${name}`));
+
+        for (const name of dropped) rmSync(join(roots(stateDir), name), { force: true });
+
+        if (dropped.length > 0)
+          yield* Effect.logInfo(`let go of ${dropped.length} outputs: ${dropped.join(" ")}`);
 
         return named_;
       }),

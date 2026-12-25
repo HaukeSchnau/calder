@@ -87,6 +87,7 @@ const world = (
             fetch: () => Effect.void,
             hasPipeline: () => Effect.succeed(true),
             mergeBase: unused,
+            branches: () => Effect.succeed(null),
             ref: unused,
             join: unused,
             pipelineTree: unused,

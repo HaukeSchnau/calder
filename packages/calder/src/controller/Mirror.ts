@@ -56,6 +56,8 @@ export class Mirror extends Context.Service<
     readonly fetch: (project: string) => Effect.Effect<void, Exec.ExecError>;
     readonly hasPipeline: (project: string, sha: string) => Effect.Effect<boolean>;
     readonly commit: (project: string, sha: string) => Effect.Effect<CommitInfo, Exec.ExecError>;
+    /** The branches the project had at the last fetch, null when git can't say. */
+    readonly branches: (project: string) => Effect.Effect<ReadonlySet<string> | null>;
     /** The commit that the ref `name`, such as `refs/heads/main`, had at the last fetch, null without it. */
     readonly ref: (project: string, name: string) => Effect.Effect<string | null>;
     /** The first-parent commits from `from` (excluded) to `to`, newest first, with when each was made. */
@@ -1021,6 +1023,11 @@ export const layer = Layer.effect(Mirror)(
                 return { sha: sha!, at: Number(at) * 1000 };
               }),
           ),
+        ),
+      branches: (project) =>
+        git(project, ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"]).pipe(
+          Effect.map((out) => new Set(out.split("\n").filter((name) => name !== ""))),
+          Effect.orElseSucceed(() => null),
         ),
       ref: (project, name) =>
         // Takes full names only, where rev-parse would also read `<name>~1`.

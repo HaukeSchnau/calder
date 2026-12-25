@@ -49,7 +49,7 @@ export interface Options<R, O extends { readonly [name: string]: string }, A = v
   readonly outputs?: O;
   /**
    * How long the store keeps the task's outputs after the run that made or reused them, such as `"7 days"` for an
-   * app's package of every release. Each branch's newest that passed stay however old they are. The default branch
+   * app's package of every release. The newest that passed stay however old they are, on each branch that exists. The default branch
    * says so for all of the project's outputs of the task but pull requests', and a pull request only for its own.
    * Without it they stay while a run inside retention names them, and those a later run may reuse for good. A task
    * whose outputs are gone runs again, also in a rerun of a later step, so leave this out of a deploy.

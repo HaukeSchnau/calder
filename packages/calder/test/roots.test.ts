@@ -23,16 +23,23 @@ const path = (name: string) => `/nix/store/${"0".repeat(32)}-${name}`;
 const day = 86_400_000;
 
 /** What `Outputs.sweep` at `now` leaves of the roots of `names`. */
-const kept = (names: ReadonlyArray<string>, now: number) =>
+const kept = (
+  names: ReadonlyArray<string>,
+  now: number,
+  /** Branches that were deleted. */
+  deleted: ReadonlyArray<string> = [],
+) =>
   Effect.gen(function* () {
     const stateDir = mkdtempSync(join(tmpdir(), "calder-roots-"));
     mkdirSync(join(stateDir, "gcroots"));
 
     for (const name of names)
       symlinkSync(path(name), join(stateDir, "gcroots", basename(path(name))));
-    yield* Outputs.sweep(stateDir, now).pipe(
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noProcesses),
-    );
+    yield* Outputs.sweep(
+      stateDir,
+      (_project, branch) => Effect.succeed(!deleted.includes(branch)),
+      now,
+    ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noProcesses));
 
     return names.filter((name) =>
       readdirSync(join(stateDir, "gcroots")).includes(basename(path(name))),
@@ -151,6 +158,8 @@ describe("outputs with a limit", () => {
       const names = ["before", "last", "checked", "newest", "branch", "check"];
       expect(yield* kept(names, 9 * day)).toEqual(names.slice(1));
       expect(yield* kept(names, 100 * day)).toEqual(["last", "newest", "branch"]);
+      // One that no longer exists keeps none.
+      expect(yield* kept(names, 100 * day, ["old-main", "topic"])).toEqual(["newest"]);
     }).pipe(Effect.provide(layer)),
   );
 
@@ -255,7 +264,7 @@ describe("output roots", () => {
       for (const name of ["screenshots", "dist", "log", "pruned"])
         symlinkSync(path(name), join(stateDir, "gcroots", basename(path(name))));
 
-      yield* Outputs.sweep(stateDir).pipe(
+      yield* Outputs.sweep(stateDir, () => Effect.succeed(true)).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noProcesses),
       );
       expect(readdirSync(join(stateDir, "gcroots")).toSorted()).toEqual([
