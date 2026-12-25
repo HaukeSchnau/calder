@@ -455,6 +455,116 @@ export const follow = <E>(
     return last;
   });
 
+const unfinished: ReadonlySet<Domain.StepStatus> = new Set(["pending", "queued", "running"]);
+
+/**
+ * Waits until a run, or one step of it, ends, and says in one line how. Asks the controller for the run
+ * once per connection and hears the rest from the change feed. A plan that gets ready is on the feed
+ * without its steps, so a wait for a step that started before asks once more then.
+ */
+export const wait = <E>(
+  client: {
+    readonly changes: () => Stream.Stream<Domain.Change, E>;
+    readonly run: (input: { readonly id: string }) => Effect.Effect<Domain.RunDetail, E>;
+  },
+  input: { readonly run: string; readonly step?: string },
+) =>
+  // A restarted controller counts its changes from the start again, so each connection starts anew.
+  reconnecting(
+    Effect.suspend(() => {
+      let run: { readonly seq: number; readonly run: Domain.Run } | undefined;
+      const steps = new Map<string, { readonly seq: number; readonly step: Domain.StepRun }>();
+      /** The plan's steps, once a detail brought them; the feed may name some before. */
+      let planned: ReadonlyArray<string> = [];
+      /** The run's detail is in. */
+      let loaded = false;
+
+      const planMissing = () =>
+        input.step !== undefined && planned.length === 0 && run?.run.status === "running";
+
+      const ask = client.run({ id: input.run }).pipe(
+        Effect.tap((detail) =>
+          Effect.sync(() => {
+            // Of a change and a detail with the same number, the detail may have been read first.
+            if (run === undefined || detail.seq > run.seq)
+              run = { seq: detail.seq, run: detail.run };
+
+            if (detail.steps.length > 0) planned = detail.steps.map((s) => s.name);
+
+            for (const step of detail.steps)
+              if (detail.seq > (steps.get(step.name)?.seq ?? -1))
+                steps.set(step.name, { seq: detail.seq, step });
+          }),
+        ),
+      );
+
+      const load = Effect.gen(function* () {
+        loaded = false;
+        yield* ask;
+
+        if (planMissing()) yield* ask;
+        loaded = true;
+
+        if (input.step !== undefined && planned.length > 0 && !planned.includes(input.step))
+          return yield* Effect.fail(
+            new Error(
+              `${input.run} has no step ${input.step}; try ${closest(input.step, planned)
+                .slice(0, 3)
+                .join(", ")}`,
+            ),
+          );
+      });
+
+      const end = (): { readonly passed: boolean; readonly line: string } | null => {
+        const step = input.step === undefined ? undefined : steps.get(input.step)?.step;
+
+        if (step !== undefined && !unfinished.has(step.status)) {
+          const why = step.status === "passed" ? undefined : step.error?.message.split("\n")[0];
+
+          return {
+            passed: step.status === "passed" || step.status === "reused",
+            line: `${input.run} ${step.name} ${step.status}${why === undefined ? "" : `: ${why}`}`,
+          };
+        }
+
+        if (!loaded || run === undefined || !Domain.ended.has(run.run.status)) return null;
+        const { status, error } = run.run;
+        const why = error ?? failedSteps([...steps.values()].map((s) => s.step)).join(", ");
+
+        return {
+          passed: status === "passed" && input.step === undefined,
+          line: `${input.run} ${status}${why === "" ? "" : `: ${why}`}${
+            input.step === undefined ? "" : `, before ${input.step} ended`
+          }`,
+        };
+      };
+
+      return client.changes().pipe(
+        Stream.mapEffect((c) => {
+          if (c._tag === "StepChanged" && c.step.runId === input.run)
+            steps.set(c.step.name, { seq: c.seq, step: c.step });
+          else if (c._tag === "RunChanged" && c.run.id === input.run) {
+            run = { seq: c.seq, run: c.run };
+
+            if (loaded && planMissing()) return load;
+          }
+
+          return Effect.void;
+        }),
+        Stream.merge(Stream.fromEffect(load)),
+        Stream.takeUntil(() => end() !== null),
+        Stream.runDrain,
+        Effect.flatMap(() => {
+          const ended = end();
+
+          return ended === null
+            ? Effect.fail(new Error(`lost sight of ${input.run} before it ended`))
+            : Effect.succeed(ended);
+        }),
+      );
+    }),
+  );
+
 /** A run of the merge queue for people: `run fleet-2838 running, check waits for a task slot`. */
 export const queueRun = (run: Domain.QueueRun) =>
   `run ${run.id} ${run.status}${run.waiting === null ? "" : `, ${run.waiting.step} waits for ${run.waiting.reason}`}`;
