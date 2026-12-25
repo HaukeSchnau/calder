@@ -2538,27 +2538,93 @@ export const directUses = (
   return edges;
 };
 
-/** `directUses` of `builds`, with the closures of their derivations kept in `closures` for the next call. */
+/** The store paths each path in the closures of `drvs` refers to, or undefined where Nix lacks one of them. */
+const references = (drvs: ReadonlyArray<string>) =>
+  Exec.run(["nix", "path-info", "--json", "--json-format", "1", "--recursive", "--", ...drvs]).pipe(
+    Effect.flatMap((out) =>
+      Effect.try(
+        () =>
+          JSON.parse(out) as Record<string, { readonly references: ReadonlyArray<string> } | null>,
+      ),
+    ),
+    Effect.map((infos) =>
+      Object.values(infos).includes(null)
+        ? undefined
+        : Object.entries(infos).map(([path, info]) => [path, info!.references] as const),
+    ),
+    Effect.orElseSucceed(() => undefined),
+  );
+
+/** Which of `drvs` are in the closure of each of them, itself included, by the references in `graph`. */
+export const amongClosures = (
+  drvs: ReadonlyArray<string>,
+  graph: ReadonlyMap<string, ReadonlyArray<string>>,
+) => {
+  const bits = new Map(drvs.map((drv, i) => [drv, 1n << BigInt(i)]));
+  /** Per path, the bits of the `drvs` in its closure: closures share most paths, so each is walked once. */
+  const held = new Map<string, bigint>();
+  const entered = new Set<string>();
+  const stack = [...drvs];
+
+  while (stack.length > 0) {
+    const path = stack.at(-1)!;
+    const next = graph.get(path) ?? [];
+
+    if (!held.has(path) && !entered.has(path)) {
+      entered.add(path);
+      stack.push(...next.filter((p) => !entered.has(p)));
+      continue;
+    }
+
+    stack.pop();
+
+    if (!held.has(path))
+      held.set(
+        path,
+        next.reduce((all, p) => all | (held.get(p) ?? 0n), bits.get(path) ?? 0n),
+      );
+  }
+
+  return new Map(
+    drvs.map((drv) => [
+      drv,
+      new Set(drvs.filter((other) => (held.get(drv)! & bits.get(other)!) !== 0n)),
+    ]),
+  );
+};
+
+/**
+ * `directUses` of `builds`, with the references their closures hold kept in `graph` for the next call. One
+ * query for all closures, which mostly overlap: one per build walked fleet's 90 closures of up to 25,000
+ * paths each, and was two thirds of its plans' CPU. Where Nix lacks one derivation, each is asked for alone,
+ * so only that one loses its edges.
+ */
 export const buildEdges = (
   builds: ReadonlyArray<{ readonly name: string; readonly drv: string }>,
-  closures: Map<string, ReadonlySet<string>> = new Map(),
+  graph: Map<string, ReadonlyArray<string>> = new Map(),
 ) =>
-  builds.length < 2
-    ? Effect.succeed(new Map<string, Array<string>>())
-    : Effect.forEach(
-        [...new Set(builds.map((b) => b.drv))].filter((drv) => !closures.has(drv)),
-        (drv) =>
-          Exec.run(["nix-store", "--query", "--requisites", ...only([drv])]).pipe(
-            Effect.map((out) => new Set(out.split("\n").filter(Boolean))),
-            Effect.orElseSucceed(() => new Set<string>()),
-            Effect.map((closure) => void closures.set(drv, closure)),
-          ),
-        { concurrency: 4, discard: true },
-      ).pipe(
-        Effect.map(() =>
-          directUses(builds, new Map(builds.map((b) => [b.name, closures.get(b.drv)!]))),
-        ),
-      );
+  Effect.gen(function* () {
+    if (builds.length < 2) return new Map<string, Array<string>>();
+    const drvs = [...new Set(builds.map((b) => b.drv))];
+    const missing = only(drvs).filter((drv) => !graph.has(drv));
+
+    if (missing.length > 0) {
+      const found =
+        (yield* references(missing)) ??
+        (yield* Effect.forEach(missing, (drv) => references([drv]), { concurrency: 4 })).flatMap(
+          (some) => some ?? [],
+        );
+
+      for (const [path, refs] of found) graph.set(path, refs);
+
+      // What Nix lacks isn't asked for again: it would make every later call ask for each derivation alone.
+      for (const drv of missing) if (!graph.has(drv)) graph.set(drv, []);
+    }
+
+    const among = amongClosures(drvs, graph);
+
+    return directUses(builds, new Map(builds.map((b) => [b.name, among.get(b.drv)!])));
+  });
 
 /** The other Linux systems a portable task's dev shells evaluate for beside the run's own. */
 const othersOf = (system: string) =>
