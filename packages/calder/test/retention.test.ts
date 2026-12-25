@@ -375,4 +375,41 @@ describe("the lists of files in a run's steps", () => {
       expect(yield* kept("p-2")).toEqual([slim, spec("b")]);
     }).pipe(Effect.provide(layer)),
   );
+
+  it.effect("stay where the plan can't be read, which holds up no run before it", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+
+      for (const [i, plan] of ["{broken", "{}", null].entries()) {
+        yield* ended(`p-${i + 2}`, 20 - i, [spec("a")]);
+
+        yield* plan === null
+          ? sql`delete from run_plans where run_id = ${`p-${i + 2}`}`
+          : sql`update run_plans set plan = ${plan} where run_id = ${`p-${i + 2}`}`;
+      }
+
+      yield* ended("p-1", 10, [spec("a")]);
+
+      for (let i = 0; i < 4; i++) expect(yield* thinNext(30 * day)).toBe(true);
+      expect(yield* thinNext(30 * day)).toBe(false);
+
+      for (const id of ["p-2", "p-3", "p-4"]) expect(yield* kept(id)).toEqual([spec("a")]);
+      expect(yield* kept("p-1")).not.toEqual([spec("a")]);
+      // It can still run again.
+      yield* Rows.thicken("p-2");
+      expect(yield* kept("p-2")).toEqual([spec("a")]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("stay in a run that ran again and ended since it was picked", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* ended("p-1", 10, [spec("a")]);
+      yield* sql`update runs set finished_at = ${29.5 * day} where id = 'p-1'`;
+      yield* Rows.thin("p-1", 10 * day);
+      expect(yield* kept("p-1")).toEqual([spec("a")]);
+      expect(yield* thinNext(30 * day)).toBe(false);
+      expect(yield* thinNext(31 * day)).toBe(true);
+    }).pipe(Effect.provide(layer)),
+  );
 });

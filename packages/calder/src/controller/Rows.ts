@@ -119,7 +119,10 @@ type Task = NonNullable<PlannedStep["task"]>;
 
 type Build = NonNullable<PlannedStep["build"]>;
 
-/** Steps planned before setups or per-file tasks existed lack those fields. */
+/**
+ * Steps planned before setups or per-file tasks existed lack those fields. The task of a run that ended may lack
+ * its lists of files, `inputs` and `each` (`thin`), so nothing may read them there.
+ */
 export const spec = (row: StepRow): PlannedStep => {
   const planned = JSON.parse(row.spec) as Omit<PlannedStep, "setup" | "task" | "build"> & {
     readonly setup?: PlannedStep["setup"];
@@ -661,29 +664,38 @@ export const loadPlan = (runId: string) =>
   }).pipe(Effect.orDie);
 
 /**
- * Takes the lists of files (`task.inputs`, `task.each`) out of the steps of a run that ended: most of what a run
- * keeps, up to 1.2 MB, twice, since its plan has them too. Only a rerun in place reads them again (`thicken`).
- * A step whose spec isn't the plan's word for word keeps its own.
+ * Takes the lists of files (`task.inputs`, `task.each`) out of the steps of a run that ended at `finishedAt`: most
+ * of what a run keeps, up to 1.2 MB, twice, since its plan has them too. Only a rerun in place reads them again
+ * (`thicken`). A step whose spec isn't the plan's word for word keeps its own, as all do when the plan can't be
+ * read. Such a run counts as done all the same, or the ones before it would never get their turn.
  */
-export const thin = (runId: string) =>
+export const thin = (runId: string, finishedAt: number) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    // Read before the transaction, since a cold plan takes a while and holds up nobody so. What ended doesn't change.
-    const plan = yield* loadPlan(runId);
+
+    // Read before the transaction, so other queries get in between the reads and the writes.
+    const planned = yield* loadPlan(runId).pipe(
+      Effect.map((plan) => new Map(plan?.steps.map((s) => [s.name, JSON.stringify(s)]))),
+      Effect.catchCause((cause) =>
+        Effect.logWarning(
+          `could not read ${runId}'s plan, so its steps keep their files`,
+          cause,
+        ).pipe(Effect.as(new Map<string, string>())),
+      ),
+    );
 
     const steps = yield* sql<{
       name: string;
       spec: string;
     }>`select name, spec from steps where run_id = ${runId} and kind = 'task'`;
 
-    const planned = new Map(plan?.steps.map((s) => [s.name, JSON.stringify(s)]));
     const same = steps.filter((s) => planned.get(s.name) === s.spec).map((s) => s.name);
 
     yield* sql.withTransaction(
       Effect.gen(function* () {
-        // Not one that a rerun opened meanwhile.
-        const ended =
-          yield* sql`update runs set thinned = 1 where id = ${runId} and finished_at is not null returning id`;
+        // Not one that a rerun opened meanwhile, also when it ended again.
+        const ended = yield* sql`update runs set thinned = 1
+          where id = ${runId} and finished_at = ${finishedAt} returning id`;
 
         if (ended.length > 0 && same.length > 0)
           yield* sql`update steps set spec = json_remove(spec, '$.task.inputs', '$.task.each')
@@ -702,10 +714,18 @@ export const thicken = (runId: string) =>
 
     if (thinned.length === 0) return;
 
+    const lacks = sql`json_type(spec, '$.task.inputs') is null and json_type(spec, '$.task.each') is null`;
+
+    // None where the plan couldn't be read, so it isn't read here either.
+    const slim =
+      yield* sql`select 1 from steps where run_id = ${runId} and kind = 'task' and ${lacks} limit 1`;
+
+    if (slim.length === 0) return;
+
     for (const step of (yield* loadPlan(runId))?.steps ?? [])
       if (step.kind === "task")
         yield* sql`update steps set spec = ${JSON.stringify(step)}
-          where run_id = ${runId} and name = ${step.name} and json_type(spec, '$.task.inputs') is null`;
+          where run_id = ${runId} and name = ${step.name} and ${lacks}`;
   }).pipe(Effect.orDie);
 
 /** Whether a run planned, from its plan's key alone. */

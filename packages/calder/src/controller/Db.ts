@@ -665,11 +665,11 @@ export const thinNext = (now = Date.now()) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
 
-    const [run] = yield* sql<{ id: string }>`select id from runs
+    const [run] = yield* sql<{ id: string; finished_at: number }>`select id, finished_at from runs
       where thinned is null and finished_at < ${now - thinAfter} order by finished_at desc limit 1`;
 
     if (run === undefined) return false;
-    yield* Rows.thin(run.id);
+    yield* Rows.thin(run.id, run.finished_at);
 
     return true;
   });
@@ -856,14 +856,18 @@ export const layer = Layer.unwrap(
         yield* sql`select 1`;
 
         // Something else has the connection, or the host is too busy for it.
-        if (performance.now() - asked > 20) return true;
+        if (performance.now() - asked > 20) return 5000;
+        const started = performance.now();
 
-        return yield* thinNext();
+        // At most a hundredth of the time, since a large run or a slow disk holds up every other query.
+        return (yield* thinNext())
+          ? Math.max(5000, 100 * (performance.now() - started))
+          : 3_600_000;
       }).pipe(
         Effect.catchCause((cause) =>
-          Effect.logWarning("thinning a run's steps failed", cause).pipe(Effect.as(false)),
+          Effect.logWarning("thinning a run's steps failed", cause).pipe(Effect.as(3_600_000)),
         ),
-        Effect.flatMap((more) => Effect.sleep(more ? "5 seconds" : "1 hour")),
+        Effect.flatMap(Effect.sleep),
         Effect.forever,
         // After the first prune, and long after the runs go on that a restart cut off.
         Effect.delay("30 minutes"),
