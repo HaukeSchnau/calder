@@ -173,6 +173,12 @@ export class UiRpcs extends RpcGroup.make(
     success: MergeRequested,
     error: Refused,
   }).middleware(Operator),
+  /** Takes a merge request back. The pull request's own run goes on. */
+  Rpc.make("cancelMerge", {
+    payload: { project: Schema.String, pr: Schema.Number },
+    success: MergeRequest,
+    error: Refused,
+  }).middleware(Operator),
   Rpc.make("merges", { payload: { project: Schema.String }, success: Schema.Array(MergeRequest) }),
   /** The open merge requests, what each base waits for, and each request's newest run. */
   Rpc.make("mergeQueue", { payload: { project: Schema.String }, success: MergeQueue }),

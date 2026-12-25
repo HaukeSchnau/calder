@@ -5,6 +5,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import { readlinkSync } from "node:fs";
 import * as Exec from "#/Exec.ts";
@@ -18,14 +19,13 @@ import {
   type Regenerate,
   said,
   type TrainHead,
-  type TrainMember,
 } from "./Mirror.ts";
 import { Projects } from "./Projects.ts";
 import * as Rows from "./Rows.ts";
 import type { Regenerated } from "#/Protocol.ts";
 import { Runs } from "./Workflow.ts";
 
-export type MergeStatus = "waiting" | "updating" | "dropped" | "merged" | "failed" | "closed";
+export type MergeStatus = Domain.MergeRequest["status"];
 
 export interface MergeRequest {
   readonly project: string;
@@ -40,19 +40,20 @@ export interface MergeRequest {
  * its current head passed is merged, pinned to that head, when it contains its base. Green ones behind
  * their base go in a train: the base with each of their heads merged in, which gets one run, and the base
  * moves forward to it once that run passes. A train whose run failed for its hosts runs again as it is; one
- * whose checks failed is halved, by the trains of its first members, which are merges of it already, until
+ * whose checks failed is halved, by trains of its first members, each merged and generated anew, until
  * the one member that breaks it on top of those that landed is set aside, with one comment, until it moves
  * or is requested again. A single stale pull request gets its own update instead: the base merged into its
  * branch, which starts a run that only repeats what the update can affect. Calder makes each merge itself;
- * when the base's pipeline names `generated` outputs, each merge takes the generated files from those
- * outputs built for it (Mirror `merge`), so two pull requests that each regenerated them don't leave them
+ * when the base's pipeline names `generated` outputs, a train or an update takes the generated files from those
+ * outputs built for it (Mirror `merge`, `train`), so two pull requests that each regenerated them don't leave them
  * stale or conflicting when they merge together; a conflict only in files its `regenerated` names runs their
  * command instead. While a train's or an update's run is pending, requests for the same base wait, so that
  * none of them merges in between and makes it stale. A failed run keeps the request, with one comment on the
  * pull request, until a rerun of it or the run of a new push passes. A head that conflicts with its base is
  * dropped, with one comment naming the files, until a push moves it, or `calder merge` finds the conflict
  * gone. A refused merge ends the request with a comment, and so does a change of the pull request's base: it
- * merges only into the one it had when it was requested. Any other error, such as a branch or repository
+ * merges only into the one it had when it was requested. So does a pull request that becomes a draft, and
+ * `cancel` takes a request back; a train that has the pull request then runs again without it. Any other error, such as a branch or repository
  * that is gone, ends only that request, with a comment, and the queue goes on.
  */
 export class MergeRefused extends Schema.TaggedError<MergeRefused>("calder/MergeRefused")(
@@ -67,6 +68,11 @@ export class Merges extends Context.Service<
       project: string,
       pr: number,
     ) => Effect.Effect<Domain.MergeRequested, MergeRefused>;
+    /**
+     * Ends a request, with a comment, and leaves the pull request's runs alone. Refused once it ended or its
+     * head landed; after this returns, Calder merges it only when asked again.
+     */
+    readonly cancel: (project: string, pr: number) => Effect.Effect<MergeRequest, MergeRefused>;
     readonly list: (project: string) => Effect.Effect<ReadonlyArray<MergeRequest>>;
     readonly queue: (project: string) => Effect.Effect<Domain.MergeQueue>;
   }
@@ -98,9 +104,12 @@ interface Stale {
   readonly branch: string;
 }
 
+/** A train or an update that Calder makes, and since when. */
+type Making = Extract<Domain.MergeHold, { readonly _tag: "Making" }>;
+
 /** What holds a base, by run id: `queue` reads the runs. */
 type Hold =
-  | { readonly _tag: "Making" }
+  | Making
   | { readonly _tag: "Train"; readonly run: string; readonly prs: ReadonlyArray<number> }
   | { readonly _tag: "Update"; readonly pr: number; readonly run: string | null };
 
@@ -139,10 +148,59 @@ export const layer = Layer.effect(Merges)(
     const db = <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
       effect.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
 
-    /** A request that already ended keeps its outcome. */
+    /**
+     * Bases whose train or update Calder is making, in a fiber of its own since building generated outputs
+     * takes a while: the tick leaves them alone until it ends.
+     */
+    const making = new Map<string, Making>();
+
+    /** Says what of a base's train or update Calder is at. */
+    const note = (project: string, base: string, at: Partial<Omit<Making, "_tag" | "since">>) => {
+      const key = `${project}/${base}`;
+      const made = making.get(key);
+
+      if (made !== undefined) making.set(key, { ...made, ...at });
+    };
+
+    /**
+     * Sets a request's outcome, or says false for one that already ended, which keeps its own: nobody hears
+     * more of a request that was taken back.
+     */
     const settle = (row: Row, status: MergeStatus, message: string | null) =>
       db(sql`update merges set status = ${status}, message = ${message}
-      where project = ${row.project} and pr = ${row.pr} and status in ('waiting', 'updating', 'dropped')`);
+      where project = ${row.project} and pr = ${row.pr} and status in ('waiting', 'updating', 'dropped')
+      returning pr`).pipe(Effect.map((rows) => rows.length > 0));
+
+    /** Held by what moves a branch for a request, so that `cancel` ends the request before or after it, not during. */
+    const landing = Semaphore.makeUnsafe(1);
+
+    /** Whether every one of these pull requests still has an open request. */
+    const asked = (project: string, prs: ReadonlyArray<number>) =>
+      db(sql<{ pr: number }>`select pr from merges
+        where project = ${project} and status in ('waiting', 'updating', 'dropped')`).pipe(
+        Effect.map((rows) => prs.every((pr) => rows.some((row) => row.pr === pr))),
+      );
+
+    /** Whether these pull requests are still to merge as they are: requested, and open on the base at these heads. */
+    const stand = (project: string, repo: Repo, base: string, heads: ReadonlyArray<TrainHead>) =>
+      Effect.gen(function* () {
+        const now = yield* Effect.forEach(heads, (h) => pulls.get(repo, h.pr));
+
+        return (
+          (yield* asked(
+            project,
+            heads.map((h) => h.pr),
+          )) &&
+          now.every(
+            (pull, i) =>
+              pull.state === "open" &&
+              !pull.draft &&
+              pull.base === base &&
+              pull.sha === heads[i]!.sha &&
+              barred(pull) === undefined,
+          )
+        );
+      });
 
     const contains = (project: string, ancestor: string, head: string) =>
       Exec.exec([
@@ -205,8 +263,7 @@ export const layer = Layer.effect(Merges)(
 
         const fail = (message: string) =>
           Effect.gen(function* () {
-            yield* settle(row, "failed", message);
-            yield* tellFailed(repo, row.pr, message);
+            if (yield* settle(row, "failed", message)) yield* tellFailed(repo, row.pr, message);
 
             return null;
           });
@@ -215,6 +272,11 @@ export const layer = Layer.effect(Merges)(
         if (pull.base !== row.base)
           return yield* fail(
             `its base changed from ${row.base} to ${pull.base} since it was requested; \`calder merge ${row.project} ${row.pr}\` merges it into ${pull.base}`,
+          );
+
+        if (pull.draft)
+          return yield* fail(
+            `it became a draft; once it is ready, \`calder merge ${row.project} ${row.pr}\` merges it`,
           );
 
         if (row.aside === pull.sha) return null;
@@ -242,9 +304,8 @@ export const layer = Layer.effect(Merges)(
           const held = `its run ${run.id} ${run.status}; Calder merges this once a rerun of it or a run of a new push passes`;
 
           if (row.message === held && row.status === "waiting") return null;
-          yield* settle(row, "waiting", held);
 
-          if (row.message !== held)
+          if ((yield* settle(row, "waiting", held)) && row.message !== held)
             yield* pulls.comment(repo, row.pr, `Calder didn't merge this yet: ${held}.`, null);
 
           return null;
@@ -267,9 +328,8 @@ export const layer = Layer.effect(Merges)(
           const held = `its head ${pull.sha.slice(0, 12)} has no .calder/ci.ts, so no run checks it; Calder merges this once a push brings one`;
 
           if (row.message === held && row.status === "waiting") return null;
-          yield* settle(row, "waiting", held);
 
-          if (row.message !== held)
+          if ((yield* settle(row, "waiting", held)) && row.message !== held)
             yield* pulls
               .comment(repo, row.pr, `Calder didn't merge this yet: ${held}.`, null)
               .pipe(Effect.catchCause((cause) => Effect.logWarning("commenting failed", cause)));
@@ -297,9 +357,16 @@ export const layer = Layer.effect(Merges)(
 
         if (pending) return row.status === "updating" ? { holds, run: run?.id ?? null } : null;
 
-        const merged = yield* pulls
-          .land(repo, pull)
-          .pipe(Effect.catch((refused) => Effect.succeed({ refused })));
+        const merged = yield* landing.withPermits(1)(
+          Effect.gen(function* () {
+            // Taken back since this tick read it.
+            if (!(yield* asked(row.project, [row.pr]))) return false;
+
+            return yield* pulls
+              .land(repo, pull)
+              .pipe(Effect.catch((refused) => Effect.succeed({ refused })));
+          }),
+        );
 
         if (typeof merged === "object") return yield* fail(merged.refused);
 
@@ -387,6 +454,7 @@ export const layer = Layer.effect(Merges)(
       (project: string, base: string): Build =>
       (sha, attr, link) =>
         Effect.gen(function* () {
+          note(project, base, { step: `building ${attr}` });
           const result = yield* mergeJob(project, base, sha, { _tag: "Generate", attr });
 
           if (result._tag !== "Generated")
@@ -426,6 +494,7 @@ export const layer = Layer.effect(Merges)(
       (project: string, base: string): Regenerate =>
       (sha, regenerated) =>
         Effect.gen(function* () {
+          note(project, base, { step: `running ${regenerated.run}` });
           const result = yield* mergeJob(project, base, sha, { _tag: "Regenerate", regenerated });
 
           if (result._tag !== "Regenerated")
@@ -463,9 +532,12 @@ export const layer = Layer.effect(Merges)(
       Effect.gen(function* () {
         const { row, repo } = stale;
         const message = dropped(row.base, conflicts);
-        yield* db(sql`update merges set status = 'dropped', aside = ${stale.head.sha},
+
+        const open = yield* db(sql`update merges set status = 'dropped', aside = ${stale.head.sha},
           conflicts = ${JSON.stringify(conflicts)}, message = ${message}
-        where project = ${row.project} and pr = ${row.pr} and status in ('waiting', 'updating')`);
+        where project = ${row.project} and pr = ${row.pr} and status in ('waiting', 'updating') returning pr`);
+
+        if (open.length === 0) return;
         yield* pulls.comment(
           repo,
           row.pr,
@@ -481,11 +553,11 @@ export const layer = Layer.effect(Merges)(
     const update = (stale: Stale) =>
       Effect.gen(function* () {
         const { row, repo, head, branch } = stale;
+        note(row.project, row.base, { update: true, prs: [row.pr], step: undefined });
 
         const fail = (message: string) =>
           Effect.gen(function* () {
-            yield* settle(row, "failed", message);
-            yield* tellFailed(repo, row.pr, message);
+            if (yield* settle(row, "failed", message)) yield* tellFailed(repo, row.pr, message);
           });
 
         const base = yield* hosting.head(repo, row.base);
@@ -503,9 +575,7 @@ export const layer = Layer.effect(Merges)(
           .pipe(Effect.orDie);
 
         // Building took a while: a pull request closed, retargeted or pushed to since is the next tick's.
-        const now = yield* pulls.get(repo, row.pr);
-
-        if (now.state !== "open" || now.base !== row.base || now.sha !== head.sha) return;
+        if (!(yield* stand(row.project, repo, row.base, [head]))) return;
 
         if ("conflicts" in merged) return yield* drop(stale, merged.conflicts);
 
@@ -513,12 +583,21 @@ export const layer = Layer.effect(Merges)(
           return yield* fail(`merging ${row.base} into it failed: ${merged.refused}`);
 
         // Only onto the head whose run passed: a push or a deletion since makes it fail.
-        const pushed = yield* mirror
-          .push(row.project, merged.sha, `refs/heads/${branch}`, { lease: head.sha })
-          .pipe(
-            Effect.as(null),
-            Effect.catch((e) => Effect.succeed(e.message)),
-          );
+        const pushed = yield* landing.withPermits(1)(
+          Effect.gen(function* () {
+            // Taken back while Calder merged, so its branch stays as it is.
+            if (!(yield* asked(row.project, [row.pr]))) return undefined;
+
+            return yield* mirror
+              .push(row.project, merged.sha, `refs/heads/${branch}`, { lease: head.sha })
+              .pipe(
+                Effect.as(null),
+                Effect.catch((e) => Effect.succeed(e.message)),
+              );
+          }),
+        );
+
+        if (pushed === undefined) return;
 
         if (pushed !== null) {
           // The branch moved, and the new head's own run goes first.
@@ -531,11 +610,6 @@ export const layer = Layer.effect(Merges)(
       });
 
     const trainRef = (base: string) => `refs/calder/check/train-${base}`;
-    /**
-     * Bases whose train or update Calder is making, in a fiber of its own since building generated outputs
-     * takes a while: the tick leaves them alone until it ends.
-     */
-    const making = new Set<string>();
     const scope = yield* Effect.scope;
     /** Bases whose branch refused a train's push, until the controller restarts. */
     const refusing = new Set<string>();
@@ -575,32 +649,39 @@ export const layer = Layer.effect(Merges)(
 
     /**
      * How many of a train's members landed: 0 while the base is where the train started, i once the base
-     * is the merge of its i-th member, null when the base is elsewhere.
+     * is its merge of its i-th member, null when the base is elsewhere.
      */
     const landedOf = (train: Train, head: string) =>
       head === train.base ? 0 : train.heads.findIndex((h) => h.tip === head) + 1 || null;
 
+    /** As `landedOf`, also where another train of its first i members from there landed, as its half does. */
+    const landedAlike = (project: string, train: Train, head: string) =>
+      head === train.base
+        ? Effect.succeed(0)
+        : mirror.trainOf(project, head).pipe(
+            Effect.map((of) =>
+              of.base === train.base &&
+              of.heads.length > 0 &&
+              of.heads.every((h, i) => h.pr === train.heads[i]?.pr && h.sha === train.heads[i]?.sha)
+                ? of.heads.length
+                : null,
+            ),
+            // The mirror lacks a commit pushed since it last fetched, which is no train of Calder's.
+            Effect.orElseSucceed(() => null),
+          );
+
     /**
      * Whether a train is still what it merged: the base is where it started or at one of its merges, and its
-     * members still to land are open on the base at the heads it merged.
+     * members still to land `stand`.
      */
-    const current = (repo: Repo, base: string, train: Train) =>
+    const current = (project: string, repo: Repo, base: string, train: Train) =>
       Effect.gen(function* () {
         const landed = landedOf(train, yield* hosting.head(repo, base));
 
         if (landed === null) return false;
         const rest = train.heads.slice(landed);
 
-        return (
-          rest.length > 0 &&
-          (yield* Effect.forEach(rest, (h) => pulls.get(repo, h.pr))).every(
-            (pull, i) =>
-              pull.state === "open" &&
-              pull.base === base &&
-              pull.sha === rest[i]!.sha &&
-              barred(pull) === undefined,
-          )
-        );
+        return rest.length > 0 && (yield* stand(project, repo, base, rest));
       });
 
     /**
@@ -643,11 +724,14 @@ export const layer = Layer.effect(Merges)(
         )
           return null;
 
-        const still = yield* current(repo, base, train);
+        const still = yield* current(project, repo, base, train);
 
         if (pending) {
           if (still) return train;
-          yield* runs.cancel(train.id, "the base or a pull request in the train moved");
+          yield* runs.cancel(
+            train.id,
+            "the base or a pull request in the train moved, or one is no longer to merge",
+          );
 
           return null;
         }
@@ -667,9 +751,16 @@ export const layer = Layer.effect(Merges)(
 
         // The push only moves the base forward, so it fails if the base moved since; then the next tick
         // builds a new train. Anything else, such as a protected branch, means no trains for this base.
-        const refused = yield* mirror.push(project, train.sha, `refs/heads/${base}`).pipe(
-          Effect.as(null),
-          Effect.catch((e) => Effect.succeed(e)),
+        const refused = yield* landing.withPermits(1)(
+          Effect.gen(function* () {
+            // A request taken back since, for one: then the next tick makes a train without it.
+            if (!(yield* current(project, repo, base, train))) return null;
+
+            return yield* mirror.push(project, train.sha, `refs/heads/${base}`).pipe(
+              Effect.as(null),
+              Effect.catch((e) => Effect.succeed(e)),
+            );
+          }),
         );
 
         if (refused !== null && (yield* hosting.head(repo, base)) === train.base) {
@@ -741,9 +832,12 @@ export const layer = Layer.effect(Merges)(
 
         const runsSaid = `train run${ran.length === 1 ? "" : "s"} ${ran.toReversed().join(", ")}`;
         const again = `\`calder merge ${stale.row.project} ${pr}\``;
-        yield* db(sql`update merges set aside = ${sha},
+
+        const open = yield* db(sql`update merges set aside = ${sha},
           message = ${`set aside: merged ${merged}, it fails ${runsSaid}; a push or ${again} queues it again`}
-        where project = ${stale.row.project} and pr = ${pr} and status in ('waiting', 'updating')`);
+        where project = ${stale.row.project} and pr = ${pr} and status in ('waiting', 'updating') returning pr`);
+
+        if (open.length === 0) return;
         yield* pulls.comment(
           stale.repo,
           pr,
@@ -755,11 +849,12 @@ export const layer = Layer.effect(Merges)(
     /**
      * A train that failed for its checks never runs again as it was. While its members that didn't land still
      * wait as it merged them, requested before it ran, Calder halves them: the train of their first half
-     * runs, and lands if it passes. While the base is where the train started or at one of its merges, that
-     * half is a merge of the train already; once the base moved elsewhere, it is a new train on it. Each run
-     * halves what may break it, until one member is left, which broke the train on top of what landed.
-     * Returns that train, how many of its members landed on its own chain, null when the base moved
-     * elsewhere, and those that wait, or null when there is no such train.
+     * runs, and lands if it passes. It is merged anew, since a train's files are generated only for all it
+     * merged. While the base is where the train started or its first members landed, that half goes on with
+     * the train; once the base moved elsewhere, it is a new train on it. Each run halves what may break it,
+     * until one member is left, which broke the train on top of what landed.
+     * Returns that train, the base's head, how many of the train's members landed as it merged them, null
+     * when the base moved elsewhere, and those that wait, or null when there is no such train.
      */
     const bisecting = (project: string, repo: Repo, base: string, stale: ReadonlyArray<Stale>) =>
       Effect.gen(function* () {
@@ -769,8 +864,8 @@ export const layer = Layer.effect(Merges)(
         if (failed === null || ((yield* forHosts(failed)) && (yield* triesOf(project, failed)) < 3))
           return null;
         const head = yield* hosting.head(repo, base);
-        const landed = landedOf(failed, head);
-        const rest: Array<{ readonly member: TrainMember; readonly stale: Stale }> = [];
+        const landed = yield* landedAlike(project, failed, head);
+        const rest: Array<Stale> = [];
 
         for (const member of failed.heads.slice(landed ?? 0)) {
           const waiting = stale.find(
@@ -780,29 +875,30 @@ export const layer = Layer.effect(Merges)(
               s.row.requested_at < failed.created_at,
           );
 
-          if (waiting !== undefined) rest.push({ member, stale: waiting });
+          if (waiting !== undefined) rest.push(waiting);
           // Off its chain, a member that doesn't wait must have landed another way.
           else if (landed !== null || !(yield* contains(project, member.sha, head))) return null;
         }
 
-        return rest.length === 0 ? null : { failed, landed, rest };
+        return rest.length === 0 ? null : { failed, head, landed, rest };
       });
 
     /**
      * Merges green pull requests behind their base into a train and runs it. Each one left out says why,
-     * once, and again only when that changes. A train that halves a failed one announces nothing: its members
-     * heard of that one.
+     * once, and again only when that changes. One that halves a failed train announces nothing, since its
+     * members heard of that one, and goes on with it from `onto` where the base is still on that train.
      */
     const formTrain = (
       project: string,
       base: string,
       stale: ReadonlyArray<Stale>,
-      announce: boolean,
+      halves?: { readonly onto: string; readonly start: string },
     ) =>
       Effect.gen(function* () {
+        note(project, base, { update: false, prs: stale.map((s) => s.head.pr) });
         const { repo } = stale[0]!;
         const last = yield* lastTrain(project, base);
-        const baseSha = yield* hosting.head(repo, base);
+        const baseSha = halves?.onto ?? (yield* hosting.head(repo, base));
         yield* mirror.fetch(project).pipe(Effect.orDie);
 
         const built = yield* mirror
@@ -811,6 +907,7 @@ export const layer = Layer.effect(Merges)(
             baseSha,
             stale.map((s) => s.head),
             yield* generationOf(project, base),
+            halves?.start,
           )
           .pipe(Effect.orDie);
 
@@ -825,13 +922,26 @@ export const layer = Layer.effect(Merges)(
               );
           const other = built.conflicts.find((c) => "refused" in c.refusal);
 
-          return other === undefined
-            ? undefined
-            : yield* update(stale.find((s) => s.head.pr === other.pr)!);
+          if (other === undefined) return;
+          const next = stale.find((s) => s.head.pr === other.pr)!;
+
+          return (yield* stand(project, repo, base, [next.head])) ? yield* update(next) : undefined;
         }
 
-        const run = yield* runTrain(project, base, built.sha);
         const members = stale.filter((s) => !built.conflicts.some((c) => c.pr === s.head.pr));
+
+        // Building took a while: where a member changed or was taken back since, the next tick makes another.
+        if (
+          !(yield* stand(
+            project,
+            repo,
+            base,
+            members.map((s) => s.head),
+          ))
+        )
+          return;
+
+        const run = yield* runTrain(project, base, built.sha);
 
         // What Calder said of a member before, such as a train leaving it out, is past, and asking again
         // keeps it (`request`).
@@ -842,7 +952,7 @@ export const layer = Layer.effect(Merges)(
         // Those the train before had at the same head heard of it then, as when that one's base moved.
         const told = new Set(last?.heads.map((h) => `${h.pr} ${h.sha}`) ?? []);
 
-        for (const s of announce ? members : []) {
+        for (const s of halves === undefined ? members : []) {
           if (told.has(`${s.head.pr} ${s.head.sha}`)) continue;
           const others = members.filter((o) => o !== s).map((o) => `#${o.head.pr}`);
           yield* pulls.comment(
@@ -874,8 +984,11 @@ export const layer = Layer.effect(Merges)(
           const message = `a train left it out: ${why}`;
 
           if (s.row.message === message) continue;
-          yield* db(sql`update merges set message = ${message}
-          where project = ${project} and pr = ${pr} and status in ('waiting', 'updating')`);
+
+          const open = yield* db(sql`update merges set message = ${message}
+          where project = ${project} and pr = ${pr} and status in ('waiting', 'updating') returning pr`);
+
+          if (open.length === 0) continue;
           yield* pulls.comment(repo, pr, `Calder left this out of train ${run.id}: ${why}.`, null);
         }
       });
@@ -893,24 +1006,15 @@ export const layer = Layer.effect(Merges)(
         const suspect = yield* bisecting(project, repo, base, stale);
 
         if (suspect !== null) {
-          const { failed, landed, rest } = suspect;
-          const half = rest.slice(0, Math.ceil(rest.length / 2));
+          const { failed, head, landed, rest } = suspect;
 
-          if (landed === null)
-            return yield* formTrain(
-              project,
-              base,
-              half.map((r) => r.stale),
-              false,
-            );
+          if (landed === null || rest.length > 1)
+            return yield* formTrain(project, base, rest.slice(0, Math.ceil(rest.length / 2)), {
+              onto: head,
+              start: landed === null ? head : failed.base,
+            });
 
-          if (rest.length > 1) {
-            yield* runTrain(project, base, half.at(-1)!.member.tip);
-
-            return;
-          }
-
-          const culprit = rest[0]!.stale;
+          const culprit = rest[0]!;
           yield* setAside(culprit, failed, landed);
           const others = stale.filter((s) => s !== culprit);
 
@@ -919,7 +1023,7 @@ export const layer = Layer.effect(Merges)(
 
         if (stale.length === 1) return yield* update(stale[0]!);
 
-        return yield* formTrain(project, base, stale, true);
+        return yield* formTrain(project, base, stale);
       });
 
     /**
@@ -930,7 +1034,7 @@ export const layer = Layer.effect(Merges)(
 
     const tick = Effect.gen(function* () {
       // Taken first: a base whose making ends while this tick runs stays held, since the rows below predate that.
-      const busy = new Set(making);
+      const busy = new Map(making);
       // Requests are taken in order; one that holds its base branch makes later ones for it wait.
       const holds = new Map<string, Hold>();
 
@@ -938,18 +1042,37 @@ export const layer = Layer.effect(Merges)(
         sql<Row>`select * from merges where status in ('waiting', 'updating', 'dropped') order by requested_at`,
       );
 
-      for (const key of new Set(pending.map((row) => `${row.project}/${row.base}`))) {
-        const row = pending.find((r) => `${r.project}/${r.base}` === key)!;
-        const repo = projects.get(row.project)?.repo;
+      // Also of a base whose requests were all taken back, so that its train doesn't run on.
+      const running = yield* db(sql<{
+        project: string;
+        branch: string;
+      }>`select project, branch from runs
+        where status in ('queued', 'planning', 'running') and event like ${'{"_tag":"Check",%'}
+          and branch like 'calder/check/train-%'`);
+
+      const bases = new Map(
+        [
+          ...pending,
+          ...running.map((run) => ({
+            project: run.project,
+            base: run.branch.slice("calder/check/train-".length),
+          })),
+        ].map(({ project, base }) => [`${project}/${base}`, { project, base }]),
+      );
+
+      for (const [key, { project, base }] of bases) {
+        const repo = projects.get(project)?.repo;
 
         if (repo === undefined) continue;
 
-        if (busy.has(key)) {
-          holds.set(key, { _tag: "Making" });
+        const made = busy.get(key);
+
+        if (made !== undefined) {
+          holds.set(key, made);
           continue;
         }
 
-        const train = yield* stepTrain(row.project, repo, row.base).pipe(
+        const train = yield* stepTrain(project, repo, base).pipe(
           Effect.catchDefect((defect) =>
             Effect.logWarning(`the merge train for ${key} failed`, defect).pipe(Effect.as(null)),
           ),
@@ -971,11 +1094,11 @@ export const layer = Layer.effect(Merges)(
             Effect.gen(function* () {
               yield* Effect.logWarning(`merging ${row.project}#${row.pr} failed`, defect);
               const message = defect instanceof Error ? defect.message : String(defect);
-              yield* settle(row, "failed", message);
+              const open = yield* settle(row, "failed", message);
               const repo = projects.get(row.project)?.repo;
 
               // The forge may be what failed.
-              if (repo !== undefined)
+              if (open && repo !== undefined)
                 yield* tellFailed(repo, row.pr, message).pipe(
                   Effect.catchCause((cause) => Effect.logWarning("commenting failed", cause)),
                 );
@@ -996,7 +1119,12 @@ export const layer = Layer.effect(Merges)(
 
       for (const [key, list] of stale) {
         if (holds.has(key)) continue;
-        making.add(key);
+        making.set(key, {
+          _tag: "Making",
+          since: Date.now(),
+          prs: list.map((s) => s.head.pr),
+          update: list.length === 1,
+        });
         yield* startTrain(list[0]!.row.project, list[0]!.row.base, list).pipe(
           Effect.catchDefect((defect) =>
             Effect.logWarning(`starting a merge train for ${key} failed`, defect),
@@ -1024,6 +1152,9 @@ export const layer = Layer.effect(Merges)(
           const bar = barred(pull);
 
           if (bar !== undefined) return yield* MergeRefused.make({ reason: bar });
+
+          if (pull.draft)
+            return yield* MergeRefused.make({ reason: `pull request #${pr} is a draft` });
 
           const before = (yield* db(
             sql<Row>`select * from merges where project = ${project} and pr = ${pr}`,
@@ -1072,6 +1203,56 @@ export const layer = Layer.effect(Merges)(
 
           return { ...toRequest(rows[0]!), ...(refused === undefined ? {} : { refused }) };
         }),
+      cancel: (project, pr) =>
+        Effect.gen(function* () {
+          const repo = projects.get(project)?.repo;
+
+          if (repo === undefined)
+            return yield* MergeRefused.make({ reason: `no project ${project}` });
+
+          const cancelled = yield* landing.withPermits(1)(
+            Effect.gen(function* () {
+              const row = (yield* db(
+                sql<Row>`select * from merges where project = ${project} and pr = ${pr}`,
+              ))[0];
+
+              if (row === undefined || !["waiting", "updating", "dropped"].includes(row.status))
+                return yield* MergeRefused.make({
+                  reason: `pull request #${pr} isn't in the merge queue${row === undefined ? "" : `: its request ended as ${row.status}`}`,
+                });
+
+              // A train may have landed it since the last tick, which is when its request ends as merged.
+              const pull = yield* pulls.get(repo, pr);
+              const head = yield* hosting.head(repo, row.base);
+              yield* mirror.fetch(project).pipe(Effect.ignore);
+
+              if (pull.state === "closed")
+                return yield* MergeRefused.make({
+                  reason: `pull request #${pr} is closed, which ends its request`,
+                });
+
+              if (pull.state === "merged" || (yield* contains(project, pull.sha, head)))
+                return yield* MergeRefused.make({
+                  reason: `pull request #${pr} is in ${row.base} already`,
+                });
+
+              yield* settle(row, "cancelled", null);
+
+              return { ...toRequest(row), status: "cancelled" as const, message: null };
+            }),
+          );
+
+          yield* pulls
+            .comment(
+              repo,
+              pr,
+              `This is out of the merge queue: its request was taken back with \`calder merge --cancel\`. \`calder merge ${project} ${pr}\` queues it again.`,
+              null,
+            )
+            .pipe(Effect.catchCause((cause) => Effect.logWarning("commenting failed", cause)));
+
+          return cancelled;
+        }),
       queue: (project) =>
         Effect.gen(function* () {
           const rows = yield* db(sql<Row>`select * from merges
@@ -1110,9 +1291,7 @@ export const layer = Layer.effect(Merges)(
             Effect.gen(function* () {
               const key = `${project}/${base}`;
 
-              const hold: Hold | undefined = making.has(key)
-                ? { _tag: "Making" }
-                : holding.get(key);
+              const hold: Hold | undefined = making.get(key) ?? holding.get(key);
 
               const requests = yield* Effect.forEach(
                 rows.filter((r) => r.base === base),

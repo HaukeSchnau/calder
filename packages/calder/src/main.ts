@@ -759,14 +759,32 @@ const merge = Command.make(
       Argument.withDescription("The pull request number; without it, the queue is listed"),
       Argument.optional,
     ),
+    cancel: Flag.Boolean("cancel").pipe(
+      Flag.withDescription(
+        "Take the pull request out of the merge queue instead; its own run goes on",
+      ),
+      Flag.withDefault(false),
+    ),
     url,
   },
-  ({ project, pr, url }) =>
+  ({ project, pr, cancel, url }) =>
     Effect.gen(function* () {
       const client = yield* Remote.client;
 
+      if (cancel) {
+        if (Option.isNone(pr))
+          return yield* Effect.die(
+            new Error("--cancel takes a pull request: calder merge --cancel <project> <pr>"),
+          );
+        yield* client.cancelMerge({ project, pr: pr.value });
+
+        return yield* Console.log(
+          `${project} #${pr.value} is out of the merge queue; its own run goes on, and calder merge ${project} ${pr.value} queues it again`,
+        );
+      }
+
       if (Option.isNone(pr)) {
-        for (const line of Cli.mergeQueue(yield* client.mergeQueue({ project })))
+        for (const line of Cli.mergeQueue(yield* client.mergeQueue({ project }), Date.now()))
           yield* Console.log(line);
 
         return;
@@ -776,7 +794,7 @@ const merge = Command.make(
 
       // The request stands even when the controller can't say where it waits, such as one that predates the queue's RPC.
       const position = yield* client.mergeQueue({ project }).pipe(
-        Effect.map((queue) => Cli.position(queue, pr.value)),
+        Effect.map((queue) => Cli.position(queue, pr.value, Date.now())),
         Effect.catchCause(() => Effect.undefined),
       );
 
