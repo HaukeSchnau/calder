@@ -105,7 +105,10 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   deploy of a host that left the fleet, loses what it kept.
   Flake inputs that name another project's repository (`git+ssh` or `git+https` on the forge) come
   from Calder's mirror of it, in plans, builds and tasks alike, so a flake with private inputs
-  evaluates without credentials, also in a pull request's sandbox. Agents fetch inputs themselves.
+  evaluates without credentials, also in a pull request's sandbox. Agents fetch inputs themselves. A job reads its
+  own project's mirror and those of the repositories that its revision's `flake.lock` names, and no other. For a
+  fork's run or a bot's the default branch's `flake.lock` says which, so an input that such a pull request adds
+  has no mirror until it merged.
 - **setup** (`Setup.make`, or `Pnpm.install` and `Bun.install` from `@calder-ci/std`): prepares a workspace once per key,
   which comes from its `inputs` (manifests, lockfiles, patches), toolchain and command. Tasks that
   name it (`setup: install`) wait for it and start from a copy of the prepared workspace; a key

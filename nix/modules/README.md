@@ -65,6 +65,10 @@ memory is its own too. A project's first job on a host starts with empty caches.
 `workspaces/<pool>` themselves serve jobs of a controller or an agent from before this, until it restarts. Nothing
 cleans them up on an agent's host any more, so delete what is in them once every job there started after it.
 
+On the controller's host a job sees nothing else of the state directory but the mirrors of its own project and of its
+flake's inputs, which the controller lists beside the job's token (`<job>.mirrors`), and its project's extracted
+pipelines, both read-only.
+
 Workers take a shared lease (`flock --shared /run/lock/calder-workspaces.lock`) while retention is
 on. Retention removes generated slots and dependency snapshots unused for seven days, by their
 modification time, which the worker sets whenever a job opens a slot. It takes the exclusive lease

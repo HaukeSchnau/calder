@@ -15,7 +15,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
 import { randomBytes } from "node:crypto";
 import { chmodSync, chownSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import * as Evaluators from "#/Evaluators.ts";
 import * as Exec from "#/Exec.ts";
 import { groupId } from "#/Groups.ts";
@@ -905,12 +905,19 @@ export const layer = Layer.effect(Jobs)(
         const tokenFile = join(jobsDir, `${id}.token`);
         // The unit gives the job this project's home and workspaces (nix/modules/project-state.nix).
         const projectFile = join(jobsDir, `${id}.project`);
+        // And of the mirrors these, its own project's and its flake's inputs'.
+        const mirrorsFile = join(jobsDir, `${id}.mirrors`);
 
         const start = Effect.gen(function* () {
           jobs.set(id, job);
           writeFileSync(tokenFile, token, { mode: 0o640 });
 
-          if (spec._tag !== "Apply") writeFileSync(projectFile, spec.run.project);
+          if (spec._tag !== "Apply") {
+            writeFileSync(projectFile, spec.run.project);
+            const mirrors = new Set([spec.run.mirror, ...Object.values(spec.run.mirrors)]);
+            writeFileSync(mirrorsFile, [...mirrors].map((path) => `${basename(path)}\n`).join(""));
+          }
+
           const gid = groupOf(options.pool);
 
           if (gid !== undefined && config.jobs.mode === "systemd")
@@ -933,6 +940,7 @@ export const layer = Layer.effect(Jobs)(
 
             rmSync(tokenFile, { force: true });
             rmSync(projectFile, { force: true });
+            rmSync(mirrorsFile, { force: true });
 
             // One that reported its result keeps its row until its step's outcome commits (Rows `forgetJobs`).
             if (persisted && withResult) yield* db(sql`delete from jobs where id = ${id}`);

@@ -685,19 +685,21 @@ describe("an evaluation on an agent", () => {
 });
 
 describe("the controller's git endpoint", () => {
-  const known = new Set(["app", "lib"]);
-
   const job = (evaluate: boolean) =>
     ({
       _tag: "Step",
-      run: { project: "app" },
+      run: {
+        project: "app",
+        mirrors: { "ssh://git@git.example/schnau/lib.git": "https://ci.example/git/lib.git" },
+      },
       ...(evaluate ? { evaluate: { builds: [], planned: [] } } : {}),
     }) as unknown as JobSpec;
 
-  it("serves an evaluation any mirrored project, and other jobs only their own", () => {
-    expect(Remote.readable(job(true), "lib", known)).toBe(true);
-    expect(Remote.readable(job(true), "secret-project", known)).toBe(false);
-    expect(Remote.readable(job(false), "lib", known)).toBe(false);
-    expect(Remote.readable(job(false), "app", known)).toBe(true);
+  it("serves an evaluation its flake's inputs, and other jobs only their own project", () => {
+    expect(Remote.readable(job(true), "lib")).toBe(true);
+    expect(Remote.readable(job(true), "app")).toBe(true);
+    expect(Remote.readable(job(true), "secret-project")).toBe(false);
+    expect(Remote.readable(job(false), "lib")).toBe(false);
+    expect(Remote.readable(job(false), "app")).toBe(true);
   });
 });

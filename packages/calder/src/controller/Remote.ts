@@ -82,12 +82,14 @@ export const cgi = <E>(stdout: Stream.Stream<Uint8Array, E>) =>
 
 /**
  * Whether a job's worker may fetch the mirror of `project`: its own project's, and for a build evaluation
- * any mirrored project's (`known`), which the flake's inputs may name, as a local evaluation reads them
- * from disk through `RunInfo.mirrors`.
+ * those of the flake's inputs, which a local evaluation reads from disk (`RunInfo.mirrors`).
  */
-export const readable = (spec: Job, project: string, known: ReadonlySet<string>) =>
-  (spec._tag !== "Apply" && project === spec.run.project) ||
-  (spec._tag === "Step" && spec.evaluate !== undefined && known.has(project));
+export const readable = (spec: Job, project: string) =>
+  spec._tag !== "Apply" &&
+  (project === spec.run.project ||
+    (spec._tag === "Step" &&
+      spec.evaluate !== undefined &&
+      Object.values(spec.run.mirrors).some((target) => basename(target, ".git") === project)));
 
 /**
  * Read-only git over HTTP for agents' workers: `git http-backend` on a mirror `readable` allows, so they
@@ -102,9 +104,8 @@ export const git = (request: HttpServerRequest.HttpServerRequest) =>
     const url = new URL(request.url, "http://calder");
     const match = /^\/git\/([^/]+)\.git\/(info\/refs|git-upload-pack)$/.exec(url.pathname);
     const mirror = yield* Mirror;
-    const known = new Set(Object.values(mirror.byUrl()).map((path) => basename(path, ".git")));
 
-    if (match === null || !readable(active.spec, match[1]!, known))
+    if (match === null || !readable(active.spec, match[1]!))
       return HttpServerResponse.text("not found", { status: 404 });
     const project = match[1]!;
 

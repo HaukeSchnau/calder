@@ -193,7 +193,7 @@ const setup = (
             contains: unused,
             pipelineDir: unused,
             flake: (_project, sha) => `git+file:///mirror?rev=${sha}`,
-            byUrl: () => ({}),
+            inputs: () => Effect.succeed({}),
             merge: (_project, ours, _theirs, _message, { generated: attr, build }) =>
               Effect.gen(function* () {
                 generated.push(attr);

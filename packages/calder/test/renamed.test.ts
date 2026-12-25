@@ -75,7 +75,7 @@ const world = Effect.gen(function* () {
           contains: unused,
           pipelineDir: unused,
           flake: () => "",
-          byUrl: () => ({}),
+          inputs: () => Effect.succeed({}),
           train: unused,
           merge: unused,
           conflicts: unused,

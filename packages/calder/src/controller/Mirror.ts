@@ -2,6 +2,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -87,8 +88,11 @@ export class Mirror extends Context.Service<
       sha: string,
     ) => Effect.Effect<string, Exec.ExecError | NoPipeline>;
     readonly flake: (project: string, sha: string) => string;
-    /** Every fetched project's mirror by the URLs a flake input may name its repository with. */
-    readonly byUrl: () => Record<string, string>;
+    /**
+     * The mirrors that a job of the project may read, by the URLs a flake input may name each repository with:
+     * the project's own, and those that the flake.lock of `revision` names.
+     */
+    readonly inputs: (project: string, revision: string) => Effect.Effect<Record<string, string>>;
     /** A commit that merges `head` into `base`, which `head` contains, so that its files are `head`'s. */
     readonly join: (
       project: string,
@@ -220,6 +224,34 @@ const groupReadable = (dir: string) => {
   }
 };
 
+const flakeLock = Schema.decodeOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      nodes: Schema.Record(
+        Schema.String,
+        Schema.Struct({
+          original: Schema.optional(Schema.Struct({ url: Schema.optional(Schema.String) })),
+          locked: Schema.optional(Schema.Struct({ url: Schema.optional(Schema.String) })),
+        }),
+      ),
+    }),
+  ),
+);
+
+/** Whether a flake input's URL is a repository's, with or without a path, a query or a fragment after it. */
+const names = (input: string, repository: string) =>
+  input.startsWith(repository) && ["", "/", "?", "#"].includes(input.charAt(repository.length));
+
+/** The URLs of the repositories that a flake.lock names, the inputs of inputs among them; none of one Nix can't read. */
+export const lockedUrls = (lock: string): ReadonlyArray<string> =>
+  Option.match(flakeLock(lock), {
+    onNone: () => [],
+    onSome: ({ nodes }) =>
+      Object.values(nodes).flatMap(({ original, locked }) =>
+        [original?.url, locked?.url].filter((url) => url !== undefined),
+      ),
+  });
+
 const extracted = (root: string) => existsSync(join(root, ".calder", "ci.ts"));
 
 /**
@@ -266,6 +298,22 @@ export const layer = Layer.effect(Mirror)(
     };
 
     const path = (project: string) => join(config.stateDir, "mirrors", `${project}.git`);
+
+    /** Every fetched project's mirror by the URLs a flake input may name its repository with. */
+    const byUrl = () => {
+      const mirrored = projects
+        .all()
+        .filter((project) => existsSync(join(path(project.name), "HEAD")));
+
+      const named = (project: string, repo: ForgeRepo) =>
+        hosting.urls(repo).map((url) => [url, path(project)] as const);
+
+      // A repository's own project comes last and wins over one that had the repository before.
+      return Object.fromEntries([
+        ...mirrored.flatMap((p) => (p.earlier ?? []).flatMap((repo) => named(p.name, repo))),
+        ...mirrored.flatMap((p) => named(p.name, p.repo)),
+      ]);
+    };
 
     const remoteOf = (project: string) => hosting.remote(projects.get(project)!.repo);
 
@@ -877,20 +925,21 @@ export const layer = Layer.effect(Mirror)(
           ),
         ).pipe(whileBusy(project), Effect.asVoid),
       flake: (project, sha) => `git+file://${path(project)}?rev=${sha}`,
-      byUrl: () => {
-        const mirrored = projects
-          .all()
-          .filter((project) => existsSync(join(path(project.name), "HEAD")));
+      inputs: (project, revision) =>
+        git(project, ["show", `${revision}:flake.lock`]).pipe(
+          // Most repositories have a flake; one without it has no inputs.
+          Effect.orElseSucceed(() => ""),
+          Effect.map((lock) => {
+            const inputs = lockedUrls(lock);
 
-        const named = (project: string, repo: ForgeRepo) =>
-          hosting.urls(repo).map((url) => [url, path(project)] as const);
-
-        // A repository's own project comes last and wins over one that had the repository before.
-        return Object.fromEntries([
-          ...mirrored.flatMap((p) => (p.earlier ?? []).flatMap((repo) => named(p.name, repo))),
-          ...mirrored.flatMap((p) => named(p.name, p.repo)),
-        ]);
-      },
+            return Object.fromEntries(
+              Object.entries(byUrl()).filter(
+                ([url, mirror]) =>
+                  mirror === path(project) || inputs.some((input) => names(input, url)),
+              ),
+            );
+          }),
+        ),
     };
   }),
 );

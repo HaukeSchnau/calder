@@ -777,20 +777,30 @@ export const layerCore = Layer.effectContext(
       return event._tag === "PullRequest" && run.fork === 1 ? { ...event, fork: true } : event;
     };
 
-    const runInfo = (run: Rows.RunRow, pipelineDir: string): RunInfo => ({
-      id: run.id,
-      project: run.project,
-      number: run.number,
-      revision: run.sha,
-      branch: run.branch,
-      trust: run.trust,
-      event: workerEvent(run),
-      flake: mirror.flake(run.project, run.sha),
-      mirror: mirror.path(run.project),
-      mirrors: mirror.byUrl(),
-      pipelineDir,
-      system: config.system,
-    });
+    /**
+     * The revision whose flake.lock says which other projects' mirrors the run's jobs read: its own, or the
+     * default branch's for a fork's or a bot's run, whose flake.lock no one we trust wrote.
+     */
+    const inputsFrom = (run: Rows.RunRow) =>
+      poolOf(run) === "fork"
+        ? `refs/heads/${projects.get(run.project)?.defaultBranch ?? "main"}`
+        : run.sha;
+
+    const runInfo = (run: Rows.RunRow, pipelineDir: string) =>
+      Effect.map(mirror.inputs(run.project, inputsFrom(run)), (mirrors): RunInfo => ({
+        id: run.id,
+        project: run.project,
+        number: run.number,
+        revision: run.sha,
+        branch: run.branch,
+        trust: run.trust,
+        event: workerEvent(run),
+        flake: mirror.flake(run.project, run.sha),
+        mirror: mirror.path(run.project),
+        mirrors,
+        pipelineDir,
+        system: config.system,
+      }));
 
     const logTo = StepLog.logTo(live, telemetry);
 
@@ -1027,7 +1037,7 @@ export const layerCore = Layer.effectContext(
                       jobs.run(
                         {
                           _tag: "Plan",
-                          run: runInfo(run, pipelineDir.dir),
+                          run: yield* runInfo(run, pipelineDir.dir),
                           rules: true,
                         },
                         { pool, onEvent: log },
@@ -1066,7 +1076,7 @@ export const layerCore = Layer.effectContext(
 
         const job: Job = {
           _tag: "Plan",
-          run: runInfo(run, pipelineDir.dir),
+          run: yield* runInfo(run, pipelineDir.dir),
           earlier: handed,
         };
 
@@ -2926,7 +2936,7 @@ export const layerCore = Layer.effectContext(
             flake: "",
             mirror: `${base}/git/${project}.git`,
             mirrors: Object.fromEntries(
-              Object.entries(mirror.byUrl()).map(([url, path]) => [
+              Object.entries(job.run.mirrors).map(([url, path]) => [
                 url,
                 `${base}/git/${basename(path)}`,
               ]),
@@ -3995,7 +4005,7 @@ export const layerCore = Layer.effectContext(
         const shells = spec.task === null && spec.setup === null ? {} : { shells: planShells };
 
         const pipelineDir = yield* mirror.pipelineDir(run.project, run.sha).pipe(Effect.orDie);
-        const info = runInfo(run, pipelineDir);
+        const info = yield* runInfo(run, pipelineDir);
 
         const collect = {
           tests: [] as Array<Extract<JobEvent, { _tag: "Tests" }>["results"][number]>,
@@ -6372,7 +6382,7 @@ export const layerCore = Layer.effectContext(
               event: { _tag: "Push", branch },
               flake: mirror.flake(project, sha),
               mirror: mirror.path(project),
-              mirrors: mirror.byUrl(),
+              mirrors: yield* mirror.inputs(project, sha),
               pipelineDir: dir,
               system: config.system,
             };

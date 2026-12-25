@@ -179,10 +179,15 @@ let
     import ./project-state.nix {
       inherit pkgs pool;
       projectFile = "${runtimeDir}/jobs/%i.project";
-      projects = "${stateDir}/projects";
+      state = stateDir;
       links = "/run/calder-projects";
       home = "${stateDir}/home/${pool}";
       workspaces = "${stateDir}/workspaces/${pool}";
+      sources = {
+        mirrorsFile = "${runtimeDir}/jobs/%i.mirrors";
+        mirrors = "${stateDir}/mirrors";
+        revs = "${stateDir}/revs";
+      };
     };
   # A pool's unit, capped or uncapped. With `headroom` the controller starts the uncapped one (Jobs.ts
   # `templateOf`); an older one, which runs until it restarts onto this build, the capped one.
