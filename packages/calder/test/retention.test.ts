@@ -4,7 +4,8 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
-import { prune } from "#/controller/Db.ts";
+import { prune, thinNext } from "#/controller/Db.ts";
+import * as Rows from "#/controller/Rows.ts";
 import { insertRun, insertStep, layer, layerWith } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -313,4 +314,65 @@ describe("prune", () => {
       expect(yield* holding).toEqual([{ run_id: "p-2" }]);
     }).pipe(Effect.provide(watched));
   });
+});
+
+describe("the lists of files in a run's steps", () => {
+  const spec = (name: string, more: object = {}) =>
+    JSON.stringify({
+      name,
+      kind: "task",
+      needs: [],
+      task: { keyBase: name, inputs: [`${name}/src`], each: [{ file: "a", key: "k" }], ...more },
+    });
+
+  /** A run that finished on day `at` with the steps `specs`, planned as `planned`. */
+  const ended = (id: string, at: number, specs: ReadonlyArray<string>, planned = specs) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* insertRun(id, { at: at * day });
+      yield* sql`insert into run_plans (run_id, plan) values (${id}, ${`{"steps":[${planned.join(",")}]}`})
+        on conflict do update set plan = excluded.plan`;
+
+      for (const s of specs) {
+        yield* insertStep(id, JSON.parse(s).name);
+        yield* sql`update steps set spec = ${s}, kind = 'task' where run_id = ${id} and name = ${JSON.parse(s).name}`;
+      }
+    });
+
+  const kept = (id: string) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+
+      return (yield* sql<{
+        spec: string;
+      }>`select spec from steps where run_id = ${id} order by name`).map((r) => r.spec);
+    });
+
+  it.effect("go a day after it ended, the newest run first, where its plan has the same", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* ended("p-1", 10, [spec("a")]);
+      yield* ended("p-2", 20, [spec("a"), spec("b")], [spec("a"), spec("b", { keyBase: "other" })]);
+      yield* ended("p-3", 29.5, [spec("a")]);
+      yield* ended("p-4", 15, [spec("a")]);
+      yield* sql`update runs set status = 'running', finished_at = null where id = 'p-4'`;
+      const slim = JSON.stringify({ name: "a", kind: "task", needs: [], task: { keyBase: "a" } });
+
+      expect(yield* thinNext(30 * day)).toBe(true);
+      expect(yield* kept("p-2")).toEqual([slim, spec("b")]);
+      expect(yield* kept("p-1")).toEqual([spec("a")]);
+      expect(yield* thinNext(30 * day)).toBe(true);
+      expect(yield* kept("p-1")).toEqual([slim]);
+      // One ended half a day ago, and one still runs.
+      expect(yield* thinNext(30 * day)).toBe(false);
+      expect(yield* kept("p-3")).toEqual([spec("a")]);
+      expect(yield* kept("p-4")).toEqual([spec("a")]);
+
+      yield* Rows.thicken("p-2");
+      expect(yield* kept("p-2")).toEqual([spec("a"), spec("b")]);
+      // It may end and be thinned again.
+      expect(yield* thinNext(30 * day)).toBe(true);
+      expect(yield* kept("p-2")).toEqual([slim, spec("b")]);
+    }).pipe(Effect.provide(layer)),
+  );
 });

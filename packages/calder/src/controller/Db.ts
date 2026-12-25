@@ -603,6 +603,12 @@ export const migrations = {
     yield* sql`alter table runs add column gave_way integer`;
     yield* sql`create index runs_branch on runs (project, branch, number)`;
   }),
+  "0055_thinned_runs": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // 1 once a run's steps gave up the lists of files that its plan has too (Rows `thin`).
+    yield* sql`alter table runs add column thinned integer`;
+    yield* sql`create index runs_unthinned on runs (finished_at) where thinned is null`;
+  }),
 };
 
 /**
@@ -650,6 +656,23 @@ export const fillFileProvenance = Effect.gen(function* () {
     yield* Rows.pause;
   }
 });
+
+/** How long after its end a run keeps the lists in its steps: most reruns come sooner, and so would going back to an older Calder. */
+const thinAfter = 86_400_000;
+
+/** Thins the newest run (Rows `thin`) that ended `thinAfter` ago and hasn't been, and says whether one was left. */
+export const thinNext = (now = Date.now()) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    const [run] = yield* sql<{ id: string }>`select id from runs
+      where thinned is null and finished_at < ${now - thinAfter} order by finished_at desc limit 1`;
+
+    if (run === undefined) return false;
+    yield* Rows.thin(run.id);
+
+    return true;
+  });
 
 /**
  * How many rows one statement of `prune` deletes or looks up. Each can read a cold page of its own or more, and
@@ -826,6 +849,28 @@ export const layer = Layer.unwrap(
       ),
     );
 
+    const thinning = Layer.effectDiscard(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const asked = performance.now();
+        yield* sql`select 1`;
+
+        // Something else has the connection, or the host is too busy for it.
+        if (performance.now() - asked > 20) return true;
+
+        return yield* thinNext();
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("thinning a run's steps failed", cause).pipe(Effect.as(false)),
+        ),
+        Effect.flatMap((more) => Effect.sleep(more ? "5 seconds" : "1 hour")),
+        Effect.forever,
+        // After the first prune, and long after the runs go on that a restart cut off.
+        Effect.delay("30 minutes"),
+        Effect.forkScoped,
+      ),
+    );
+
     const backfill = Layer.effectDiscard(
       fillFileProvenance.pipe(
         Effect.catchCause((cause) =>
@@ -835,7 +880,7 @@ export const layer = Layer.unwrap(
       ),
     );
 
-    return Layer.mergeAll(retention, backfill).pipe(
+    return Layer.mergeAll(retention, thinning, backfill).pipe(
       Layer.provideMerge(migrate),
       Layer.provideMerge(synchronous),
       Layer.provideMerge(client),

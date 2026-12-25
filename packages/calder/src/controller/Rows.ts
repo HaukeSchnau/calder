@@ -660,6 +660,54 @@ export const loadPlan = (runId: string) =>
     return rows[0] === undefined ? undefined : (JSON.parse(rows[0].plan) as PlanSpec);
   }).pipe(Effect.orDie);
 
+/**
+ * Takes the lists of files (`task.inputs`, `task.each`) out of the steps of a run that ended: most of what a run
+ * keeps, up to 1.2 MB, twice, since its plan has them too. Only a rerun in place reads them again (`thicken`).
+ * A step whose spec isn't the plan's word for word keeps its own.
+ */
+export const thin = (runId: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Read before the transaction, since a cold plan takes a while and holds up nobody so. What ended doesn't change.
+    const plan = yield* loadPlan(runId);
+
+    const steps = yield* sql<{
+      name: string;
+      spec: string;
+    }>`select name, spec from steps where run_id = ${runId} and kind = 'task'`;
+
+    const planned = new Map(plan?.steps.map((s) => [s.name, JSON.stringify(s)]));
+    const same = steps.filter((s) => planned.get(s.name) === s.spec).map((s) => s.name);
+
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        // Not one that a rerun opened meanwhile.
+        const ended =
+          yield* sql`update runs set thinned = 1 where id = ${runId} and finished_at is not null returning id`;
+
+        if (ended.length > 0 && same.length > 0)
+          yield* sql`update steps set spec = json_remove(spec, '$.task.inputs', '$.task.each')
+            where run_id = ${runId} and ${sql.in("name", same)}`;
+      }),
+    );
+  }).pipe(Effect.orDie);
+
+/** Gives the steps of a run that runs again the lists `thin` took, from its plan. */
+export const thicken = (runId: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    const thinned =
+      yield* sql`update runs set thinned = null where id = ${runId} and thinned is not null returning id`;
+
+    if (thinned.length === 0) return;
+
+    for (const step of (yield* loadPlan(runId))?.steps ?? [])
+      if (step.kind === "task")
+        yield* sql`update steps set spec = ${JSON.stringify(step)}
+          where run_id = ${runId} and name = ${step.name} and json_type(spec, '$.task.inputs') is null`;
+  }).pipe(Effect.orDie);
+
 /** Whether a run planned, from its plan's key alone. */
 export const hasPlan = (runId: string) =>
   Effect.gen(function* () {
