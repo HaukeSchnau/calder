@@ -22,7 +22,7 @@ import * as Exec from "#/Exec.ts";
 import * as HostMemory from "#/HostMemory.ts";
 import { nixSettings } from "#/NixSettings.ts";
 import * as Roots from "#/Roots.ts";
-import { malformed, only, storeDrv, storePath } from "#/StorePaths.ts";
+import { fetchWithin, malformed, only, storeDrv, storePath } from "#/StorePaths.ts";
 import { placementToken, secretsDigest, sha256, taskKey } from "#/Keys.ts";
 import * as Values from "#/Values.ts";
 import type {
@@ -5708,7 +5708,7 @@ export const layerCore = Layer.effectContext(
         if (!existsSync(path))
           yield* Outputs.realiseBuilt(config.stateDir, run.id, path).pipe(
             Effect.provideService(Exec.SpawnerTag, spawner),
-            Effect.timeout("5 minutes"),
+            Effect.timeout(fetchWithin),
           );
         yield* cache.publish(path, { urgent: true });
 

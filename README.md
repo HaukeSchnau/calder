@@ -240,7 +240,7 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   the binary cache, such as one this store lost to its nightly collection, comes back from there first and
   stays until the run ends; one neither has fails the step, saying so. A promotion's release does the same.
   A task on the controller's host that reads artifacts without holding the lease, such as `Alchemy.plan`'s,
-  fetches the ones this store lost before its command runs, giving up after 5 minutes. Once the same step of a
+  fetches the ones this store lost before its command runs, giving up after 30 minutes. Once the same step of a
   newer run held the lease, an older run's step is skipped instead of running; another step of a newer run,
   or the same step still waiting for its turn, replaces nothing, so a deploy that waits for a slow build
   still happens when its turn comes. Deploys of the same run take the lease in turn. Who holds the lease

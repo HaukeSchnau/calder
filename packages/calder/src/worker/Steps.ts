@@ -43,7 +43,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import * as Exec from "#/Exec.ts";
 import * as Publish from "#/Publish.ts";
-import { only } from "#/StorePaths.ts";
+import { fetchWithin, only } from "#/StorePaths.ts";
 import { nixSettings, nixVersion } from "#/NixSettings.ts";
 import { link, sdkPath } from "#/Gen.ts";
 import type { Job as JobSpec, JobResult, Outcome, Records, RunInfo } from "#/Protocol.ts";
@@ -1664,9 +1664,9 @@ export const fetchArtifacts = (self: Job["Service"], paths: ReadonlyArray<string
     (path) =>
       Exec.exec(["nix-store", "--realise", ...only([path])]).pipe(
         Effect.timeoutOrElse({
-          duration: "5 minutes",
+          duration: fetchWithin,
           orElse: () =>
-            Effect.succeed({ stdout: "", stderr: "timed out after 5 minutes", exitCode: -1 }),
+            Effect.succeed({ stdout: "", stderr: `timed out after ${fetchWithin}`, exitCode: -1 }),
         }),
         Effect.flatMap((r) =>
           self.log(

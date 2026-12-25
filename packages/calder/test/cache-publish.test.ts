@@ -168,7 +168,11 @@ const publish = (fetch: "substitutes" | "fails" | "stalls") =>
       ),
     );
 
-    yield* TestClock.adjust("5 minutes");
+    // A slow one goes on past the 5 minutes that ended t3code's release on 25 Dec.
+    yield* TestClock.adjust("29 minutes");
+
+    if (fetch === "stalls") expect(call.pollUnsafe()).toBeUndefined();
+    yield* TestClock.adjust("1 minute");
     const exit = yield* Fiber.join(call);
     const why = Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "";
 
@@ -207,12 +211,12 @@ describe("publishing an artifact", () => {
   );
 
   // The job holds its deploy lease while it publishes, so a stalled substituter would hold every other deploy up.
-  it.effect("gives up fetching a path after 5 minutes, and publishes nothing", () =>
+  it.effect("gives up fetching a path after 30 minutes, and publishes nothing", () =>
     Effect.gen(function* () {
       const { published, why } = yield* publish("stalls");
       expect(published).toEqual([]);
       expect(why).toContain("fetching it from the binary cache failed");
-      expect(why).toContain("timed out after 5 minutes");
+      expect(why).toContain("timed out after 30 minutes");
     }),
   );
 });
