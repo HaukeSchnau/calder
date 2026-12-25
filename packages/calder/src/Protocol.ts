@@ -540,7 +540,11 @@ export const JobResult = Schema.Union([
     exited: Schema.optional(Schema.Boolean),
   }),
   /** A task that didn't do its work: a newer run's same step took the deploy lease, or it exited with its `skipCode`. */
-  Schema.TaggedStruct("Skipped", { reason: Schema.String }),
+  Schema.TaggedStruct("Skipped", {
+    reason: Schema.String,
+    /** It exited with its `skipCode`, so it looked and says that's no failure. A stale deploy never looked. */
+    byTask: Schema.optional(Schema.Boolean),
+  }),
   /** The controller's own: an agent lost the job or none took it, so it may run again elsewhere. */
   Schema.TaggedStruct("Lost", { message: Schema.String }),
 ]);

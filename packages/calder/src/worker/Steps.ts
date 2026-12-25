@@ -1580,7 +1580,7 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
     const exit = yield* Effect.exit(Policies.apply(once, step.policies));
 
     if (skipped !== undefined && Exit.isSuccess(exit))
-      return { _tag: "Skipped", reason: skipped } satisfies JobResult;
+      return { _tag: "Skipped", reason: skipped, byTask: true } satisfies JobResult;
     const passed = Exit.isSuccess(exit);
 
     const outputs: Record<string, string> = {};

@@ -5,7 +5,15 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { Config } from "./Config.ts";
 import * as Hosts from "./Hosts.ts";
 import { Projects } from "./Projects.ts";
+import * as Rows from "./Rows.ts";
 import { Telemetry } from "./Telemetry.ts";
+
+/**
+ * What a run says about a step: it passed, or its task said that skipping is no failure; it failed;
+ * nothing, since it died in a run that was cancelled or replaced, so nobody waits for it; or null, which
+ * leaves what was known: it hasn't ended, or was blocked, cancelled or skipped as a stale deploy.
+ */
+type Outcome = "passed" | "failed" | "nothing" | null;
 
 /** One run of a default branch, oldest first, with the outcome of each step that ended. */
 export interface RunOutcomes {
@@ -17,11 +25,7 @@ export interface RunOutcomes {
   readonly plan: "planned" | "errored" | "pending";
   /** Loaded with only some of its steps, so a step it lacks may not have left the pipeline. */
   readonly partial: boolean;
-  /** Its steps, with whether each passed, failed, or neither (yet). */
-  readonly steps: ReadonlyMap<
-    string,
-    { readonly outcome: "passed" | "failed" | null; readonly at: number | null }
-  >;
+  readonly steps: ReadonlyMap<string, { readonly outcome: Outcome; readonly at: number | null }>;
 }
 
 /** A step's failures in a row, from the first failed run to the newest, and whether a pass ended them. */
@@ -39,16 +43,26 @@ export interface Streak {
 /** What a run that failed before it planned counts as, in parentheses so that no step of a ci.ts is likely to share it. */
 export const planStep = "(plan)";
 
-const outcomeOf = (status: string) =>
-  status === "passed" || status === "reused"
-    ? "passed"
-    : status === "failed" || status === "died"
-      ? "failed"
-      : null;
+/** `stopped` says whether the step's run was cancelled or replaced. */
+const outcomeOf = (status: string, errorTag: string | null, stopped: boolean): Outcome => {
+  switch (status) {
+    case "passed":
+    case "reused":
+      return "passed";
+    case "skipped":
+      return errorTag === Rows.skippedByTask ? "passed" : null;
+    case "failed":
+      return "failed";
+    case "died":
+      return stopped ? "nothing" : "failed";
+    default:
+      return null;
+  }
+};
 
 /**
- * Each step's newest streak of failures over the runs of a default branch. Skipped and blocked steps
- * neither fail nor pass, so a deploy blocked by a failed build counts the build only. `open` names the
+ * Each step's newest streak of failures over the runs of a default branch. Blocked steps neither fail
+ * nor pass, so a deploy blocked by a failed build counts the build only. `open` names the
  * run each recorded open streak started in: a rerun of the step there has no outcome until it ends, so
  * the failure it had stands until then.
  */
@@ -112,9 +126,7 @@ export const streaks = (
   return [...current.values()].map(({ tag: _, ...streak }) => streak);
 };
 
-type Loaded = RunOutcomes & {
-  steps: Map<string, { outcome: "passed" | "failed" | null; at: number | null }>;
-};
+type Loaded = RunOutcomes & { steps: Map<string, { outcome: Outcome; at: number | null }> };
 
 /**
  * The steps whose oldest outcome among `runs` is a failure, so their streak may have started earlier, and
@@ -126,7 +138,8 @@ const unsettled = (runs: ReadonlyArray<Loaded>, follow: ReadonlyArray<string>) =
   for (const run of runs.toReversed()) {
     if (run.plan !== "pending") oldest.set(planStep, run.plan === "planned" ? "passed" : "failed");
 
-    for (const [step, s] of run.steps) if (s.outcome !== null) oldest.set(step, s.outcome);
+    for (const [step, { outcome }] of run.steps)
+      if (outcome === "passed" || outcome === "failed") oldest.set(step, outcome);
   }
 
   return [
@@ -157,17 +170,24 @@ export const load = (
       const before = runs[0]?.at ?? Number.MAX_SAFE_INTEGER;
       const names = wanted?.filter((name) => name !== planStep);
 
+      // A run stopped after one of its steps failed ends as failed, and keeps why it was stopped. The tag of a
+      // skipped step is read on its own, so the index answers for every other step: their rows are large.
       const rows = yield* sql<{
         id: string;
         created_at: number;
         status: string;
+        stopped: number;
         planned_at: number | null;
         tag: string;
         name: string | null;
         step_status: string | null;
+        error_tag: string | null;
         finished_at: number | null;
       }>`select r.id, r.created_at, r.status, r.planned_at, json_extract(r.event, '$._tag') as tag,
-          s.name, s.status as step_status, s.finished_at
+          r.status = 'cancelled' or (r.status = 'failed' and r.error is not null) as stopped,
+          s.name, s.status as step_status, s.finished_at,
+          case when s.status = 'skipped' then
+            (select error_tag from steps where run_id = s.run_id and name = s.name) end as error_tag
         from (select * from runs where project = ${project} and branch = ${branch} and trust = 'trusted'
           and created_at >= ${from} and created_at < ${before} order by created_at desc limit ${wanted === null ? page : page * 4}) r
         left join steps s on s.run_id = r.id ${names === undefined ? sql`` : names.length === 0 ? sql`and 0` : sql`and ${sql.in("s.name", names)}`}
@@ -198,7 +218,7 @@ export const load = (
 
         if (row.name !== null)
           run.steps.set(row.name, {
-            outcome: outcomeOf(row.step_status ?? ""),
+            outcome: outcomeOf(row.step_status ?? "", row.error_tag, row.stopped === 1),
             at: row.finished_at,
           });
       }

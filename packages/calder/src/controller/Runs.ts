@@ -1776,7 +1776,11 @@ export const layerCore = Layer.effectContext(
         case "Skipped":
           return {
             status: "skipped",
-            error: { tag: "Skipped", message: result.reason, json: null },
+            error: {
+              tag: result.byTask === true ? Rows.skippedByTask : "Skipped",
+              message: result.reason,
+              json: null,
+            },
             usage,
             ...extra,
           };
@@ -4102,14 +4106,22 @@ export const layerCore = Layer.effectContext(
         if (deps.some((status) => !Rows.succeeded(status) && status !== "skipped"))
           return yield* settle(run, row, { status: "blocked" });
 
-        const skippedDep = [...spec.needs, ...spec.after].find(
-          (n) => byName.get(n)?.status === "skipped",
-        );
+        const skippedDeps = [...spec.needs, ...spec.after].flatMap((n) => {
+          const dep = byName.get(n);
 
-        if (skippedDep !== undefined) {
+          return dep?.status === "skipped" ? [dep] : [];
+        });
+
+        if (skippedDeps[0] !== undefined) {
           return yield* settle(run, row, {
             status: "skipped",
-            error: { tag: "Skipped", message: `${skippedDep} was skipped`, json: null },
+            error: {
+              tag: skippedDeps.every((dep) => dep.error_tag === Rows.skippedByTask)
+                ? Rows.skippedByTask
+                : "Skipped",
+              message: `${skippedDeps[0].name} was skipped`,
+              json: null,
+            },
           });
         }
 
