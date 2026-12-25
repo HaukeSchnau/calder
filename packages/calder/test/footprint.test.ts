@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Calder, cmd, Event, Files, Flake, Nix, On, Setup, Task } from "@calder-ci/core";
+import { Calder, cmd, Event, Files, Flake, Nix, On, Setup, type Step, Task } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Sink from "effect/Sink";
@@ -748,6 +748,110 @@ describe("a plan of tasks that may run on another Linux system", () => {
           pinned: undefined,
         });
       }),
+  );
+});
+
+describe("a plan's keys", () => {
+  const flake = Flake.make({ devShells: ["ci"] });
+
+  /** A task and its setup of each platform, planned where each system's shell is of `version`. */
+  const keys = (version: Readonly<Record<string, string>>) =>
+    Effect.gen(function* () {
+      const { spawner, evaluated } = answering(
+        {
+          "nix --version": { stdout: "nix (Nix) 2.34.9" },
+          "nix config": { stdout: "true" },
+          "nix-store --check-validity": {},
+        },
+        (attr) => {
+          const system = attr.split(".")[1]!;
+          const path = `/nix/store/${"s".repeat(32)}-shell-${system}-${version[system] ?? "1"}`;
+
+          return { drv: `${path}.drv`, out: path, system };
+        },
+      );
+
+      const on = (name: string, platform?: Step.Platform) => {
+        const where = platform === undefined ? {} : { platform };
+
+        return Task.make(name, {
+          ...where,
+          shell: flake.devShells.ci,
+          setup: Setup.make(`install-${name}`, {
+            ...where,
+            shell: flake.devShells.ci,
+            inputs: Files.of("flake.nix"),
+            run: cmd`install`,
+          }),
+          run: cmd`build`,
+        });
+      };
+
+      const project = Calder.project({
+        rules: [
+          On.push("main", [
+            on("portable"),
+            on("mac", "aarch64-darwin"),
+            on("arm", "aarch64-linux"),
+            Task.make("alone", {
+              platform: "aarch64-darwin",
+              shell: flake.devShells.ci,
+              run: cmd`upload`,
+            }),
+          ]),
+        ],
+      });
+
+      const run = {
+        id: "app-1",
+        project: "app",
+        number: 1,
+        revision: "b",
+        branch: "main",
+        trust: "trusted",
+        event: Event.push("main"),
+        flake: "git+file:///mirror",
+        mirror: "/mirror",
+        mirrors: {},
+        pipelineDir: "",
+        system: "x86_64-linux",
+      } satisfies RunInfo;
+
+      const spec = yield* resolve(
+        yield* Calder.plan(project, run.event),
+        project,
+        run,
+        memoryRepo({ "flake.nix": "{ }" }),
+      ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+
+      return {
+        evaluated: new Set(evaluated.flat()),
+        // What a result is reused by, and what a prepared workspace is.
+        of: Object.fromEntries(
+          spec.steps.map((s) => [
+            s.name,
+            s.task === null ? s.setup!.deps : `${s.task.keyBase} ${s.task.deps}`,
+          ]),
+        ),
+      };
+    });
+
+  /** The steps whose keys differ when `system`'s shell alone changes. */
+  const changedWith = (system: string) =>
+    Effect.gen(function* () {
+      const before = (yield* keys({})).of;
+      const after = (yield* keys({ [system]: "2" })).of;
+
+      return Object.keys(before).filter((name) => before[name] !== after[name]);
+    });
+
+  it.effect("name the dev shell of the platform a step runs on, and of no other", () =>
+    Effect.gen(function* () {
+      expect(yield* changedWith("aarch64-darwin")).toEqual(["install-mac", "mac", "alone"]);
+      expect(yield* changedWith("aarch64-linux")).toEqual(["install-arm", "arm"]);
+      // The run's system, whose shell also keys what may run on another Linux system.
+      expect(yield* changedWith("x86_64-linux")).toEqual(["install-portable", "portable"]);
+    }),
   );
 });
 

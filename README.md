@@ -139,6 +139,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   and drops the git objects of revisions earlier jobs checked out once a slot's git passes 512 MiB. A task is reused
   when its key matches: git tree ids of its inputs (`inputs: Files.workspace(...)`, the whole
   repository by default), its setup's key, the dev shell, the command and the values it interpolates.
+  The dev shell is that of the task's `platform`, or of the controller's system for a task without one, also
+  where that may run on another Linux system's agents: a change to only their shell doesn't run it again. A
+  prepared workspace on an agent also names the shell the agent enters, so that change sets it up again.
   A task with a setup needn't list manifests or lockfiles, since the setup's key covers them. A path
   or pattern in a step's files that matches no file fails the plan, since that part of the key would
   never change; `calder plan` checks the working copy for this before you push. Wrap files that may be

@@ -2577,6 +2577,15 @@ const portableShells = (p: Calder.Plan["steps"][number]) => {
 };
 
 /**
+ * The dev shell a task or setup enters, whose derivation its key names: its platform's, or the run's system's
+ * for one without a platform, also where that may run on another Linux system (`portable`).
+ */
+const shellAttr = (
+  def: Extract<Step.Any["def"], { readonly _tag: "Task" | "Setup" }>,
+  system: string,
+) => (def.shell === undefined ? null : Flake.attrPath(def.shell, def.platform ?? system));
+
+/**
  * The attributes a plan evaluates or leaves to its builds: the dev shells its tasks and setups enter
  * (`shells`), those its portable tasks would enter on agents of the other Linux systems (`spares`), and its
  * builds. `attrs` has them all, dev shells first: an evaluator's later attributes' footprints include what
@@ -2592,10 +2601,9 @@ const planAttrs = (plan: Calder.Plan, system: string) => {
     ...new Set(
       plan.steps.flatMap((p) => {
         const def = p.step.def;
+        const attr = def._tag === "Task" || def._tag === "Setup" ? shellAttr(def, system) : null;
 
-        return (def._tag === "Task" || def._tag === "Setup") && def.shell !== undefined
-          ? [Flake.attrPath(def.shell, system)]
-          : [];
+        return attr === null ? [] : [attr];
       }),
     ),
   ];
@@ -2814,7 +2822,7 @@ export const resolve = (
             if (def._tag !== "Setup") return [p.name, ""] as const;
             const inputs = (yield* paths(repo, def.inputs)).slice().toSorted();
             const ids = yield* repo.objectIds(inputs);
-            const shell = def.shell === undefined ? null : Flake.attrPath(def.shell, run.system);
+            const shell = shellAttr(def, run.system);
 
             return [
               p.name,
@@ -2964,7 +2972,7 @@ export const resolve = (
               const splitIds =
                 split.length === 0 ? new Map<string, string>() : yield* repo.objectIds(split);
 
-              const shell = def.shell === undefined ? null : Flake.attrPath(def.shell, run.system);
+              const shell = shellAttr(def, run.system);
               const toolchain = toolchainOf(shell);
               const count = def.shards?.count ?? 1;
 
