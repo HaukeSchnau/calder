@@ -7,7 +7,7 @@ import { useAtomValue } from "@effect/atom-react";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { isActive, overviewAtom, runAtom } from "./data.ts";
-import { hasFailed, useRunCommands } from "./commands.ts";
+import { hasFailed, useAppLink, useRunCommands } from "./commands.ts";
 import {
   ago,
   bytes,
@@ -343,6 +343,18 @@ function RunHeader({ detail }: { readonly detail: Domain.RunDetail }) {
 
 function RunActions({ run }: { readonly run: Domain.Run }) {
   const { cancel, rerun } = useRunCommands();
+  const inApp = useAppLink();
+
+  if (inApp !== null)
+    return (
+      <a className="btn" href={inApp({ page: "run", id: run.id, step: null })}>
+        {!isActive(run.status)
+          ? "Rerun in the app"
+          : hasFailed(run)
+            ? "Rerun or cancel in the app"
+            : "Cancel in the app"}
+      </a>
+    );
 
   if (!isActive(run.status))
     return (

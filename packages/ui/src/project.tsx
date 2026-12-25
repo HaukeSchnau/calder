@@ -5,7 +5,7 @@ import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useState } from "react";
 import { Calder } from "./client.ts";
-import { useRunCommands } from "./commands.ts";
+import { useAppLink, useRunCommands } from "./commands.ts";
 import { isActive, overviewAtom, projectRunsAtom, runAtom } from "./data.ts";
 import {
   ago,
@@ -44,6 +44,7 @@ export function ProjectPage({ name }: { readonly name: string }) {
     : undefined;
 
   const { trigger } = useRunCommands();
+  const inApp = useAppLink();
 
   return (
     <main className="page project">
@@ -58,9 +59,15 @@ export function ProjectPage({ name }: { readonly name: string }) {
         {project && AsyncResult.isSuccess(ov) ? (
           <Deployments project={project} controller={ov.value.host} />
         ) : null}
-        <button type="button" className="btn" onClick={() => trigger(name)}>
-          Run {project?.defaultBranch ?? "main"}
-        </button>
+        {inApp === null ? (
+          <button type="button" className="btn" onClick={() => trigger(name)}>
+            Run {project?.defaultBranch ?? "main"}
+          </button>
+        ) : (
+          <a className="btn" href={inApp({ page: "project", name })}>
+            Run {project?.defaultBranch ?? "main"} in the app
+          </a>
+        )}
       </header>
       {project?.audits?.length ? (
         <p className="audit-warn">

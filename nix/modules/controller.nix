@@ -102,6 +102,14 @@ let
                 };
           };
       promotion.tokenFile = "${credentials}/promotion-token";
+      operator =
+        if cfg.operator.tokenFile == null then
+          null
+        else
+          {
+            tokenFile = "${credentials}/operator-token";
+            inherit (cfg.operator) calls;
+          };
       placementKeyFile = if cfg.placementKeyFile == null then null else "${credentials}/placement-key";
       agents = {
         keyFile = if cfg.agentKeyFile == null then null else "${credentials}/agent-key";
@@ -415,6 +423,22 @@ in
       description = "File with the promotion endpoints' bearer token.";
     };
 
+    operator = {
+      tokenFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "File with the operator token, which the CLI's calls that merge, check, trigger, rerun, cancel or audit carry. The CLI reads it from $CALDER_OPERATOR_TOKEN_FILE, else ~/.config/calder/token. The web app needs none: its sign-in stands for it.";
+      };
+      calls = lib.mkOption {
+        type = lib.types.enum [
+          "log"
+          "refuse"
+        ];
+        default = "refuse";
+        description = "What becomes of such a call without the token: `log` writes a line to the journal, which starts with `operator call`, `refuse` the line and refuses it. Start with `log` to find the callers that still need the token.";
+      };
+    };
+
     placementKeyFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -715,6 +739,7 @@ in
             "webhook-secret:${cfg.gitea.webhookSecretFile}"
             "promotion-token:${cfg.promotionTokenFile}"
           ]
+          ++ lib.optionals (cfg.operator.tokenFile != null) [ "operator-token:${cfg.operator.tokenFile}" ]
           ++ lib.optionals (cfg.agentKeyFile != null) [ "agent-key:${cfg.agentKeyFile}" ]
           ++ lib.optionals (cfg.placementKeyFile != null) [
             "placement-key:${cfg.placementKeyFile}"

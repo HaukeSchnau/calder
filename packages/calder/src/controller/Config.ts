@@ -116,6 +116,14 @@ export const ConfigSchema = Schema.Struct({
   ).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
   promotion: Schema.Struct({ tokenFile: Schema.String }),
   /**
+   * The operator token, which the calls that change something (`Operator` in UiRpc.ts) carry on `listen`, and what
+   * becomes of a call without it: `log` writes a line and lets it pass, `refuse` writes the line and refuses it. In the web
+   * app the sign-in stands for it. Null without one.
+   */
+  operator: Schema.NullOr(
+    Schema.Struct({ tokenFile: Schema.String, calls: Schema.Literals(["log", "refuse"]) }),
+  ).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
+  /**
    * The key of the fleet's placement tokens. A project's token, HMAC-SHA256(key, project), is its
    * secret `placement-token` unless it configures one: the release's host accepts it for that
    * project's placement only.
@@ -250,6 +258,7 @@ export class Config extends Context.Service<
     readonly giteaToken: string;
     readonly webhookSecret: string;
     readonly promotionToken: string;
+    readonly operatorToken: string | null;
     readonly placementKey: string | null;
     readonly botPassword: string | null;
   }
@@ -269,6 +278,7 @@ export const fromFile = (path: string) =>
         giteaToken: readSecret(config.gitea.tokenFile),
         webhookSecret: readSecret(config.gitea.webhookSecretFile),
         promotionToken: readSecret(config.promotion.tokenFile),
+        operatorToken: config.operator === null ? null : readSecret(config.operator.tokenFile),
         placementKey:
           config.placementKeyFile === null || config.placementKeyFile === undefined
             ? null
