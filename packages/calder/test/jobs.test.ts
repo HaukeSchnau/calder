@@ -248,14 +248,21 @@ const controller = (
     ).pipe(Effect.map((context) => Context.get(context, Jobs.Jobs)));
 
     /** Connects `tower`, which says it still runs the workers of `running`. */
-    const connect = (running: ReadonlyArray<string> = [], slots = 1) =>
+    const connect = (running: ReadonlyArray<string> = [], slots = 1, memory?: number) =>
       Effect.gen(function* () {
         const orders: Array<AgentOrder> = [];
 
         const fiber = yield* agents
           .connect(
             { token: agentToken("key", "tower"), name: "tower" },
-            { platform: "x86_64-linux", slots, running, build: "b1", compatibility: 1 },
+            {
+              platform: "x86_64-linux",
+              slots,
+              running,
+              build: "b1",
+              compatibility: 1,
+              ...(memory === undefined ? {} : { memory }),
+            },
             0,
           )
           .pipe(
@@ -279,6 +286,75 @@ const testServer = {
 } as unknown as Job;
 
 describe("a job on an agent", () => {
+  // A cancel and a newer push both interrupt the jobs of the run. On 25 Dec each cancel left jobs that held an agent's
+  // slots and memory until it connected again.
+  it.effect.each([
+    { how: "one after the other", slow: false },
+    { how: "all at once", slow: false },
+    { how: "all at once, while what they wait for is still being written", slow: true },
+  ])("leaves nothing behind when its run ends while others wait, $how", ({ how, slow }) =>
+    Effect.gen(function* () {
+      const GiB = 1024 ** 3;
+      const { jobs, agents, connect } = yield* controller();
+      const tower = yield* connect([], 6, 16 * GiB);
+
+      const run = (step: string, memory: number) =>
+        Effect.forkChild(
+          jobs.run({ ...testServer, step } as Job, {
+            pool: "trusted",
+            agent: true,
+            memory: memory * GiB,
+            onEvent: () => Effect.void,
+            onWaiting: () =>
+              slow && step !== "static"
+                ? Effect.uninterruptible(Effect.sleep("1 second"))
+                : Effect.void,
+          }),
+        ).pipe(Effect.tap(() => ticks));
+
+      const other = yield* run("other", 8);
+
+      // The first keeps the memory that the rest would fit into, and passes it on as it leaves.
+      const cancelled = [yield* run("static", 12), yield* run("browser", 7), yield* run("lint", 1)];
+
+      /** The agent answers each stop, also of a job it never heard of. */
+      const answers = Effect.gen(function* () {
+        yield* ticks;
+
+        for (const o of tower.orders.splice(0))
+          if (o._tag === "Stop")
+            yield* agents.exited({ token: agentToken("key", "tower"), name: "tower" }, o.job, 143);
+        yield* ticks;
+      });
+
+      const held = Effect.map(agents.reservations, ([r]) => ({
+        slots: r!.slots.taken,
+        steps: r!.jobs.map(({ job }) => {
+          const spec = jobs.get(job)?.spec;
+
+          return spec?._tag === "Step" ? spec.step : job;
+        }),
+      }));
+
+      expect(yield* held).toEqual({ slots: 1, steps: ["other"] });
+
+      const ends = yield* Effect.forkChild(
+        how === "one after the other"
+          ? Effect.forEach(cancelled, (fiber) => Effect.andThen(Fiber.interrupt(fiber), answers))
+          : Effect.forEach(cancelled.toReversed(), Fiber.interrupt, { concurrency: "unbounded" }),
+      );
+
+      yield* later("2 seconds");
+      yield* Fiber.join(ends);
+      yield* answers;
+      expect(yield* held).toEqual({ slots: 1, steps: ["other"] });
+      const next = yield* run("next", 8);
+      expect(yield* held).toEqual({ slots: 2, steps: ["other", "next"] });
+      yield* Fiber.interrupt(next);
+      yield* Fiber.interrupt(other);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect(
     "that runs on past its step's timeout and five minutes more is stopped and timed out, whatever its agent says",
     () =>

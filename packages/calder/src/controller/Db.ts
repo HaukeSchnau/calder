@@ -593,6 +593,16 @@ export const migrations = {
     // Whether a rule of the pipeline is for closed pull requests, null until a plan says so.
     yield* sql`alter table pipeline_pushes add column closes integer`;
   }),
+  "0054_landing_runs": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Of a run of the default branch: 1 when its revision was the branch's head once the run had its number, the
+    // step it began to deploy with, under the project's lease or to a host, however that ended, and 1 once it
+    // gave a deploy up to a newer run or its branch (Landing.ts, whose `catchUp` fills them in for earlier runs).
+    yield* sql`alter table runs add column head integer`;
+    yield* sql`alter table runs add column began text`;
+    yield* sql`alter table runs add column gave_way integer`;
+    yield* sql`create index runs_branch on runs (project, branch, number)`;
+  }),
 };
 
 /**

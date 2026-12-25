@@ -228,6 +228,15 @@ export const reservationLine = (r: NonNullable<Domain.Overview["reservations"]>[
   ].join("");
 };
 
+/** The connected agents on another Calder build than the controller's, a line each. */
+export const behindLines = ({ build, agents }: Pick<Domain.Overview, "build" | "agents">) =>
+  agents
+    .filter((a) => a.connected && build !== undefined && build !== "dev" && a.build !== build)
+    .map(
+      (a) =>
+        `${a.name} runs Calder build ${a.build}, the controller ${build}; it ${a.switching ? "takes no new jobs and switches once its own have ended" : "switches once it runs no job"}`,
+    );
+
 /** The agents a step waits for, as its reason names them (Agents `reason`), or none. */
 const namedIn = (why: string) =>
   /^a slot of (.+?)(?: with room for |; |$)/.exec(why)?.[1]?.split(" or ") ?? [];

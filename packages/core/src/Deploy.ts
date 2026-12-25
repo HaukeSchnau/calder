@@ -122,7 +122,7 @@ const deployStep = (
  * with a garbage collector root, switches through the host's switch command, runs the probes, and goes back
  * to the system it ran when the switch or a probe fails. A host that already runs the system only runs the
  * probes. A newer run's promotion of the same step replaces an older one's, which then promotes nothing, and
- * so does a run whose branch moved on. Trusted runs of the default branch only.
+ * so does a run whose branch moved on, unless it may still deploy (Task `lease`). Trusted runs of the default branch only.
  */
 export const promote = (options: Options): Step<Promoted> =>
   deployStep("promote", options, options.name ?? `deploy-${options.host}`, {

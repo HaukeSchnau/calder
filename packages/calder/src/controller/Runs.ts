@@ -57,6 +57,7 @@ import { Hosting, isTangled } from "./Forge.ts";
 import type { StatusState } from "./Gitea.ts";
 import * as Hosts from "./Hosts.ts";
 import { type Pool, Jobs, notStarted, type Usage } from "./Jobs.ts";
+import * as Landing from "./Landing.ts";
 import { Live } from "./Live.ts";
 import { Mirror } from "./Mirror.ts";
 import * as Outputs from "./Outputs.ts";
@@ -1856,18 +1857,28 @@ export const layerCore = Layer.effectContext(
       (a.portableOnly ? to.slice(1) : to).includes(a.platform);
 
     /**
-     * Agents of the job's kind that offer slots and hold the whole of its expected peak (Agents
-     * `holdsWhole`): while there is one, the job goes to no smaller agent, nor runs here when it is larger
-     * than this host's jobs may hold, or when it may run on another system an agent of which on another host
-     * holds it (`place`). One that left for less than its grace still counts, as it does for the jobs that
-     * wait for agents.
+     * Agents of the job's kind that offer slots, whose host admits jobs and which hold the whole of its
+     * expected peak (Agents `holdsWhole`): while there is one, the job goes to no smaller agent, nor runs here
+     * when it is larger than this host's jobs may hold, or when it may run on another system an agent of which
+     * on another host holds it (`place`). One that left for less than its grace still counts, as it does for
+     * the jobs that wait for agents.
      */
-    const holders = (memory: number | null, pool: Pool, to: ReadonlyArray<string>) =>
+    const holders = (
+      memory: number | null,
+      pool: Pool,
+      to: ReadonlyArray<string>,
+      /** How many ms after it left an agent counts too, for a job that waits that long for it. */
+      within = 0,
+    ) =>
       agents
         .usage()
         .filter(
           (a) =>
-            (a.connected || a.graced) && kin(a, pool, to) && a.slots > 0 && holdsWhole(a, memory),
+            (a.connected || a.graced || (a.leftAt !== null && Date.now() - a.leftAt < within)) &&
+            kin(a, pool, to) &&
+            a.slots > 0 &&
+            a.refusing === null &&
+            holdsWhole(a, memory),
         );
 
     const heldWhole = (memory: number | null, pool: Pool, to: ReadonlyArray<string>) =>
@@ -1908,6 +1919,13 @@ export const layerCore = Layer.effectContext(
     const agentsFirst: Duration.Input = "20 minutes";
 
     /**
+     * A portable task that usually takes this long stays off this host while an agent for it is around or left
+     * less than `longPatience` ago: on 25 Dec a test part of 7 to 13 minutes reached its 45-minute limit here.
+     */
+    const longTask: Duration.Input = "5 minutes";
+    const longPatience: Duration.Input = "30 minutes";
+
+    /**
      * Where a job runs: here, or on an agent, whose workers fetch what local ones read from disk. A job
      * of another platform needs an agent of it. Other jobs go to a connected agent with a free slot that
      * runs their pool's jobs, which is there to take load off this host, unless they are to run `here`:
@@ -1923,8 +1941,10 @@ export const layerCore = Layer.effectContext(
      * take seconds there ran into their timeouts here. From `until` on, which a job's placements after its
      * first keep (`placed`), it waits in the agents' own queue, whose oldest job an agent keeps room for,
      * until none of them is left (`gone`). `until` is null for a job that may run here at once: a critical
-     * one, and one an agent lost, which a broken agent may lose again. A setup another run's critical step
-     * waits for (`once`, `urgent`) waits no longer.
+     * one, and the last attempt of one that agents lost. A `long` one (it usually takes `long` ms) never may: it
+     * joins that queue at once, and waits for an agent that left up to `longPatience` ago. Which ones did is
+     * unknown after a restart of the controller, so it waits for them to connect again (`refuseFrom`). A setup
+     * another run's critical step waits for (`once`, `urgent`) waits no longer.
      * A step of a push to the default branch joins that queue at once, since it goes before the others there
      * (Slots `foremost`), and here it only gets what that queue leaves.
      * One that runs on agents only (`agentsOnly`), such as a task that reaches hosts this host's egress proxy
@@ -1942,6 +1962,7 @@ export const layerCore = Layer.effectContext(
       until: number | null = null,
       urgent?: Deferred.Deferred<void>,
       agentsOnly = false,
+      long: number | null = null,
     ) => {
       const foreign = platform !== null && platform !== config.system;
       const spills = !foreign && !here && !agentsOnly;
@@ -1961,13 +1982,16 @@ export const layerCore = Layer.effectContext(
         until !== null &&
         systems.length > 0 &&
         (urgent === undefined || !Deferred.isDoneUnsafe(urgent)) &&
-        holders(memory, pool, to).some(
-          (a) => a.platform !== config.system && a.host !== hostname(),
-        );
+        ((long !== null && Date.now() < refuseFrom) ||
+          holders(memory, pool, to, long === null ? 0 : Duration.toMillis(longPatience)).some(
+            (a) => a.platform !== config.system && a.host !== hostname(),
+          ));
 
       const joins = () => until !== null && Date.now() >= until && elsewhere();
       const joined = spills && !offload && joins();
-      const away = joined || (spills && !offload && held && !fitsHere(memory));
+      /** Whether it is larger than this host's jobs may hold, and an agent holds the whole of it. */
+      const tooLarge = () => !fitsHere(memory) && heldWhole(memory, pool, to);
+      const away = joined || (spills && !offload && tooLarge());
       const remote = foreign || offload || away || agentsOnly;
       const system = platform ?? config.system;
 
@@ -1990,14 +2014,13 @@ export const layerCore = Layer.effectContext(
         systems: offload || away || agentsOnly ? systems : [],
         memory,
         until,
-        /** For one that joined the agents' queue though it may run here: completes once none may take it. */
-        gone:
-          joined && fitsHere(memory)
-            ? Effect.sleep(spillEvery).pipe(
-                Effect.repeat({ while: () => elsewhere() }),
-                Effect.asVoid,
-              )
-            : undefined,
+        /** For one that waits for agents though it may run here: completes once none is left that it waits for. */
+        gone: away
+          ? Effect.sleep(spillEvery).pipe(
+              Effect.repeat({ while: () => (joined && elsewhere()) || tooLarge() }),
+              Effect.asVoid,
+            )
+          : undefined,
         spill:
           spills && !offload && !away
             ? {
@@ -2007,8 +2030,10 @@ export const layerCore = Layer.effectContext(
                 memory,
                 // An agent on this host would take no load off it. An older agent, which doesn't say its
                 // host, counts as one elsewhere.
-                elsewhere,
-                joins,
+                // One too large for this host goes to the agent that holds it, also when that comes back only now.
+                elsewhere: () => elsewhere() || tooLarge(),
+                joins: () => joins() || tooLarge(),
+                usual: long,
               }
             : undefined,
       };
@@ -2030,13 +2055,14 @@ export const layerCore = Layer.effectContext(
 
     /**
      * Runs a job where `place` puts it. A job an agent lost, or whose worker exited on an agent without a
-     * result, runs again, `lostAttempts` times in all. It waits here then, where an agent that frees up may
-     * still take it, unless its platform needs an agent: t3code-1961's knip, lost on tower, waited for this
-     * host's slots alone for over 40 minutes. A job whose worker died on an agent (which can't always reach
+     * result, runs again, `lostAttempts` times in all. One that may run on other systems waits for an agent
+     * then, until none is left (`place`), and for its last attempt here as well, as one of this system does
+     * each time, where an agent that frees up may still take it: t3code-1961's knip, lost on tower, waited for
+     * this host's slots alone for over 40 minutes. A job whose worker died on an agent (which can't always reach
      * this host), and a setup that failed on an agent it was only offloaded to, run once more here, if it
-     * fits here. A job whose worker exited here without a result runs once more, on an agent if one has
-     * room, unless it holds a deploy lease: studienbuch-1852's runtime-ios and runtime-android died so on
-     * srv-2, and their run failed. A job runs once more after a death in all, and ends at the next. One
+     * fits here; a long task goes to an agent again. A job whose worker exited here without a result runs once
+     * more, on an agent if one has room, unless it holds a deploy lease: studienbuch-1852's runtime-ios and
+     * runtime-android died so on srv-2, and their run failed. A job runs once more after a death in all, and ends at the next. One
      * that no agent took when it was offloaded never started, and waits here without counting. Each of them
      * waits as if since the first asked (Slots `since`).
      */
@@ -2065,10 +2091,23 @@ export const layerCore = Layer.effectContext(
         // After a restart too, by the step's own stamp.
         const since = options.since ?? row.queued_at ?? Date.now();
 
+        // A part of a split task takes its own time, not the whole step's.
+        const usual =
+          (shard === null ? undefined : (yield* estimates.shards(run.project)).get(row.name)) ??
+          (yield* estimates.steps(run.project)).get(row.name) ??
+          0;
+
+        const long =
+          (options.systems ?? []).length > 0 && usual >= Duration.toMillis(longTask) ? usual : null;
+
+        const critical = Rows.spec(row).critical === true;
+
         const until =
-          Rows.spec(row).critical === true
-            ? null
-            : since + (pushOfMain(run) ? 0 : Duration.toMillis(agentsFirst));
+          long !== null
+            ? since
+            : critical
+              ? null
+              : since + (pushOfMain(run) ? 0 : Duration.toMillis(agentsFirst));
 
         const runs = (first: Placement) =>
           Effect.gen(function* () {
@@ -2091,6 +2130,7 @@ export const layerCore = Layer.effectContext(
                 placement.until,
                 options.urgent,
                 options.agents,
+                long,
               );
               r = yield* attempt(placement, since);
             }
@@ -2131,12 +2171,13 @@ export const layerCore = Layer.effectContext(
             until,
             options.urgent,
             options.agents,
+            long,
           ),
         );
 
-        // Whether the job ran again after it died (`there` or `exited`), which it does once: the next death or
-        // loss ends it. Resumed after a restart, it can't tell a death's retry from a loss's, so only a death
-        // ends it then, and a loss keeps its budget.
+        // Whether the job ran again after it died (`there` or `exited`), which it does once: the next death ends
+        // it, and so does a loss, unless it is a long one, whose retry went to an agent. Resumed after a restart,
+        // it can't tell a death's retry from a loss's, so only a death ends it then, and a loss keeps its budget.
         let once = false;
         const resumed = tries > 1;
         // A task that holds a deploy lease may have deployed before its worker exited.
@@ -2145,7 +2186,10 @@ export const layerCore = Layer.effectContext(
         while (!stopped(r)) {
           const { result } = r;
 
-          if ((result._tag === "Died" && (once || resumed)) || (result._tag === "Lost" && once))
+          if (
+            (result._tag === "Died" && (once || resumed)) ||
+            (result._tag === "Lost" && once && long === null)
+          )
             return {
               ...r,
               result: {
@@ -2174,10 +2218,13 @@ export const layerCore = Layer.effectContext(
                 options.systems,
                 false,
                 memory,
-                // It may run here at once, so an agent that keeps losing it can't end it.
-                null,
-                undefined,
+                // For an agent, since the one that lost it is mostly back within seconds, as one that restarts is.
+                // The last attempt may run here at once, so an agent that keeps losing it can't end it, and a
+                // critical one that isn't long always may.
+                long !== null || (tries < lostAttempts && !critical) ? since : null,
+                options.urgent,
                 options.agents,
+                long,
               ),
             ));
             continue;
@@ -2187,45 +2234,43 @@ export const layerCore = Layer.effectContext(
           const local = result._tag === "Died" && result.exited === true;
           const exited = local && !leased;
 
+          // A long one would run into its timeout here, so it goes to an agent again.
+          const stays = !exited && (long === null || result._tag === "Failed");
+
           // One larger than this host's jobs may hold would only swap here, and one for agents only can't run here.
           const there =
             ((placement.remote && result._tag === "Died" && !local) ||
               (options.setup === true &&
                 (placement.offload || placement.gone !== undefined) &&
                 result._tag === "Failed")) &&
-            fitsHere(memory) &&
+            (!stays || fitsHere(memory)) &&
             options.agents !== true;
 
           if (once || (!exited && !there)) return r;
           once = true;
           tries++;
 
-          if (exited) {
-            yield* again(
-              r,
-              `${result.message}, so it runs again, on an agent if one has room (attempt ${tries} of ${tries})`,
-            );
-            ({ r, placement } = yield* runs(
-              place(
-                run,
-                info,
-                platform,
-                options.here,
-                options.systems,
-                true,
-                memory,
-                placement.until,
-                options.urgent,
-                false,
-              ),
-            ));
-          } else {
-            yield* again(
-              r,
-              `on the agent: ${result.message.split("\n")[0]}, so it runs again here (attempt ${tries} of ${tries})`,
-            );
-            ({ r, placement } = yield* runs(place(run, info, platform, true, [], true, memory)));
-          }
+          yield* again(
+            r,
+            `${exited ? result.message : `on the agent: ${result.message.split("\n")[0]}`}, so it runs again${stays ? " here" : ", on an agent if one has room"} (attempt ${tries} of ${tries})`,
+          );
+          ({ r, placement } = yield* runs(
+            stays
+              ? place(run, info, platform, true, [], true, memory)
+              : place(
+                  run,
+                  info,
+                  platform,
+                  options.here,
+                  options.systems,
+                  true,
+                  memory,
+                  placement.until,
+                  options.urgent,
+                  false,
+                  long,
+                ),
+          ));
         }
 
         return r;
@@ -2403,7 +2448,12 @@ export const layerCore = Layer.effectContext(
         /** Other systems whose agents may take the offloaded job (Jobs `systems`). */
         readonly systems?: ReadonlyArray<string>;
         /** While it waits here for a slot, an agent may take it instead (Slots `spill`). */
-        readonly spill?: Slots.Claim["spill"];
+        readonly spill?:
+          | (NonNullable<Slots.Claim["spill"]> & {
+              /** What a task that shouldn't run here usually takes, in ms (`longTask`); null for others. */
+              readonly usual: number | null;
+            })
+          | undefined;
         /** Completes once no agent may take the job any more: one that still waits for one comes back (`place`). */
         readonly gone?: Effect.Effect<void> | undefined;
         /** Bytes the job is expected to hold at most, which an agent keeps room for (Agents `reservation`). */
@@ -2627,7 +2677,22 @@ export const layerCore = Layer.effectContext(
               onStart: Effect.suspend(() => {
                 startedAt = Date.now();
 
-                return started;
+                // One that could have gone to an agent says so, as one on an agent names it (Jobs).
+                return (options.spill?.to.length ?? 0) > 1
+                  ? Effect.andThen(
+                      onEvent({
+                        _tag: "Log",
+                        stream: "calder",
+                        text: `running on ${config.host}, the controller's host${
+                          typeof options.spill?.usual === "number"
+                            ? `, where it may take much longer than its usual ${Math.round(options.spill.usual / 60_000)} minutes`
+                            : ""
+                        }`,
+                        timestamp: startedAt,
+                      }),
+                      started,
+                    )
+                  : started;
               }),
               uninterruptible: options.action,
               platform: options.platform ?? null,
@@ -4738,20 +4803,20 @@ export const layerCore = Layer.effectContext(
               return undefined;
             });
 
+          // Only a default branch's run deploys a host (`deployRefusal`).
           const branch = run.branch;
 
-          const stale =
+          const { stale, unsure, begin } =
             branch === null
-              ? Effect.undefined
-              : hosting
-                  .head(repoOf(run.project), branch)
-                  .pipe(
-                    Effect.map((head) =>
-                      head === run.sha
-                        ? undefined
-                        : `${branch} moved on to ${head.slice(0, 12)}, so this run doesn't deploy`,
-                    ),
-                  );
+              ? { stale: Effect.undefined, unsure: Effect.undefined, begin: Effect.undefined }
+              : Landing.current(
+                  { ...run, branch, event: JSON.parse(run.event) as Domain.Event, step: name },
+                  { hosting, mirror, repo: repoOf(run.project) },
+                );
+
+          const said = Effect.map((why: string | undefined) =>
+            why === undefined ? undefined : `${why}, so this run doesn't deploy`,
+          );
 
           const promoted = yield* hosts.promote({
             host: deploy.host,
@@ -4760,7 +4825,9 @@ export const layerCore = Layer.effectContext(
             project: run.project,
             run: { id: run.id, number: run.number, revision: run.sha },
             step: name,
-            stale,
+            stale: said(stale).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+            unsure: said(unsure).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+            begin: said(begin).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
             pin: pinned,
             stop: stopping(run),
           });
@@ -4775,6 +4842,7 @@ export const layerCore = Layer.effectContext(
               });
             case "Skipped":
               yield* say(promoted.reason);
+              yield* db(Landing.giveWay(run.id));
 
               return yield* settle(run, row, fromResult(promoted, noUsage));
             case "Promoted":
@@ -4812,6 +4880,9 @@ export const layerCore = Layer.effectContext(
             onWaiting: (reason) => waiting(run.id, name, reason),
             stop: stopping(run),
           });
+
+          // A newer run's generation went to the host instead.
+          if (result?._tag === "Skipped") yield* db(Landing.giveWay(run.id));
 
           return yield* settle(
             run,
@@ -4903,6 +4974,29 @@ export const layerCore = Layer.effectContext(
             ),
           );
 
+        const target = lease === run.project ? defaultBranchOf(run.project) : undefined;
+
+        /**
+         * The result the step takes instead of running. A default branch's deploy begins with that as with a
+         * lease (Landing `begin`): its target is at this revision now, so no older run deploys after it.
+         */
+        const take =
+          target !== undefined
+            ? db(
+                sql.withTransaction(
+                  Effect.gen(function* () {
+                    const hit = yield* lookup(key);
+
+                    if (hit === undefined) return undefined;
+                    const asking = { ...run, branch: target, event, step: name };
+                    const why = yield* Landing.begin(asking);
+
+                    return why === undefined ? hit : undefined;
+                  }),
+                ),
+              )
+            : lookup(key);
+
         const reused = (hit: {
           run_id: string;
           value: string | null;
@@ -4918,7 +5012,7 @@ export const layerCore = Layer.effectContext(
         if (reusable) {
           const flights = flightsOf(run.project);
           const producing = shardKeys.some((k) => flights.has(k));
-          let hit = yield* lookup(key);
+          let hit = yield* take;
 
           // Another run's job makes it right now, or made it while this one looked: wait for it before
           // refusing a platform or preparing setups for nothing. Not for a worker this step adopted, whose
@@ -4930,7 +5024,7 @@ export const layerCore = Layer.effectContext(
           ) {
             if (!(yield* landed(run, shardKeys)))
               return yield* settle(run, row, { status: "cancelled" });
-            hit = yield* lookup(key);
+            hit = yield* take;
           }
 
           if (hit !== undefined) return yield* settle(run, row, reused(hit));
@@ -5011,7 +5105,7 @@ export const layerCore = Layer.effectContext(
 
         if (reusable && claimed !== undefined) {
           if (!sharded) {
-            const hit = yield* lookup(key);
+            const hit = yield* take;
 
             if (hit !== undefined) {
               yield* claimed.release();

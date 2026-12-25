@@ -23,9 +23,13 @@ export interface Holder {
    * Asked when the lease would go to this holder: why the run no longer deploys, such as its branch's head
    * having moved on, or undefined while it does. A stale run gives way without counting as the step's
    * newest, so a rerun of an older revision doesn't keep the head's run from deploying. A check that fails
-   * or takes longer than `staleAfter` counts as current.
+   * or takes longer than `staleAfter` counts as current, unless `unsure` says otherwise.
    */
   readonly stale?: Effect.Effect<string | undefined>;
+  /** What `stale` would say as far as that is known without waiting, asked when it fails or takes too long. */
+  readonly unsure?: Effect.Effect<string | undefined>;
+  /** Run as the grant is recorded, together with it: notes that the run deploys, or says why it doesn't after all. */
+  readonly begin?: Effect.Effect<string | undefined>;
 }
 
 interface Waiter extends Holder {
@@ -42,8 +46,12 @@ interface State {
 export interface Store {
   /** A fencing token higher than any it returned before for the project. */
   readonly nextFence: (project: string) => Effect.Effect<number>;
-  /** Records the holder, and its run as the newest whose step held the lease. */
-  readonly held: (project: string, holder: Holder, fence: number) => Effect.Effect<void>;
+  /** Records the holder, and its run as the newest whose step held the lease, unless its `begin` says why not. */
+  readonly held: (
+    project: string,
+    holder: Holder,
+    fence: number,
+  ) => Effect.Effect<string | undefined | void>;
   readonly released: (project: string, job: string) => Effect.Effect<void>;
   /** Records what the holder deploys. */
   readonly kept: (project: string, job: string, lease: Lease) => Effect.Effect<void>;
@@ -114,30 +122,32 @@ export const make = (
    */
   const granting = new Map<string, Deferred.Deferred<number | undefined>>();
 
-  const grant = (project: string, holder: Holder) =>
+  const grant = (project: string, holder: Holder): Effect.Effect<Grant> =>
     Effect.gen(function* () {
       const key = `${project}/${holder.job}`;
       const kept = Deferred.makeUnsafe<number | undefined>();
       granting.set(key, kept);
       state(project).holder = holder;
 
-      const fence = yield* Effect.gen(function* () {
+      return yield* Effect.gen(function* () {
         const fence = yield* store.nextFence(project);
-        yield* store.held(project, holder, fence);
+        const reason = yield* store.held(project, holder, fence);
 
-        return fence;
+        return typeof reason === "string"
+          ? ({ _tag: "Stale", reason } as const)
+          : ({ _tag: "Held", fence } as const);
       }).pipe(
         Effect.onExit((exit) =>
           Effect.sync(() => {
             granting.delete(key);
 
-            if (exit._tag === "Success") {
-              fences.set(key, exit.value);
+            if (exit._tag === "Success" && exit.value._tag === "Held") {
+              fences.set(key, exit.value.fence);
               newest.set(
                 `${project}/${holder.step}`,
                 Math.max(newestOf(project, holder.step), holder.run),
               );
-              Deferred.doneUnsafe(kept, Effect.succeed(exit.value));
+              Deferred.doneUnsafe(kept, Effect.succeed(exit.value.fence));
             } else {
               // Not kept: the lease is free again for whoever asks next.
               if (state(project).holder === holder) state(project).holder = undefined;
@@ -146,8 +156,6 @@ export const make = (
           }),
         ),
       );
-
-      return { _tag: "Held", fence } satisfies Grant;
     });
 
   // Who gets a lease is decided one call at a time per lease, since a staleness check waits for Gitea in
@@ -169,7 +177,7 @@ export const make = (
   const staleness = (holder: Holder) =>
     (holder.stale ?? Effect.undefined).pipe(
       Effect.timeout(staleAfter),
-      Effect.catchCause(() => Effect.undefined),
+      Effect.catchCause(() => holder.unsure ?? Effect.undefined),
     );
 
   /**
@@ -221,12 +229,13 @@ export const make = (
               !losers.some((x) => x.waiter === waiter),
           );
 
-          // The grant is kept before anyone hears of it. One that couldn't be kept fails its waiter alone:
+          // The grant is kept before anyone hears of it. One that couldn't be kept, or whose run doesn't deploy
+          // after all, ends its waiter alone:
           // the others wait on, and the next handoff considers them again.
           if (winner !== undefined) {
             const granted = yield* Effect.exit(grant(project, winner));
 
-            if (granted._tag === "Failure") {
+            if (granted._tag === "Failure" || granted.value._tag !== "Held") {
               s.waiters = s.waiters.filter((waiter) => waiter !== winner);
               yield* Deferred.done(winner.granted, granted);
 
@@ -327,10 +336,15 @@ export const layer = Layer.effect(Leases)(
         db(
           sql.withTransaction(
             Effect.gen(function* () {
+              const reason = holder.begin === undefined ? undefined : yield* holder.begin;
+
+              if (reason !== undefined) return reason;
               yield* sql`insert into lease_steps (project, step, run) values (${project}, ${holder.step}, ${holder.run})
           on conflict (project, step) do update set run = max(run, ${holder.run})`;
               yield* sql`insert or replace into lease_holders (project, job, run, step, fence)
           values (${project}, ${holder.job}, ${holder.run}, ${holder.step}, ${fence})`;
+
+              return undefined;
             }),
           ),
         ),

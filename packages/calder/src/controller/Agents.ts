@@ -7,10 +7,12 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import type * as Scope from "effect/Scope";
+import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import { readFileSync } from "node:fs";
+import * as Build from "#/Build.ts";
 import * as Evaluators from "#/Evaluators.ts";
 import * as Exec from "#/Exec.ts";
 import * as HostMemory from "#/HostMemory.ts";
@@ -296,7 +298,9 @@ export interface AgentUsage {
   readonly refusingBuilds: string | null;
   /** When it last disconnected, while it is away; null while connected or not seen leaving. */
   readonly leftAt: number | null;
-  /** How many jobs it would take right now: none while it is away, refusing, behind or stopping a worker. */
+  /** Whether it takes no new job, to switch to the controller's Calder once its own have ended. */
+  readonly switching: boolean;
+  /** How many jobs it would take right now: none while it is away, refusing, behind, switching or stopping a worker. */
   readonly free: number;
   /** How many builds it would take right now, as `free` counts jobs. */
   readonly freeBuilds: number;
@@ -644,6 +648,18 @@ export class Agents extends Context.Service<
   }
 >()("calder/controller/Agents") {}
 
+/** How often the controller looks for an agent that has to switch to its Calder (`turnOver`). */
+const turnEvery = "10 seconds";
+
+/** How long an agent takes no new jobs at most to switch to the controller's Calder. */
+const turnWithin = "1 hour";
+
+/** When one that didn't is asked again: a long job may have kept it, or its build wasn't published yet. */
+const turnAgain = "2 hours";
+
+/** How long of `turnWithin` it may run none without having switched: it looks every 30 seconds, and fetches the build first. */
+const switchWithin = "10 minutes";
+
 /**
  * Agents authenticate with their own token, `agentToken` of their name under `key`; without a key, no
  * agent may connect. `version` is the controller's compatibility, and `sleepers` are the agents whose
@@ -669,9 +685,31 @@ export const make = (
    * waiting fleet evaluation to the controller's own slot.
    */
   readonly started: Effect.Effect<void>;
+  /**
+   * Has the agents on another build than `build`, the controller's, switch to it one at a time (`turning`).
+   * Called every `turnEvery`.
+   */
+  readonly turnOver: (build: string) => Effect.Effect<void>;
 } => {
   const connections = new Map<string, Connection>();
   const placed = new Map<string, Placed>();
+
+  /**
+   * The agent that finishes its jobs to switch to the controller's Calder: it takes no new ones but its host's
+   * deploys, and restarts onto that build once it is idle (nix/modules/agent-follow.nix), which one that
+   * always has jobs never was. It counts as a busy one, so a job only it has room for waits for it.
+   */
+  let turning: {
+    readonly agent: string;
+    /** The build it runs until then. */
+    readonly build: string;
+    readonly at: number;
+    /** Since when it runs no job. */
+    idle: number | null;
+  } | null = null;
+
+  /** When each agent didn't switch in time, which is asked again after `turnAgain`. */
+  const stayed = new Map<string, number>();
   const waiters: Array<Waiter> = [];
   /** Granted and waiting holds, in the order they asked. */
   const holds: Array<Hold> = [];
@@ -875,7 +913,9 @@ export const make = (
         c.compatibility === version &&
         c.refusing === null &&
         !jobs.some((p) => p.stopping) &&
-        (jobs.some((p) => now - p.at < Duration.toMillis(evaluationCap)) ||
+        // One that switches takes evaluations again within minutes (`switchWithin`).
+        ((turning?.agent === c.name && jobs.length === 0) ||
+          jobs.some((p) => now - p.at < Duration.toMillis(evaluationCap)) ||
           holds.some((h) => {
             const at = since(h);
 
@@ -1226,7 +1266,10 @@ export const make = (
    * first such job in turn keeps any, and those of a default branch's push (`keep`). An evaluation keeps it on
    * an agent that evaluates and has memory, the one with the most room left of those it fits whole first:
    * tasks, which come and go all the time, would otherwise keep a fleet evaluation's 5 GiB from ever coming
-   * free, and everything else in its run waits for it.
+   * free, and everything else in its run waits for it. It keeps none where all of the agent's own evaluation slots
+   * are taken, since the one that frees its slot frees its room as well: until 25 Dec it did, and the large job
+   * behind it kept none and waited 90 minutes on dev-hauke while small ones passed it. A background one's slot
+   * counts as free, since that stops once the room kept is enough.
    */
   const drainFor = (
     w: Waiter,
@@ -1236,6 +1279,7 @@ export const make = (
     // evaluation (`evaluationBefore`), which the drain would keep off the agent.
     const free = (c: Connection) =>
       (c.memory !== null || c.live !== null) &&
+      turning?.agent !== c.name &&
       !drains.has(c.name) &&
       awaited(c.name, w.evaluation ? w.order : Number.POSITIVE_INFINITY) === 0;
 
@@ -1249,6 +1293,9 @@ export const make = (
               runsKind(c, w) &&
               c.compatibility === version &&
               c.slots > 0 &&
+              (c.evaluations === 0 ||
+                slotted(c.name).filter((p) => p.evaluation && !p.background).length <
+                  c.evaluations) &&
               c.refusing === null &&
               holdsBack(c.name, w.order).length === 0 &&
               free(c),
@@ -1562,7 +1609,7 @@ export const make = (
         c.deploys === waiter.host && c.compatibility === version && !jobs.some((p) => p.stopping)
       );
 
-    if (c.refusing !== null) return false;
+    if (c.refusing !== null || turning?.agent === c.name) return false;
 
     // Nix's daemon builds it, outside the agent's jobs and their memory.
     if (waiter.build !== null)
@@ -1606,6 +1653,7 @@ export const make = (
     [...connections.values()].some(
       (c) =>
         w.prefer.includes(c.name) &&
+        turning?.agent !== c.name &&
         c.refusing === null &&
         c.refusingBuilds === null &&
         c.compatibility === version &&
@@ -1686,7 +1734,9 @@ export const make = (
 
     if (fit.length === 0) return "agent";
 
-    return w.build === null && fit.some((c) => slotsLeft(c, w.evaluation) > 0) ? "memory" : "slot";
+    const slots = fit.some((c) => turning?.agent !== c.name && slotsLeft(c, w.evaluation) > 0);
+
+    return w.build === null && slots ? "memory" : "slot";
   };
 
   /**
@@ -1730,6 +1780,9 @@ export const make = (
     // In turn, from a copy, since assigning a waiter takes it out of the list; background evaluations
     // only while no other evaluation waits.
     for (const waiter of inTurn(waiters, now)) {
+      // One that left since the copy, such as a cancelled run's.
+      if (!waiters.includes(waiter)) continue;
+
       if (waiter.background && waiters.some((w) => w.evaluation && !w.background)) continue;
 
       const agent = pick(candidates(waiter, drains), waiter);
@@ -1867,6 +1920,9 @@ export const make = (
           // A job that waited for it may now run on a smaller agent, and a build that has no agent left
           // builds on the controller.
           if (!deploys && graced.delete(agent)) {
+            // Another one's turn. It switches as it comes back, or is asked again.
+            if (turning?.agent === agent) turning = null;
+
             yield* unbuildable;
             yield* assign;
             yield* retellAll;
@@ -1902,7 +1958,9 @@ export const make = (
             ? [`${name}'s host admits no jobs: ${a.refusing}`]
             : build && a.refusingBuilds !== null
               ? [`${name} takes no builds: ${a.refusingBuilds}`]
-              : [],
+              : turning?.agent === name
+                ? [`${name} takes no new jobs until it runs the controller's Calder`]
+                : [],
     );
 
   /**
@@ -2073,174 +2131,178 @@ export const make = (
     });
 
   return {
+    // Only while it waits, and once its agent heard of it, may it be interrupted: in between nobody else would give
+    // back what it got.
     run: (job, platform, options) =>
-      Effect.gen(function* () {
-        const asking = yield* Clock.currentTimeMillis;
-        const since = options?.rank?.since ?? asking;
-        const patience = since + Duration.toMillis(preferFor) - asking;
+      Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const asking = yield* Clock.currentTimeMillis;
+          const since = options?.rank?.since ?? asking;
+          const patience = since + Duration.toMillis(preferFor) - asking;
 
-        const waiter: Waiter = {
-          job,
-          platform,
-          pool: options?.pool ?? "trusted",
-          also: options?.also ?? [],
-          assigned: options?.assigned ?? (() => {}),
-          workspaces: options?.workspaces ?? null,
-          evaluation: options?.evaluation === true,
-          background: options?.evaluation === true && options.background === true,
-          host: options?.host ?? null,
-          build: options?.build ?? null,
-          reach: options?.reach ?? [],
-          memory: options?.memory ?? null,
-          evaluators: options?.evaluators ?? 1,
-          prefer: options?.prefer ?? [],
-          patient:
-            options?.build !== undefined &&
-            options.wait !== false &&
-            (options.prefer?.length ?? 0) > 0 &&
-            patience > 0,
-          placed: Deferred.makeUnsafe<Placed>(),
-          abandoned: Deferred.makeUnsafe<void>(),
-          onWaiting: options?.onWaiting ?? (() => Effect.void),
-          told: null,
-          onLog: options?.onLog ?? (() => Effect.void),
-          ahead:
-            options?.evaluation === true &&
-            options.background !== true &&
-            options.rank?.background !== true,
-          order: asked,
-          seq: asked++,
-          since,
-          project: options?.rank?.project ?? "",
-          expected: options?.rank?.expected ?? 0,
-          run: options?.rank?.run ?? 0,
-          critical: options?.rank?.critical,
-          follows: options?.rank?.follows,
-          head: options?.rank?.head,
-          main: options?.rank?.main,
-        };
+          const waiter: Waiter = {
+            job,
+            platform,
+            pool: options?.pool ?? "trusted",
+            also: options?.also ?? [],
+            assigned: options?.assigned ?? (() => {}),
+            workspaces: options?.workspaces ?? null,
+            evaluation: options?.evaluation === true,
+            background: options?.evaluation === true && options.background === true,
+            host: options?.host ?? null,
+            build: options?.build ?? null,
+            reach: options?.reach ?? [],
+            memory: options?.memory ?? null,
+            evaluators: options?.evaluators ?? 1,
+            prefer: options?.prefer ?? [],
+            patient:
+              options?.build !== undefined &&
+              options.wait !== false &&
+              (options.prefer?.length ?? 0) > 0 &&
+              patience > 0,
+            placed: Deferred.makeUnsafe<Placed>(),
+            abandoned: Deferred.makeUnsafe<void>(),
+            onWaiting: options?.onWaiting ?? (() => Effect.void),
+            told: null,
+            onLog: options?.onLog ?? (() => Effect.void),
+            ahead:
+              options?.evaluation === true &&
+              options.background !== true &&
+              options.rank?.background !== true,
+            order: asked,
+            seq: asked++,
+            since,
+            project: options?.rank?.project ?? "",
+            expected: options?.rank?.expected ?? 0,
+            run: options?.rank?.run ?? 0,
+            critical: options?.rank?.critical,
+            follows: options?.rank?.follows,
+            head: options?.rank?.head,
+            main: options?.rank?.main,
+          };
 
-        waiters.push(waiter);
-        yield* assign;
-        const now = yield* Clock.currentTimeMillis;
-        const waits = waiters.includes(waiter);
+          waiters.push(waiter);
+          yield* assign;
+          const now = yield* Clock.currentTimeMillis;
+          const waits = waiters.includes(waiter);
 
-        // An evaluation that no agent that evaluates is around for runs on the controller instead of
-        // waiting, unless the last one left less than `evaluatorAbsence` ago.
-        if (
-          waits &&
-          (options?.wait === false ||
-            (waiter.evaluation && !evaluatorAround(now, waiter.pool)) ||
-            (waiter.build !== null && !buildable(waiter)))
-        ) {
-          leave(waiter);
+          // An evaluation that no agent that evaluates is around for runs on the controller instead of
+          // waiting, unless the last one left less than `evaluatorAbsence` ago.
+          if (
+            waits &&
+            (options?.wait === false ||
+              (waiter.evaluation && !evaluatorAround(now, waiter.pool)) ||
+              (waiter.build !== null && !buildable(waiter)))
+          ) {
+            leave(waiter);
 
-          return -2;
-        }
+            return -2;
+          }
 
-        if (waits) {
-          waiter.left = tracker.begin({ pool: "agents", platform }, () => waitsFor(waiter));
-          waiter.told = waiter.host !== null ? hostReason(waiter.host) : reason(waiter);
-        }
+          if (waits) {
+            waiter.left = tracker.begin({ pool: "agents", platform }, () => waitsFor(waiter));
+            waiter.told = waiter.host !== null ? hostReason(waiter.host) : reason(waiter);
+          }
 
-        // Then others may take it. `assign` gets its own fiber: it may place this very job, whose end must not
-        // stop it halfway.
-        const impatient = waiter.patient
-          ? Effect.sleep(patience).pipe(
-              Effect.andThen(Effect.sync(() => (waiter.patient = false))),
-              Effect.andThen(Effect.forkDetach(assign)),
-              Effect.andThen(Effect.never),
-            )
-          : Effect.never;
+          // Then others may take it. `assign` gets its own fiber: it may place this very job, whose end must not
+          // stop it halfway.
+          const impatient = waiter.patient
+            ? Effect.sleep(patience).pipe(
+                Effect.andThen(Effect.sync(() => (waiter.patient = false))),
+                Effect.andThen(Effect.forkDetach(assign)),
+                Effect.andThen(Effect.never),
+              )
+            : Effect.never;
 
-        // While the job waits, no connected agent of its platforms has a free slot. An evaluation wakes no
-        // sleeper, which evaluates only while it is up anyway, and a deploy waits for its host to wake by
-        // itself: it deploys once the host is up.
-        const rousing =
-          waiter.evaluation || waiter.host !== null
-            ? Effect.never
-            : Effect.suspend(() => (awaitsPreferred(waiter) ? Effect.void : rouse(waiter))).pipe(
-                Effect.andThen(Effect.sleep(wakeCheck)),
-                Effect.forever,
-              );
+          // While the job waits, no connected agent of its platforms has a free slot. An evaluation wakes no
+          // sleeper, which evaluates only while it is up anyway, and a deploy waits for its host to wake by
+          // itself: it deploys once the host is up.
+          const rousing =
+            waiter.evaluation || waiter.host !== null
+              ? Effect.never
+              : Effect.suspend(() => (awaitsPreferred(waiter) ? Effect.void : rouse(waiter))).pipe(
+                  Effect.andThen(Effect.sleep(wakeCheck)),
+                  Effect.forever,
+                );
 
-        // An evaluation gives up only once the evaluators stalled for `within`: connected ones ran no job, such
-        // as ones that offer no slots. Behind a busy one it waits, since its own turn there comes sooner than
-        // the controller's evaluation: infra-1036 gave up after 2 minutes behind another run's 5-minute
-        // evaluation, and srv-2 then took 10. Only time between two looks that saw the same connection counts:
-        // while none stays connected, `evaluatorAbsence` decides, as for a new evaluation.
-        const stalled = (within: Duration.Input) =>
-          Effect.gen(function* () {
-            let idle = 0;
-            let at = yield* Clock.currentTimeMillis;
-            let before = new Set(evaluators(waiter.pool));
+          // An evaluation gives up only once the evaluators stalled for `within`: connected ones ran no job, such
+          // as ones that offer no slots. Behind a busy one it waits, since its own turn there comes sooner than
+          // the controller's evaluation: infra-1036 gave up after 2 minutes behind another run's 5-minute
+          // evaluation, and srv-2 then took 10. Only time between two looks that saw the same connection counts:
+          // while none stays connected, `evaluatorAbsence` decides, as for a new evaluation.
+          const stalled = (within: Duration.Input) =>
+            Effect.gen(function* () {
+              let idle = 0;
+              let at = yield* Clock.currentTimeMillis;
+              let before = new Set(evaluators(waiter.pool));
 
-            while (true) {
-              yield* Effect.sleep(wakeCheck);
-              const now = yield* Clock.currentTimeMillis;
+              while (true) {
+                yield* Effect.sleep(wakeCheck);
+                const now = yield* Clock.currentTimeMillis;
 
-              if (!evaluatorAround(now, waiter.pool)) return;
+                if (!evaluatorAround(now, waiter.pool)) return;
 
-              const present = evaluators(waiter.pool);
+                const present = evaluators(waiter.pool);
 
-              if (evaluatorBusy(now, waiter.pool)) idle = 0;
-              // A connection that is the same as at the last look stayed connected since.
-              else if (present.some((c) => before.has(c))) idle += now - at;
+                if (evaluatorBusy(now, waiter.pool)) idle = 0;
+                // A connection that is the same as at the last look stayed connected since.
+                else if (present.some((c) => before.has(c))) idle += now - at;
 
-              if (idle >= Duration.toMillis(within)) return;
-              at = now;
-              before = new Set(present);
-            }
-          });
+                if (idle >= Duration.toMillis(within)) return;
+                at = now;
+                before = new Set(present);
+              }
+            });
 
-        const given = Deferred.await(waiter.abandoned).pipe(
-          options?.within === undefined ? (e) => e : Effect.raceFirst(stalled(options.within)),
-          Effect.raceFirst(options?.withdraw ?? Effect.never),
-          Effect.as(undefined),
-        );
+          const given = Deferred.await(waiter.abandoned).pipe(
+            options?.within === undefined ? (e) => e : Effect.raceFirst(stalled(options.within)),
+            Effect.raceFirst(options?.withdraw ?? Effect.never),
+            Effect.as(undefined),
+          );
 
-        const p = yield* (
-          waits
-            ? waiter
-                .onWaiting(waiter.told!)
-                .pipe(
-                  Effect.andThen(
-                    Effect.raceFirst(
+          const p = yield* restore(
+            waits
+              ? waiter
+                  .onWaiting(waiter.told!)
+                  .pipe(
+                    Effect.andThen(
                       Effect.raceFirst(
-                        Deferred.await(waiter.placed),
-                        Effect.raceFirst(rousing, impatient),
+                        Effect.raceFirst(
+                          Deferred.await(waiter.placed),
+                          Effect.raceFirst(rousing, impatient),
+                        ),
+                        given,
                       ),
-                      given,
                     ),
-                  ),
-                )
-            : Deferred.await(waiter.placed)
-        ).pipe(
-          // The jobs it held back (`drainFor`) go on.
-          Effect.onInterrupt(() =>
-            Effect.suspend(() => {
-              if (!waiters.includes(waiter)) return Effect.void;
-              leave(waiter);
+                  )
+              : Deferred.await(waiter.placed),
+          ).pipe(
+            // The jobs it held back (`drainFor`) go on, and so do those behind it when it got a place already.
+            Effect.onInterrupt(() =>
+              Effect.suspend(() => {
+                if (placed.has(job.id)) return finish(job.id, -1);
 
-              return assign;
-            }),
-          ),
-        );
+                if (waiters.includes(waiter)) leave(waiter);
 
-        // It gave up without an agent, unless one took it in the same instant: then it runs after all.
-        if (p === undefined && waiters.includes(waiter)) {
-          leave(waiter);
+                return assign;
+              }),
+            ),
+          );
 
-          return -2;
-        }
+          // It gave up without an agent or was stopped, unless one took it in the same instant: then it runs after all.
+          if (p === undefined && !placed.has(job.id)) {
+            if (waiters.includes(waiter)) leave(waiter);
+            yield* assign;
 
-        const taken = p ?? (yield* Deferred.await(waiter.placed));
+            return -2;
+          }
 
-        // Journaled before the agent hears of it, and both or neither. A stop that comes meanwhile keeps it
-        // from starting: the agent answers that it doesn't run it. One the journal didn't take never
-        // starts, and gives its slot back as lost.
-        const journaled = yield* Effect.uninterruptible(
-          (
+          const taken = p ?? (yield* Deferred.await(waiter.placed));
+
+          // Journaled before the agent hears of it, and both or neither. A stop that comes meanwhile keeps it
+          // from starting: the agent answers that it doesn't run it. One the journal didn't take never
+          // starts, and gives its slot back as lost.
+          const journaled = yield* (
             options?.placing?.({
               agent: taken.agent,
               at: taken.at,
@@ -2257,15 +2319,17 @@ export const make = (
             Effect.andThen(start(waiter, taken)),
             Effect.as(true),
             Effect.catchCause(() => Effect.as(finish(waiter.job.id, -1), false)),
-          ),
-        );
+          );
 
-        if (!journaled) return -1;
+          if (!journaled) return -1;
 
-        if (options?.onPlaced !== undefined) yield* options.onPlaced(taken.agent);
-
-        return yield* Deferred.await(taken.exited);
-      }),
+          return yield* restore(
+            (options?.onPlaced?.(taken.agent) ?? Effect.void).pipe(
+              Effect.andThen(Deferred.await(taken.exited)),
+            ),
+          );
+        }),
+      ),
     adopt: (job, placement) =>
       Effect.gen(function* () {
         const p: Placed = { ...placement, exited: Deferred.makeUnsafe<number>(), stopping: false };
@@ -2348,10 +2412,21 @@ export const make = (
         );
       }),
     stop: (job) =>
-      Effect.sync(() => {
+      Effect.suspend(() => {
         const p = placed.get(job);
+        const waiter = waiters.find((w) => w.job.id === job);
 
         if (p !== undefined) stopJob(job, p);
+
+        if (waiter === undefined) return Effect.void;
+        // At once: a cancelled run's jobs end one by one, and one that still waited would get what another left. Its
+        // `run` passes on what it held back, after the stops that come with this one.
+        leave(waiter);
+
+        return Effect.yieldNow.pipe(
+          Effect.andThen(Deferred.succeed(waiter.abandoned, undefined)),
+          Effect.forkDetach,
+        );
       }),
     connect: (auth, agent, socket) => {
       const at = ++arrivals;
@@ -2482,6 +2557,10 @@ export const make = (
                 refusingBuilds,
                 allowsReservedBuilds,
               });
+
+              // It switched, so the jobs that waited for it go to it at once.
+              if (turning?.agent === auth.name && agent.build !== turning.build) turning = null;
+
               const unknown = agent.running.filter((job) => !placed.has(job));
 
               for (const job of unknown)
@@ -2703,6 +2782,7 @@ export const make = (
           connections.has(name) &&
           a.compatibility === version &&
           a.refusing === null &&
+          turning?.agent !== name &&
           !jobs.some((p) => p.stopping);
 
         return {
@@ -2714,6 +2794,7 @@ export const make = (
           connected: connections.has(name),
           graced: graced.has(name),
           current: a.compatibility === version,
+          switching: turning?.agent === name,
           free: taking ? Math.max(0, slotsLeft({ ...a, name }, false)) : 0,
           freeBuilds:
             taking && a.refusingBuilds === null ? Math.max(0, a.builds - building(name)) : 0,
@@ -2772,6 +2853,52 @@ export const make = (
           ? { since: left, left: true }
           : { since: startedAt ?? now, left: false };
       }),
+    turnOver: (build) =>
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+
+        if (turning !== null) {
+          turning.idle = on(turning.agent).length > 0 ? null : (turning.idle ?? now);
+
+          const late =
+            now - turning.at > Duration.toMillis(turnWithin) ||
+            (turning.idle !== null && now - turning.idle > Duration.toMillis(switchWithin));
+
+          if (!late) return;
+          yield* Effect.logWarning(
+            `agent ${turning.agent} didn't switch from Calder build ${turning.build} to ${build} in time, so it takes jobs again`,
+          );
+          stayed.set(turning.agent, now);
+          turning = null;
+          yield* assign;
+          yield* retellAll;
+
+          return;
+        }
+
+        const behind = [...connections.values()]
+          .map((c) => ({ c, build: seen.get(c.name)!.build, jobs: on(c.name).length }))
+          .filter(
+            (a) =>
+              a.build !== build &&
+              now - (stayed.get(a.c.name) ?? Number.NEGATIVE_INFINITY) >
+                Duration.toMillis(turnAgain) &&
+              a.c.compatibility === version &&
+              a.c.slots + a.c.builds > 0,
+          )
+          .toSorted((a, b) => b.jobs - a.jobs || b.c.slots - a.c.slots);
+
+        if (behind[0] === undefined) return;
+        const { c, build: from, jobs } = behind[0];
+        turning = { agent: c.name, build: from, at: now, idle: jobs === 0 ? now : null };
+        yield* Effect.logInfo(
+          `agent ${c.name} takes no new jobs until it switched from Calder build ${from} to ${build}`,
+        );
+        // A background evaluation on it asks again elsewhere, and what waited for it alone may go elsewhere now.
+        preempt([c.name]);
+        yield* assign;
+        yield* retellAll;
+      }),
     waitingBuilds: (platform, pool) =>
       waiters.filter((w) => w.build !== null && w.platform === platform && w.pool === pool).length,
     rouse,
@@ -2816,6 +2943,17 @@ export const layer = Layer.effect(Agents)(
     );
 
     yield* agents.started;
+
+    // A checkout has no build of its own, and idle agents switch by themselves within the first minute.
+    if (Build.id !== "dev")
+      yield* agents.turnOver(Build.id).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("having an agent switch to this Calder failed", cause),
+        ),
+        Effect.repeat(Schedule.spaced(turnEvery)),
+        Effect.delay("1 minute"),
+        Effect.forkScoped,
+      );
 
     return agents;
   }),
