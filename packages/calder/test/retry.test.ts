@@ -733,9 +733,11 @@ describe("a rerun in place of a step that reads a build", () => {
 
         expect(status).toBe("passed");
         expect(jobs.filter((j) => j === "package")).toHaveLength(1);
-        // Once as the package passed, and again for the reopened run. No command here makes the link.
+        // Once as the package passed, and again for the reopened run, without asking the network. No command here makes
+        // the link.
         const root = join(stateDir, "gcroots", basename(held));
-        expect(realises(commands, held).filter((c) => c.includes(root))).toHaveLength(2);
+        const roots = realises(commands, held).filter((c) => c.includes(root));
+        expect(roots.map((c) => c.includes("substitute"))).toEqual([false, true]);
       }),
   );
 

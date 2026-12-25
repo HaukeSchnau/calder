@@ -208,7 +208,7 @@ describe("outputs with a limit", () => {
       const tomorrow = Date.now() / day + 1;
       yield* ran("p-1", 1, { app: "main" }, { keep: 0 });
       yield* ran("p-2", 2, { app: "gone" }, { branch: "gone" });
-      yield* ran("p-3", tomorrow, { app: "new" }, { branch: "new" });
+      yield* ran("p-3", tomorrow, { app: "new" }, { branch: "new", keep: undefined });
       const stateDir = mkdtempSync(join(tmpdir(), "calder-roots-"));
       mkdirSync(join(stateDir, "gcroots"));
       const names = ["main", "gone", "new"];
@@ -237,6 +237,11 @@ describe("outputs with a limit", () => {
       expect(yield* left(null)).toEqual(names);
       expect(yield* left(new Set())).toEqual(names);
       expect(yield* left(new Set(["main"]))).toEqual(["main", "new"]);
+      const sql = yield* SqlClient.SqlClient;
+      expect(yield* sql`select branch from newest_outputs order by branch`).toEqual([
+        { branch: "main" },
+        { branch: "new" },
+      ]);
     }).pipe(Effect.provide(layer)),
   );
 
@@ -301,6 +306,21 @@ describe("outputs with a limit", () => {
         "passed",
         "run failed",
       ]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.live("stay while a step that goes on took them for one of its shards", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* ran("p-1", 1, { app: "shard" });
+      yield* ran("p-2", 2, { app: "newest" }, { keep: 7 });
+      // Its sources are those of p-1 again, and its other shard still runs.
+      yield* insertRun("p-3", { at: 30 * day, status: "running" });
+      yield* insertStep("p-3", "app", { status: "running" });
+      yield* sql`insert into shards (run_id, step, shard, key, status, reused_from) values ('p-3', 'app', 1, 'k', 'reused', 'p-1')`;
+      expect(yield* kept(["shard"], 100 * day)).toEqual(["shard"]);
+      yield* sql`update runs set status = 'failed', finished_at = ${31 * day} where id = 'p-3'`;
+      expect(yield* kept(["shard"], 100 * day)).toEqual([]);
     }).pipe(Effect.provide(layer)),
   );
 

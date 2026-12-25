@@ -709,19 +709,8 @@ export const layerCore = Layer.effectContext(
       sql<{ id: string }>`select id from runs where ${sql.in("status", activeStatuses)}`,
     );
 
-    // A while after the first prune (Db `retention`), whose cold reads take the disk. The mirror alone may lack a branch
-    // that exists, since a run whose commit it has fetches nothing.
-    yield* Outputs.sweep(config.stateDir, (project) =>
-      mirror.fetch(project).pipe(
-        Effect.andThen(mirror.branches(project)),
-        Effect.catchCause((cause) =>
-          Effect.logWarning(
-            `could not fetch ${project}, so every branch it had keeps its newest outputs`,
-            cause,
-          ).pipe(Effect.as(null)),
-        ),
-      ),
-    ).pipe(
+    // A while after the first prune (Db `retention`), whose cold reads take the disk.
+    yield* Outputs.sweep(config.stateDir, mirror.branches).pipe(
       Effect.provideService(SqlClient.SqlClient, sql),
       Effect.provideService(Exec.SpawnerTag, spawner),
       Effect.catchCause((cause) => Effect.logWarning("sweeping task outputs failed", cause)),
@@ -6503,7 +6492,11 @@ export const layerCore = Layer.effectContext(
               JSON.parse(r.outputs ?? "{}") as Record<string, string>,
             ))
               if (existsSync(path))
-                yield* Outputs.root(config.stateDir, path).pipe(
+                yield* Outputs.root(config.stateDir, path, [
+                  "--option",
+                  "substitute",
+                  "false",
+                ]).pipe(
                   Effect.provideService(Exec.SpawnerTag, spawner),
                   Effect.catch((e) =>
                     Effect.logWarning(`could not keep ${path} from the garbage collector`, e),

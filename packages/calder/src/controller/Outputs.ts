@@ -37,16 +37,21 @@ export const rooting = Semaphore.makeUnsafe(rootingPermits);
  * Keeps an output from Nix's garbage collector with an indirect root: a link in Calder's state directory
  * that the daemon registers, which holds the path while the link exists. `sweep` removes it.
  */
-export const root = (stateDir: string, path: string) =>
+export const root = (stateDir: string, path: string, options: ReadonlyArray<string> = []) =>
   Effect.suspend(() => {
     const link = join(roots(stateDir), basename(path));
 
     if (hashOf(path) === undefined || existsSync(link)) return Effect.void;
     mkdirSync(roots(stateDir), { recursive: true });
 
-    return Exec.run(["nix-store", "--add-root", link, "--realise", ...only([path])]).pipe(
-      Effect.asVoid,
-    );
+    return Exec.run([
+      "nix-store",
+      ...options,
+      "--add-root",
+      link,
+      "--realise",
+      ...only([path]),
+    ]).pipe(Effect.asVoid);
   });
 
 /** Where each run's derivations have their roots, one directory per run. */
@@ -346,9 +351,18 @@ const expired = (now: number, branches: Branches) =>
       if (l.pr !== 0 && !used.has(JSON.stringify([l.project, l.step, l.pr])))
         yield* sql`delete from output_limits where project = ${l.project} and step = ${l.step} and pr = ${l.pr}`;
 
+    // A step names what its shards took of an earlier run only once all of them ended.
+    const taken = new Set(
+      (yield* sql<{
+        run: string;
+      }>`select distinct shards.reused_from as run from runs join shards on shards.run_id = runs.id
+        where runs.status = 'running' and shards.reused_from is not null`).map((r) => r.run),
+    );
+
     return rows.filter(
       (r) =>
         r.finished_at !== null &&
+        !taken.has(r.run) &&
         r.keep !== null &&
         r.finished_at + r.keep < now &&
         !stays.has(JSON.stringify([r.run, r.step])),
@@ -384,7 +398,7 @@ const named = (branches: Branches, now = Date.now()) =>
  */
 export const sweep = (
   stateDir: string,
-  /** The branches a project has now, not at some earlier fetch, or null when nobody can say. */
+  /** The branches a project has now, not at some earlier fetch, or null when nobody can say (Mirror `branches`). */
   branchesOf: (project: string) => Effect.Effect<ReadonlySet<string> | null>,
   now?: number,
 ) =>

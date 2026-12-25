@@ -5,9 +5,11 @@ import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
@@ -209,10 +211,6 @@ describe("Mirror", () => {
         const mirror = yield* Mirror.Mirror;
         yield* mirror.fetch("app");
 
-        // One that isn't cloned has none to tell.
-        expect(yield* mirror.branches("app")).toEqual(new Set(["main"]));
-        expect(yield* mirror.branches("other")).toBeNull();
-
         return yield* Effect.forEach(
           ["refs/calder/check/x", "refs/calder/check/y", "refs/calder/check/x~1", "--help"],
           (name) => mirror.ref("app", name),
@@ -224,6 +222,70 @@ describe("Mirror", () => {
       );
 
       expect(refs).toEqual([checked, null, null, null]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("asks the forge for a project's branches, and says nothing without an answer", () =>
+    Effect.gen(function* () {
+      const state = mkdtempSync(join(tmpdir(), "calder-state-"));
+      const forge = mkdtempSync(join(tmpdir(), "calder-forge-"));
+
+      const git = (...args: ReadonlyArray<string>) =>
+        execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args]);
+
+      git("init", "-q", "-b", "main", forge);
+      git("-C", forge, "commit", "-q", "--allow-empty", "-m", "base");
+      let asked = () => {};
+      const waiting = new Promise<void>((resolve) => (asked = resolve));
+      // Takes the connection and never answers.
+      const server = createServer(() => asked());
+      yield* Effect.promise(() => new Promise<void>((done) => server.listen(0, "127.0.0.1", done)));
+      const silent = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+      let url = forge;
+
+      const layer = Mirror.layer.pipe(
+        Layer.provide([
+          config({ stateDir: state }),
+          BunChildProcessSpawner.layer.pipe(Layer.provide([BunFileSystem.layer, BunPath.layer])),
+          Layer.succeed(Hosting)({
+            remote: () =>
+              Effect.sync(() => ({ url, env: {}, refs: ["+refs/heads/*:refs/heads/*"] })),
+          } as unknown as Hosting["Service"]),
+          Layer.succeed(Projects)({
+            get: (name) =>
+              name === "app"
+                ? { name, repo: "schnau/app", defaultBranch: "main", targets: null, secrets: {} }
+                : undefined,
+            all: () => [],
+            byRepo: () => Effect.die("unused"),
+            moved: () => Effect.die("unused"),
+          }),
+        ]),
+      );
+
+      yield* Effect.gen(function* () {
+        const mirror = yield* Mirror.Mirror;
+        expect(yield* mirror.branches("app")).toEqual(new Set(["main"]));
+        git("-C", forge, "branch", "new");
+        expect(yield* mirror.branches("app")).toEqual(new Set(["main", "new"]));
+        expect(yield* mirror.branches("gone")).toBeNull();
+        expect(existsSync(join(state, "mirrors", "gone.git"))).toBe(false);
+
+        url = join(forge, "missing");
+        expect(yield* mirror.branches("app")).toBeNull();
+
+        url = silent;
+        const branches = yield* Effect.forkChild(mirror.branches("app"));
+        yield* Effect.promise(() => waiting);
+        yield* TestClock.adjust("2 minutes");
+        expect(yield* Fiber.join(branches)).toBeNull();
+
+        // It holds up no later fetch.
+        url = forge;
+        yield* mirror.fetch("app");
+      }).pipe(Effect.provide(layer));
+      server.closeAllConnections();
+      server.close();
     }).pipe(Effect.provide(sqlite)),
   );
 
