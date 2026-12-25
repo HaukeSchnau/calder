@@ -618,10 +618,17 @@ export const layerCore = Layer.effectContext(
           })
           .pipe(Scope.provide(holding));
 
-      yield* jobs.settled(adopted.id).pipe(
-        Effect.ensuring(release),
-        Effect.ensuring(Scope.close(holding, Exit.void)),
-        // Let go if no step took it over.
+      yield* jobs
+        .settled(adopted.id)
+        .pipe(
+          Effect.ensuring(release),
+          Effect.ensuring(Scope.close(holding, Exit.void)),
+          Effect.ensuring(Effect.sync(() => index !== null && workspaces.get(key)?.delete(index))),
+          Effect.forkScoped,
+        );
+      // Its key stays taken until its step has recorded the result, or another run would start the same work.
+      // Let go if no step took it over.
+      yield* jobs.released(adopted.id).pipe(
         Effect.ensuring(
           Effect.suspend(() => {
             const claim = adoptedClaims.get(at);
@@ -630,7 +637,6 @@ export const layerCore = Layer.effectContext(
             return claim?.release() ?? Effect.void;
           }),
         ),
-        Effect.ensuring(Effect.sync(() => index !== null && workspaces.get(key)?.delete(index))),
         Effect.forkScoped,
       );
     }

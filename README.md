@@ -1103,6 +1103,7 @@ and evaluations included. A job on an agent is journaled with the agent that too
 hears of it, so the next controller knows every worker an agent reports. An adopted worker keeps its
 slot, its workspace and the deploy lease it holds, and its step takes its result. An agent that comes back
 without the worker, or stays away for 5 minutes (30 for a deploy), lost it, and its step runs it again.
+A worker's result that comes before its step does waits for it until its run has ended.
 The next controller stops the workers it doesn't know, and those no step took over within 10 minutes.
 Stopping them itself would wait on `systemctl stop`, which needs polkit, and the host switch that restarts
 the controller stops polkit at the same moment, so srv-2's controller hung until systemd killed it two

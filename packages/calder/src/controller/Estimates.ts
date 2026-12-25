@@ -24,15 +24,19 @@ interface Execution {
   readonly value: number;
 }
 
+/** How many of a project's newest runs its first estimates come from, before `executions` has any. */
+const seeds = 100;
+
 /**
  * The last `window` values of each name in a project, summed up by `of`: read once, then kept current as
  * executions finish. Everyone who asks meanwhile waits for the one read, so never ask inside a transaction.
  *
- * `read` gets 20 runs at a time, since other statements wait while one runs: a step's times lie behind its
- * spec, so a project's steps are thousands of cold pages, which one statement read for seconds after each
- * restart, once per fiber that asked.
+ * They live in `executions` under `measure`, since every step waits for them after a restart. `read` takes
+ * them from a project's runs the first time only, 20 runs at a time, since other statements wait while one
+ * runs: a step's times lie behind its spec, so each of them is a few cold pages.
  */
 const recent = (
+  measure: "step" | "shard" | "memory",
   window: number,
   of: (values: ReadonlyArray<number>) => number,
   read: (runs: ReadonlyArray<string>) => Effect.Effect<ReadonlyArray<Execution>, SqlError.SqlError>,
@@ -40,24 +44,51 @@ const recent = (
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
 
+    /** Whether the execution is news among its name's last `window`. One that ran again counts as it ran last. */
     const add = (byName: Map<string, Array<Execution>>, execution: Execution) => {
       const known = byName.get(execution.name) ?? [];
+      const before = known.find((e) => e.id === execution.id);
 
-      if (known.some((e) => e.id === execution.id)) return;
-      byName.set(
-        execution.name,
-        [...known, execution].toSorted((a, b) => b.finishedAt - a.finishedAt).slice(0, window),
-      );
+      if (before !== undefined && before.finishedAt >= execution.finishedAt) return false;
+
+      const last = [...known.filter((e) => e !== before), execution]
+        .toSorted((a, b) => b.finishedAt - a.finishedAt)
+        .slice(0, window);
+
+      byName.set(execution.name, last);
+
+      return last.includes(execution);
     };
+
+    const keep = (project: string, { name, id, finishedAt, value }: Execution) =>
+      sql`insert into executions (project, measure, name, id, finished_at, value)
+        values (${project}, ${measure}, ${name}, ${id}, ${finishedAt}, ${value})
+        on conflict do update set finished_at = excluded.finished_at, value = excluded.value`;
 
     const projects = yield* Cache.makeWith(
       (project: string) =>
         Effect.gen(function* () {
           const byName = new Map<string, Array<Execution>>();
-          const runs = yield* sql<{ id: string }>`select id from runs where project = ${project}`;
+
+          const kept =
+            yield* sql<Execution>`select name, id, finished_at as finishedAt, value from executions
+            where project = ${project} and measure = ${measure}`;
+
+          for (const row of kept) add(byName, row);
+
+          if (kept.length > 0) return byName;
+
+          const runs = yield* sql<{
+            id: string;
+          }>`select id from runs where project = ${project} order by created_at desc limit ${seeds}`;
 
           for (const some of Arr.chunksOf(runs, 20))
             for (const row of yield* read(some.map((r) => r.id))) add(byName, row);
+
+          // Together, so a restart meanwhile leaves none and the next one reads them all.
+          yield* sql.withTransaction(
+            Effect.forEach([...byName.values()].flat(), (e) => keep(project, e), { discard: true }),
+          );
 
           return byName;
         }).pipe(Effect.orDie),
@@ -77,7 +108,20 @@ const recent = (
             ),
         ),
       add: (project: string, execution: Execution) =>
-        Effect.map(Cache.get(projects, project), (byName) => add(byName, execution)),
+        Effect.flatMap(Cache.get(projects, project), (byName) =>
+          add(byName, execution)
+            ? sql
+                .withTransaction(
+                  Effect.andThen(
+                    keep(project, execution),
+                    sql`delete from executions where project = ${project} and measure = ${measure} and name = ${execution.name}
+                      and id not in (select id from executions where project = ${project} and measure = ${measure}
+                        and name = ${execution.name} order by finished_at desc limit ${window})`,
+                  ),
+                )
+                .pipe(Effect.orDie, Effect.asVoid)
+            : Effect.void,
+        ),
     };
   });
 
@@ -134,6 +178,7 @@ export const layer = Layer.effect(Estimates)(
     const sql = yield* SqlClient.SqlClient;
 
     const steps = yield* recent(
+      "step",
       10,
       median,
       (runs) =>
@@ -142,6 +187,7 @@ export const layer = Layer.effect(Estimates)(
     );
 
     const shards = yield* recent(
+      "shard",
       30,
       median,
       (runs) =>
@@ -154,6 +200,7 @@ export const layer = Layer.effect(Estimates)(
     // shards, so it would outlast the shard it came from in the window. A peak of 0 is a step whose jobs
     // nothing measured, such as one whose shards all ran on agents before workers reported theirs.
     const memory = yield* recent(
+      "memory",
       10,
       (peaks) => Math.max(...peaks),
       (runs) =>
