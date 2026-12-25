@@ -405,22 +405,51 @@ describe("calder merge", () => {
   ];
 
   it("says what a pull request waits behind, and lists the queue", () => {
-    expect(Cli.position(queue, 198)).toBe(
+    expect(Cli.position(queue, 198, 0)).toBe(
       "#198 waiting, 2 of 2 for main, behind #200 (updating: run studienbuch-2028 running, check waits for a task slot); its run studienbuch-2020 passed",
     );
-    expect(Cli.position(queue, 200)).toBe(
+    expect(Cli.position(queue, 200, 0)).toBe(
       "#200 updating, 1 of 2 for main, it holds main while its update runs; its run studienbuch-2028 running, check waits for a task slot",
     );
-    expect(Cli.position(queue, 394)).toBe(
+    expect(Cli.position(queue, 394, 0)).toBe(
       "#394 dropped: merging main conflicts in nix/pnpm-deps.json; push a merge or rebase, which queues it again",
     );
-    expect(Cli.position(queue, 7)).toBeNull();
-    expect(Cli.mergeQueue(queue)).toEqual([
+    expect(Cli.position(queue, 7, 0)).toBeNull();
+    expect(Cli.mergeQueue(queue, 0)).toEqual([
       "main: waits for #200 (updating: run studienbuch-2028 running, check waits for a task slot)",
       "  1  #200  updating  run studienbuch-2028 running, check waits for a task slot",
       "  2  #198  waiting   run studienbuch-2020 passed",
       "  3  #394  dropped   merging main conflicts in nix/pnpm-deps.json; push a merge or rebase, which queues it again",
     ]);
+  });
+
+  it("says what Calder makes for a base and for how long, also of a controller that doesn't", () => {
+    const making = (hold: Domain.MergeHold): Domain.MergeQueue => [
+      { base: "main", hold, requests: [request(7, "waiting", run("app-7", "passed"))] },
+    ];
+
+    const train = making({
+      _tag: "Making",
+      since: 60_000,
+      prs: [7, 8],
+      update: false,
+      step: "building packages.generated",
+    });
+
+    expect(Cli.mergeQueue(train, 250_000)[0]).toBe(
+      "main: waits for Calder making a train of #7, #8 for 3m 10s, building packages.generated",
+    );
+    expect(Cli.position(train, 7, 250_000)).toBe(
+      "#7 waiting, 1 of 1 for main, Calder making a train of #7, #8 for 3m 10s, building packages.generated; its run app-7 passed",
+    );
+    expect(
+      Cli.position(making({ _tag: "Making", since: 60_000, prs: [9], update: true }), 7, 65_000),
+    ).toBe(
+      "#7 waiting, 1 of 1 for main, behind Calder making an update of #9 for 5 s; its run app-7 passed",
+    );
+    expect(Cli.mergeQueue(making({ _tag: "Making" }), 0)[0]).toBe(
+      "main: waits for Calder making a train or an update",
+    );
   });
 
   it("says what Calder last refused before where a request queued again waits, and how to hear back", () => {
@@ -429,14 +458,14 @@ describe("calder merge", () => {
 
     const dropped = queue[0]!.requests[2]!;
 
-    expect(Cli.requested("studienbuch", dropped, Cli.position(queue, 394))).toEqual([
+    expect(Cli.requested("studienbuch", dropped, Cli.position(queue, 394, 0))).toEqual([
       "studienbuch #394 dropped: merging main conflicts in nix/pnpm-deps.json; push a merge or rebase, which queues it again",
     ]);
     expect(
       Cli.requested(
         "studienbuch",
         { ...request(198, "waiting", slot), refused: "Gitea refused the merge: not allowed" },
-        Cli.position(queue, 198),
+        Cli.position(queue, 198, 0),
       ),
     ).toEqual([
       "studienbuch #198 was out of the queue: Gitea refused the merge: not allowed",

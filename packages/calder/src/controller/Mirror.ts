@@ -119,12 +119,17 @@ export class Mirror extends Context.Service<
     /**
      * A merge train: `base` with each pull request's head merged in, in order, as `merge` merges. A head that
      * doesn't merge into what is merged before it is left out, with why. `sha` is null when no head merged.
+     * The files the repository generates are made for the whole train, so only `sha` has them right: the
+     * merges before it keep those of the merge before them where Git's own merge conflicts in one. With
+     * `start`, it goes on with the train that started there and landed as `base`, so `trainOf` reads both as
+     * one.
      */
     readonly train: (
       project: string,
       base: string,
       heads: ReadonlyArray<TrainHead>,
       generation: Generation,
+      start?: string,
     ) => Effect.Effect<
       {
         readonly sha: string | null;
@@ -132,10 +137,7 @@ export class Mirror extends Context.Service<
       },
       Exec.ExecError
     >;
-    /**
-     * The base a train (`train`) started from and the heads it merged, each with the merge that added it: the
-     * train of its heads up to there.
-     */
+    /** The base a train (`train`) started from and the heads it merged, each with the merge that added it. */
     readonly trainOf: (
       project: string,
       sha: string,
@@ -200,10 +202,13 @@ export interface TrainHead {
   readonly sha: string;
 }
 
-/** A head a train merged, with `tip`, its merge commit. */
+/** A head a train merged, with `tip`, its merge commit, which has its generated files right only as the last. */
 export interface TrainMember extends TrainHead {
   readonly tip: string;
 }
+
+const trainSubject = (head: TrainHead, base: string) =>
+  `Merge #${head.pr} (${head.sha}) in a train on ${base}`;
 
 const trainMerge = /^Merge #(\d+) \(([0-9a-f]{40})\) in a train on ([0-9a-f]{40})$/;
 
@@ -436,6 +441,26 @@ export const layer = Layer.effect(Mirror)(
         ),
       );
 
+    /** `tree` with each of `entries`, a `<mode> <blob>` by path, in its place. `dir` holds the index meanwhile. */
+    const placed = (
+      project: string,
+      tree: string,
+      entries: ReadonlyMap<string, string>,
+      dir: string,
+    ) =>
+      Effect.gen(function* () {
+        const index = { GIT_INDEX_FILE: join(dir, "index") };
+        yield* git(project, ["read-tree", tree], index);
+        yield* git(
+          project,
+          ["update-index", "-z", "--index-info"],
+          index,
+          [...entries].map(([file, entry]) => `${entry}\t${file}\0`).join(""),
+        );
+
+        return (yield* git(project, ["write-tree"], index)).trim();
+      });
+
     /** `tree` with each of `files` from `out` in its place, and each one's `<mode> <blob>`. */
     const overlay = (
       project: string,
@@ -457,21 +482,15 @@ export const layer = Layer.effect(Mirror)(
           .split("\n");
 
         const entries = files.map((f, i) => `${f.executable ? "100755" : "100644"} ${blobs[i]}`);
-        const index = { GIT_INDEX_FILE: join(dir, "index") };
-        yield* git(project, ["read-tree", tree], index);
-        yield* git(
-          project,
-          ["update-index", "-z", "--index-info"],
-          index,
-          files.map((f, i) => `${entries[i]}\t${f.path}\0`).join(""),
-        );
+        const at = new Map(files.map((f, i) => [f.path, entries[i]!]));
 
-        return { tree: (yield* git(project, ["write-tree"], index)).trim(), entries };
+        return { tree: yield* placed(project, tree, at, dir), entries };
       });
 
     /**
      * Git's merge of `theirs` into `ours`, which reads no global or system config: its tree, which holds
-     * conflict markers where it conflicts, its conflicted files, and the type of each of its messages.
+     * conflict markers where it conflicts, its conflicted files, each one's `<mode> <blob>` in `ours` where
+     * it has one, and whether generated files may settle it.
      */
     const mergeTree = (project: string, ours: string, theirs: string) =>
       Effect.gen(function* () {
@@ -499,9 +518,17 @@ export const layer = Layer.effect(Mirror)(
 
         const end = fields.indexOf("", 1);
 
-        const conflicted = [
-          ...new Set(fields.slice(1, end).map((f) => f.slice(f.indexOf("\t") + 1))),
-        ];
+        const stages = fields.slice(1, end).map((field) => {
+          const [mode, blob, stage] = field.slice(0, field.indexOf("\t")).split(" ");
+
+          return {
+            file: field.slice(field.indexOf("\t") + 1),
+            entry: `${mode} ${blob}`,
+            ours: stage === "2",
+          };
+        });
+
+        const conflicted = [...new Set(stages.map((s) => s.file))];
 
         const types: Array<string> = [];
 
@@ -517,8 +544,35 @@ export const layer = Layer.effect(Mirror)(
           i += count + 3;
         }
 
-        return { tree, clean: merged.exitCode === 0, conflicted, types };
+        // Only conflicts in files' content, Git's stable types "CONFLICT (contents)" and, for a binary file,
+        // "CONFLICT (binary)" too, are ones generated files can settle, mode and all; Git reports others, such
+        // as a directory rename beside one, in messages alone.
+        const settles = new Set(["Auto-merging", "CONFLICT (contents)", "CONFLICT (binary)"]);
+        const clean = merged.exitCode === 0;
+
+        return {
+          tree,
+          clean,
+          conflicted,
+          kept: new Map(stages.filter((s) => s.ours).map((s) => [s.file, s.entry])),
+          mendable: clean || (conflicted.length > 0 && types.every((t) => settles.has(t))),
+        };
       }).pipe(Effect.provideService(Exec.SpawnerTag, spawner));
+
+    /** A merge about to be committed: Git's tree of it and the files that conflict in it. */
+    interface Merging {
+      readonly tree: string;
+      readonly conflicted: ReadonlyArray<string>;
+      readonly parents: readonly [ours: string, theirs: string];
+      readonly message: string;
+    }
+
+    /** A merge committed with its generated files, its tree, and which files were generated. */
+    interface Made {
+      readonly sha: string;
+      readonly tree: string;
+      readonly generated: ReadonlySet<string>;
+    }
 
     /** What a merge regenerates or builds and takes the files of, in order: a directory and its files, or why not. */
     interface Maker {
@@ -535,35 +589,51 @@ export const layer = Layer.effect(Mirror)(
       >;
     }
 
-    const merge = (
+    /** A temporary directory in the state directory, where the daemon sees the outputs' roots, unlike in a private /tmp. */
+    const scratch = <A, E>(project: string, use: (dir: string) => Effect.Effect<A, E>) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => {
+          const parent = join(config.stateDir, "generated");
+          mkdirSync(parent, { recursive: true });
+
+          return mkdtempSync(join(parent, `${project}-`));
+        }),
+        use,
+        (dir) => Effect.sync(() => rmSync(dir, { recursive: true, force: true })),
+      );
+
+    /**
+     * The files the last merge took from these `generated` outputs of the project. A train guesses by them which
+     * conflicts its generation settles, and what it then takes proves the guess.
+     */
+    const generatedFiles = new Map<string, ReadonlySet<string>>();
+
+    const outputsOf = (project: string, { generated }: Generation) =>
+      [project, ...generated].join(" ");
+
+    /**
+     * Commits a merge with the files the repository generates (`merge`), where `conflicted` are the files
+     * that hold conflict markers in `tree`.
+     */
+    const generate = (
       project: string,
-      ours: string,
-      theirs: string,
-      message: string,
-      { generated, build, regenerated, regenerate }: Generation,
+      { tree, conflicted, parents, message }: Merging,
+      generation: Generation,
     ) =>
       Effect.gen(function* () {
+        const { generated, build, regenerated, regenerate } = generation;
         // Builds run outside the lock, which only Git's own work here takes, so fetches go on meanwhile.
         const locked = lock(project).withPermits(1);
-        const { tree, clean, conflicted, types } = yield* mergeTree(project, ours, theirs);
-        const conflict: Refusal = { conflicts: conflicted };
-
-        // Only conflicts in files' content, Git's stable types "CONFLICT (contents)" and, for a binary file,
-        // "CONFLICT (binary)" too, are ones generated files can settle, mode and all; Git reports others, such
-        // as a directory rename beside one, in messages alone.
-        const settles = new Set(["Auto-merging", "CONFLICT (contents)", "CONFLICT (binary)"]);
-
-        if (!clean && (conflicted.length === 0 || types.some((t) => !settles.has(t))))
-          return conflict;
         // Only a command whose files conflict runs; an output that might settle the rest still builds.
         const rerun = regenerated.filter((r) => r.files.some((f) => conflicted.includes(f)));
         const unsettled = conflicted.filter((p) => !rerun.some((r) => r.files.includes(p)));
 
         if (generated.length === 0 && unsettled.length > 0) return { conflicts: unsettled };
 
-        let commit = yield* locked(commitTree(project, tree, [ours, theirs], message));
+        let commit = yield* locked(commitTree(project, tree, parents, message));
 
-        if (generated.length === 0 && rerun.length === 0) return { sha: commit };
+        if (generated.length === 0 && rerun.length === 0)
+          return { sha: commit, tree, generated: new Set<string>() };
         let current = tree;
         const taken = new Set<string>();
 
@@ -604,78 +674,63 @@ export const layer = Layer.effect(Mirror)(
           })),
         ];
 
-        const failed = yield* Effect.acquireUseRelease(
-          Effect.sync(() => {
-            // In the state directory, where the daemon sees the outputs' roots, unlike in a private /tmp.
-            const parent = join(config.stateDir, "generated");
-            mkdirSync(parent, { recursive: true });
+        const failed = yield* scratch(project, (dir) =>
+          Effect.gen(function* () {
+            for (const [i, maker] of makers.entries()) {
+              const output = yield* maker.make(commit, join(dir, `result-${i}`));
 
-            return mkdtempSync(join(parent, `${project}-`));
+              if (typeof output === "string") return output;
+
+              const next = yield* locked(
+                Effect.gen(function* () {
+                  const overlaid = yield* overlay(project, current, output.out, output.files, dir);
+
+                  const changed = (yield* git(project, [
+                    "diff-tree",
+                    "-r",
+                    "--name-only",
+                    "-z",
+                    current,
+                    overlaid.tree,
+                  ]))
+                    .split("\0")
+                    .filter(Boolean);
+
+                  // A file in the output where the tree has a directory would replace what that holds.
+                  const own = new Set(output.files.map((f) => f.path));
+                  const other = changed.filter((p) => !own.has(p));
+
+                  if (other.length > 0)
+                    return `${maker.name} would change ${other.join(", ")}, which it holds no file for`;
+                  // Git leaves out a file it takes for no path, such as `.git`.
+                  const held = yield* treeFiles(project, overlaid.tree);
+
+                  const lost = output.files.filter(
+                    (f, i) => held.get(f.path) !== overlaid.entries[i],
+                  );
+
+                  if (lost.length > 0)
+                    return `${maker.name} holds ${lost.map((f) => f.path).join(", ")}, which a tree can't hold`;
+
+                  return {
+                    tree: overlaid.tree,
+                    commit:
+                      overlaid.tree === current
+                        ? commit
+                        : yield* commitTree(project, overlaid.tree, parents, message),
+                  };
+                }),
+              );
+
+              if (typeof next === "string") return next;
+
+              for (const f of output.files) taken.add(f.path);
+              current = next.tree;
+              commit = next.commit;
+            }
+
+            return null;
           }),
-          (dir) =>
-            Effect.gen(function* () {
-              for (const [i, maker] of makers.entries()) {
-                const output = yield* maker.make(commit, join(dir, `result-${i}`));
-
-                if (typeof output === "string") return output;
-
-                const next = yield* locked(
-                  Effect.gen(function* () {
-                    const overlaid = yield* overlay(
-                      project,
-                      current,
-                      output.out,
-                      output.files,
-                      dir,
-                    );
-
-                    const changed = (yield* git(project, [
-                      "diff-tree",
-                      "-r",
-                      "--name-only",
-                      "-z",
-                      current,
-                      overlaid.tree,
-                    ]))
-                      .split("\0")
-                      .filter(Boolean);
-
-                    // A file in the output where the tree has a directory would replace what that holds.
-                    const own = new Set(output.files.map((f) => f.path));
-                    const other = changed.filter((p) => !own.has(p));
-
-                    if (other.length > 0)
-                      return `${maker.name} would change ${other.join(", ")}, which it holds no file for`;
-                    // Git leaves out a file it takes for no path, such as `.git`.
-                    const held = yield* treeFiles(project, overlaid.tree);
-
-                    const lost = output.files.filter(
-                      (f, i) => held.get(f.path) !== overlaid.entries[i],
-                    );
-
-                    if (lost.length > 0)
-                      return `${maker.name} holds ${lost.map((f) => f.path).join(", ")}, which a tree can't hold`;
-
-                    return {
-                      tree: overlaid.tree,
-                      commit:
-                        overlaid.tree === current
-                          ? commit
-                          : yield* commitTree(project, overlaid.tree, [ours, theirs], message),
-                    };
-                  }),
-                );
-
-                if (typeof next === "string") return next;
-
-                for (const f of output.files) taken.add(f.path);
-                current = next.tree;
-                commit = next.commit;
-              }
-
-              return null;
-            }),
-          (dir) => Effect.sync(() => rmSync(dir, { recursive: true, force: true })),
         );
 
         if (failed !== null) return { refused: failed };
@@ -683,14 +738,202 @@ export const layer = Layer.effect(Mirror)(
 
         if (left.length > 0) return { conflicts: left };
 
+        if (generated.length > 0) generatedFiles.set(outputsOf(project, generation), taken);
+
         if (current !== tree) {
           const changed = yield* git(project, ["diff-tree", "-r", "--name-only", tree, current]);
           yield* Effect.logInfo(
-            `merging ${theirs} into ${ours} of ${project} regenerated ${changed.trim().split("\n").join(", ")}`,
+            `merging ${parents[1]} into ${parents[0]} of ${project} regenerated ${changed.trim().split("\n").join(", ")}`,
           );
         }
 
-        return { sha: commit };
+        return { sha: commit, tree: current, generated: taken };
+      }).pipe(Effect.map((made): Made | Refusal => made));
+
+    const merge = (
+      project: string,
+      ours: string,
+      theirs: string,
+      message: string,
+      generation: Generation,
+    ) =>
+      Effect.gen(function* () {
+        const { tree, conflicted, mendable } = yield* mergeTree(project, ours, theirs);
+
+        if (!mendable) return { conflicts: conflicted };
+
+        const made = yield* generate(
+          project,
+          { tree, conflicted, parents: [ours, theirs], message },
+          generation,
+        );
+
+        return "sha" in made ? { sha: made.sha } : made;
+      });
+
+    /**
+     * `train`, which builds the `generated` outputs once for all heads that Git merges, or whose conflicts are
+     * all in files the repository generates. A conflict in another file first has them built for the merges
+     * before it, which says whether that file is one too. A `regenerated` command runs for each head that
+     * conflicts in its files, since it may read what the heads before left there. Null when the outputs can't
+     * be built for the heads together, so that merging one by one has to say which head is why.
+     */
+    const together = (
+      project: string,
+      base: string,
+      heads: ReadonlyArray<TrainHead>,
+      generation: Generation,
+      start: string,
+    ) =>
+      Effect.gen(function* () {
+        const commands = new Set(generation.regenerated.flatMap((r) => r.files));
+        let known = generatedFiles.get(outputsOf(project, generation)) ?? new Set<string>();
+        const isGenerated = (f: string) => commands.has(f) || known.has(f);
+        const conflicts: Array<{ readonly pr: number; readonly refusal: Refusal }> = [];
+        let tip = base;
+        /** The last merge as long as no output was built for it. */
+        let last: Merging | null = null;
+        /** The outputs' files that conflicted since they were built, with their markers. */
+        const marked = new Map<string, string>();
+
+        /** Builds the outputs for the merges so far; false when that fails. */
+        const settle = Effect.gen(function* () {
+          if (last === null) return true;
+          const { tree } = last;
+
+          const made = yield* generate(
+            project,
+            {
+              ...last,
+              tree:
+                marked.size === 0
+                  ? tree
+                  : yield* scratch(project, (dir) => placed(project, tree, marked, dir)),
+              conflicted: [...marked.keys()],
+            },
+            generation,
+          );
+
+          if (!("sha" in made)) {
+            yield* Effect.logWarning(
+              `generating for a train on ${base} of ${project} failed, so its members merge one by one: ${said(made)}`,
+            );
+
+            return false;
+          }
+
+          tip = made.sha;
+          known = made.generated;
+          last = null;
+          marked.clear();
+
+          return true;
+        });
+
+        for (const head of heads) {
+          const message = trainSubject(head, start);
+          let merged = yield* mergeTree(project, tip, head.sha);
+
+          if (
+            merged.mendable &&
+            generation.generated.length > 0 &&
+            !merged.conflicted.every(isGenerated) &&
+            last !== null
+          ) {
+            if (!(yield* settle)) return null;
+            merged = yield* mergeTree(project, tip, head.sha);
+          }
+
+          const { tree, conflicted, kept, mendable } = merged;
+
+          if (!mendable) {
+            conflicts.push({ pr: head.pr, refusal: { conflicts: conflicted } });
+            continue;
+          }
+
+          const own = conflicted.filter((f) => !isGenerated(f));
+
+          if (own.length > 0 && (tip !== base || generation.generated.length === 0)) {
+            conflicts.push({ pr: head.pr, refusal: { conflicts: own } });
+            continue;
+          }
+
+          const merging: Merging = { tree, conflicted, parents: [tip, head.sha], message };
+
+          // Nothing is generated for the base itself, so building this merge has to say what is.
+          if (own.length > 0) {
+            const made = yield* generate(project, merging, generation);
+
+            if ("sha" in made) {
+              tip = made.sha;
+              known = made.generated;
+            } else conflicts.push({ pr: head.pr, refusal: made });
+            continue;
+          }
+
+          const built = conflicted.filter((f) => !commands.has(f));
+
+          // This merge lands with the train, so it holds no markers: the outputs' files wait with theirs.
+          const clean =
+            built.length === 0
+              ? tree
+              : yield* scratch(project, (dir) =>
+                  placed(project, tree, new Map(built.map((f) => [f, kept.get(f)!])), dir),
+                );
+
+          const made = yield* generate(
+            project,
+            { ...merging, tree: clean, conflicted: conflicted.filter((f) => commands.has(f)) },
+            { ...generation, generated: [] },
+          );
+
+          if (!("sha" in made)) {
+            // The command may have failed on an output's file that is stale here and wouldn't be one by one.
+            if (generation.generated.length > 0 && (last !== null || built.length > 0)) return null;
+            conflicts.push({ pr: head.pr, refusal: made });
+            continue;
+          }
+
+          if (built.length > 0) {
+            const files = yield* treeFiles(project, tree);
+
+            for (const f of built) marked.set(f, files.get(f)!);
+          }
+
+          last = { ...merging, tree: made.tree };
+          tip = made.sha;
+        }
+
+        if (generation.generated.length > 0 && !(yield* settle)) return null;
+
+        return { sha: tip === base ? null : tip, conflicts };
+      });
+
+    const oneByOne = (
+      project: string,
+      base: string,
+      heads: ReadonlyArray<TrainHead>,
+      generation: Generation,
+      start: string,
+    ) =>
+      Effect.gen(function* () {
+        let tip = base;
+        const conflicts: Array<{ readonly pr: number; readonly refusal: Refusal }> = [];
+
+        for (const head of heads) {
+          const merged = yield* merge(
+            project,
+            tip,
+            head.sha,
+            trainSubject(head, start),
+            generation,
+          );
+
+          if ("sha" in merged) tip = merged.sha;
+          else conflicts.push({ pr: head.pr, refusal: merged });
+        }
+
+        return { sha: tip === base ? null : tip, conflicts };
       });
 
     const entries = (dir: string) => (existsSync(dir) ? readdirSync(dir) : []);
@@ -823,20 +1066,12 @@ export const layer = Layer.effect(Mirror)(
       merge,
       conflicts: (project, ours, theirs) =>
         Effect.map(mergeTree(project, ours, theirs), (m) => (m.clean ? null : m.conflicted)),
-      train: (project, base, heads, generation) =>
+      train: (project, base, heads, generation, start = base) =>
         Effect.gen(function* () {
-          let tip = base;
-          const conflicts: Array<{ pr: number; refusal: Refusal }> = [];
+          const built =
+            heads.length < 2 ? null : yield* together(project, base, heads, generation, start);
 
-          for (const head of heads) {
-            const subject = `Merge #${head.pr} (${head.sha}) in a train on ${base}`;
-            const merged = yield* merge(project, tip, head.sha, subject, generation);
-
-            if ("sha" in merged) tip = merged.sha;
-            else conflicts.push({ pr: head.pr, refusal: merged });
-          }
-
-          return { sha: tip === base ? null : tip, conflicts };
+          return built ?? (yield* oneByOne(project, base, heads, generation, start));
         }),
       trainOf: (project, sha) =>
         Effect.gen(function* () {
