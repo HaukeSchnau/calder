@@ -1809,7 +1809,13 @@ const services = (job: StepJob, project: Calder.Project, step: string, grants: S
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
     const descriptor = yield* Effect.cached(
-      Exec.run(["nix", "eval", "--json", `${run.flake}#lib.project`]).pipe(
+      Resolve.inPlace(run.flake).pipe(
+        Effect.flatMap(({ flake, env }) =>
+          Exec.run(["nix", "eval", "--json", `${flake}#lib.project`], {
+            env: { ...process.env, ...env },
+          }),
+        ),
+        Effect.scoped,
         Effect.map((s) => JSON.parse(s) as unknown),
         Effect.orDie,
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),

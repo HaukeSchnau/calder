@@ -13,6 +13,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
@@ -22,17 +23,21 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { onTestFinished, vi } from "vite-plus/test";
-import type { RunInfo } from "#/Protocol.ts";
+import { Calder, CurrentRun, Step } from "@calder-ci/core";
+import type { Job as JobSpec, RunInfo } from "#/Protocol.ts";
+import { Job } from "#/worker/Client.ts";
 import * as Footprint from "#/worker/Footprint.ts";
 import {
   derivations,
   fromRecords,
+  inPlace,
   type Memory,
   recorder,
   remoteOnly,
   Reported,
   withOwnNix,
 } from "#/worker/Resolve.ts";
+import * as Steps from "#/worker/Steps.ts";
 import { memoryRepo } from "./memory-repo.ts";
 
 vi.mock("node:os", async (original) => ({
@@ -51,10 +56,9 @@ const processes = BunChildProcessSpawner.layer.pipe(
   Layer.provide([BunFileSystem.layer, BunPath.layer]),
 );
 
-const records =
-  process.platform === "linux" &&
-  spawnSync("nix", ["--version"]).status === 0 &&
-  spawnSync("strace", ["-V"]).status === 0;
+const nix = spawnSync("nix", ["--version"]).status === 0;
+
+const records = process.platform === "linux" && nix && spawnSync("strace", ["-V"]).status === 0;
 
 /** A budget every attribute outgrows, so each gets an evaluator of its own. */
 const oneEach: Memory = { budget: 0, resident: () => 1, every: "1 hour" };
@@ -109,6 +113,81 @@ const evaluated = (files: Record<string, string>) =>
 
     return result;
   }).pipe(withOwnNix, Effect.provide(processes));
+
+/** A run of `files`' commit that reads it from a bare mirror, as the controller's are. */
+const mirrored = (files: Record<string, string>) => {
+  const { run, repo } = committed(files);
+  const [, origin, revision] = /^git\+file:\/\/(.*)\?rev=(.*)$/.exec(run.flake)!;
+  const mirror = join(temporary(), "app.git");
+  execFileSync("git", ["clone", "-q", "--bare", origin!, mirror]);
+
+  return { run: { ...run, flake: `git+file://${mirror}?rev=${revision}` }, repo, revision };
+};
+
+/** Nix read a commit without leaving a clone of its repository in the job's cache. */
+const readInPlace = () => {
+  expect(readdirSync(process.env.NIX_CACHE_HOME!)).toContain("fetcher-cache-v4.sqlite");
+  expect(existsSync(join(process.env.NIX_CACHE_HOME!, "gitv3"))).toBe(false);
+};
+
+describe("the controller's bare mirror", () => {
+  it.live.skipIf(!records)("is read in place by a recorder, without a clone", () =>
+    Effect.gen(function* () {
+      const { run, repo, revision } = mirrored({ "flake.nix": "{ outputs = _: { }; }\n" });
+      const recording = yield* recorder(run, repo);
+
+      expect(recording).toMatchObject({ revision });
+      expect(recording!.url).toContain("revCount=1");
+      readInPlace();
+    }).pipe(withOwnNix, Effect.provide(processes)),
+  );
+
+  it.live.skipIf(!nix)("is read in place for the description an action asks for", () =>
+    Effect.gen(function* () {
+      const { run } = mirrored({
+        "flake.nix": `{ outputs = _: { lib.project = { project = "app"; }; }; }\n`,
+      });
+
+      const promote = Step.make("action", "promote", {
+        _tag: "Action",
+        needs: {},
+        after: [],
+        grants: {},
+        *body() {
+          return yield* (yield* CurrentRun).descriptor;
+        },
+      });
+
+      const job = {
+        run: { ...run, trust: "pr", event: { _tag: "Push", branch: "main" } },
+        inputs: {},
+      } as unknown as Extract<JobSpec, { _tag: "Step" }>;
+
+      const result = yield* Steps.action(job, Calder.project({ rules: [] }), promote).pipe(
+        Effect.provideService(Job, { log: () => Effect.void } as unknown as Job["Service"]),
+      );
+
+      expect(result).toMatchObject({ _tag: "Passed", value: { project: "app" } });
+      readInPlace();
+    }).pipe(withOwnNix, Effect.provide(processes)),
+  );
+
+  it.effect("leaves its user's own Git configuration in place, and opens another user's", () =>
+    Effect.gen(function* () {
+      const { run } = mirrored({ "flake.nix": "{ outputs = _: { }; }\n" });
+      expect((yield* inPlace(run.flake)).env).toEqual({});
+
+      const getuid = vi.spyOn(process, "getuid").mockReturnValue(statSync("/").uid + 54_321);
+      onTestFinished(() => getuid.mockRestore());
+      const { env } = yield* inPlace(run.flake);
+
+      expect(readFileSync(join(env.XDG_CONFIG_HOME!, "git", "config"), "utf8")).toContain(
+        "directory = *",
+      );
+      expect(env.NIX_CONFIG_HOME).toBeDefined();
+    }).pipe(Effect.scoped),
+  );
+});
 
 describe("a recorded evaluation's evaluators", () => {
   it.live.skipIf(!records)(
