@@ -1026,13 +1026,15 @@ export const inShell = (
     if (drv !== undefined && existsSync(drv)) {
       const nixpkgs = yield* lockedNixpkgs(workspace);
 
-      return [
-        "nix",
-        "develop",
-        `${drv}^*`,
-        ...(nixpkgs === undefined ? [] : ["--override-flake", "nixpkgs", nixpkgs]),
-        ...rooted,
-      ];
+      // Nothing roots the derivation on an agent, so a garbage collection may have taken it meanwhile.
+      if (existsSync(drv))
+        return [
+          "nix",
+          "develop",
+          `${drv}^*`,
+          ...(nixpkgs === undefined ? [] : ["--override-flake", "nixpkgs", nixpkgs]),
+          ...rooted,
+        ];
     }
 
     // An agent's workspace is a shallow checkout, which Nix only takes when told so.
