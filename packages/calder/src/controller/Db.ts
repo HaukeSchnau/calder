@@ -620,6 +620,12 @@ export const migrations = {
     yield* sql`create table newest_outputs (project text not null, step text not null, branch text not null,
       outputs text not null, run integer not null, primary key (project, step, branch)) without rowid`;
   }),
+  "0057_run_siblings": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // For a run's others of the same pull request or change (Ui.ts `siblings`), which read all of a project's runs.
+    yield* sql`create index runs_pr on runs (project, pr, created_at desc) where pr is not null`;
+    yield* sql`create index runs_change on runs (project, change_id, created_at desc) where change_id is not null`;
+  }),
 };
 
 /**
