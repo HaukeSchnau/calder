@@ -691,7 +691,7 @@ export const prune = (days: number, now = Date.now()) =>
         ) => sql`delete from file_results where ${sql.in("rowid", rowids)} and (status = 'failed' or exists (
           select 1 from file_results as newer join runs on runs.id = newer.run_id
           where newer.key = file_results.key and newer.trust = file_results.trust and newer.status != 'failed'
-            and runs.fork = ${run.fork} and newer.created_at > file_results.created_at))`,
+            and runs.fork = ${run.fork} and runs.project = ${run.project} and newer.created_at > file_results.created_at))`,
         pruneChunk,
       );
 
@@ -714,7 +714,7 @@ export const prune = (days: number, now = Date.now()) =>
             yield* sql`delete from results where run_id = ${run.id} and exists (
             select 1 from results as newer join runs on runs.id = newer.run_id
             where newer.key = results.key and newer.status = results.status and newer.trust = results.trust
-              and runs.fork = ${run.fork} and newer.created_at > results.created_at)`;
+              and runs.fork = ${run.fork} and runs.project = ${run.project} and newer.created_at > results.created_at)`;
           }
 
           yield* sql`delete from shards where run_id = ${run.id}`;
