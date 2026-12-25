@@ -64,4 +64,17 @@ describe("Each", () => {
     expect(outcomes.get("retried.test.ts")).toEqual({ status: "flaky", ms: 5 });
     expect(outcomes.get("broken.test.ts")?.status).toBe("failed");
   });
+
+  it("forgets that a file didn't load or finish once the job ran it again and exited cleanly", () => {
+    const tests = (["failed", "unfinished"] as const).flatMap((status, i) => [
+      { file: `${i}.test.ts`, suite: "", name: "(file)", status, durationMs: 0 },
+      { file: `${i}.test.ts`, suite: "", name: "a", status: "passed" as const, durationMs: 5 },
+    ]);
+
+    const statuses = (clean: boolean) =>
+      [...Each.outcomes(["0.test.ts", "1.test.ts"], tests, clean).values()].map((o) => o.status);
+
+    expect(statuses(false)).toEqual(["failed", "unfinished"]);
+    expect(statuses(true)).toEqual(["passed", "passed"]);
+  });
 });

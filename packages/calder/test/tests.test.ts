@@ -114,4 +114,103 @@ describe("a step's test records", () => {
         expect(steps.get("test")?.tests).toEqual({ passed: 4, failed: 0, skipped: 1, flaky: 1 });
       }),
   );
+
+  /** The run of a browser task over `files`, whose browser crashed after the first; `retried` is its second job's. */
+  const crashed = (files: ReadonlyArray<string>, retried: Tests.TestRecord["status"]) => {
+    let job = 0;
+
+    return drive({
+      steps: [
+        {
+          ...task,
+          task: {
+            ...task.task!,
+            each: files.map((file) => ({ file, key: file, always: false })),
+          },
+        },
+      ],
+      work: (_, emit) => {
+        const again = job++ > 0;
+
+        return emit({
+          _tag: "Tests",
+          results: files.flatMap((file, i) => {
+            const passed = { ...result(file, "passed"), file };
+            const status = i === 0 ? "passed" : again ? retried : "unfinished";
+
+            // Every file passed in the other browser, whose tests have the same names.
+            return status === "passed"
+              ? [passed]
+              : [passed, { ...result(status === "failed" ? "saves" : "(file)", status), file }];
+          }),
+        } satisfies JobEvent);
+      },
+      result: () =>
+        job > 1 && retried === "passed"
+          ? undefined
+          : {
+              _tag: "Failed",
+              error: null,
+              tag: "TaskFailed",
+              message: job > 1 ? "the second job's" : "the first job's",
+              key: null,
+            },
+      read: SqlClient.SqlClient.pipe(
+        Effect.flatMap((sql) =>
+          Effect.all({
+            files: sql<{ file: string; status: string }>`select file, status from file_results
+              where run_id = 'app-2' order by file`,
+            tests: sql`select name from tests where run_id = 'app-2'`,
+          }),
+        ),
+      ),
+    });
+  };
+
+  const many = Array.from({ length: 12 }, (_, i) => `${String.fromCharCode(97 + i)}.test.ts`);
+
+  it.live("count files the run ended before neither as failing tests nor as files that ran", () =>
+    Effect.gen(function* () {
+      const { steps, read, status } = yield* crashed(many, "unfinished");
+      expect(status).toBe("failed");
+      expect(steps.get("test")).toMatchObject({
+        status: "failed",
+        tests: { passed: 12, failed: 0, skipped: 0, flaky: 0 },
+        files: { total: 12, ran: 1, flaky: 0 },
+      });
+      // Nothing reuses them, and no test's history has a failure of theirs.
+      expect(read).toEqual({ files: [{ file: "a.test.ts", status: "passed" }], tests: [] });
+    }),
+  );
+
+  it.live("say what failed when a file the run ended before runs again and fails", () =>
+    Effect.gen(function* () {
+      const { steps, read } = yield* crashed(many.slice(0, 2), "failed");
+      expect(steps.get("test")).toMatchObject({
+        status: "failed",
+        error: { message: "the second job's" },
+        tests: { failed: 1 },
+        files: { total: 2, ran: 2, flaky: 0 },
+      });
+      expect(read).toMatchObject({
+        files: [
+          { file: "a.test.ts", status: "passed" },
+          { file: "b.test.ts", status: "failed" },
+        ],
+      });
+    }),
+  );
+
+  it.live("run a few files the run ended before again, and pass when those pass", () =>
+    Effect.gen(function* () {
+      const { steps, read } = yield* crashed(many.slice(0, 3), "passed");
+      expect(steps.get("test")).toMatchObject({
+        status: "passed",
+        files: { total: 3, ran: 3, flaky: 0 },
+      });
+      expect(read).toMatchObject({
+        files: many.slice(0, 3).map((file) => ({ file, status: "passed" })),
+      });
+    }),
+  );
 });

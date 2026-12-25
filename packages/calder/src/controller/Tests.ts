@@ -10,7 +10,8 @@ export interface TestRecord {
   readonly suite: string;
   readonly name: string;
   readonly file: string | null;
-  readonly status: "passed" | "failed" | "skipped" | "timeout";
+  /** `unfinished`: a whole file, whose tests didn't all run since the test run ended before them. */
+  readonly status: "passed" | "failed" | "skipped" | "timeout" | "unfinished";
 }
 
 const id = (t: TestRecord) => JSON.stringify([t.file, t.suite, t.name]);
@@ -42,11 +43,14 @@ const named = (t: Pick<TestRecord, "suite" | "name">) => JSON.stringify([t.suite
  * t3code run, and the step's counts hold them. A test's history and its flaky mark (Ui.ts `flakyKeys`)
  * read the passes of tests that failed, which stay. A test that fails for the first time has no passes
  * before it, and a rerun in place drops the step's earlier records, a failure that was the test's only
- * one included, so the rerun's pass goes too.
+ * one included, so the rerun's pass goes too. A file that didn't finish is no test, and the step's error
+ * counts those.
  */
 export const kept = <T extends TestRecord>(project: string, records: ReadonlyArray<T>) =>
   Effect.gen(function* () {
-    if (!records.some((t) => t.status === "passed")) return records;
+    const ran = records.filter((t) => t.status !== "unfinished");
+
+    if (!ran.some((t) => t.status === "passed")) return ran;
     const sql = yield* SqlClient.SqlClient;
 
     // The partial index tests_failed holds only failures, so this reads those, not every pass.
@@ -57,7 +61,7 @@ export const kept = <T extends TestRecord>(project: string, records: ReadonlyArr
 
     const keep = new Set([...failed.map(named), ...records.filter(failing).map(named)]);
 
-    return records.filter((t) => t.status !== "passed" || keep.has(named(t)));
+    return ran.filter((t) => t.status !== "passed" || keep.has(named(t)));
   });
 
 export const count = (records: ReadonlyArray<TestRecord>) => {

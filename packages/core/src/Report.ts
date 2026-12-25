@@ -15,10 +15,14 @@ export interface TestResult {
   readonly suite: string;
   readonly name: string;
   readonly file: string | undefined;
-  readonly status: "passed" | "failed" | "skipped" | "timeout";
+  /** `unfinished`: a whole file, whose tests didn't all run since the test run ended before them. */
+  readonly status: "passed" | "failed" | "skipped" | "timeout" | "unfinished";
   readonly durationMs: number;
   readonly message: string | undefined;
 }
+
+/** The name of a result that is about a whole file rather than one of its tests. */
+export const wholeFile = "(file)";
 
 const timedOut = (message: string) => /timed? ?out/i.test(message);
 
@@ -35,6 +39,11 @@ export const failures = (results: ReadonlyArray<TestResult>): ReadonlyArray<Test
       ...(r.file === undefined ? {} : { file: r.file }),
       message: r.message ?? "",
     }));
+
+/** The files whose tests didn't all run, once each. */
+export const unfinished = (results: ReadonlyArray<TestResult>): ReadonlyArray<string> => [
+  ...new Set(results.filter((r) => r.status === "unfinished").map((r) => r.file ?? r.suite)),
+];
 
 interface VitestJson {
   readonly testResults?: ReadonlyArray<{
@@ -57,21 +66,7 @@ export const parseVitest = (text: string): ReadonlyArray<TestResult> => {
   return (json.testResults ?? []).flatMap((file) => {
     const assertions = file.assertionResults ?? [];
 
-    // A file that fails to load has no assertions, only a message.
-    if (assertions.length === 0 && file.status === "failed") {
-      return [
-        {
-          suite: file.name ?? "",
-          name: "(file)",
-          file: file.name,
-          status: "failed" as const,
-          durationMs: 0,
-          message: file.message ?? "failed to load",
-        },
-      ];
-    }
-
-    return assertions.map((a): TestResult => {
+    const results = assertions.map((a): TestResult => {
       const message = a.failureMessages?.join("\n") || undefined;
       const failed = a.status === "failed";
 
@@ -90,6 +85,30 @@ export const parseVitest = (text: string): ReadonlyArray<TestResult> => {
         message,
       };
     });
+
+    if (file.status !== "failed" || assertions.some((a) => a.status === "failed")) return results;
+
+    // Vitest failed the file and none of its tests. It gives a message when the file didn't load, and none
+    // when the run ended before the file did, such as with its browser, or when a hook failed.
+    const unfinished =
+      file.message === "" &&
+      (assertions.length === 0 || assertions.some((a) => a.status === "pending"));
+
+    return [
+      ...results,
+      {
+        suite: file.name ?? "",
+        name: wholeFile,
+        file: file.name,
+        status: unfinished ? ("unfinished" as const) : ("failed" as const),
+        durationMs: 0,
+        message:
+          file.message ||
+          (unfinished
+            ? "the test run ended before this file did"
+            : "failed outside its tests, such as in a hook"),
+      },
+    ];
   });
 };
 

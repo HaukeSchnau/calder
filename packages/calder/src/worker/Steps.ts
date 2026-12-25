@@ -1395,25 +1395,40 @@ const ansi = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 /** What a wrapper prints after the command it ran failed: pnpm, just, and Go's `exit status 1`. */
 const wrapperNote = /^ELIFECYCLE\b|^error: Recipe `[^`]+` failed\b|^exit status \d+$/i;
 
+/** Vitest's heading of one error outside its tests, whose message is the next line. */
+const unhandledBanner = /^⎯+ (?:Unhandled (?:Error|Rejection|Source Error)|Uncaught Exception) ⎯+$/;
+
 /**
  * Keeps the last line of a command's output that says something, which is usually why it ended: not
  * blank, without color codes, and not a wrapper's note that the command failed, such as pnpm's
  * `ELIFECYCLE Command failed with exit code 1`. It keeps the line redacted, then cut to 500 characters,
- * so a cut can't leave the head of a secret.
+ * so a cut can't leave the head of a secret. Vitest prints an error outside its tests, such as a browser
+ * that crashed, before its summary, so the first of those stands for the last line.
  */
 export const lastWords = (redact: (text: string) => string) => {
   let last: string | undefined;
+  let unhandled: string | undefined;
+  let next = false;
 
   return {
     /** Takes a line as it goes to the log. */
     see: (line: string) => {
       const text = line.replace(ansi, "").trim();
 
-      if (text !== "" && !wrapperNote.test(text)) last = redact(text).slice(0, 500);
+      if (text !== "" && !wrapperNote.test(text)) {
+        last = redact(text).slice(0, 500);
+
+        if (next) unhandled ??= last;
+        next = unhandledBanner.test(text);
+      }
 
       return line;
     },
-    said: (): { readonly lastLine?: string } => (last === undefined ? {} : { lastLine: last }),
+    said: (): { readonly lastLine?: string } => {
+      const line = unhandled ?? last;
+
+      return line === undefined ? {} : { lastLine: line };
+    },
   };
 };
 
@@ -1535,6 +1550,7 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
       }
 
       let failures: ReadonlyArray<Calder.TestFailure> = [];
+      let unfinished: ReadonlyArray<string> = [];
 
       if (def.report !== undefined) {
         const path = join(workspace, def.report.path);
@@ -1566,13 +1582,19 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
             })),
           });
           failures = Report.failures(results);
+          unfinished = Report.unfinished(results).map((file) => relative(file) ?? file);
         } else {
           yield* log("calder", `no report at ${def.report.path}`);
         }
       }
 
       if (exitCode !== 0)
-        return yield* Calder.TaskFailed.make({ exitCode, failures, ...last.said() });
+        return yield* Calder.TaskFailed.make({
+          exitCode,
+          failures,
+          ...(unfinished.length === 0 ? {} : { unfinished }),
+          ...last.said(),
+        });
 
       return def.value === undefined ? undefined : yield* readValue(workspace, def.value);
     });

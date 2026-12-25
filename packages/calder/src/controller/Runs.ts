@@ -5656,8 +5656,13 @@ export const layerCore = Layer.effectContext(
 
         const ranWith = new Map(first.flatMap((d) => d.files.map((f) => [f, d.r.nix] as const)));
 
-        const failing = [...results].filter(([, o]) => o.status === "failed").map(([file]) => file);
+        const failing = [...results]
+          .filter(([, o]) => o.status === "failed" || o.status === "unfinished")
+          .map(([file]) => file);
+
         let retry: (typeof first)[number] | undefined;
+        /** A file the first job didn't finish failed in the second, whose failure is the step's then. */
+        let failedAgain = false;
         const interrupted = first.some((d) => stopped(d.r));
 
         if (!interrupted && failing.length > 0 && failing.length <= 10) {
@@ -5670,8 +5675,15 @@ export const layerCore = Layer.effectContext(
 
           for (const [file, o] of stopped(retry.r) ? [] : outcomes(retry)) {
             if (o.status === "passed" || o.status === "flaky") {
-              results.set(file, { ...o, status: "flaky" });
+              results.set(file, {
+                ...o,
+                status: results.get(file)?.status === "unfinished" ? o.status : "flaky",
+              });
               ranWith.set(file, retry.r.nix);
+            } else if (o.status === "failed" && results.get(file)?.status === "unfinished") {
+              results.set(file, o);
+              ranWith.set(file, retry.r.nix);
+              failedAgain = true;
             }
           }
         }
@@ -5679,7 +5691,10 @@ export const layerCore = Layer.effectContext(
         const flaky = [...results].filter(([, o]) => o.status === "flaky").map(([file]) => file);
 
         const now = Date.now();
-        const known = [...results].filter(([, o]) => o.status !== "unknown");
+
+        const known = [...results].filter(
+          ([, o]) => o.status !== "unknown" && o.status !== "unfinished",
+        );
 
         // A worker from before the upgrade to this Calder says no version: no lookup takes its result.
         const recordedAs = (file: string) => {
@@ -5715,18 +5730,20 @@ export const layerCore = Layer.effectContext(
           memoryPeakBytes: Math.max(0, ...done.map((d) => d.r.usage.memoryPeakBytes ?? 0)),
         };
 
+        const unfinished = [...results].filter(([, o]) => o.status === "unfinished").length;
+
         const extra = {
           attempts: context.collect.attempts,
           tests: context.collect.tests,
-          files: { total: each.length, ran: misses.length, flaky: flaky.length },
+          files: { total: each.length, ran: misses.length - unfinished, flaky: flaky.length },
         };
 
         const bad = [...results]
-          .filter(([, o]) => o.status === "failed" || o.status === "unknown")
+          .filter(([, o]) => !["passed", "flaky"].includes(o.status))
           .map(([file]) => file);
 
         if (bad.length > 0) {
-          const failed = done.find(
+          const failed = (failedAgain ? done.toReversed() : done).find(
             (d) => d.r.result._tag !== "Passed" && d.files.some((f) => bad.includes(f)),
           );
 
