@@ -1,5 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import {
   existsSync,
@@ -26,6 +28,16 @@ const open = (root: string, deps: string | null) =>
   Workspace.open(root, deps).pipe(
     Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noProcesses),
   );
+
+/** A slot that was just set up for `a`, on btrfs or not: `open` would ask `btrfs` for a new one there. */
+const setUp = (dir: string): Workspace.Slot => {
+  const root = join(dir, "slot-0");
+  const slot = { root, src: join(root, "src"), cache: join(root, "cache") };
+  mkdirSync(slot.src, { recursive: true });
+  mkdirSync(slot.cache);
+
+  return { ...slot, fresh: true, restored: false, snapshots: true };
+};
 
 describe("Workspace", () => {
   it.effect(
@@ -77,5 +89,61 @@ describe("Workspace", () => {
         expect(lstatSync(root).isDirectory()).toBe(true);
         expect(readdirSync(outside)).toEqual(["keep"]);
       }),
+  );
+
+  it.effect("keeps the three snapshots used last when another slot removes one meanwhile", () =>
+    Effect.gen(function* () {
+      const dir = mkdtempSync(join(tmpdir(), "calder-slot-"));
+      const deps = join(dir, ".deps");
+
+      for (const [i, name] of ["a", "b", "c", "d"].entries()) {
+        mkdirSync(join(deps, name), { recursive: true });
+        utimesSync(join(deps, name), 1000 + i, 1000 + i);
+      }
+
+      // Listed, but gone when looked at.
+      symlinkSync(join(dir, "removed"), join(deps, "gone"));
+      const slot = setUp(dir);
+
+      yield* Workspace.remember(slot, "a").pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noProcesses),
+      );
+
+      // It leaves that one's path alone, where a new snapshot of the same key may be by now.
+      expect(readdirSync(deps).toSorted()).toEqual(["a", "c", "d", "gone"]);
+      expect((yield* open(slot.root, "a")).fresh).toBe(false);
+    }),
+  );
+
+  it.effect("keeps a setup whose own snapshot another slot removes at once", () =>
+    Effect.gen(function* () {
+      const slot = setUp(mkdtempSync(join(tmpdir(), "calder-slot-")));
+
+      // `btrfs` succeeds, but its snapshot is gone by the time it is marked used.
+      yield* Workspace.remember(slot, "a").pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.succeed(
+              ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(1),
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                stdin: Sink.drain,
+                stdout: Stream.empty,
+                stderr: Stream.empty,
+                all: Stream.empty,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+                unref: Effect.succeed(Effect.void),
+              }),
+            ),
+          ),
+        ),
+      );
+
+      expect((yield* open(slot.root, "a")).fresh).toBe(false);
+    }),
   );
 });
