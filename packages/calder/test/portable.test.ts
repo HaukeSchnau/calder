@@ -40,6 +40,9 @@ const task = (name: string, systems?: ReadonlyArray<string>): PlannedStep => ({
   },
 });
 
+/** Waits for an agent here first, unlike a push to main's step, which joins the agents' own queue at once. */
+const branchPush = { _tag: "Push", branch: "topic" } as const;
+
 const agent = (
   name: string,
   platform: string,
@@ -209,6 +212,7 @@ describe("a task that may run on another Linux system", () => {
       const ran = new Set<string>();
 
       const { status, placements } = yield* drive({
+        event: branchPush,
         steps: [
           task("a", ["aarch64-linux"]),
           task("b", ["aarch64-linux"]),
@@ -260,6 +264,7 @@ describe("a task that may run on another Linux system", () => {
       let busy = true;
 
       const { status, placements } = yield* drive({
+        event: branchPush,
         steps: [task("test", ["aarch64-linux"]), task("lint")],
         agents: () => [
           { ...agent("m1-linux", "aarch64-linux", 1), running: busy ? 1 : 0, free: busy ? 0 : 1 },
@@ -292,6 +297,7 @@ describe("a task that may run on another Linux system", () => {
       );
 
       const { status, placements } = yield* drive({
+        event: branchPush,
         steps: [task("test", ["aarch64-linux"])],
         // 24 Dec: 6 s on dev-hauke, and three of five such steps ran into their tests' timeouts on srv-2.
         seed: Effect.gen(function* () {
@@ -318,9 +324,49 @@ describe("a task that may run on another Linux system", () => {
     }),
   );
 
+  it.live("of a push to the default branch waits in the agents' own queue at once, and first", () =>
+    Effect.gen(function* () {
+      let gone = false;
+
+      const { status, placements, ranks } = yield* drive({
+        steps: [task("test", ["aarch64-linux"])],
+        agents: () => (gone ? [] : [{ ...agent("other", "aarch64-linux", 1), free: 0 }]),
+        // It leaves while the job waits in its queue, so the job comes back here.
+        placed: (_step, job) => !job.run.mirror.startsWith("http"),
+        result: (_step, job) => {
+          if (!job.run.mirror.startsWith("http")) return undefined;
+          gone = true;
+
+          return { _tag: "Lost", message: "no agent had a free slot" };
+        },
+      });
+
+      expect(status).toBe("passed");
+      expect(ranks.map((r) => r.main)).toEqual([true, true]);
+      expect(placements.get("test")?.remote).toBe(false);
+    }),
+  );
+
+  it.live.each([branchPush, { _tag: "Schedule", cron: "0 3 * * *" }] as const)(
+    "of no other run goes first ($_tag)",
+    (event) =>
+      Effect.gen(function* () {
+        const agents = () => [agent("other", "aarch64-linux", 1)];
+
+        const { ranks } = yield* drive({
+          event,
+          steps: [task("test", ["aarch64-linux"])],
+          agents,
+        });
+
+        expect(ranks).toMatchObject([{ step: "test", main: false }]);
+      }),
+  );
+
   it.live("counts those 20 minutes from before a restart of the controller", () =>
     Effect.gen(function* () {
       const { status, placements } = yield* drive({
+        event: branchPush,
         steps: [task("quick-checks", ["aarch64-linux"])],
         // 24 Dec, 17:54: a restart began the wait of 50 steps anew.
         seed: Effect.gen(function* () {
@@ -350,6 +396,7 @@ describe("a task that may run on another Linux system", () => {
         job.run.mirror.startsWith("http");
 
       const { status, placements, jobs } = yield* drive({
+        event: branchPush,
         steps: [task("test", ["aarch64-linux"])],
         seed: insertStep("app-1", "test", { started: 1000, finished: 7000 }),
         agents: () =>
@@ -380,6 +427,7 @@ describe("a task that may run on another Linux system", () => {
       let gone = false;
 
       const { status, placements } = yield* drive({
+        event: branchPush,
         steps: [task("test", ["aarch64-linux"])],
         agents: () =>
           gone ? [] : [{ ...agent("m1-linux", "aarch64-linux", 1), running: 1, free: 0 }],
@@ -692,6 +740,7 @@ describe("a setup whose tasks may run on another Linux system", () => {
       const clock = vi.spyOn(Date, "now").mockImplementation(() => real() + later);
 
       const { status, placements } = yield* drive({
+        event: branchPush,
         steps: [install, { ...task("test"), needs: ["install"] }],
         seed: insertStep("app-1", "install", { started: 1000, finished: 121_000 }),
         agents: () => [{ ...agent("m1-linux", "aarch64-linux", 1, true), free: 0 }],
@@ -748,6 +797,7 @@ describe("a setup whose tasks may run on another Linux system", () => {
       });
 
       const { status, placements } = yield* drive({
+        event: branchPush,
         steps: [install, { ...task("test"), needs: ["install"] }],
         agents: () => [{ ...agent("m1-linux", "aarch64-linux", 1), running: 1, free: 0 }],
         value,

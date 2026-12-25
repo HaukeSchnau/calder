@@ -426,6 +426,9 @@ export const handlers = UiRpcs.toLayer(
               agent: r.agent,
               live: r.live,
               free: r.free,
+              slots: r.slots,
+              evaluations: r.evaluations,
+              stalls: r.stalls,
               by: [
                 ...r.jobs.map((j) => ({ what: named(j.job), bytes: j.bytes })),
                 ...r.holds.filter((h) => h.granted).map((h) => ({ what: h.label, bytes: h.bytes })),

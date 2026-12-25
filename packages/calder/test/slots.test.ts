@@ -1077,6 +1077,44 @@ describe("fairly", () => {
   });
 });
 
+describe("foremost", () => {
+  const claim = (since: number, fields: { main?: boolean; critical?: boolean } = {}) => ({
+    project: "app",
+    expected: 0,
+    run: 0,
+    seq: 0,
+    since: minutes(since),
+    ...fields,
+  });
+
+  it("changes no order while no push to a default branch waits", () => {
+    const claims = [claim(0), claim(500)];
+    expect(Slots.foremost(claims)).toBe(claims);
+  });
+
+  it("puts a push's critical claims first, then its others, whatever they waited", () => {
+    const checks = claim(0, { main: true });
+    const build = claim(400, { main: true, critical: true });
+    const preview = claim(300, { critical: true });
+    expect(Slots.foremost([preview, checks, build])).toEqual([build]);
+    expect(Slots.foremost([preview, checks])).toEqual([checks]);
+  });
+
+  it("puts only claims that queued three hours before a push's ahead of it, however long it waits", () => {
+    const build = claim(200, { main: true, critical: true });
+    const [older, newer] = [claim(19), claim(21)];
+    expect(Slots.foremost([newer, build, older])).toEqual([older]);
+    expect(Slots.foremost([newer, build])).toEqual([build]);
+
+    // Nor does an older push's claim, which may wait for another agent, take a newer one along.
+    const late = claim(240, { main: true, critical: true });
+    const early = claim(120, { main: true, critical: true });
+    const pr = claim(0);
+    expect(Slots.foremost([pr, late, early])).toEqual([early]);
+    expect(Slots.foremost([pr, late])).toEqual([pr]);
+  });
+});
+
 describe("a build's expected time", () => {
   it("follows how many derivations it would build against how many the step usually builds, never above its usual time", () => {
     const usual = minutes(50);

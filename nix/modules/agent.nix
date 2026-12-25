@@ -297,6 +297,11 @@ in
       default = 0;
       description = "How many of the controller's builds of this platform it runs at once, beside `slots` (`--builds`, which the agent gets as CALDER_BUILDS): this host's Nix daemon builds them, outside the jobs' slice and `memory`, so this is how many `nix build`s the host takes from Calder. Needs `publish`.";
     };
+    evaluationSlots = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 0;
+      description = "How many build evaluations it runs at once beside `slots`, while the host's memory has room for each (`--evaluations`, which the agent gets as CALDER_EVALUATIONS, so an older Calder ignores it). With 0 they take slots.";
+    };
     publish = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -414,6 +419,10 @@ in
             message = "a Calder agent's headroom admits its jobs by the host's memory beside `memory`, in its jobs' units: give services.calder.agent memory and slots, and no memoryGate";
           }
           {
+            assertion = cfg.evaluationSlots == 0 || (evaluates && cfg.memoryGate == null);
+            message = "a Calder agent's evaluationSlots run beside its slots: give services.calder.agent evaluations.store, and no memoryGate, which counts them among its slots";
+          }
+          {
             assertion = cfg.builds == 0 || (runsJobs && cfg.publish != null);
             message = "a Calder agent builds in its jobs' units and publishes what it builds: give services.calder.agent slots and publish";
           }
@@ -475,6 +484,7 @@ in
           }
           // lib.optionalAttrs (cfg.headroom != null) { CALDER_HEADROOM = toString cfg.headroom; }
           // lib.optionalAttrs (cfg.reach != null) { CALDER_REACH = toString cfg.reach; }
+          // lib.optionalAttrs (cfg.evaluationSlots > 0) { CALDER_EVALUATIONS = toString cfg.evaluationSlots; }
           # Not `--builds` either, for the same reason: an older Calder ignores these.
           // lib.optionalAttrs (cfg.builds > 0) {
             CALDER_BUILDS = toString cfg.builds;

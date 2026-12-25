@@ -216,10 +216,37 @@ export const reservationLine = (r: NonNullable<Domain.Overview["reservations"]>[
         : `may hold ${gib(r.free)}`;
 
   return [
-    `${r.agent}'s jobs: ${memory}, ${gib(total)} reserved`,
+    `${r.agent}'s jobs: `,
+    ...(r.slots === undefined ? [] : [`${r.slots.taken} of ${r.slots.of} slots taken, `]),
+    ...(typeof r.evaluations !== "object" || r.evaluations === null
+      ? []
+      : [`${r.evaluations.taken} of ${r.evaluations.of} evaluations, `]),
+    `${memory}, ${gib(total)} reserved`,
     ...(r.by.length === 0 ? [] : [` by ${list(r.by)}`]),
     ...(r.waiting.length === 0 ? [] : [`; keeps room for ${list(r.waiting)}`]),
+    ...(r.stalls === true ? ["; starts no job beside others while its host stalls on memory"] : []),
   ].join("");
+};
+
+/** The agents a step waits for, as its reason names them (Agents `reason`), or none. */
+const namedIn = (why: string) =>
+  /^a slot of (.+?)(?: with room for |; |$)/.exec(why)?.[1]?.split(" or ") ?? [];
+
+/** Whether it waits for agents without a name: an evaluation, or a task that waits here for one elsewhere (Slots). */
+const waitsForAny = (why: string) =>
+  why.startsWith("an agent with room to evaluate it") ||
+  why.includes(": none for it while an agent");
+
+export const waitsForAgent = (why: string) => namedIn(why).length > 0 || waitsForAny(why);
+
+/** The reservations of the agents that steps with these reasons wait for. */
+export const awaited = (
+  waits: ReadonlyArray<string>,
+  all: NonNullable<Domain.Overview["reservations"]>,
+) => {
+  const names = new Set(waits.flatMap(namedIn));
+
+  return waits.some(waitsForAny) ? all : all.filter((r) => names.has(r.agent));
 };
 
 /** A duration for people: `12 s`, `1m 52s`. */

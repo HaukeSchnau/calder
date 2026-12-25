@@ -45,6 +45,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   Builds for another system than the controller's, which Nix sends to remote builders, take build
   slots of their own per system, as many per builder host of it (`/etc/nix/machines`) as the
   controller has, so a remote builder that admits nothing stalls only its system's builds.
+  An agent with `--evaluations n` runs up to `n` build evaluations beside its `--slots`, each only while its host's memory has
+  room for it; without it they take slots. An evaluation holds up to 5.25 GiB for minutes and one or two cores: on 25 Dec
+  three of them held three of dev-hauke's four slots, while steps of seconds waited for 26 minutes.
   An agent with `--builds n` builds too: up to `n` builds of its platform at once, beside its `--slots`,
   since its host's Nix daemon builds them outside the jobs' units and `--memory`. A build of another
   system than the controller's waits for such an agent while one that takes its run's pool is connected,
@@ -170,8 +173,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   (`systems`) gets no controller slot while an agent of them on another host offers slots and holds its
   expected peak: it waits for that agent, so the controller's slots stay for what only the controller
   runs. It takes one only once no such agent is left: from 20 to 24 Dec tasks took six times as long on srv-2
-  as on dev-hauke, and tests that take seconds there ran into their timeouts. After 20 minutes it joins the
-  agents' own queue, where an agent keeps room for the oldest job. Critical work, such as a step a
+  as on dev-hauke, and tests that take seconds there ran into their timeouts. After 20 minutes, or at
+  once for a push to the default branch, it joins the agents' own queue, where an agent keeps room for the
+  job that goes first. Critical work, such as a step a
   preview or deploy waits for, and a job an agent lost don't wait so. Pull-request
   tasks run on the controller, or on an agent that sandboxes them like it: `--units` starts each job in its
   host's systemd unit of its pool, and on a host without systemd, such as a Mac, `--sandbox <command>` runs
@@ -426,11 +430,16 @@ critical steps go first, and they may take one slot beyond the number, so a prev
 long check. The steps of the run a project's merge queue waits for, a train's or an update's, count as having
 waited an hour longer, as does its plan, since every other merge of the project waits for that run, and they join critical work
 in the agents' queue; work that waited still longer keeps its turn. A step that runs again, such as for its
-failed files or after an agent lost it, keeps the place its first job had. Among the jobs that wait for an agent, a run's build evaluation goes before all others, however
-long they waited, unless the run is a background check: it takes minutes, and every build of its run waits
-for it. A task's `gate`, steps it waits for like `after`, is on its critical path too, with what those
+failed files or after an agent lost it, keeps the place its first job had. Among the jobs that wait for an
+agent, those of a push to a default branch go first, however long the others waited, and among them the ones
+on the critical path: what the branch last merged ships only once its run is through. They take no slot a
+job already holds, and jobs that queued 3 hours before them go first, so a busy default branch can't hold a
+pull request back for good. After that, a run's build evaluation goes before all others, however long they
+waited, unless the run is a background check: it takes minutes, and every build of its run waits for it. The
+first of the waiting jobs that fits nowhere keeps free room on one agent. So does one of a push to a default
+branch on each agent, so small jobs that keep coming don't pass a push's larger one. A task's `gate`, steps it waits for like `after`, is on its critical path too, with what those
 read: `Environments.project`'s `previews.after` gates the preview, such as on a smoke test of what it
-deploys. Checks a deploy only waits for (`after`, `afterEnded`) take their turn like any other, so a push's checks don't
+deploys. Checks a deploy only waits for (`after`, `afterEnded`) aren't on it, so a pull request's checks don't
 jump the queue, and `Project.alchemy`'s previews wait for their checks that way. A background check
 (`calder check --background`, or `calder watch`'s) takes a slot only while no other step wants one and another
 stays free. Once another run waits for one of its jobs, its setup of the same dependencies or a task of the
@@ -953,7 +962,7 @@ calder worker <job>                    # started by the controller in a systemd 
 calder agent --url <controller> --token-file <f> --name <n> --workspaces <dir> [--slots n] [--admission cmd]
   [--memory <bytes> [--each <bytes>]]  # takes a job only while its expected peak fits beside the running jobs'
   [--headroom <bytes> [--reach <bytes>]]  # by the host's free memory instead, in uncapped units
-  [--evaluation-store <store>]       # also evaluates builds for the controller, pushing to its store
+  [--evaluation-store <store>] [--evaluations <n>]       # also evaluates builds for the controller, pushing to its store
   [--evaluator <store>]              # with --evaluator, evaluates builds for the controller instead
   [--units <dir> [--sandbox <cmd>] [--pools pr,trusted]]  # also pull requests' jobs, sandboxed
   [--deploys <host> --switch <cmd>]  # also this host's deploys (Deploy.host); --slots 0 only deploys
@@ -984,7 +993,7 @@ An agent with `--headroom` (or `CALDER_HEADROOM`) takes jobs by its host's memor
 `--memory`, since other work on the host, such as interactive agents, takes from the same memory: every 5
 seconds it tells the controller what MemAvailable holds beyond the headroom and the host's memory pressure
 (PSI's `some`, the larger of avg10 and avg60). The controller then gives it a job beside its running work only
-while the pressure is under 10 % and what is free has room for the job, for what each running job may still
+while the pressure is under 10 %, or 8 GiB lie unused (MemFree, since stalls then come from some limit within the host), and what is free has room for the job, for what each running job may still
 take of its reservation, and for all of what granted holds reserved. The agent says with the free memory what
 each job holds that MemAvailable no longer counts; a job past its reservation keeps no more room, though it
 can still grow, and one the agent couldn't read, or any job of an older agent, counts in full, since

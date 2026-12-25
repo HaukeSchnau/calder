@@ -904,6 +904,11 @@ export class AgentRpcs extends RpcGroup.make(
        * binary cache. Older agents send none and build nothing.
        */
       builds: Schema.Int.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
+      /**
+       * How many build evaluations it runs at once beside its `slots` (`calder agent --evaluations`). With 0, as from
+       * older agents, they take its slots.
+       */
+      evaluations: Schema.Int.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
       refusing,
       refusingBuilds,
       allowsReservedBuilds,

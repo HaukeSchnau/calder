@@ -589,6 +589,13 @@ export const Overview = Schema.Struct({
         free: Schema.NullOr(Schema.Number),
         by: Schema.Array(Schema.Struct({ what: Schema.String, bytes: Schema.Number })),
         waiting: Schema.Array(Schema.Struct({ what: Schema.String, bytes: Schema.Number })),
+        /** How many of its slots jobs take, and of its evaluations' own. Older controllers send neither. */
+        slots: Schema.optional(Schema.Struct({ taken: Schema.Number, of: Schema.Number })),
+        evaluations: Schema.optional(
+          Schema.NullOr(Schema.Struct({ taken: Schema.Number, of: Schema.Number })),
+        ),
+        /** Whether its host stalls on memory, which keeps jobs from starting beside others. */
+        stalls: Schema.optional(Schema.Boolean),
       }),
     ),
   ),

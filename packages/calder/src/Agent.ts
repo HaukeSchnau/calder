@@ -213,6 +213,8 @@ export interface Options {
    * outside the jobs' units, and `publish` puts their outputs in the binary cache. Needs `publish`.
    */
   readonly builds: number;
+  /** Build evaluations it runs at once beside `slots` (`calder agent --evaluations`); with 0 they take slots. */
+  readonly evaluations: number;
   /**
    * The host's command that puts store paths, its arguments, into the binary cache and returns once the cache
    * serves them (Publish `outputs`). A build's worker in a unit asks the agent to run it (`serve`'s
@@ -1026,6 +1028,7 @@ export const run = (options: Options) =>
           reach: options.reach,
           room: room(),
           builds,
+          evaluations: options.evaluations,
           refusing,
           ...buildDiskNow(),
         })
