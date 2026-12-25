@@ -19,6 +19,12 @@ export interface TestResult {
   readonly status: "passed" | "failed" | "skipped" | "timeout" | "unfinished";
   readonly durationMs: number;
   readonly message: string | undefined;
+  /**
+   * Which of the report's results with this file, suite and name it is, those that failed first. Vitest lists
+   * a test once per project, such as each browser, and doesn't say which: two results in one report are two
+   * tests, and only another report runs one again.
+   */
+  readonly copy?: number;
 }
 
 /** The name of a result that is about a whole file rather than one of its tests. */
@@ -27,7 +33,22 @@ export const wholeFile = "(file)";
 const timedOut = (message: string) => /timed? ?out/i.test(message);
 
 export const parse = (spec: ReportSpec, text: string): ReadonlyArray<TestResult> =>
-  spec._tag === "JUnit" ? parseJUnit(text) : parseVitest(text);
+  numbered(spec._tag === "JUnit" ? parseJUnit(text) : parseVitest(text));
+
+const numbered = (results: ReadonlyArray<TestResult>): ReadonlyArray<TestResult> => {
+  const failed = (r: TestResult) => r.status !== "passed" && r.status !== "skipped";
+  const seen = new Map<string, number>();
+
+  return results
+    .toSorted((a, b) => Number(failed(b)) - Number(failed(a)))
+    .map((r) => {
+      const id = JSON.stringify([r.file, r.suite, r.name]);
+      const copy = seen.get(id) ?? 0;
+      seen.set(id, copy + 1);
+
+      return copy === 0 ? r : { ...r, copy };
+    });
+};
 
 export const failures = (results: ReadonlyArray<TestResult>): ReadonlyArray<TestFailure> =>
   results

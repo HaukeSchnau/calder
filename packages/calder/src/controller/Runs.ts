@@ -5663,6 +5663,8 @@ export const layerCore = Layer.effectContext(
         let retry: (typeof first)[number] | undefined;
         /** A file the first job didn't finish failed in the second, whose failure is the step's then. */
         let failedAgain = false;
+        /** What the second job left out, said beside the failure that stands because of it. */
+        const missed: Array<string> = [];
         const interrupted = first.some((d) => stopped(d.r));
 
         if (!interrupted && failing.length > 0 && failing.length <= 10) {
@@ -5674,7 +5676,15 @@ export const layerCore = Layer.effectContext(
           );
 
           for (const [file, o] of stopped(retry.r) ? [] : outcomes(retry)) {
+            const before = Math.max(...first.map((d) => Each.projects(file, d.tests)));
+            const again = Each.projects(file, retry.tests);
+
             if (o.status === "passed" || o.status === "flaky") {
+              if (again < before) {
+                missed.push(`${file} ran again in only ${again} of ${before} browsers`);
+                continue;
+              }
+
               results.set(file, {
                 ...o,
                 status: results.get(file)?.status === "unfinished" ? o.status : "flaky",
@@ -5752,7 +5762,12 @@ export const layerCore = Layer.effectContext(
             message: `no result for ${bad.join(", ")}`,
           };
 
-          return yield* settle(run, row, { ...fromResult(result, usage, extra), key });
+          const said =
+            result._tag === "Failed"
+              ? { ...result, message: [result.message, ...missed].join("; ") }
+              : result;
+
+          return yield* settle(run, row, { ...fromResult(said, usage, extra), key });
         }
 
         if (flaky.length > 0)

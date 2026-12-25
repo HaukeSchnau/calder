@@ -12,9 +12,11 @@ export interface TestRecord {
   readonly file: string | null;
   /** `unfinished`: a whole file, whose tests didn't all run since the test run ended before them. */
   readonly status: "passed" | "failed" | "skipped" | "timeout" | "unfinished";
+  /** Which of its report's results with this name it is: a test runs once per browser, under one name. */
+  readonly copy?: number | undefined;
 }
 
-const id = (t: TestRecord) => JSON.stringify([t.file, t.suite, t.name]);
+const id = (t: TestRecord) => JSON.stringify([t.file, t.suite, t.name, t.copy ?? 0]);
 
 export const failing = (t: Pick<TestRecord, "status">) =>
   t.status === "failed" || t.status === "timeout";
@@ -44,7 +46,8 @@ const named = (t: Pick<TestRecord, "suite" | "name">) => JSON.stringify([t.suite
  * read the passes of tests that failed, which stay. A test that fails for the first time has no passes
  * before it, and a rerun in place drops the step's earlier records, a failure that was the test's only
  * one included, so the rerun's pass goes too. A file that didn't finish is no test, and the step's error
- * counts those.
+ * counts those. Nor do the passes of a test that ended failed in another browser stay, or its history, which
+ * has one name for both, would call it flaky.
  */
 export const kept = <T extends TestRecord>(project: string, records: ReadonlyArray<T>) =>
   Effect.gen(function* () {
@@ -60,6 +63,8 @@ export const kept = <T extends TestRecord>(project: string, records: ReadonlyArr
     }>`select distinct suite, name from tests where project = ${project} and status in ('failed', 'timeout')`;
 
     const keep = new Set([...failed.map(named), ...records.filter(failing).map(named)]);
+
+    for (const t of outcomes(records)) if (!t.superseded && failing(t)) keep.delete(named(t));
 
     return ran.filter((t) => t.status !== "passed" || keep.has(named(t)));
   });

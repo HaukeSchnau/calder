@@ -47,6 +47,10 @@ export const split = (
   return bins;
 };
 
+/** In how many projects, such as browsers, a job ran `file`: its report lists a test once for each. */
+export const projects = (file: string, tests: ReadonlyArray<TestOutcome>) =>
+  Math.max(0, ...tests.filter((t) => t.file === file).map((t) => (t.copy ?? 0) + 1));
+
 /**
  * What a job's report says about each of its files, by each test's last outcome when the job ran it
  * more than once: a failed test fails the file; one the test run ended before is unfinished, whatever

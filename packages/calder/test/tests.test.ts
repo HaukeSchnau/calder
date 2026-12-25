@@ -1,3 +1,4 @@
+import { Report } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -210,6 +211,115 @@ describe("a step's test records", () => {
       });
       expect(read).toMatchObject({
         files: many.slice(0, 3).map((file) => ({ file, status: "passed" })),
+      });
+    }),
+  );
+
+  /** What Vitest writes for `browsers`, each with the status of every file's one test there. */
+  const report = (...browsers: ReadonlyArray<Readonly<Record<string, string>>>) =>
+    Report.parse(
+      Report.vitest("report.json"),
+      JSON.stringify({
+        testResults: browsers.flatMap((files) =>
+          Object.entries(files).map(([name, status]) => ({
+            name,
+            status,
+            message: "",
+            assertionResults: [
+              { ancestorTitles: [], title: `saves ${name}`, status, failureMessages: [] },
+            ],
+          })),
+        ),
+      }),
+    ).map((r) => ({ ...r, file: r.file ?? null, message: r.message ?? null }));
+
+  /** A run whose first job reports `first`, and whose job for the files that failed reports `second`. */
+  const browsers = (first: ReturnType<typeof report>, second: ReturnType<typeof report>) => {
+    const files = [...new Set(first.map((r) => r.file!))];
+    const ran: Array<ReadonlyArray<string> | null> = [];
+
+    return drive({
+      steps: [
+        {
+          ...task,
+          task: { ...task.task!, each: files.map((file) => ({ file, key: file, always: false })) },
+        },
+      ],
+      work: (_, emit, _gate, job) => {
+        ran.push(job.files);
+
+        return emit({
+          _tag: "Tests",
+          results: ran.length === 1 ? first : second,
+        } satisfies JobEvent);
+      },
+      result: () =>
+        (ran.length === 1 ? first : second).some((r) => r.status === "failed")
+          ? { _tag: "Failed", error: null, tag: "TaskFailed", message: "failing tests", key: null }
+          : undefined,
+      read: SqlClient.SqlClient.pipe(
+        Effect.flatMap(
+          (sql) =>
+            sql`select file, status, superseded from tests where run_id = 'app-2' order by rowid`,
+        ),
+      ),
+    }).pipe(Effect.map((done) => ({ ...done, ran, test: done.steps.get("test") })));
+  };
+
+  // A report as one that passed: a test failed only in the first browser, another only in the second.
+  const mixed = report(
+    { "card.test.ts": "failed", "account.test.ts": "passed", "ok.test.ts": "passed" },
+    { "card.test.ts": "passed", "account.test.ts": "failed", "ok.test.ts": "passed" },
+  );
+
+  it.live("run a file again that failed in one browser, whichever browser came last", () =>
+    Effect.gen(function* () {
+      const both = { "card.test.ts": "passed", "account.test.ts": "passed" };
+      const { ran, test } = yield* browsers(mixed, report(both, both));
+      expect(ran[1]?.toSorted()).toEqual(["account.test.ts", "card.test.ts"]);
+      expect(test).toMatchObject({
+        status: "passed",
+        tests: { passed: 6, failed: 0, flaky: 2 },
+        files: { total: 3, ran: 3, flaky: 2 },
+      });
+    }),
+  );
+
+  it.live("fail a file that fails in one browser again, and keep no pass that calls it flaky", () =>
+    Effect.gen(function* () {
+      const { test, read } = yield* browsers(
+        mixed,
+        report(
+          { "card.test.ts": "passed", "account.test.ts": "passed" },
+          { "card.test.ts": "failed", "account.test.ts": "passed" },
+        ),
+      );
+
+      expect(test).toMatchObject({
+        status: "failed",
+        tests: { passed: 5, failed: 1, flaky: 1 },
+        files: { flaky: 1 },
+      });
+      const rows = read as ReadonlyArray<{ file: string; status: string }>;
+      const history = (file: string) => rows.filter((t) => t.file === file).map((t) => t.status);
+      expect(history("card.test.ts")).toEqual(["failed", "failed"]);
+      expect(history("account.test.ts")).toEqual(["failed", "passed", "passed", "passed"]);
+    }),
+  );
+
+  it.live("say when a file ran again in fewer browsers, whose pass proves nothing", () =>
+    Effect.gen(function* () {
+      const { test } = yield* browsers(
+        mixed,
+        report(
+          { "card.test.ts": "passed", "account.test.ts": "passed" },
+          { "account.test.ts": "passed" },
+        ),
+      );
+
+      expect(test).toMatchObject({
+        status: "failed",
+        error: { message: "failing tests; card.test.ts ran again in only 1 of 2 browsers" },
       });
     }),
   );
