@@ -609,6 +609,30 @@ export const migrations = {
     yield* sql`alter table runs add column thinned integer`;
     yield* sql`create index runs_unthinned on runs (finished_at) where thinned is null`;
   }),
+  "0056_output_limits": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // How long the store keeps the outputs of a step in ms (Task `keepOutputs`), null for good: those of pull request
+    // `pr`, or with 0 the project's others, as the run of the highest number said (Outputs `kept`).
+    yield* sql`create table output_limits (project text not null, step text not null, pr integer not null,
+      keep integer, run integer not null, primary key (project, step, pr)) without rowid`;
+    // The outputs of each branch's newest step that passed. The prune drops the step, and where that reused them,
+    // their result is of another run, such as a merge train's.
+    yield* sql`create table newest_outputs (project text not null, step text not null, branch text not null,
+      outputs text not null, run integer not null, primary key (project, step, branch)) without rowid`;
+    // Those of the runs so far, the newest last, by the index on outputs. Outputs `kept` notes them from now on.
+    yield* sql`insert or replace into newest_outputs (project, step, branch, outputs, run)
+      select runs.project, steps.name, coalesce(runs.branch, ''), steps.outputs, runs.number
+      from steps indexed by steps_outputs join runs on runs.id = steps.run_id
+      where steps.outputs is not null and steps.outputs != '{}' and steps.status in ('passed', 'reused')
+        and runs.pr is null and json_extract(runs.event, '$._tag') != 'Check'
+      order by runs.number`;
+  }),
+  "0057_run_siblings": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // For a run's others of the same pull request or change (Ui.ts `siblings`), which read all of a project's runs.
+    yield* sql`create index runs_pr on runs (project, pr, created_at desc) where pr is not null`;
+    yield* sql`create index runs_change on runs (project, change_id, created_at desc) where change_id is not null`;
+  }),
 };
 
 /**
@@ -743,7 +767,7 @@ export const prune = (days: number, now = Date.now()) =>
         pruneChunk,
       );
 
-      const outcome = yield* sql.withTransaction(
+      const drop = sql.withTransaction(
         Effect.gen(function* () {
           const recent = sql`(runs.finished_at is null or runs.finished_at >= ${cutoff})`;
 
@@ -786,6 +810,9 @@ export const prune = (days: number, now = Date.now()) =>
           return "deleted";
         }),
       );
+
+      // The output sweep decides by the rows it read, and one it still counts as a branch's newest mustn't go meanwhile.
+      const outcome = yield* Outputs.rooting.withPermits(1)(drop);
 
       if (outcome !== "kept") counts[outcome]++;
       yield* Rows.pause;
@@ -839,7 +866,6 @@ export const layer = Layer.unwrap(
             ? Effect.void
             : Effect.logInfo(`pruned runs past retention: deleted ${deleted}, trimmed ${trimmed}`),
         ),
-        Effect.andThen(Outputs.sweep(config.stateDir)),
         Effect.andThen(Outputs.sweepDeploys(config.stateDir, config.retention.days)),
         Effect.catchCause((cause) => Effect.logWarning("pruning history failed", cause)),
         Effect.repeat(Schedule.spaced("6 hours")),

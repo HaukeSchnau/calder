@@ -113,6 +113,22 @@ describe("query plans", () => {
       }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("a run's others of its pull request or change are found through an index", () =>
+    Effect.gen(function* () {
+      for (const [column, index] of [
+        ["pr", "runs_pr"],
+        ["change_id", "runs_change"],
+      ]) {
+        const siblings = yield* plan(
+          `select * from runs where project = 'p' and ${column} = 7 and id != 'p-1' order by created_at desc limit 10`,
+        );
+
+        expect(siblings.join("\n")).toContain(`USING INDEX ${index} (project=? AND ${column}=?)`);
+        expect(siblings.join("\n")).not.toContain("TEMP B-TREE");
+      }
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("a step's earlier result is found by its key, and its run by its id", () =>
     Effect.gen(function* () {
       const lookup = yield* plan(`select run_id, value, outputs from results

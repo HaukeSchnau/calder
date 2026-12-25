@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { vi } from "vite-plus/test";
 import { thinNext } from "#/controller/Db.ts";
+import * as Outputs from "#/controller/Outputs.ts";
 import { retryable, RunsCore } from "#/controller/Runs.ts";
 import * as Workflow from "#/controller/Workflow.ts";
 import type { JobResult, PlannedStep } from "#/Protocol.ts";
@@ -400,6 +401,64 @@ describe("a rerun in place", () => {
   );
 });
 
+describe("a task's keepOutputs", () => {
+  const packaged = (keepOutputs?: number): PlannedStep => {
+    const plain = task("package");
+
+    return {
+      ...plain,
+      task: {
+        ...plain.task!,
+        outputs: ["release"],
+        ...(keepOutputs === undefined ? {} : { keepOutputs }),
+      },
+    };
+  };
+
+  it.live.each([
+    { who: "the default branch's run", event: { _tag: "Push", branch: "main" }, pr: 0 },
+    {
+      who: "a pull request's run",
+      event: { _tag: "PullRequest", number: 7, base: "main", head: "feature" },
+      pr: 7,
+    },
+    { who: "another branch's run", event: { _tag: "Push", branch: "topic" }, pr: null },
+  ] as const)("of $who is noted as it passes, until its pipeline says nothing", ({ event, pr }) =>
+    Effect.gen(function* () {
+      const limits = (keepOutputs?: number) =>
+        Effect.gen(function* () {
+          const { status, read } = yield* drive({
+            event,
+            steps: [packaged(keepOutputs)],
+            result: () => ({
+              _tag: "Passed",
+              value: null,
+              outputs: { release: "/nix/store/0pnbk1rns4wk6azih0kcz7136aid5x6f-release" },
+              key: null,
+            }),
+            // What an earlier run said.
+            seed: Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`insert into output_limits (project, step, pr, keep, run) values ('app', 'package', ${pr ?? 0}, 5, 1)`;
+            }),
+            read: Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+
+              return yield* sql`select pr, keep from output_limits`;
+            }),
+          });
+
+          expect(status).toBe("passed");
+
+          return read;
+        });
+
+      expect(yield* limits(1000)).toEqual([{ pr: pr ?? 0, keep: pr === null ? 5 : 1000 }]);
+      expect(yield* limits()).toEqual([{ pr: pr ?? 0, keep: pr === null ? 5 : null }]);
+    }),
+  );
+});
+
 describe("a rerun in place of a step that reads a build", () => {
   const lost = "/nix/store/0pnbk1rns4wk6azih0kcz7136aid5x6f-studienbuch-bundle";
   // The runtime running this test lives in the store, so this store holds it.
@@ -590,5 +649,173 @@ describe("a rerun in place of a step that reads a build", () => {
         expect(jobs).toEqual(["deploy", "deploy"]);
         expect(history).not.toContain("calder/bundle: pending: runs again");
       }),
+  );
+
+  // Such as a release's last step, run again after its package's `keepOutputs`.
+  it.live.each([
+    { what: "runs a task again whose output left this store", out: lost, again: true },
+    { what: "keeps a task's output that this store still holds", out: held, again: false },
+  ])("$what, before the step that reads it", ({ out, again }) =>
+    Effect.gen(function* () {
+      let publishes = 0;
+      const packaged = task("package");
+
+      const { status, jobs } = yield* drive({
+        steps: [
+          { ...packaged, task: { ...packaged.task!, outputs: ["release"] } },
+          {
+            ...step,
+            name: "package.release",
+            kind: "output",
+            needs: ["package"],
+            detail: "release",
+            output: { task: "package", output: "release" },
+          },
+          task("publish", ["package.release"]),
+        ],
+        valid: (path) => path === out && out === held,
+        result: (s) =>
+          s === "package"
+            ? { _tag: "Passed", value: null, outputs: { release: out }, key: null }
+            : publishes++ === 0
+              ? failed
+              : undefined,
+        meanwhile: Effect.gen(function* () {
+          yield* until(runOf, (r) => r.status === "failed");
+          yield* rerun;
+          yield* until(runOf, (r) => r.status !== "running" && r.retries === 1);
+        }),
+      });
+
+      expect(status).toBe("passed");
+      expect(jobs).toEqual(["package", "publish", ...(again ? ["package"] : []), "publish"]);
+    }),
+  );
+
+  it.live(
+    "reopens a run between two looks of the output sweep, and roots what it keeps again",
+    () =>
+      Effect.gen(function* () {
+        const stateDir = mkdtempSync(join(tmpdir(), "calder-rerun-"));
+        let deploys = 0;
+        const packaged = task("package");
+
+        const { status, jobs, commands } = yield* drive({
+          // The deploy doesn't read the package.
+          steps: [
+            { ...packaged, task: { ...packaged.task!, outputs: ["release"] } },
+            task("deploy"),
+          ],
+          stateDir,
+          result: (s) =>
+            s === "package"
+              ? { _tag: "Passed", value: null, outputs: { release: held }, key: null }
+              : deploys++ === 0
+                ? failed
+                : undefined,
+          meanwhile: Effect.gen(function* () {
+            yield* until(runOf, (r) => r.status === "failed");
+
+            const again = yield* Outputs.rooting.withPermits(1000)(
+              Effect.gen(function* () {
+                const fiber = yield* Effect.forkChild(rerun);
+                yield* Effect.sleep("200 millis");
+                expect((yield* runOf).status).toBe("failed");
+
+                return fiber;
+              }),
+            );
+
+            yield* Fiber.join(again);
+            yield* until(runOf, (r) => r.status !== "running" && r.retries === 1);
+          }),
+        });
+
+        expect(status).toBe("passed");
+        expect(jobs.filter((j) => j === "package")).toHaveLength(1);
+        // Once as the package passed, and again for the reopened run, without asking the network. No command here makes
+        // the link.
+        const root = join(stateDir, "gcroots", basename(held));
+        const roots = realises(commands, held).filter((c) => c.includes(root));
+        expect(roots.map((c) => c.includes("substitute"))).toEqual([false, true]);
+      }),
+  );
+
+  it.live(
+    "roots again what a shard that passed before left, which the sweep may have let go of",
+    () =>
+      Effect.gen(function* () {
+        const stateDir = mkdtempSync(join(tmpdir(), "calder-shards-"));
+        const packaged = task("package");
+
+        const { jobs, commands } = yield* drive({
+          steps: [{ ...packaged, task: { ...packaged.task!, shards: 2, outputs: ["release"] } }],
+          stateDir,
+          result: (_, job) =>
+            job.shard?.index === 1
+              ? { _tag: "Passed", value: null, outputs: { release: held }, key: null }
+              : failed,
+          meanwhile: Effect.gen(function* () {
+            yield* until(runOf, (r) => r.status === "failed");
+            yield* rerun;
+            yield* until(runOf, (r) => r.status === "failed" && r.retries === 1);
+          }),
+        });
+
+        // The first shard ran once, and the second failed both times.
+        expect(jobs).toHaveLength(3);
+        expect(realises(commands, held)).toHaveLength(2);
+      }),
+  );
+
+  it.live("takes all outputs of a task that runs again from the same run of it", () =>
+    Effect.gen(function* () {
+      let packages = 0;
+      let publishes = 0;
+      const packaged = task("package");
+      const again = "/nix/store/1pnbk1rns4wk6azih0kcz7136aid5x6f-again";
+
+      const output = (name: string): PlannedStep => ({
+        ...step,
+        name: `package.${name}`,
+        kind: "output",
+        needs: ["package"],
+        detail: name,
+        output: { task: "package", output: name },
+      });
+
+      const { status, steps } = yield* drive({
+        steps: [
+          { ...packaged, task: { ...packaged.task!, outputs: ["app", "map"] } },
+          output("app"),
+          output("map"),
+          task("publish", ["package.app", "package.map"]),
+        ],
+        // The map of the first package is still here, its app isn't.
+        valid: (path) => path === held,
+        result: (s) =>
+          s === "package"
+            ? {
+                _tag: "Passed",
+                value: null,
+                outputs: packages++ === 0 ? { app: lost, map: held } : { app: again, map: again },
+                key: null,
+              }
+            : publishes++ === 0
+              ? failed
+              : undefined,
+        meanwhile: Effect.gen(function* () {
+          yield* until(runOf, (r) => r.status === "failed");
+          yield* rerun;
+          yield* until(runOf, (r) => r.status !== "running" && r.retries === 1);
+        }),
+      });
+
+      expect(status).toBe("passed");
+      expect(["package.app", "package.map"].map((s) => steps.get(s)?.value?.text)).toEqual([
+        again,
+        again,
+      ]);
+    }),
   );
 });

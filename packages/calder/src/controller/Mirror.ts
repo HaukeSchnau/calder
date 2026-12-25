@@ -56,6 +56,8 @@ export class Mirror extends Context.Service<
     readonly fetch: (project: string) => Effect.Effect<void, Exec.ExecError>;
     readonly hasPipeline: (project: string, sha: string) => Effect.Effect<boolean>;
     readonly commit: (project: string, sha: string) => Effect.Effect<CommitInfo, Exec.ExecError>;
+    /** The branches the project has, which it asks the forge for, null when nobody can say within two minutes. */
+    readonly branches: (project: string) => Effect.Effect<ReadonlySet<string> | null>;
     /** The commit that the ref `name`, such as `refs/heads/main`, had at the last fetch, null without it. */
     readonly ref: (project: string, name: string) => Effect.Effect<string | null>;
     /** The first-parent commits from `from` (excluded) to `to`, newest first, with when each was made. */
@@ -1022,6 +1024,23 @@ export const layer = Layer.effect(Mirror)(
               }),
           ),
         ),
+      branches: (project) =>
+        // A fetch would leave half a mirror of a project that is gone.
+        projects.get(project) === undefined
+          ? Effect.succeed(null)
+          : fetch(project).pipe(
+              // Git itself waits for good for a forge that takes the connection and never answers.
+              Effect.timeout("2 minutes"),
+              Effect.andThen(
+                git(project, ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"]),
+              ),
+              Effect.map((out) => new Set(out.split("\n").filter((name) => name !== ""))),
+              Effect.catchCause((cause) =>
+                Effect.logWarning(`could not ask for the branches of ${project}`, cause).pipe(
+                  Effect.as(null),
+                ),
+              ),
+            ),
       ref: (project, name) =>
         // Takes full names only, where rev-parse would also read `<name>~1`.
         git(project, ["show-ref", "--verify", "--hash", "--", name]).pipe(

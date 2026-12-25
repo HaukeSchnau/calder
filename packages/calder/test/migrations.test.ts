@@ -10,7 +10,7 @@ import { fillFileProvenance, migrations } from "#/controller/Db.ts";
 import * as Hosts from "#/controller/Hosts.ts";
 import * as Landing from "#/controller/Landing.ts";
 import * as Rows from "#/controller/Rows.ts";
-import { client, insertRun } from "./sqlite.ts";
+import { client, insertRun, insertStep } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -349,6 +349,46 @@ describe("migrations", () => {
       yield* sql`update lease_steps set run = 7 where project = 'app' and step = 'deploy'`;
       yield* Landing.catchUp;
       expect((yield* rows).at(-1)).toEqual({ number: 7, began: "deploy", head: 1 });
+    }).pipe(
+      Effect.provide(
+        Layer.effect(SqlClient.SqlClient)(client).pipe(Layer.provide(Reactivity.layer)),
+      ),
+    ),
+  );
+
+  it.effect("0056 notes the newest outputs of each branch, but of no pull request or check", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* migrate("0055_thinned_runs");
+
+      const push = (branch: string) => ({ _tag: "Push", branch });
+
+      const runs = [
+        [1, push("main"), "passed", { app: "1" }],
+        [2, push("main"), "reused", { app: "2" }],
+        [3, push("main"), "failed", { log: "3" }],
+        [4, push("main"), "passed", {}],
+        [5, push("topic"), "passed", { app: "5" }],
+        [6, { _tag: "PullRequest", number: 7 }, "passed", { app: "6" }],
+        [7, { _tag: "Check", ref: "main", base: "main" }, "passed", { app: "7" }],
+      ] as const;
+
+      for (const [number, event, status, outputs] of runs) {
+        const id = `p-${number}`;
+        yield* insertRun(id, {
+          at: number,
+          event: JSON.stringify(event),
+          branch: "branch" in event ? event.branch : "main",
+        });
+        yield* insertStep(id, "app", { status });
+        yield* sql`update steps set outputs = ${JSON.stringify(outputs)} where run_id = ${id}`;
+      }
+
+      yield* migrate("0056_output_limits");
+      expect(yield* sql`select * from newest_outputs order by branch`).toEqual([
+        { project: "p", step: "app", branch: "main", outputs: '{"app":"2"}', run: 2 },
+        { project: "p", step: "app", branch: "topic", outputs: '{"app":"5"}', run: 5 },
+      ]);
     }).pipe(
       Effect.provide(
         Layer.effect(SqlClient.SqlClient)(client).pipe(Layer.provide(Reactivity.layer)),

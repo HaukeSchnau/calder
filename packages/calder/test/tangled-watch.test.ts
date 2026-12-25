@@ -65,6 +65,7 @@ const follow = (knot: ReturnType<typeof knots.make>, options: Parameters<typeof 
             fetch: () => Effect.void,
             hasPipeline: () => Effect.succeed(true),
             mergeBase: () => Effect.succeed(main),
+            branches: () => Effect.succeed(null),
           } as unknown as Mirror["Service"]),
         ),
         Layer.provide([

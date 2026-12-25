@@ -14,7 +14,9 @@ import {
   utimesSync,
 } from "node:fs";
 import { basename, join } from "node:path";
+import type { Domain } from "@calder-ci/api";
 import * as Exec from "#/Exec.ts";
+import type { Pool } from "#/Protocol.ts";
 import { only } from "#/StorePaths.ts";
 import { hashOf } from "./Cache.ts";
 import { Projects } from "./Projects.ts";
@@ -25,8 +27,9 @@ const roots = (stateDir: string) => join(stateDir, "gcroots");
 const rootingPermits = 1_000;
 
 /**
- * A settle holds a permit while it roots outputs and writes the rows that name them; the output sweep
- * holds every permit while it removes the roots nothing names.
+ * A settle holds a permit while it roots outputs and writes the rows that name them, and so do a rerun while it
+ * reopens its run and the retention prune while it drops one. The output sweep holds every permit from its first look
+ * at the rows until it removed the roots that nothing names.
  */
 export const rooting = Semaphore.makeUnsafe(rootingPermits);
 
@@ -34,16 +37,21 @@ export const rooting = Semaphore.makeUnsafe(rootingPermits);
  * Keeps an output from Nix's garbage collector with an indirect root: a link in Calder's state directory
  * that the daemon registers, which holds the path while the link exists. `sweep` removes it.
  */
-export const root = (stateDir: string, path: string) =>
+export const root = (stateDir: string, path: string, options: ReadonlyArray<string> = []) =>
   Effect.suspend(() => {
     const link = join(roots(stateDir), basename(path));
 
     if (hashOf(path) === undefined || existsSync(link)) return Effect.void;
     mkdirSync(roots(stateDir), { recursive: true });
 
-    return Exec.run(["nix-store", "--add-root", link, "--realise", ...only([path])]).pipe(
-      Effect.asVoid,
-    );
+    return Exec.run([
+      "nix-store",
+      ...options,
+      "--add-root",
+      link,
+      "--realise",
+      ...only([path]),
+    ]).pipe(Effect.asVoid);
   });
 
 /** Where each run's derivations have their roots, one directory per run. */
@@ -195,34 +203,231 @@ export const sweepDeploys = (stateDir: string, days: number) =>
     }
   });
 
-/** The outputs that steps name, and passed results, which later runs may reuse. */
-export const named = Effect.gen(function* () {
-  const sql = yield* SqlClient.SqlClient;
+/**
+ * Notes with the row of a step that passed with `outputs` how long the store keeps them (Task `keepOutputs`), and that
+ * they are its branch's newest. The default branch says how long for its project, a pull request only for its own
+ * outputs, and another branch or a check not at all. What a newer run said stands, as when an older one runs again.
+ */
+export const kept = (
+  run: Rows.RunRow,
+  pool: Pool,
+  step: string,
+  outputs: Record<string, string>,
+  keep: number | undefined,
+) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
 
-  const rows = yield* sql<{ path: string }>`select distinct each.value as path from (
-      select outputs from steps where outputs is not null
-      union all select outputs from results where status = 'passed'
-    ) as named, json_each(named.outputs) as each`;
+    if (run.pr !== null || pool === "default-branch")
+      yield* sql`insert into output_limits (project, step, pr, keep, run)
+        values (${run.project}, ${step}, ${run.pr ?? 0}, ${keep ?? null}, ${run.number})
+        on conflict do update set keep = excluded.keep, run = excluded.run where excluded.run >= run`;
 
-  return new Set(rows.map((r) => r.path));
-});
+    if (run.pr === null && (JSON.parse(run.event) as Domain.Event)._tag !== "Check")
+      yield* sql`insert into newest_outputs (project, step, branch, outputs, run)
+        values (${run.project}, ${step}, ${run.branch ?? ""}, ${JSON.stringify(outputs)}, ${run.number})
+        on conflict do update set outputs = excluded.outputs, run = excluded.run where excluded.run >= run`;
+  });
+
+/** The branches each project had `at` some time, or null when nobody could say. */
+export interface Branches {
+  readonly at: number;
+  readonly of: ReadonlyMap<string, ReadonlySet<string> | null>;
+}
 
 /**
- * Drops the roots of outputs nothing names any more, after the retention prune, and roots the named
- * ones still in the store that have none, such as outputs from before Calder kept roots.
+ * Whether the branch of a run from `created_at` exists, or may. The newest outputs of one that doesn't are like any
+ * others.
  */
-export const sweep = (stateDir: string) =>
+const exists = (branches: Branches, project: string, branch: string, created_at: number) => {
+  const known = branches.of.get(project);
+
+  // One without any is a repository nobody pushed to yet.
+  return !known?.size || known.has(branch) || created_at >= branches.at;
+};
+
+/** A step or a result that names outputs a limit counts for (`kept`), and its run. */
+interface Limited {
+  readonly source: "steps" | "results";
+  readonly id: number;
+  readonly project: string;
+  readonly step: string;
+  readonly pr: number;
+  readonly keep: number | null;
+  readonly run: string;
+  /** The run's branch, or null for a pull request's or a check's, none of whose outputs is the newest of anything. */
+  readonly branch: string | null;
+  readonly passed: number;
+  readonly runPassed: number;
+  readonly created_at: number;
+  readonly finished_at: number | null;
+}
+
+/**
+ * The rows of `steps` and `results` whose outputs the store no longer keeps for them, by their limit (`kept`): those
+ * of runs that ended longer ago. A living branch's newest that passed stay, and so do those of its newest passed run,
+ * which `<project>-latest` stands for (`latestRun`).
+ */
+const expired = (now: number, branches: Branches) =>
   Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    const newestOf = yield* sql<{
+      project: string;
+      step: string;
+      branch: string;
+      created_at: number | null;
+    }>`select project, step, branch, (select created_at from runs
+        where project = newest_outputs.project and branch = newest_outputs.branch and number = newest_outputs.run) as created_at
+      from newest_outputs`;
+
+    for (const { project, step, branch, created_at } of newestOf)
+      if (!exists(branches, project, branch, created_at ?? 0))
+        yield* sql`delete from newest_outputs where project = ${project} and step = ${step} and branch = ${branch}`;
+
+    const limits = yield* sql<{
+      project: string;
+      step: string;
+      pr: number;
+      keep: number | null;
+    }>`select project, step, pr, keep from output_limits`;
+
+    if (limits.every((l) => l.keep === null)) return [];
+    const rows: Array<Limited> = [];
+
+    // Ids from the indexes on outputs alone, then the rows in chunks: a cold read of them all took srv-2's disk four
+    // seconds, which every other query would wait for. Every step that settles waits until the last (`sweep`).
+    for (const { source, ids, step, passed } of [
+      {
+        source: "steps",
+        ids: sql`select rowid as id from steps where outputs is not null and outputs != '{}'`,
+        step: sql`named.name`,
+        passed: sql`named.status in ('passed', 'reused')`,
+      },
+      {
+        source: "results",
+        ids: sql`select rowid as id from results where status = 'passed' and outputs != '{}'`,
+        step: sql`named.step`,
+        passed: sql`1`,
+      },
+    ])
+      yield* Rows.inChunks(
+        (yield* ids).map((r) => r["id"]),
+        (chunk) =>
+          sql<Limited>`select ${source} as source, named.rowid as id, limits.project, limits.step, limits.pr, limits.keep, runs.id as run,
+              case when runs.pr is null and json_extract(runs.event, '$._tag') != 'Check' then coalesce(runs.branch, '') end as branch,
+              ${passed} as passed, runs.status = 'passed' as runPassed, runs.created_at, runs.finished_at
+            from ${sql(source)} as named join runs on runs.id = named.run_id join output_limits as limits
+              on limits.project = runs.project and limits.step = ${step} and limits.pr = coalesce(runs.pr, 0)
+            where ${sql.in("named.rowid", chunk)}`.pipe(
+            Effect.tap((found) => Effect.sync(() => rows.push(...found))),
+          ),
+        1000,
+      );
+
+    /** Runs whose outputs stay, by project, step and branch: of the newest of `from`, on branches that exist. */
+    const newest = (from: ReadonlyArray<Limited>) => {
+      const found = new Map<string, Limited>();
+
+      for (const r of from) {
+        const of = JSON.stringify([r.project, r.step, r.branch]);
+
+        if (r.branch !== null && r.passed === 1 && r.created_at > (found.get(of)?.created_at ?? 0))
+          found.set(of, r);
+      }
+
+      return new Set(
+        [...found.values()]
+          .filter((r) => exists(branches, r.project, r.branch!, r.created_at))
+          .map((r) => JSON.stringify([r.run, r.step])),
+      );
+    };
+
+    const stays = newest(rows).union(newest(rows.filter((r) => r.runPassed === 1)));
+    const used = new Set(rows.map((r) => JSON.stringify([r.project, r.step, r.pr])));
+
+    // A pull request's, once its runs are pruned. The project's own holds until its default branch says otherwise.
+    for (const l of limits)
+      if (l.pr !== 0 && !used.has(JSON.stringify([l.project, l.step, l.pr])))
+        yield* sql`delete from output_limits where project = ${l.project} and step = ${l.step} and pr = ${l.pr}`;
+
+    // A step names what its shards took of an earlier run only once all of them ended.
+    const taken = new Set(
+      (yield* sql<{
+        run: string;
+      }>`select distinct shards.reused_from as run from runs join shards on shards.run_id = runs.id
+        where runs.finished_at is null and shards.reused_from is not null`).map((r) => r.run),
+    );
+
+    return rows.filter(
+      (r) =>
+        r.finished_at !== null &&
+        !taken.has(r.run) &&
+        r.keep !== null &&
+        r.finished_at + r.keep < now &&
+        !stays.has(JSON.stringify([r.run, r.step])),
+    );
+  });
+
+/**
+ * The outputs that steps name, and passed results, which later runs may reuse, but for those past their limit
+ * (`kept`), and each living branch's newest.
+ */
+const named = (branches: Branches, now = Date.now()) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const gone = yield* expired(now, branches);
+
+    const ids = (source: Limited["source"]) =>
+      JSON.stringify(gone.filter((r) => r.source === source).map((r) => r.id));
+
+    const rows = yield* sql<{ path: string }>`select distinct each.value as path from (
+        select outputs from steps where outputs is not null
+          and rowid not in (select value from json_each(${ids("steps")}))
+        union all select outputs from results where status = 'passed'
+          and rowid not in (select value from json_each(${ids("results")}))
+        union all select outputs from newest_outputs
+      ) as named, json_each(named.outputs) as each`;
+
+    return new Set(rows.map((r) => r.path));
+  });
+
+/**
+ * Drops the roots of outputs nothing names any more, after the retention prune, or longer than their limit allows, and
+ * roots the named ones still in the store that have none, such as outputs from before Calder kept roots.
+ */
+export const sweep = (
+  stateDir: string,
+  /** The branches a project has now, not at some earlier fetch, or null when nobody can say (Mirror `branches`). */
+  branchesOf: (project: string) => Effect.Effect<ReadonlySet<string> | null>,
+  now?: number,
+) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    const projects = yield* sql<{
+      project: string;
+    }>`select project from output_limits union select project from newest_outputs`;
+
+    const at = Date.now();
+    const of = new Map<string, ReadonlySet<string> | null>();
+
+    // Before it takes the permits, which every step that settles would wait for as long as a forge takes to answer.
+    for (const { project } of projects) of.set(project, yield* branchesOf(project));
+
     // A step roots its outputs before its rows name them, holding a permit of `rooting` until they commit
     // (Runs.ts `settle`): with all of them, no root comes between this look and the removal.
     const keep = yield* rooting.withPermits(rootingPermits)(
       Effect.gen(function* () {
         const rooted = existsSync(roots(stateDir)) ? readdirSync(roots(stateDir)) : [];
-        const named_ = yield* named;
+        const named_ = yield* named({ at, of }, now);
 
-        for (const name of rooted)
-          if (!named_.has(`/nix/store/${name}`))
-            rmSync(join(roots(stateDir), name), { force: true });
+        const dropped = rooted.filter((name) => !named_.has(`/nix/store/${name}`));
+
+        for (const name of dropped) rmSync(join(roots(stateDir), name), { force: true });
+
+        if (dropped.length > 0)
+          yield* Effect.logInfo(`let go of ${dropped.length} outputs: ${dropped.join(" ")}`);
 
         return named_;
       }),
