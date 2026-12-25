@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
@@ -18,6 +19,7 @@ import { layer as merges, Merges } from "#/controller/Merges.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import type { JobResult } from "#/Protocol.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
+import * as Statuses from "#/controller/Statuses.ts";
 import { Runs } from "#/controller/Workflow.ts";
 import { config } from "./config.ts";
 import * as forge from "./forge.ts";
@@ -53,6 +55,10 @@ const setup = (
     readonly branchRefused?: { readonly movedTo?: string };
     /** What a generate job answers: each update's merge then builds its first output with it. */
     readonly generate?: JobResult;
+    /** Happens while Calder makes a merge or a train. */
+    readonly whileMerging?: Effect.Effect<void>;
+    /** Happens while a merge job runs. */
+    readonly whileJob?: Effect.Effect<void>;
     /** Pull request #1's head moves to this while Calder merges the base into it. */
     readonly movedWhileMerging?: string;
     /** Pull requests whose base is `release` now. */
@@ -70,6 +76,8 @@ const setup = (
     readonly baseDies?: boolean;
     /** Gitea refuses every merge with this message. */
     readonly mergeRefused?: string;
+    /** Gitea takes statuses once this completes, and refuses to merge #1 without its head's `calder` success. */
+    readonly statusesTaken?: Deferred.Deferred<void>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -91,6 +99,8 @@ const setup = (
     }
 
     const state = { base: "main-sha", heads: {} as Record<number, string> };
+    /** The commits whose run Gitea knows passed. */
+    const green = new Set<string>();
     let built = 0;
     /** The runs Calder reran in place. */
     const reran: Array<string> = [];
@@ -197,6 +207,7 @@ const setup = (
             merge: (_project, ours, _theirs, _message, { generated: attr, build }) =>
               Effect.gen(function* () {
                 generated.push(attr);
+                yield* options.whileMerging ?? Effect.void;
 
                 if (options.movedWhileMerging !== undefined)
                   state.heads[1] = options.movedWhileMerging;
@@ -217,8 +228,8 @@ const setup = (
               }),
             conflicts: () => Effect.sync(() => options.conflictsNow?.files ?? null),
             // Train n's merge of its i-th member is train-n.i, and of its last train-n.
-            train: (_project, base, heads, { generated: attr }) =>
-              Effect.sync(() => {
+            train: (_project, base, heads, { generated: attr }, start = base) =>
+              Effect.map(options.whileMerging ?? Effect.void, () => {
                 generated.push(attr);
                 const sha = `train-${++built}`;
 
@@ -229,8 +240,11 @@ const setup = (
                     tip: i === all.length - 1 ? sha : `${sha}.${i + 1}`,
                   }));
 
+                // One that goes on with a train that landed has its members too.
+                const before = start === base ? [] : trains.get(base)!.heads;
+
                 for (const [i, h] of kept.entries())
-                  trains.set(h.tip, { base, heads: kept.slice(0, i + 1) });
+                  trains.set(h.tip, { base: start, heads: [...before, ...kept.slice(0, i + 1)] });
 
                 return {
                   sha: kept.length === 0 ? null : sha,
@@ -239,7 +253,7 @@ const setup = (
                     .map((h) => ({ pr: h.pr, refusal: { conflicts: ["fleet.ts"] } })),
                 };
               }),
-            trainOf: (_project, sha) => Effect.succeed(trains.get(sha)!),
+            trainOf: (_project, sha) => Effect.succeed(trains.get(sha) ?? { base: sha, heads: [] }),
             push: (_project, sha, ref, pushOptions) =>
               (options.protected === true && ref === "refs/heads/main") ||
               (options.branchRefused !== undefined && ref.startsWith("refs/heads/pr-"))
@@ -298,7 +312,9 @@ const setup = (
             audit: unused,
             local: (_claim, effect) => effect,
           }),
-          forge.gitea({
+          forge.giteaWith(
+            Statuses.layer.pipe(Layer.provide(Layer.succeed(SqlClient.SqlClient)(sql))),
+          )({
             pull: (_repo, pr) =>
               Effect.succeed({
                 number: pr,
@@ -309,6 +325,7 @@ const setup = (
                 base: (options.retargeted ?? []).includes(pr) ? "release" : "main",
                 fork: (options.forks ?? []).includes(pr),
                 offered: !(options.unoffered ?? []).includes(pr),
+                draft: false,
               }),
             head: () =>
               options.baseDies === true
@@ -318,13 +335,23 @@ const setup = (
 
                     return state.base;
                   }),
-            mergePull: (_repo, pr) =>
-              options.mergeRefused === undefined
-                ? Effect.sync(() => void merged.push(pr))
-                : Effect.fail(options.mergeRefused),
+            mergePull: (_repo, pr, sha) =>
+              Effect.suspend(() => {
+                if (options.statusesTaken !== undefined && pr === 1 && !green.has(sha))
+                  return Effect.fail(
+                    "not ready to merge: Not all required status checks successful",
+                  );
+
+                return options.mergeRefused === undefined
+                  ? Effect.sync(() => void merged.push(pr))
+                  : Effect.fail(options.mergeRefused);
+              }),
             comment: (_repo, pr, body) =>
               Effect.sync(() => comments.push(`#${pr}: ${body}`)).pipe(Effect.as(1)),
-            status: unused,
+            status: (_repo, sha, status) =>
+              Effect.map(Deferred.await(options.statusesTaken!), () => {
+                if (status.context === "calder" && status.state === "success") green.add(sha);
+              }),
             repos: unused,
             hasFile: unused,
             repo: unused,
@@ -333,7 +360,7 @@ const setup = (
           }),
           Layer.succeed(Jobs)({
             run: (spec, jobOptions) =>
-              Effect.sync(() => {
+              Effect.map(options.whileJob ?? Effect.void, () => {
                 ran.push(
                   spec._tag === "Generate"
                     ? `${jobOptions.pool} ${spec.run.flake}#${spec.attr}`
@@ -501,6 +528,98 @@ describe("the merge queue", () => {
     }).pipe(Effect.provide(sqlite)),
   );
 
+  /** #1's run passed `ago` ms ago; the queue looks before Gitea took its result, and again once it has. */
+  const beforeResult = ({ mergeRefused, ago = 0 }: { mergeRefused?: string; ago?: number } = {}) =>
+    Effect.gen(function* () {
+      const statusesTaken = yield* Deferred.make<void>();
+
+      const { sql, merged, comments, layer } = yield* setup({
+        statusesTaken,
+        ...(mergeRefused === undefined ? {} : { mergeRefused }),
+      });
+
+      yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+      yield* sql`update runs set pr = 1`;
+      yield* sql`insert into statuses (repo, sha, context, state, description, target_url, created_at, due_at)
+        values ('o/app', 'sha-1', 'calder/test', 'success', 'passed', 'http://calder.test', ${Date.now() - ago}, 0),
+          ('o/app', 'sha-1', 'calder', 'success', 'passed', 'http://calder.test', ${Date.now() - ago}, 0)`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at) values ('app', 1, 'main', 'waiting', null, 1)`;
+
+      return yield* Effect.gen(function* () {
+        const queue = yield* Merges;
+        yield* TestClock.adjust("1 second");
+        const early = { request: (yield* queue.list("app"))[0], comments: [...comments] };
+
+        yield* Deferred.succeed(statusesTaken, undefined);
+        yield* TestClock.adjust("30 seconds");
+
+        return { early, request: (yield* queue.list("app"))[0], merged, comments };
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(sqlite));
+
+  it.effect("merges a green pull request only once Gitea has its run's result", () =>
+    Effect.gen(function* () {
+      const { early, request, merged, comments } = yield* beforeResult();
+      expect(early).toEqual({
+        request: expect.objectContaining({ status: "waiting", message: null }),
+        comments: [],
+      });
+      expect(request).toMatchObject({ status: "merged" });
+      expect(merged).toEqual([1]);
+      expect(comments).toEqual([]);
+    }),
+  );
+
+  it.effect("ends a request Gitea refuses for another reason once it has the run's result", () =>
+    Effect.gen(function* () {
+      const why = "not ready to merge: Does not have enough approvals";
+      const { early, request, merged, comments } = yield* beforeResult({ mergeRefused: why });
+      expect(early.comments).toEqual([]);
+      expect(request).toMatchObject({
+        status: "failed",
+        message: `Gitea refused the merge: ${why}`,
+      });
+      expect(merged).toEqual([]);
+      expect(comments).toEqual([`#1: Calder didn't merge this: Gitea refused the merge: ${why}`]);
+    }),
+  );
+
+  it.effect("waits ten minutes for Gitea to take a result, then says what Gitea refuses", () =>
+    Effect.gen(function* () {
+      const { early } = yield* beforeResult({ ago: 10 * 60_000 });
+      expect(early.request).toMatchObject({
+        status: "failed",
+        message:
+          "Gitea refused the merge: not ready to merge: Not all required status checks successful",
+      });
+    }),
+  );
+
+  it.effect("keeps the base for an updated pull request while Gitea lacks its result", () =>
+    Effect.gen(function* () {
+      const statusesTaken = yield* Deferred.make<void>();
+      const { sql, merged, layer } = yield* setup({ statusesTaken });
+      yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+      yield* insertRun("app-2", { at: 2, status: "passed", sha: "sha-2" });
+      yield* sql`update runs set pr = substr(id, 5)`;
+      yield* sql`insert into statuses (repo, sha, context, state, description, target_url, created_at, due_at)
+        values ('o/app', 'sha-1', 'calder', 'success', 'passed', 'http://calder.test', ${Date.now()}, 0)`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at)
+        values ('app', 1, 'main', 'updating', null, 1), ('app', 2, 'main', 'waiting', null, 2)`;
+
+      yield* Effect.gen(function* () {
+        const queue = yield* Merges;
+        yield* TestClock.adjust("1 second");
+        expect(merged).toEqual([]);
+        expect((yield* queue.queue("app"))[0]?.hold).toMatchObject({ _tag: "Update", pr: 1 });
+
+        yield* Deferred.succeed(statusesTaken, undefined);
+        yield* TestClock.adjust("30 seconds");
+        expect(merged).toEqual([1, 2]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(sqlite)),
+  );
+
   it.effect("ends a request that fails unexpectedly with a comment that says why", () =>
     Effect.gen(function* () {
       const { sql, comments, layer } = yield* setup({ baseDies: true });
@@ -613,6 +732,48 @@ describe("the merge queue", () => {
         "#1: Calder lands this in a train with #2: run app-t1.",
         "#2: Calder lands this in a train with #1: run app-t1.",
       ]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  // A train's run posts no status, being a check, and its base may require `calder`. Gitea lets whoever may push
+  // to the base push the train there, so neither its commit's statuses nor its members' are waited for.
+  it.effect.each([
+    { said: "no status", on: ["sha-1", "sha-2"] },
+    { said: "statuses still on their way", on: ["sha-1", "sha-2", "train-1"] },
+  ])("lands a train whose commit has $said on a base that requires them", ({ on }) =>
+    Effect.gen(function* () {
+      const { sql, merged, comments, pushed, layer } = yield* setup({
+        contained: false,
+        // Gitea takes none, and refuses each merge it is asked for.
+        statusesTaken: yield* Deferred.make<void>(),
+        mergeRefused: "not ready to merge: Not all required status checks successful",
+      });
+
+      yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+      yield* insertRun("app-2", { at: 2, status: "passed", sha: "sha-2" });
+      yield* sql`update runs set pr = substr(id, 5)`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at)
+        values ('app', 1, 'main', 'waiting', null, 1), ('app', 2, 'main', 'waiting', null, 2)`;
+
+      for (const sha of on)
+        yield* sql`insert into statuses (repo, sha, context, state, description, target_url, created_at, due_at)
+          values ('o/app', ${sha}, 'calder', 'success', 'passed', 'http://calder.test', ${Date.now()}, 0)`;
+
+      const requests = yield* Effect.gen(function* () {
+        const queue = yield* Merges;
+        yield* TestClock.adjust("1 second");
+        yield* sql`update runs set status = 'passed' where id = 'app-t1'`;
+        // The queue's next look lands it, and the one after says so.
+        yield* TestClock.adjust("30 seconds");
+        expect(pushed.at(-1)).toBe("train-1 refs/heads/main");
+        yield* TestClock.adjust("30 seconds");
+
+        return yield* queue.list("app");
+      }).pipe(Effect.provide(layer));
+
+      expect(requests.map((r) => r.status)).toEqual(["merged", "merged"]);
+      expect(merged).toEqual([]);
+      expect(comments.filter((c) => c.includes("didn't merge"))).toEqual([]);
     }).pipe(Effect.provide(sqlite)),
   );
 
@@ -735,7 +896,7 @@ describe("the merge queue", () => {
     "after a train fails its checks, runs the train of its first half instead of the same train",
     () =>
       Effect.gen(function* () {
-        const { sql, updated, pushed, reran, layer } = yield* setup({ contained: false });
+        const { sql, updated, pushed, reran, trains, layer } = yield* setup({ contained: false });
         yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
         yield* insertRun("app-2", { at: 2, status: "passed", sha: "sha-2" });
         yield* sql`update runs set pr = substr(id, 5)`;
@@ -747,11 +908,11 @@ describe("the merge queue", () => {
           yield* failChecks("app-t1");
           yield* TestClock.adjust("30 seconds");
         }).pipe(Effect.provide(layer));
-        // The train's merge of #1, which it made already.
         expect(pushed).toEqual([
           "train-1 refs/calder/check/train-main",
-          "train-1.1 refs/calder/check/train-main",
+          "train-2 refs/calder/check/train-main",
         ]);
+        expect(trains.get("train-2")?.heads.map((h) => h.pr)).toEqual([1]);
         expect(updated).toEqual([]);
         expect(reran).toEqual([]);
       }).pipe(Effect.provide(sqlite)),
@@ -792,8 +953,8 @@ describe("the merge queue", () => {
         expect(held).toMatchObject({ _tag: "Train", run: { id: "app-t2" }, prs: [1, 2] });
         expect(pushed).toEqual([
           "train-1 refs/calder/check/train-main",
-          "train-1.2 refs/calder/check/train-main",
-          "train-1.2 refs/heads/main",
+          "train-2 refs/calder/check/train-main",
+          "train-2 refs/heads/main",
         ]);
         expect(Object.fromEntries(aside.map((r) => [r.pr, [r.status, r.message]]))).toEqual({
           1: ["merged", null],
@@ -838,10 +999,10 @@ describe("the merge queue", () => {
 
         expect(pushed).toEqual([
           "train-1 refs/calder/check/train-main",
-          "train-1.2 refs/calder/check/train-main",
-          "train-1.1 refs/calder/check/train-main",
-          // #2 and #3 in a new train, without #1.
           "train-2 refs/calder/check/train-main",
+          "train-3 refs/calder/check/train-main",
+          // #2 and #3 in a new train, without #1.
+          "train-4 refs/calder/check/train-main",
         ]);
         expect(comments.filter((c) => c.startsWith("#1"))).toEqual([
           "#1: Calder lands this in a train with #2, #3: run app-t1.",
@@ -924,7 +1085,7 @@ describe("the merge queue", () => {
       expect(reran).toEqual([]);
       expect(pushed).toEqual([
         "train-1 refs/calder/check/train-main",
-        "train-1.1 refs/calder/check/train-main",
+        "train-2 refs/calder/check/train-main",
       ]);
     }).pipe(Effect.provide(sqlite)),
   );
@@ -966,7 +1127,7 @@ describe("the merge queue", () => {
         expect(reran).toEqual(["app-t1", "app-t1"]);
         expect(pushed).toEqual([
           "train-1 refs/calder/check/train-main",
-          "train-1.1 refs/calder/check/train-main",
+          "train-2 refs/calder/check/train-main",
         ]);
       }).pipe(Effect.provide(sqlite)),
   );
@@ -1060,7 +1221,7 @@ describe("the merge queue", () => {
         // The train merged #1 and #3, and its first half is #1.
         expect(pushed).toEqual([
           "train-1 refs/calder/check/train-main",
-          "train-1.1 refs/calder/check/train-main",
+          "train-2 refs/calder/check/train-main",
         ]);
         expect(updated).toEqual([]);
       }).pipe(Effect.provide(sqlite)),
@@ -1083,13 +1244,13 @@ describe("the merge queue", () => {
       yield* Effect.gen(function* () {
         yield* Merges;
         yield* TestClock.adjust("1 second");
-        // The train fails, and so does its merge of #1, which builds nothing again; #2 gets an update of its own.
+        // The train fails, and so does the train of #1 alone; #2 gets an update of its own.
         yield* failChecks("app-t1");
         yield* TestClock.adjust("30 seconds");
         yield* failChecks("app-t2");
         yield* TestClock.adjust("30 seconds");
       }).pipe(Effect.provide(layer));
-      expect(generated).toEqual([named, named]);
+      expect(generated).toEqual([named, named, named]);
       // Calder merged main into the branch itself, and pushed it only onto the head whose run passed.
       expect(updated).toEqual([2]);
       expect(branches).toEqual(["update-sha-2 refs/heads/pr-2 from sha-2"]);
@@ -1381,6 +1542,110 @@ describe("the merge queue", () => {
         ]);
         expect(branches).toEqual(["update-sha-1 refs/heads/pr-1 from sha-1"]);
       }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("says nothing more of a request that was taken back while its merge conflicted", () =>
+    Effect.gen(function* () {
+      // One is updated alone, two go in a train that merges neither.
+      for (const count of [1, 2]) {
+        const queue: { asks?: Merges["Service"] } = {};
+        const prs = [1, 2].slice(0, count);
+
+        const { sql, comments, generated, layer } = yield* setup({
+          contained: false,
+          conflicts: prs,
+          updateConflicts: prs,
+          whileMerging: Effect.suspend(() =>
+            Effect.forEach(prs, (pr) => queue.asks!.cancel("app", pr), { discard: true }),
+          ).pipe(Effect.orDie),
+        });
+
+        yield* sql`delete from runs`;
+        yield* sql`delete from run_plans`;
+        yield* sql`delete from merges`;
+
+        for (const pr of prs) {
+          yield* insertRun(`app-${pr}`, { at: pr, status: "passed", sha: `sha-${pr}` });
+          yield* sql`insert into merges (project, pr, base, status, message, requested_at)
+            values ('app', ${pr}, 'main', 'waiting', null, ${pr})`;
+        }
+
+        yield* sql`update runs set pr = substr(id, 5)`;
+        yield* Effect.gen(function* () {
+          queue.asks = yield* Merges;
+          yield* TestClock.adjust("31 seconds");
+        }).pipe(Effect.provide(layer));
+        expect(comments).toEqual(
+          prs.map((pr) => expect.stringContaining(`#${pr}: This is out of`)),
+        );
+        expect(generated).toHaveLength(1);
+      }
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("says which output it builds for which update, and for how long already", () =>
+    Effect.gen(function* () {
+      const queue: { asks?: Merges["Service"] } = {};
+      const holds: Array<unknown> = [];
+
+      const { sql, layer } = yield* setup({
+        contained: false,
+        generated: ["packages.aarch64-linux.generated"],
+        generate: { _tag: "Generated", output: `/nix/store/${"a".repeat(32)}-generated` },
+        whileJob: Effect.suspend(() => queue.asks!.queue("app")).pipe(
+          Effect.map((bases) => void holds.push(bases[0]?.hold)),
+        ),
+      });
+
+      yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+      yield* sql`update runs set pr = 1`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at) values ('app', 1, 'main', 'waiting', null, 1)`;
+      yield* Effect.gen(function* () {
+        queue.asks = yield* Merges;
+        yield* TestClock.adjust("1 second");
+      }).pipe(Effect.provide(layer));
+
+      expect(holds).toEqual([
+        {
+          _tag: "Making",
+          since: expect.any(Number),
+          prs: [1],
+          update: true,
+          step: "building packages.aarch64-linux.generated",
+        },
+      ]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("cancels a failed train that runs again once its half landed on the base", () =>
+    Effect.gen(function* () {
+      const { sql, cancelled, trains, layer } = yield* setup({ contained: false });
+
+      for (const pr of [1, 2, 3])
+        yield* insertRun(`app-${pr}`, { at: pr, status: "passed", sha: `sha-${pr}` });
+      yield* sql`update runs set pr = substr(id, 5)`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at)
+        values ('app', 1, 'main', 'waiting', null, 1), ('app', 2, 'main', 'waiting', null, 2), ('app', 3, 'main', 'waiting', null, 3)`;
+      yield* Effect.gen(function* () {
+        yield* Merges;
+        yield* TestClock.adjust("1 second");
+        yield* failChecks("app-t1");
+        yield* TestClock.adjust("30 seconds");
+        yield* sql`update runs set status = 'passed' where id = 'app-t2'`;
+        yield* TestClock.adjust("30 seconds");
+        // Somebody runs the first train again, whose merges aren't the ones that landed.
+        yield* insertRun("app-900", {
+          at: 900,
+          status: "running",
+          sha: "train-1",
+          branch: "calder/check/train-main",
+          event: '{"_tag":"Check","ref":"calder/check/train-main","base":"main"}',
+        });
+        yield* TestClock.adjust("30 seconds");
+      }).pipe(Effect.provide(layer));
+      expect(trains.get("train-2")?.heads.map((h) => h.pr)).toEqual([1, 2]);
+      expect(cancelled).toEqual(["app-900"]);
+    }).pipe(Effect.provide(sqlite)),
   );
 
   it.effect("refuses a merge whose output's worker reported no store path", () =>

@@ -13,6 +13,7 @@ import { Projects } from "#/controller/Projects.ts";
 import * as Tangled from "#/controller/tangled/Forge.ts";
 import * as Knot from "#/controller/tangled/Knot.ts";
 import { config } from "./config.ts";
+import { allSent } from "./forge.ts";
 import * as knots from "./knot.ts";
 
 const { satori, org, hauke, stranger, main, round, tangled } = knots;
@@ -66,6 +67,7 @@ describe("the knot's own answers about Satori", () => {
         sha: round,
         fork: false,
         offered: true,
+        draft: false,
       });
       const closedAt = Date.parse("2026-12-20T22:37:05Z");
       expect(yield* pulls.closedSince(satori, closedAt)).toEqual([
@@ -463,7 +465,13 @@ describe("both forges", () => {
   const both = (knot: ReturnType<typeof knots.make>, options: Parameters<typeof config>[0]) =>
     Layer.fresh(
       Layer.mergeAll(Forges.hosting, Forges.pulls).pipe(
-        Layer.provide([config({ owners: ["schnau"], ...options }), gitea, knot.client, unusedGit]),
+        Layer.provide([
+          config({ owners: ["schnau"], ...options }),
+          gitea,
+          allSent,
+          knot.client,
+          unusedGit,
+        ]),
       ),
     );
 

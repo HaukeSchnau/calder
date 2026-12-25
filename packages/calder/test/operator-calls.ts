@@ -4,7 +4,15 @@ import type * as RpcClient from "effect/rpc/RpcClient";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
 
 /** The calls that carry the operator token. */
-export const calls = ["merge", "check", "trigger", "rerun", "cancel", "audit"] as const;
+export const calls = [
+  "merge",
+  "cancelMerge",
+  "check",
+  "trigger",
+  "rerun",
+  "cancel",
+  "audit",
+] as const;
 
 type Client = RpcClient.RpcClient<RpcGroup.Rpcs<typeof UiRpcs>, unknown>;
 
@@ -16,6 +24,8 @@ export const use = (
   switch (call) {
     case "merge":
       return client.merge({ project: "app", pr: 1 });
+    case "cancelMerge":
+      return client.cancelMerge({ project: "app", pr: 1 });
     case "check":
       return client.check({ repo: "o/app", ref: "calder/check/x", sha: "a".repeat(40) });
     case "trigger":
@@ -50,6 +60,7 @@ const run: Domain.Run = {
 export const handlers = (reached: (call: string) => void) => {
   const answers: Readonly<Record<(typeof calls)[number], unknown>> = {
     merge: { project: "app", pr: 1, status: "waiting", message: null, requestedAt: 0 },
+    cancelMerge: { project: "app", pr: 1, status: "cancelled", message: null, requestedAt: 0 },
     check: run,
     trigger: run,
     rerun: run,

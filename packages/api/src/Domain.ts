@@ -92,7 +92,16 @@ export type Commit = typeof Commit.Type;
 export const MergeRequest = Schema.Struct({
   project: Schema.String,
   pr: Schema.Number,
-  status: Schema.Literals(["waiting", "updating", "dropped", "merged", "failed", "closed"]),
+  status: Schema.Literals([
+    "waiting",
+    "updating",
+    "dropped",
+    "merged",
+    "failed",
+    "closed",
+    /** Taken back with `calder merge --cancel`. */
+    "cancelled",
+  ]),
   message: Schema.NullOr(Schema.String),
   requestedAt: Schema.Number,
 });
@@ -124,7 +133,16 @@ export type QueueRun = typeof QueueRun.Type;
  * update, a train whose run is pending, or a request whose update's run is pending.
  */
 export const MergeHold = Schema.Union([
-  Schema.TaggedStruct("Making", {}),
+  /** Absent from controllers before they were added, except the tag. */
+  Schema.TaggedStruct("Making", {
+    since: Schema.optional(Schema.Number),
+    /** The pull requests it merges. */
+    prs: Schema.optional(Schema.Array(Schema.Number)),
+    /** Whether it merges the base into the one pull request's branch rather than making a train. */
+    update: Schema.optional(Schema.Boolean),
+    /** The generated files it makes now, such as `building packages.generated`. */
+    step: Schema.optional(Schema.String),
+  }),
   Schema.TaggedStruct("Train", { run: Schema.NullOr(QueueRun), prs: Schema.Array(Schema.Number) }),
   Schema.TaggedStruct("Update", { pr: Schema.Number, run: Schema.NullOr(QueueRun) }),
 ]);

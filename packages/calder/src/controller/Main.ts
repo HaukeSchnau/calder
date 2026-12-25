@@ -63,15 +63,18 @@ export const layer = (configPath: string) => {
   const hosting = named("Hosting", Forges.hosting).pipe(Layer.provideMerge(base));
   const projects = named("Projects", Projects.layer).pipe(Layer.provideMerge(hosting));
   const mirror = named("Mirror", Mirror.layer).pipe(Layer.provideMerge(projects));
+
   // On Tangled Calder makes the merge itself, in the mirror.
-  const pulls = named("Pulls", Forges.pulls).pipe(Layer.provideMerge(mirror));
+  const pulls = named("Pulls", Forges.pulls).pipe(
+    Layer.provideMerge(named("Statuses", Statuses.layer)),
+    Layer.provideMerge(mirror),
+  );
 
   const fleet = Layer.mergeAll(
     named("Cache", Cache.layer),
     named("Comments", Comments.layer),
     named("Fleet", Fleet.layer),
     named("Leases", Leases.layer),
-    named("Statuses", Statuses.layer),
   ).pipe(Layer.provideMerge(pulls));
 
   const hosts = named("Hosts", Hosts.layer).pipe(Layer.provideMerge(fleet));
