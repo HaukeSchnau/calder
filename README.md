@@ -453,8 +453,9 @@ a deploy stops only once an active run of the project builds its step with anoth
 take an earlier result has a step with its key, which it asks every 30 s. A store build whose app a newer
 push didn't change thus finishes, and the newer run takes its result; one with a different key gives its
 lease to the newer run's as soon as that run knows its key. A newer run that fails before then stops
-nothing. One that asked finishes its upload first. A deploy takes an earlier result only when it is its
-step's latest and no build of another key runs, so a revert builds again. A deploy whose worker never said
+nothing. One that asked finishes its upload first. A deploy takes an earlier result only from the last run
+whose step held its lease, and while no build of another key runs. So a revert deploys again, also after a
+deploy that failed or was cancelled, which may have changed something. A deploy whose worker never said
 it asks, such as an older worker or one adopted after a restart, finishes. A running build stops once no run
 that goes on builds its derivation and either another step waits for its slots or no run of the project
 still plans or has builds left to evaluate, which it asks every 30 s. A run that replaces it supersedes it

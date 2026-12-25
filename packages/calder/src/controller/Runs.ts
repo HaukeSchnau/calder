@@ -4802,27 +4802,24 @@ export const layerCore = Layer.effectContext(
         if ("refused" in reaching) return yield* settle(run, row, reaching.refused);
         const { reach } = reaching;
 
-        const again = yield* fromRerun(
-          run,
-          name,
-          { key },
-          { secrets, lease: Rows.leased(task) ? leaseOf(info, task.lease).key : undefined },
-        );
+        const lease = Rows.leased(task) ? leaseOf(info, task.lease).key : undefined;
+        const again = yield* fromRerun(run, name, { key }, { secrets, lease });
 
         if (again !== undefined) return yield* settle(run, row, again);
 
         const reusable = Rows.reusable(spec, reuse);
         const takes = Trust.reusable(poolOf(run), "result", reuse);
 
-        // A deploy takes only its step's latest result, and none while a build of another key runs or records
-        // its outcome: after A, B and back to A, A's earlier result isn't what its target has, or will have.
-        const latest = (k: string) =>
-          Rows.leased(task) && count === 1
-            ? sql`and created_at = (select max(l.created_at) from results l join runs on runs.id = l.run_id
-              where runs.project = ${run.project} and l.step = ${name} and l.status = 'passed')
+        // A deploy takes a result only of the run that last held its step's lease, however that run ended, and
+        // none while a build of another key runs or records its outcome: after A, a B that failed or was
+        // cancelled halfway, and back to A, A's earlier result isn't what its target has, or will have.
+        const current =
+          lease === undefined
+            ? sql``
+            : sql`and run_id = (select r.id from lease_steps l join runs r on r.project = ${run.project} and r.number = l.run
+              where l.project = ${lease} and l.step = ${name})
               and not exists (select 1 from steps o join runs on runs.id = o.run_id
-              where runs.project = ${run.project} and o.name = ${name} and o.status in ('queued', 'running') and o.started_at is not null and o.key != ${k})`
-            : sql``;
+              where runs.project = ${run.project} and o.name = ${name} and o.status in ('queued', 'running') and o.started_at is not null and o.key != ${key})`;
 
         const lookup = (k: string) =>
           db(sql<{
@@ -4830,7 +4827,7 @@ export const layerCore = Layer.effectContext(
             value: string | null;
             outputs: string | null;
           }>`select run_id, value, outputs from results
-          where key = ${k} and status = 'passed' and ${sql.in("provenance", takes)} ${latest(k)}
+          where key = ${k} and status = 'passed' and ${sql.in("provenance", takes)} ${current}
           order by created_at desc limit 1`).pipe(
             // A result whose outputs left the store, such as one from before Calder kept them, is no use.
             Effect.map((rows) =>

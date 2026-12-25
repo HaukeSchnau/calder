@@ -534,27 +534,129 @@ describe("a superseded run's running job", () => {
   );
 
   it.live(
-    "takes only the latest result of its step, so a revert to an app built before uploads it again",
+    "takes only the result of the run that deployed last, so a revert to an app built before uploads it again",
     () =>
       Effect.gen(function* () {
         for (const reverted of [false, true]) {
           const { steps, jobs } = yield* drive({
             steps: [storeBuild],
-            // app-1 built this key; with `reverted`, a build of another key passed after it.
+            // app-1 built this key; with `reverted`, a run between them deployed another.
             passed: ["testflight"],
-            seed: reverted
+            number: 3,
+            resume: reverted
               ? Effect.gen(function* () {
                   const sql = yield* SqlClient.SqlClient;
-                  yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status, provenance)
-                  values ('another', 'app-1', 'testflight', 'trusted', 'null', '{}', 2, 'passed', 'default-branch')`.pipe(
-                    Effect.orDie,
-                  );
+                  yield* sql`update lease_steps set run = 2 where project = 'app#testflight'`;
                 })
               : Effect.void,
           });
 
           expect(steps.get("testflight")?.status).toBe(reverted ? "passed" : "reused");
           expect(jobs).toEqual(reverted ? ["testflight"] : []);
+        }
+      }),
+  );
+
+  /**
+   * The stack has A (app-1's result). app-2 deploys B and ends as `b` says, `cancelled` once its command
+   * runs. Then app-3 goes back to A: returns how B ended, how A ended, and the jobs that ran.
+   */
+  const backToA = (b: "passed" | "failed" | "died" | "cancelled" | "never started") =>
+    Effect.gen(function* () {
+      const stack = (keyBase: string): PlannedStep => ({
+        ...task("deploy-gitea"),
+        neverReuse: false,
+        task: { ...task("deploy-gitea").task!, keyBase, lease: true },
+      });
+
+      let ended: Domain.StepStatus | undefined;
+      let back: Domain.StepStatus | undefined;
+
+      const { jobs } = yield* drive({
+        steps: [stack("B")],
+        seed: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status, provenance)
+            values (${taskKey("A", {}, null)}, 'app-1', 'deploy-gitea', 'trusted', 'null', '{}', 1, 'passed', 'default-branch')`;
+          yield* sql`insert into lease_steps (project, step, run) values ('app', 'deploy-gitea', 1)`;
+        }),
+        work: (_, __, ___, job) =>
+          b === "cancelled" && job.run.id === "app-2" ? Effect.sleep("5 seconds") : Effect.void,
+        placed: (_, job) => b !== "never started" || job.run.id !== "app-2",
+        result: (_, job) =>
+          job.run.id !== "app-2" || b === "passed" || b === "cancelled"
+            ? undefined
+            : b === "failed"
+              ? { _tag: "Failed", tag: "Exit", message: "exited with 1", error: null, key: null }
+              : { _tag: "Died", message: "it never came back" },
+        meanwhile: Effect.gen(function* () {
+          if (b === "cancelled") {
+            const sql = yield* SqlClient.SqlClient;
+            yield* until(
+              sql<{ run: number }>`select run from lease_steps where project = 'app'`.pipe(
+                Effect.orDie,
+              ),
+              ([lease]) => lease?.run === 2,
+            );
+            yield* (yield* RunsCore).cancel("app-2", "cancelled by hauke");
+          }
+
+          ended = yield* until(statusOf("app-2", "deploy-gitea"), Rows.terminal);
+          yield* insert("app-3", { status: "running", sha: "a", at: 3, builds: [[stack("A")]] });
+          back = yield* (yield* RunsCore).step("app-3", "deploy-gitea");
+        }),
+      });
+
+      return { ended, back, jobs };
+    });
+
+  it.live.each(["passed", "failed", "died", "cancelled"] as const)(
+    "deploys A again after a deploy of B that %s, whatever B changed before it ended",
+    (b) =>
+      Effect.gen(function* () {
+        expect(yield* backToA(b)).toEqual({
+          ended: b,
+          back: "passed",
+          jobs: ["deploy-gitea", "deploy-gitea"],
+        });
+      }),
+  );
+
+  it.live("takes A's result after a deploy of B that ended before it held the lease", () =>
+    Effect.gen(function* () {
+      expect(yield* backToA("never started")).toEqual({
+        ended: "died",
+        back: "reused",
+        jobs: ["deploy-gitea"],
+      });
+    }),
+  );
+
+  it.live(
+    "takes a preview's result only from its own pull request, whose lease the deploy held",
+    () =>
+      Effect.gen(function* () {
+        const preview: PlannedStep = {
+          ...task("preview"),
+          neverReuse: false,
+          task: { ...task("preview").task!, preview: true, lease: true },
+        };
+
+        for (const [holder, ends] of [
+          ["app#pr-7", "reused"],
+          ["app#pr-8", "passed"],
+        ] as const) {
+          const { steps } = yield* drive({
+            event: { _tag: "PullRequest", number: 7, base: "main", head: "feature", fork: false },
+            steps: [preview],
+            passed: ["preview"],
+            resume: Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`update lease_steps set project = ${holder} where step = 'preview'`;
+            }),
+          });
+
+          expect(steps.get("preview")?.status).toBe(ends);
         }
       }),
   );
@@ -595,6 +697,10 @@ describe("a superseded run's running job", () => {
             yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status, provenance)
             values (${taskKey("testflight", {}, null)}, 'app-1', 'testflight', 'trusted', 'null', '{}', 1, 'passed',
               'default-branch')`.pipe(Effect.orDie);
+            // B hasn't taken the lease yet, so app-1 is still the last run that deployed.
+            yield* sql`update lease_steps set run = 1 where project = 'app#testflight'`.pipe(
+              Effect.orDie,
+            );
 
             return yield* newer("passed");
           }),
