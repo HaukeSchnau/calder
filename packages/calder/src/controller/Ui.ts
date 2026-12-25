@@ -698,6 +698,8 @@ export const handlers = UiRpcs.toLayer(
         merges
           .request(project, pr)
           .pipe(Effect.mapError((e) => Refused.make({ reason: e.reason }))),
+      cancelMerge: ({ project, pr }) =>
+        merges.cancel(project, pr).pipe(Effect.mapError((e) => Refused.make({ reason: e.reason }))),
       merges: ({ project }) => merges.list(project),
       mergeQueue: ({ project }) => merges.queue(project),
       cancel: ({ runId }) =>
