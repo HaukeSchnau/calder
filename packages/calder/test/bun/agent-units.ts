@@ -98,6 +98,7 @@ const result = await Effect.runPromise(
         job: "0a1b",
         token: "secret",
         pool: "pr",
+        project: "app",
         // localhost resolves to ::1 first, where the controller's stand-in doesn't listen.
         egress: { allow: ["registry.npmjs.org"], allowPrivate: [`localhost:${controller.port}`] },
       }),

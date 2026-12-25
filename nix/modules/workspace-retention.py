@@ -15,6 +15,12 @@ PROJECT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 # Calder's worker pools (nixos.nix `pools`).
 POOLS = ("pr", "fork", "trusted", "default-branch")
 SLOT = re.compile(r"slot-(0|[1-9][0-9]*)")
+# How evidence files name a slot: a project's own by its path in the state directory, one of those its pool's
+# projects shared before by its path in `workspaces`.
+OWN = re.compile(
+    rf"projects/({'|'.join(POOLS)})/((?!\.\.?/)[A-Za-z0-9_.-]+)/workspaces/\2/{SLOT.pattern}"
+)
+SHARED = re.compile(rf"({'|'.join(POOLS)})/{PROJECT.pattern}/{SLOT.pattern}")
 KEY = re.compile(r"[0-9a-f]{64}")
 PENDING = re.compile(r"[0-9a-f]{32}\.json")
 RETENTION = 7 * 86400
@@ -52,18 +58,35 @@ def open_directory(parent, name, create=False):
     return os.open(name, DIRECTORY_FLAGS, dir_fd=parent)
 
 
-def projects(state):
-    root = state / "workspaces"
-    if not root.exists() or not directory(root):
+def children(path):
+    if not directory(path):
         return
+    with os.scandir(path) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                yield Path(entry.path)
+
+
+def projects(state):
+    """Each pool's directories of slots: a project's own (project-state.nix), and those its projects shared before."""
     for pool in POOLS:
-        path = root / pool
-        if not path.exists() or not directory(path):
-            continue
-        with os.scandir(path) as entries:
-            for entry in entries:
-                if PROJECT.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
-                    yield pool, Path(entry.path)
+        for project in children(state / "projects" / pool):
+            # As the controller names a job's slots, within workspaces that the project's jobs write.
+            path = project / "workspaces" / project.name
+            if directory(path):
+                yield pool, path
+        for path in children(state / "workspaces" / pool):
+            if PROJECT.fullmatch(path.name):
+                yield pool, path
+
+
+def slot_within(state, workspace):
+    """The slot an evidence file names, or None if it names none."""
+    if not isinstance(workspace, str):
+        return None
+    if OWN.fullmatch(workspace):
+        return state / workspace
+    return state / "workspaces" / workspace if SHARED.fullmatch(workspace) else None
 
 
 def generated(path, key=None):
@@ -158,7 +181,7 @@ def move_directory(path, target, fd):
 def detach_directory(state, path, pending, fd):
     info = path.stat(follow_symlinks=False)
     evidence = {
-        "workspace": str(path.relative_to(state / "workspaces")),
+        "workspace": str(path.relative_to(state if path.is_relative_to(state / "projects") else state / "workspaces")),
         "device": info.st_dev,
         "inode": info.st_ino,
     }
@@ -212,18 +235,13 @@ def resume_pending(state, deadline, lock_fd):
                 evidence = json.loads(os.read(record, 4096))
             finally:
                 os.close(record)
-            workspace = evidence.get("workspace")
-            parts = workspace.split("/") if isinstance(workspace, str) else []
+            original = slot_within(state, evidence.get("workspace"))
             if (
-                len(parts) != 3
-                or parts[0] not in POOLS
-                or not PROJECT.fullmatch(parts[1])
-                or not SLOT.fullmatch(parts[2])
+                original is None
                 or type(evidence.get("device")) is not int
                 or type(evidence.get("inode")) is not int
             ):
                 raise ValueError("invalid pending workspace path or identity")
-            original = state / "workspaces" / workspace
             path = pending / manifest[:-5]
             if not path.exists() and not path.is_symlink():
                 # Completed removal or interrupted detachment: reconsider the original as a candidate.

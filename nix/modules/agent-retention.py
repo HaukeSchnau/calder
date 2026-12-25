@@ -1,19 +1,17 @@
-"""Retention of one pool's job state on a Calder agent (agent.nix), run hourly as the pool's user.
+"""Retention of a project's state in one pool on a Calder agent (agent.nix), run hourly as the pool's user.
 
-It moves into a trash directory the slots no job of the pool opened for --days, by the modification
-time the worker sets whenever a job opens one, each project's slots past its first --keep, the
-projects left without a slot, and the pipelines
+It moves into a trash directory the slots no job opened for --days, by the modification
+time the worker sets whenever a job opens one, the slots past the first --keep, the
+project if it is left without a slot, and the pipelines
 extracted per revision (.revs) more than --days ago. It also moves the dev-shell roots jobs that died left behind (.shells)
-and, every --home-days, everything in the pool's home, which holds only caches. It compacts the git
+and, every --home-days, everything in the home, which holds only caches. It compacts the git
 of each slot it keeps once that holds more than GIT_LIMIT. Then it deletes the trash and the files of
-the pool's pnpm store that nothing links any more, which slots held.
+the pnpm store that nothing links any more, which slots held.
 
-Every job of the pool holds a shared lock on --workspaces for as long as it runs. Retention moves
-and prunes only while it holds that lock alone, at an instant no job of the pool runs, so no job
+Every job of the project holds a shared lock on --workspaces for as long as it runs. Retention moves
+and prunes only while it holds that lock alone, at an instant none runs, so no job
 loses its slot or a store file halfway through an install; a job that starts meanwhile waits for
-it. It waits for that instant at most --wait seconds and otherwise leaves the pool for its next run,
-as it does while any other process of the pool's user runs, such as a job that started before its
-unit took the lock.
+it. It waits for that instant at most --wait seconds and otherwise leaves the project for its next run.
 """
 
 import argparse
@@ -59,26 +57,9 @@ def age(path, now):
     return (now - path.lstat().st_mtime) / DAY
 
 
-def unlocked():
-    """Processes of the pool's user besides this one and the jobs waiting for the lock (flock, under its unit's tini)."""
-    found = []
-    for pid in os.listdir("/proc"):
-        if not pid.isdigit() or int(pid) == os.getpid():
-            continue
-        try:
-            if os.stat(f"/proc/{pid}").st_uid != os.getuid():
-                continue
-            name = Path(f"/proc/{pid}/comm").read_text().strip()
-        except OSError:
-            continue
-        if name not in ("flock", "tini"):
-            found.append(int(pid))
-    return found
-
-
 @contextmanager
 def alone(workspaces, wait):
-    """Holds the pool's lock exclusively once no job of the pool runs. Yields why it couldn't, or None."""
+    """Holds the lock exclusively once no job of the project runs. Yields why it couldn't, or None."""
     fd = os.open(workspaces, os.O_RDONLY | os.O_DIRECTORY)
 
     def give_up(*_):
@@ -94,8 +75,6 @@ def alone(workspaces, wait):
             busy = f"jobs ran for all of {wait / 3600:g} hours"
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
-        if busy is None and unlocked():
-            busy = "a process of the pool runs without the lock"
         yield busy
     finally:
         signal.signal(signal.SIGALRM, previous)

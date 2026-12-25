@@ -14,7 +14,6 @@ from unittest import mock
 spec = importlib.util.spec_from_file_location("agent_retention", Path(__file__).with_name("agent-retention.py"))
 retention = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(retention)
-unlocked = retention.unlocked
 
 DAY = 86400
 NOW = time.time()
@@ -37,9 +36,6 @@ class Retention(unittest.TestCase):
         self.store = self.workspaces / ".pnpm-store/v11/files/ab"
         self.store.mkdir(parents=True)
         (self.home / ".calder-retention").touch()
-        unlocked = mock.patch.object(retention, "unlocked", return_value=[])
-        self.unlocked = unlocked.start()
-        self.addCleanup(unlocked.stop)
 
     def slot(self, project, index, days, packages=()):
         path = self.workspaces / "pr" / project / f"slot-{index}"
@@ -162,7 +158,7 @@ class Retention(unittest.TestCase):
         self.assertNotIn("compacted", out)
         self.git(slot, "cat-file", "-e", earlier)
 
-    def test_waits_while_a_job_of_the_pool_runs(self):
+    def test_waits_while_a_job_of_the_project_runs(self):
         idle = self.slot("t3code", 1, 4, packages=["unlinked-later"])
         (self.store / "orphan").write_text("orphan")
         fd = os.open(self.workspaces, os.O_RDONLY | os.O_DIRECTORY)
@@ -174,31 +170,6 @@ class Retention(unittest.TestCase):
         self.assertTrue(idle.exists())
         self.assertTrue((self.store / "orphan").exists())
         self.assertIn("waits for its next run", out)
-
-    def test_waits_while_a_job_runs_without_the_lock(self):
-        idle = self.slot("t3code", 1, 4)
-        # A worker that started before its unit took the lock, as on the switch that adds it.
-        self.unlocked.return_value = [4242]
-
-        out = self.run_retention()
-
-        self.assertTrue(idle.exists())
-        self.assertIn("runs without the lock", out)
-
-    def test_counts_every_process_of_the_user_but_those_waiting_for_the_lock(self):
-        sleep = "import time; time.sleep(30)"
-        waiting = [f"open('/proc/self/comm', 'w').write('{name}'); {sleep}" for name in ("flock", "tini")]
-        job, *waiters = (subprocess.Popen([sys.executable, "-c", code]) for code in (sleep, *waiting))
-        for child in (job, *waiters):
-            self.addCleanup(child.wait)
-            self.addCleanup(child.kill)
-        time.sleep(0.5)
-
-        found = unlocked()
-
-        self.assertIn(job.pid, found)
-        for waiter in waiters:
-            self.assertNotIn(waiter.pid, found)
 
     def test_prunes_the_store_files_no_slot_links(self):
         self.slot("t3code", 0, 0.5, packages=["kept"])

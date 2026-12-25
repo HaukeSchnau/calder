@@ -14,15 +14,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
 import { randomBytes } from "node:crypto";
-import {
-  chmodSync,
-  chownSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, chownSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as Evaluators from "#/Evaluators.ts";
 import * as Exec from "#/Exec.ts";
@@ -911,10 +903,14 @@ export const layer = Layer.effect(Jobs)(
         };
 
         const tokenFile = join(jobsDir, `${id}.token`);
+        // The unit gives the job this project's home and workspaces (nix/modules/project-state.nix).
+        const projectFile = join(jobsDir, `${id}.project`);
 
         const start = Effect.gen(function* () {
           jobs.set(id, job);
           writeFileSync(tokenFile, token, { mode: 0o640 });
+
+          if (spec._tag !== "Apply") writeFileSync(projectFile, spec.run.project);
           const gid = groupOf(options.pool);
 
           if (gid !== undefined && config.jobs.mode === "systemd")
@@ -935,7 +931,8 @@ export const layer = Layer.effect(Jobs)(
           Effect.gen(function* () {
             jobs.delete(id);
 
-            if (existsSync(tokenFile)) rmSync(tokenFile);
+            rmSync(tokenFile, { force: true });
+            rmSync(projectFile, { force: true });
 
             // One that reported its result keeps its row until its step's outcome commits (Rows `forgetJobs`).
             if (persisted && withResult) yield* db(sql`delete from jobs where id = ${id}`);
@@ -1098,6 +1095,7 @@ export const layer = Layer.effect(Jobs)(
           const exited = yield* agents
             .run({ id, token }, platform, {
               pool: options.pool,
+              ...(spec._tag === "Apply" ? {} : { owner: spec.run.project }),
               wait: options.offload !== true,
               also: options.systems ?? [],
               // An evaluation keeps the controller's system: it evaluates attribute paths that name theirs,

@@ -126,6 +126,7 @@ const found = await Effect.runPromise(
           pool,
           modes: { dir: mode(dir), token: mode(join(dir, "token")), controller: mode(socket) },
           token: readFileSync(join(dir, "token"), "utf8"),
+          project: readFileSync(join(dir, "project"), { encoding: "utf8", flag: "a+" }),
           refs: `${refs.status} ${await refs.text()}`,
           pack: `${pack.status} ${await pack.text()}`,
           rpc: rpc.status,

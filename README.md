@@ -172,12 +172,15 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   preview or deploy waits for, and a job an agent lost don't wait so. Pull-request
   tasks run on the controller, or on an agent that sandboxes them like it: `--units` starts each job in its
   host's systemd unit of its pool, and on a host without systemd, such as a Mac, `--sandbox <command>` runs
-  it through the host's command (`<command> run <pool> <job> <dir> <calder...>`, then `<command> stop <pool>
+  it through the host's command (`<command> run <pool> <job> <dir> <calder...>`, with the project's name in
+  `<dir>/project`, then `<command> stop <pool>
   <job>`), one job of a pool at a time. A pool's next job waits until a stop succeeded, and at start the agent
   stops every sandboxed pool, so the stop of a pool the host doesn't sandbox must succeed. `--pools` names the
   pools it takes where the host's groups can't.
   There a pull request's job runs as its pool's user in the host's unit template for it, `calder-job-pr@`, with
-  its own home and workspaces, apart from trusted jobs' `calder-job-trusted@`. A fork's pull request has a pool
+  its own home and workspaces, apart from trusted jobs' `calder-job-trusted@`. In each pool every project has a
+  home and workspaces of its own, and a job sees no other project's; on a host with `--sandbox` that is up to
+  the host's command. A fork's pull request has a pool
   of its own, `calder-job-fork@`, so nothing a fork's job leaves behind reaches a same-repo pull request's job,
   whose plan the default branch may take. Runs of a bot's branches run there too (see below). Runs of the
   default branch have one too, `calder-job-default-branch@`, so nothing another branch's trusted job or a

@@ -1,7 +1,8 @@
 # The sandbox of a Calder worker unit of `pool`, on the controller's host (controller.nix) and on an
 # agent's that starts its jobs in units (`calder agent --units`, agent.nix): the pool's own user, and
-# for pull requests no network but the egress proxy's socket. `writable` are the pool's home and
-# workspaces; `slice` is the one every job shares.
+# for pull requests no network but the egress proxy's socket. `state` is what it gets of its project's
+# state (project-state.nix); `slice` is the one every job shares, and `private` the directory with every
+# job's own, of which it sees only `own`.
 #
 # `memory` is what an agent's jobs may hold together (agent.nix `memory`). The controller may give one
 # job all of it, so each job's unit may grow to it, and is killed 1 GiB past it, as the fixed limits
@@ -16,7 +17,9 @@
 {
   pkgs,
   pool,
-  writable,
+  state,
+  private,
+  own,
   slice ? "calder-jobs.slice",
   memory ? null,
   limits ? true,
@@ -80,6 +83,8 @@ memoryLimits
   # Pull requests reach the network only through the egress allowlist.
   PrivateNetwork = sandboxed;
   PrivateTmp = true;
+  # Shared memory outlives a job as files in /tmp do.
+  PrivateIPC = true;
   # A job sees only its own processes. Every job of a pool runs as the pool's user, which may read
   # another job's files, its token included, through /proc/<pid>/root. The units start the worker
   # under tini, the namespace's PID 1, which reaps the processes a step orphaned and passes a stop's
@@ -88,7 +93,15 @@ memoryLimits
   PrivatePIDs = true;
   ProtectHome = true;
   ProtectSystem = "strict";
-  ReadWritePaths = writable;
+  # Of what its pool's user may read, only the job's own: other jobs' tokens are beside its own, and other
+  # projects' homes and workspaces beside its project's.
+  TemporaryFileSystem = [
+    "${private}:ro"
+    "/dev/shm:mode=1777"
+  ]
+  ++ state.service.TemporaryFileSystem;
+  BindReadOnlyPaths = own;
+  inherit (state.service) BindPaths;
 }
 // pkgs.lib.optionalAttrs sandboxed {
   # With only loopback, Chromium reports `navigator.onLine` false, though the egress proxy reaches the

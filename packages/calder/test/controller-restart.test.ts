@@ -308,6 +308,8 @@ const restarted = Effect.gen(function* () {
   });
 
   const srv2 = job("deploy-srv-2");
+  // What gives the job's unit its project's home and workspaces.
+  expect(readFileSync(join(runtimeDir, "jobs", `${srv2}.project`), "utf8")).toBe("app");
   const srv1 = job("deploy-srv-1");
   expect((yield* client.fleetAcquire({ ...auth(srv2), project: "app" }))._tag).toBe("Held");
 

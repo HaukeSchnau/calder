@@ -24,13 +24,15 @@ OLD = time.time() - 8 * 86400
 
 
 class RetentionTests(unittest.TestCase):
+    slots = "workspaces/pr/t3code"
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.state = Path(self.tmp.name)
         self.lock = self.state / "workspaces.lock"
         self.lock.touch()
-        self.project = self.state / "workspaces/pr/t3code"
+        self.project = self.state / self.slots
         self.project.mkdir(parents=True)
         self.deleted = []
         self.subvolumes = set()
@@ -214,7 +216,7 @@ class RetentionTests(unittest.TestCase):
         manifests = list((self.state / "retention/pending").glob("*.json"))
         self.assertEqual(len(manifests), 1)
         evidence = json.loads(manifests[0].read_text())
-        self.assertEqual(evidence["workspace"], "pr/t3code/slot-0")
+        self.assertEqual(evidence["workspace"], self.slots.removeprefix("workspaces/") + "/slot-0")
         self.assertEqual(
             (evidence["device"], evidence["inode"]), (residue.stat().st_dev, residue.stat().st_ino)
         )
@@ -326,6 +328,12 @@ class RetentionTests(unittest.TestCase):
                     if helper.poll() is None:
                         helper.kill()
                         helper.wait(timeout=3)
+
+
+class OwnStateTests(RetentionTests):
+    """The same where the pool keeps the project's workspaces apart (project-state.nix)."""
+
+    slots = "projects/pr/t3code/workspaces/t3code"
 
 
 if __name__ == "__main__":

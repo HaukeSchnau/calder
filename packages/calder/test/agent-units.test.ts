@@ -56,6 +56,8 @@ describe("an agent's units", () => {
       // Only the job's pool's group may enter its directory and read its token.
       expect(result.pr.modes).toEqual({ dir: "750", token: "640", controller: "660" });
       expect(result.pr.token).toBe("secret");
+      // The unit gives the job this project's home and workspaces.
+      expect(result.pr.project).toBe("app");
       expect(result.pr.refs).toBe(
         "200 GET /git/app.git/info/refs?service=git-upload-pack Bearer j:t",
       );

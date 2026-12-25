@@ -562,6 +562,9 @@ export const runInUnit = (
     );
     writeFileSync(join(dir, "token"), order.token, { mode: 0o600 });
     share(join(dir, "token"), 0o640);
+
+    // The unit, or the sandbox, gives the job this project's home and workspaces.
+    if (order.project !== undefined) writeFileSync(join(dir, "project"), order.project);
     const build = order.build;
 
     const push = order.evaluation === true ? (options.push ?? null) : null;

@@ -140,6 +140,8 @@ interface Waiter extends Slots.Queued {
    * job as its own user, takes evaluations of the pools that aren't sandboxed (`takesEvaluation`).
    */
   readonly pool: Pool;
+  /** The project whose home and workspaces its unit gets, or null for a deploy, which runs in none. */
+  readonly owner: string | null;
   /** Other platforms whose agents may take it too (Jobs `systems`). */
   readonly also: ReadonlyArray<string>;
   /** Hears the agent that takes the job, and its slot there, before the agent hears of it. */
@@ -457,6 +459,8 @@ export class Agents extends Context.Service<
         readonly within?: Duration.Input;
         readonly onWaiting?: (reason: string) => Effect.Effect<void>;
         readonly onLog?: (text: string) => Effect.Effect<void>;
+        /** The project whose home and workspaces its unit gets; none for a deploy. */
+        readonly owner?: string;
         /** Other platforms whose agents may take the job too; portable-only agents go first, then agents of `platform`. */
         readonly also?: ReadonlyArray<string>;
         /**
@@ -1717,6 +1721,7 @@ export const make = (
         job: waiter.job.id,
         token: waiter.job.token,
         pool: waiter.pool,
+        ...(waiter.owner === null ? {} : { project: waiter.owner }),
         ...(sandboxed(waiter.pool)
           ? {
               egress: {
@@ -1965,6 +1970,7 @@ export const make = (
           job,
           platform,
           pool: options?.pool ?? "trusted",
+          owner: options?.owner ?? null,
           also: options?.also ?? [],
           assigned: options?.assigned ?? (() => {}),
           workspaces: options?.workspaces ?? null,
