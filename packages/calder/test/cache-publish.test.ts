@@ -103,7 +103,18 @@ const deploy = Effect.fnUntraced(function* ({ event, lease }: typeof pull) {
  * has it, or never end, as against a substituter that stalls. Returns the commands Calder ran, what it
  * published, the names it pinned and how the call ended.
  */
-const publish = (fetch: "substitutes" | "fails" | "stalls", run = pull) =>
+const publish = (
+  fetch: "substitutes" | "fails" | "stalls",
+  run = pull,
+  options: {
+    /** The binary cache serves the bundle from the start. */
+    readonly served?: boolean;
+    /** The task runs on an agent. */
+    readonly remote?: boolean;
+    /** A promotion's lease instead of a task's: the hosts it goes to, and the system it publishes for. */
+    readonly promotes?: { readonly to: ReadonlyArray<string>; readonly system?: string };
+  } = {},
+) =>
   Effect.gen(function* () {
     const stateDir = mkdtempSync(join(tmpdir(), "calder-publish-"));
     const ran: Array<ReadonlyArray<string>> = [];
@@ -143,7 +154,23 @@ const publish = (fetch: "substitutes" | "fails" | "stalls", run = pull) =>
       );
     });
 
-    const job = yield* deploy(run);
+    const { promotes } = options;
+    const task = yield* deploy(run);
+
+    const job: ActiveJob = {
+      ...task,
+      remote: options.remote === true,
+      ...(promotes === undefined
+        ? {}
+        : {
+            lease: {
+              project: "studienbuch",
+              app: "studienbuch",
+              targets: promotes.to.map((host) => `http://${host}:18100`),
+              systems: ["x86_64-linux", "aarch64-linux", "aarch64-darwin"],
+            },
+          }),
+    };
 
     const services = Layer.mergeAll(
       config({ stateDir }),
@@ -162,7 +189,7 @@ const publish = (fetch: "substitutes" | "fails" | "stalls", run = pull) =>
         }),
       } as unknown as Projects["Service"]),
       Layer.succeed(Cache)({
-        has: (path) => Effect.succeed(published.includes(path)),
+        has: (path) => Effect.succeed(options.served === true || published.includes(path)),
         keep: unused,
         publish: (path, options) =>
           Effect.sync(() => {
@@ -170,7 +197,7 @@ const publish = (fetch: "substitutes" | "fails" | "stalls", run = pull) =>
 
             if (options?.pin !== undefined) pinned.push(options.pin);
           }),
-        pin: unused,
+        pin: (name) => Effect.sync(() => pinned.push(name)).pipe(Effect.as(true)),
       }),
       Layer.succeed(Comments)({} as unknown as Comments["Service"]),
       noHosts,
@@ -185,7 +212,16 @@ const publish = (fetch: "substitutes" | "fails" | "stalls", run = pull) =>
 
     const call = yield* Effect.forkChild(
       Effect.exit(
-        client.cachePublish({ job: job.id, token: "", path: bundle, artifact: "CALDER_BUNDLE" }),
+        client.cachePublish({
+          job: job.id,
+          token: "",
+          path: bundle,
+          ...(promotes === undefined
+            ? { artifact: "CALDER_BUNDLE" }
+            : promotes.system === undefined
+              ? {}
+              : { system: promotes.system }),
+        }),
       ),
     );
 
@@ -261,6 +297,49 @@ describe("publishing an artifact", () => {
       expect(published).toEqual([]);
       expect(why).toContain("fetching it from the binary cache failed");
       expect(why).toContain("timed out after 30 minutes");
+    }),
+  );
+
+  const elsewhere: ReadonlyArray<[string, NonNullable<Parameters<typeof publish>[2]>, string]> = [
+    ["a task on an agent deploys", { remote: true }, "studienbuch-preview-calder_bundle"],
+    ["other hosts run", { promotes: { to: ["host-1"] } }, "studienbuch"],
+    [
+      "is of another system, also beside this host's",
+      { promotes: { to: ["test", "mac"], system: "aarch64-darwin" } },
+      "studienbuch-aarch64-darwin",
+    ],
+  ];
+
+  it.effect.each(elsewhere)(
+    "only pins what the binary cache has and this store lost when %s",
+    ([, options, pin]) =>
+      Effect.gen(function* () {
+        const { ran, published, pinned, exit } = yield* publish("substitutes", push("main"), {
+          served: true,
+          ...options,
+        });
+
+        expect(Exit.isSuccess(exit)).toBe(true);
+        expect(pinned).toEqual([pin]);
+        expect({ ran, published }).toEqual({ ran: [], published: [] });
+      }),
+  );
+
+  const local: ReadonlyArray<[string, NonNullable<Parameters<typeof publish>[2]>]> = [
+    ["a task here reads it", {}],
+    ["the promotion goes to this host too", { promotes: { to: ["test", "host-1"] } }],
+  ];
+
+  it.effect.each(local)("still fetches it when %s", ([, options]) =>
+    Effect.gen(function* () {
+      const { ran, published, pinned } = yield* publish("substitutes", push("main"), {
+        served: true,
+        ...options,
+      });
+
+      expect(ran).toHaveLength(1);
+      expect(published).toEqual([bundle]);
+      expect(pinned).toHaveLength(1);
     }),
   );
 });
