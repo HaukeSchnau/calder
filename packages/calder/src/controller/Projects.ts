@@ -132,6 +132,7 @@ export const layer = Layer.effect(Projects)(
               Effect.gen(function* () {
                 for (const table of perPull)
                   yield* sql`delete from ${sql(table)} where project = ${project.name}`;
+                yield* sql`delete from output_limits where project = ${project.name} and pr != 0`;
                 yield* note;
               }),
             );

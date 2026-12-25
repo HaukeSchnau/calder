@@ -754,7 +754,7 @@ export const prune = (days: number, now = Date.now()) =>
         pruneChunk,
       );
 
-      const outcome = yield* sql.withTransaction(
+      const drop = sql.withTransaction(
         Effect.gen(function* () {
           const recent = sql`(runs.finished_at is null or runs.finished_at >= ${cutoff})`;
 
@@ -797,6 +797,9 @@ export const prune = (days: number, now = Date.now()) =>
           return "deleted";
         }),
       );
+
+      // The output sweep decides by the rows it read, and one it still counts as a branch's newest mustn't go meanwhile.
+      const outcome = yield* Outputs.rooting.withPermits(1)(drop);
 
       if (outcome !== "kept") counts[outcome]++;
       yield* Rows.pause;

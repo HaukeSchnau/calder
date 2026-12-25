@@ -45,6 +45,7 @@ const kept = Effect.gen(function* () {
   return yield* sql<{ project: string; n: number }>`select project, count(*) as n from (
     select project from comments union all select project from pr_notes union all select project from merges
     union all select project from shipments union all select project from pull_closes
+    union all select project from output_limits where pr != 0
   ) group by project order by project`;
 });
 
@@ -56,6 +57,7 @@ const fill = (project: string) =>
     yield* sql`insert into merges (project, pr, base, status, message, requested_at) values (${project}, 7, 'main', 'waiting', null, 1)`;
     yield* sql`insert into shipments (project, sha, pr, run_id, comment_id) values (${project}, 'a', 7, 'r', 71)`;
     yield* sql`insert into pull_closes (project, pr, settled) values (${project}, 7, 1)`;
+    yield* sql`insert or replace into output_limits (project, step, pr, keep, run) values (${project}, 's', 7, 0, 1), (${project}, 's', 0, 9, 1)`;
   });
 
 /**
@@ -138,8 +140,8 @@ describe("a project whose repository changes", () => {
       yield* fill("other");
 
       const both = [
-        { project: "app", n: 5 },
-        { project: "other", n: 5 },
+        { project: "app", n: 6 },
+        { project: "other", n: 6 },
       ];
 
       // The first start of this version, and any later one that changes nothing, keep them.
@@ -148,7 +150,7 @@ describe("a project whose repository changes", () => {
       expect(yield* kept).toEqual(both);
 
       yield* start({ repo: "schnau/new" }, none);
-      expect(yield* kept).toEqual([{ project: "other", n: 5 }]);
+      expect(yield* kept).toEqual([{ project: "other", n: 6 }]);
 
       yield* fill("app");
       yield* start({ repo: "schnau/new" }, none);
@@ -156,7 +158,7 @@ describe("a project whose repository changes", () => {
 
       // Back again, the first repository's numbers are others than the second's.
       yield* start({ repo: "schnau/app" }, none);
-      expect(yield* kept).toEqual([{ project: "other", n: 5 }]);
+      expect(yield* kept).toEqual([{ project: "other", n: 6 }]);
     }).pipe(Effect.provide(sqlite)),
   );
 
@@ -170,7 +172,7 @@ describe("a project whose repository changes", () => {
         Effect.map(Projects.Projects, (projects) => projects.get("app")?.earlier),
       );
 
-      expect(yield* kept).toEqual([{ project: "app", n: 5 }]);
+      expect(yield* kept).toEqual([{ project: "app", n: 6 }]);
       expect(earlier).toEqual([]);
 
       yield* start({ repo: "schnau/again", down: true }, none);

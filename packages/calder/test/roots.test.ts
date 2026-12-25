@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
 import { mkdirSync, mkdtempSync, readdirSync, realpathSync, symlinkSync } from "node:fs";
@@ -35,11 +36,10 @@ const kept = (
 
     for (const name of names)
       symlinkSync(path(name), join(stateDir, "gcroots", basename(path(name))));
-    yield* Outputs.sweep(
-      stateDir,
-      (_project, branch) => Effect.succeed(!deleted.includes(branch)),
-      now,
-    ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noProcesses));
+    const branches = ["main", "old-main", "topic"].filter((branch) => !deleted.includes(branch));
+    yield* Outputs.sweep(stateDir, () => Effect.succeed(new Set(branches)), now).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noProcesses),
+    );
 
     return names.filter((name) =>
       readdirSync(join(stateDir, "gcroots")).includes(basename(path(name))),
@@ -189,6 +189,77 @@ describe("outputs with a limit", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.live("hold for other branches also once main's own runs are pruned", () =>
+    Effect.gen(function* () {
+      yield* ran("p-1", 1, { app: "taken" }, { pr: 7 });
+      yield* ran("p-2", 2, { app: "taken" }, { keep: 7 });
+      yield* reuses("p-2", "taken");
+      yield* ran("p-3", 90, { other: "other" }, { pr: 9 });
+      yield* prune(30, 95 * day);
+      yield* kept([], 95 * day);
+      yield* ran("p-4", 100, { app: "older" }, { branch: "topic" });
+      yield* ran("p-5", 101, { app: "newer" }, { branch: "topic" });
+      expect(yield* kept(["older", "newer"], 200 * day)).toEqual(["newer"]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.live("stay on a branch that nobody could ask for, or that came after its forge answered", () =>
+    Effect.gen(function* () {
+      const tomorrow = Date.now() / day + 1;
+      yield* ran("p-1", 1, { app: "main" }, { keep: 0 });
+      yield* ran("p-2", 2, { app: "gone" }, { branch: "gone" });
+      yield* ran("p-3", tomorrow, { app: "new" }, { branch: "new" });
+      const stateDir = mkdtempSync(join(tmpdir(), "calder-roots-"));
+      mkdirSync(join(stateDir, "gcroots"));
+      const names = ["main", "gone", "new"];
+
+      for (const name of names)
+        symlinkSync(path(name), join(stateDir, "gcroots", basename(path(name))));
+
+      const left = (branches: ReadonlySet<string> | null) =>
+        Effect.gen(function* () {
+          const asked: Array<string> = [];
+
+          yield* Outputs.sweep(
+            stateDir,
+            (project) =>
+              // A step that settles meanwhile needn't wait for the forge.
+              Outputs.rooting.withPermits(1)(Effect.sync(() => (asked.push(project), branches))),
+            (tomorrow + 100) * day,
+          ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noProcesses));
+          expect(asked).toEqual(["p"]);
+
+          return names.filter((name) =>
+            readdirSync(join(stateDir, "gcroots")).includes(basename(path(name))),
+          );
+        });
+
+      expect(yield* left(null)).toEqual(names);
+      expect(yield* left(new Set())).toEqual(names);
+      expect(yield* left(new Set(["main"]))).toEqual(["main", "new"]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.live("count for a sweep as long as it looks, since the prune waits for it", () =>
+    Effect.gen(function* () {
+      yield* ran("p-1", 1, { app: "old" });
+      yield* ran("p-2", 90, { app: "new" });
+
+      const pruning = yield* Outputs.rooting.withPermits(1000)(
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkChild(prune(30, 95 * day));
+          yield* Effect.sleep("100 millis");
+          expect(yield* Rows.loadSteps("p-1")).toHaveLength(1);
+
+          return fiber;
+        }),
+      );
+
+      yield* Fiber.join(pruning);
+      expect(yield* Rows.loadSteps("p-1")).toEqual([]);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.live("follow what the newest run said, also after an older one runs again", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -264,7 +335,7 @@ describe("output roots", () => {
       for (const name of ["screenshots", "dist", "log", "pruned"])
         symlinkSync(path(name), join(stateDir, "gcroots", basename(path(name))));
 
-      yield* Outputs.sweep(stateDir, () => Effect.succeed(true)).pipe(
+      yield* Outputs.sweep(stateDir, () => Effect.succeed(null)).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noProcesses),
       );
       expect(readdirSync(join(stateDir, "gcroots")).toSorted()).toEqual([

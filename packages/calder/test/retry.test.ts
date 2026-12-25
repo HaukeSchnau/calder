@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { vi } from "vite-plus/test";
 import { thinNext } from "#/controller/Db.ts";
+import * as Outputs from "#/controller/Outputs.ts";
 import { retryable, RunsCore } from "#/controller/Runs.ts";
 import * as Workflow from "#/controller/Workflow.ts";
 import type { JobResult, PlannedStep } from "#/Protocol.ts";
@@ -689,6 +690,53 @@ describe("a rerun in place of a step that reads a build", () => {
       expect(status).toBe("passed");
       expect(jobs).toEqual(["package", "publish", ...(again ? ["package"] : []), "publish"]);
     }),
+  );
+
+  it.live(
+    "reopens a run between two looks of the output sweep, and roots what it keeps again",
+    () =>
+      Effect.gen(function* () {
+        const stateDir = mkdtempSync(join(tmpdir(), "calder-rerun-"));
+        let deploys = 0;
+        const packaged = task("package");
+
+        const { status, jobs, commands } = yield* drive({
+          // The deploy doesn't read the package.
+          steps: [
+            { ...packaged, task: { ...packaged.task!, outputs: ["release"] } },
+            task("deploy"),
+          ],
+          stateDir,
+          result: (s) =>
+            s === "package"
+              ? { _tag: "Passed", value: null, outputs: { release: held }, key: null }
+              : deploys++ === 0
+                ? failed
+                : undefined,
+          meanwhile: Effect.gen(function* () {
+            yield* until(runOf, (r) => r.status === "failed");
+
+            const again = yield* Outputs.rooting.withPermits(1000)(
+              Effect.gen(function* () {
+                const fiber = yield* Effect.forkChild(rerun);
+                yield* Effect.sleep("200 millis");
+                expect((yield* runOf).status).toBe("failed");
+
+                return fiber;
+              }),
+            );
+
+            yield* Fiber.join(again);
+            yield* until(runOf, (r) => r.status !== "running" && r.retries === 1);
+          }),
+        });
+
+        expect(status).toBe("passed");
+        expect(jobs.filter((j) => j === "package")).toHaveLength(1);
+        // Once as the package passed, and again for the reopened run. No command here makes the link.
+        const root = join(stateDir, "gcroots", basename(held));
+        expect(realises(commands, held).filter((c) => c.includes(root))).toHaveLength(2);
+      }),
   );
 
   it.live("takes all outputs of a task that runs again from the same run of it", () =>

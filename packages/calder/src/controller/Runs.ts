@@ -709,12 +709,17 @@ export const layerCore = Layer.effectContext(
       sql<{ id: string }>`select id from runs where ${sql.in("status", activeStatuses)}`,
     );
 
-    // A while after the first prune (Db `retention`), whose cold reads take the disk. A mirror without a branch at all
-    // is one that isn't there yet.
-    yield* Outputs.sweep(config.stateDir, (project, branch) =>
-      Effect.map(
-        mirror.branches(project),
-        (branches) => branches === null || branches.size === 0 || branches.has(branch),
+    // A while after the first prune (Db `retention`), whose cold reads take the disk. The mirror alone may lack a branch
+    // that exists, since a run whose commit it has fetches nothing.
+    yield* Outputs.sweep(config.stateDir, (project) =>
+      mirror.fetch(project).pipe(
+        Effect.andThen(mirror.branches(project)),
+        Effect.catchCause((cause) =>
+          Effect.logWarning(
+            `could not fetch ${project}, so every branch it had keeps its newest outputs`,
+            cause,
+          ).pipe(Effect.as(null)),
+        ),
       ),
     ).pipe(
       Effect.provideService(SqlClient.SqlClient, sql),
@@ -6436,7 +6441,7 @@ export const layerCore = Layer.effectContext(
         // An attempt whose row ended still reports it, such as its tests; that would land after the reset.
         yield* options.settled?.(names) ?? Effect.void;
 
-        const reset = yield* db(
+        const reopen = db(
           sql.withTransaction(
             Effect.gen(function* () {
               const rows = (yield* Rows.loadSteps(runId)).filter(
@@ -6486,7 +6491,25 @@ export const layerCore = Layer.effectContext(
           ),
         );
 
+        // The output sweep lets go by when a run ended, which it reads long before it removes the roots.
+        const reset = yield* Outputs.rooting.withPermits(1)(reopen);
+
         if (reset.length === 0) return [];
+
+        // What the run keeps is its own again, though the sweep may have let go of it since the run ended.
+        for (const r of ended)
+          if (Rows.succeeded(r.status) && !names.includes(r.name))
+            for (const path of Object.values(
+              JSON.parse(r.outputs ?? "{}") as Record<string, string>,
+            ))
+              if (existsSync(path))
+                yield* Outputs.root(config.stateDir, path).pipe(
+                  Effect.provideService(Exec.SpawnerTag, spawner),
+                  Effect.catch((e) =>
+                    Effect.logWarning(`could not keep ${path} from the garbage collector`, e),
+                  ),
+                );
+
         // A batch evaluation that ended gave what it could; a build that still lacks its derivation evaluates again.
         const evaluated = evaluations.get(runId);
 

@@ -211,7 +211,10 @@ export const make = <R = never, const O extends { readonly [name: string]: strin
         : { count: options.shards.count, split: options.shards.split },
     outputs: options.outputs ?? {},
     keepOutputs:
-      options.keepOutputs === undefined ? undefined : Duration.toMillis(options.keepOutputs),
+      // Forever is what they have without a limit, and JSON has no word for it.
+      options.keepOutputs === undefined || Duration.toMillis(options.keepOutputs) === Infinity
+        ? undefined
+        : Duration.toMillis(options.keepOutputs),
     value: options.value,
     secrets: options.secrets ?? {},
     env: options.env ?? {},

@@ -1,6 +1,7 @@
 import { cmd, Event, Files, Flake, Calder, On, Report, Secret, Step, Task } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
 import { Alchemy, Pnpm } from "@calder-ci/std";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as PlatformError from "effect/PlatformError";
@@ -208,7 +209,7 @@ describe("resolve", () => {
 
   it.effect("a task's keepOutputs reaches the controller in ms, without changing its key", () =>
     Effect.gen(function* () {
-      const app_ = (keepOutputs?: "7 days") =>
+      const app_ = (keepOutputs?: Duration.Input) =>
         Task.make("package", {
           run: cmd`package`,
           outputs: { release: "release" },
@@ -220,6 +221,7 @@ describe("resolve", () => {
       expect(plain).not.toHaveProperty("keepOutputs");
       expect(limited.keepOutputs).toBe(7 * 86_400_000);
       expect(limited.keyBase).toBe(plain.keyBase);
+      expect(task(yield* plan(app, [app_(Duration.infinity)]), "package")).toEqual(plain);
     }),
   );
 
