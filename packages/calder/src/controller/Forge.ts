@@ -119,8 +119,8 @@ export class Pulls extends Context.Service<
     ) => Effect.Effect<string>;
     /**
      * Merges an open pull request that contains its base, with a merge commit, if its head is still `pull.sha`.
-     * False when it or its base changed meanwhile, so that the caller looks again. Fails with why it was
-     * refused, for people.
+     * False when it or its base changed meanwhile, or the forge doesn't have the head's statuses yet, so that
+     * the caller looks again. Fails with why it was refused, for people.
      */
     readonly land: (repo: Repo, pull: Pull) => Effect.Effect<boolean, string>;
     /**

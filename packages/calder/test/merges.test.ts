@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
@@ -18,6 +19,7 @@ import { layer as merges, Merges } from "#/controller/Merges.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import type { JobResult } from "#/Protocol.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
+import * as Statuses from "#/controller/Statuses.ts";
 import { Runs } from "#/controller/Workflow.ts";
 import { config } from "./config.ts";
 import * as forge from "./forge.ts";
@@ -70,6 +72,8 @@ const setup = (
     readonly baseDies?: boolean;
     /** Gitea refuses every merge with this message. */
     readonly mergeRefused?: string;
+    /** Gitea takes statuses once this completes, and refuses to merge #1 without its head's `calder` success. */
+    readonly statusesTaken?: Deferred.Deferred<void>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -91,6 +95,8 @@ const setup = (
     }
 
     const state = { base: "main-sha", heads: {} as Record<number, string> };
+    /** The commits whose run Gitea knows passed. */
+    const green = new Set<string>();
     let built = 0;
     /** The runs Calder reran in place. */
     const reran: Array<string> = [];
@@ -298,7 +304,9 @@ const setup = (
             audit: unused,
             local: (_claim, effect) => effect,
           }),
-          forge.gitea({
+          forge.giteaWith(
+            Statuses.layer.pipe(Layer.provide(Layer.succeed(SqlClient.SqlClient)(sql))),
+          )({
             pull: (_repo, pr) =>
               Effect.succeed({
                 number: pr,
@@ -318,13 +326,23 @@ const setup = (
 
                     return state.base;
                   }),
-            mergePull: (_repo, pr) =>
-              options.mergeRefused === undefined
-                ? Effect.sync(() => void merged.push(pr))
-                : Effect.fail(options.mergeRefused),
+            mergePull: (_repo, pr, sha) =>
+              Effect.suspend(() => {
+                if (options.statusesTaken !== undefined && pr === 1 && !green.has(sha))
+                  return Effect.fail(
+                    "not ready to merge: Not all required status checks successful",
+                  );
+
+                return options.mergeRefused === undefined
+                  ? Effect.sync(() => void merged.push(pr))
+                  : Effect.fail(options.mergeRefused);
+              }),
             comment: (_repo, pr, body) =>
               Effect.sync(() => comments.push(`#${pr}: ${body}`)).pipe(Effect.as(1)),
-            status: unused,
+            status: (_repo, sha, status) =>
+              Effect.map(Deferred.await(options.statusesTaken!), () => {
+                if (status.context === "calder" && status.state === "success") green.add(sha);
+              }),
             repos: unused,
             hasFile: unused,
             repo: unused,
@@ -498,6 +516,98 @@ describe("the merge queue", () => {
       expect(yield* sql`select status, message from merges`).toEqual([
         { status: "failed", message: "Gitea refused the merge: not allowed" },
       ]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
+  /** #1's run passed `ago` ms ago; the queue looks before Gitea took its result, and again once it has. */
+  const beforeResult = ({ mergeRefused, ago = 0 }: { mergeRefused?: string; ago?: number } = {}) =>
+    Effect.gen(function* () {
+      const statusesTaken = yield* Deferred.make<void>();
+
+      const { sql, merged, comments, layer } = yield* setup({
+        statusesTaken,
+        ...(mergeRefused === undefined ? {} : { mergeRefused }),
+      });
+
+      yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+      yield* sql`update runs set pr = 1`;
+      yield* sql`insert into statuses (repo, sha, context, state, description, target_url, created_at, due_at)
+        values ('o/app', 'sha-1', 'calder/test', 'success', 'passed', 'http://calder.test', ${Date.now() - ago}, 0),
+          ('o/app', 'sha-1', 'calder', 'success', 'passed', 'http://calder.test', ${Date.now() - ago}, 0)`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at) values ('app', 1, 'main', 'waiting', null, 1)`;
+
+      return yield* Effect.gen(function* () {
+        const queue = yield* Merges;
+        yield* TestClock.adjust("1 second");
+        const early = { request: (yield* queue.list("app"))[0], comments: [...comments] };
+
+        yield* Deferred.succeed(statusesTaken, undefined);
+        yield* TestClock.adjust("30 seconds");
+
+        return { early, request: (yield* queue.list("app"))[0], merged, comments };
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(sqlite));
+
+  it.effect("merges a green pull request only once Gitea has its run's result", () =>
+    Effect.gen(function* () {
+      const { early, request, merged, comments } = yield* beforeResult();
+      expect(early).toEqual({
+        request: expect.objectContaining({ status: "waiting", message: null }),
+        comments: [],
+      });
+      expect(request).toMatchObject({ status: "merged" });
+      expect(merged).toEqual([1]);
+      expect(comments).toEqual([]);
+    }),
+  );
+
+  it.effect("ends a request Gitea refuses for another reason once it has the run's result", () =>
+    Effect.gen(function* () {
+      const why = "not ready to merge: Does not have enough approvals";
+      const { early, request, merged, comments } = yield* beforeResult({ mergeRefused: why });
+      expect(early.comments).toEqual([]);
+      expect(request).toMatchObject({
+        status: "failed",
+        message: `Gitea refused the merge: ${why}`,
+      });
+      expect(merged).toEqual([]);
+      expect(comments).toEqual([`#1: Calder didn't merge this: Gitea refused the merge: ${why}`]);
+    }),
+  );
+
+  it.effect("waits ten minutes for Gitea to take a result, then says what Gitea refuses", () =>
+    Effect.gen(function* () {
+      const { early } = yield* beforeResult({ ago: 10 * 60_000 });
+      expect(early.request).toMatchObject({
+        status: "failed",
+        message:
+          "Gitea refused the merge: not ready to merge: Not all required status checks successful",
+      });
+    }),
+  );
+
+  it.effect("keeps the base for an updated pull request while Gitea lacks its result", () =>
+    Effect.gen(function* () {
+      const statusesTaken = yield* Deferred.make<void>();
+      const { sql, merged, layer } = yield* setup({ statusesTaken });
+      yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+      yield* insertRun("app-2", { at: 2, status: "passed", sha: "sha-2" });
+      yield* sql`update runs set pr = substr(id, 5)`;
+      yield* sql`insert into statuses (repo, sha, context, state, description, target_url, created_at, due_at)
+        values ('o/app', 'sha-1', 'calder', 'success', 'passed', 'http://calder.test', ${Date.now()}, 0)`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at)
+        values ('app', 1, 'main', 'updating', null, 1), ('app', 2, 'main', 'waiting', null, 2)`;
+
+      yield* Effect.gen(function* () {
+        const queue = yield* Merges;
+        yield* TestClock.adjust("1 second");
+        expect(merged).toEqual([]);
+        expect((yield* queue.queue("app"))[0]?.hold).toMatchObject({ _tag: "Update", pr: 1 });
+
+        yield* Deferred.succeed(statusesTaken, undefined);
+        yield* TestClock.adjust("30 seconds");
+        expect(merged).toEqual([1, 2]);
+      }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(sqlite)),
   );
 
