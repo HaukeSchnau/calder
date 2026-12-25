@@ -1,3 +1,4 @@
+import type { Domain } from "@calder-ci/api";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -41,21 +42,17 @@ const records = Effect.gen(function* () {
 describe("a pull request's plan", () => {
   it.live("keeps a passing result for the merge queue when every rule was filtered out", () =>
     Effect.gen(function* () {
-      for (const event of [
-        pullRequest(false),
-        { _tag: "Check", ref: "calder/check/train-main", base: "main" } as const,
-      ]) {
-        const { status, statuses } = yield* drive({
-          steps: [],
-          event,
-          unplanned: true,
-          plan: { filtered: true },
-        });
+      const run = (event: Domain.Event) =>
+        drive({ steps: [], event, unplanned: true, plan: { filtered: true } });
 
-        expect(status).toBe("passed");
-        expect([...statuses.keys()]).toEqual(["calder"]);
-        expect(statuses.get("calder")).toMatch(/^success:/);
-      }
+      const { status, statuses } = yield* run(pullRequest(false));
+      expect(status).toBe("passed");
+      expect([...statuses.keys()]).toEqual(["calder"]);
+      expect(statuses.get("calder")).toMatch(/^success:/);
+
+      const train = yield* run({ _tag: "Check", ref: "calder/check/train-main", base: "main" });
+      expect(train.status).toBe("passed");
+      expect([...train.statuses.keys()]).toEqual([]);
     }),
   );
 

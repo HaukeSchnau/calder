@@ -735,6 +735,48 @@ describe("the merge queue", () => {
     }).pipe(Effect.provide(sqlite)),
   );
 
+  // A train's run posts no status, being a check, and its base may require `calder`. Gitea lets whoever may push
+  // to the base push the train there, so neither its commit's statuses nor its members' are waited for.
+  it.effect.each([
+    { said: "no status", on: ["sha-1", "sha-2"] },
+    { said: "statuses still on their way", on: ["sha-1", "sha-2", "train-1"] },
+  ])("lands a train whose commit has $said on a base that requires them", ({ on }) =>
+    Effect.gen(function* () {
+      const { sql, merged, comments, pushed, layer } = yield* setup({
+        contained: false,
+        // Gitea takes none, and refuses each merge it is asked for.
+        statusesTaken: yield* Deferred.make<void>(),
+        mergeRefused: "not ready to merge: Not all required status checks successful",
+      });
+
+      yield* insertRun("app-1", { at: 1, status: "passed", sha: "sha-1" });
+      yield* insertRun("app-2", { at: 2, status: "passed", sha: "sha-2" });
+      yield* sql`update runs set pr = substr(id, 5)`;
+      yield* sql`insert into merges (project, pr, base, status, message, requested_at)
+        values ('app', 1, 'main', 'waiting', null, 1), ('app', 2, 'main', 'waiting', null, 2)`;
+
+      for (const sha of on)
+        yield* sql`insert into statuses (repo, sha, context, state, description, target_url, created_at, due_at)
+          values ('o/app', ${sha}, 'calder', 'success', 'passed', 'http://calder.test', ${Date.now()}, 0)`;
+
+      const requests = yield* Effect.gen(function* () {
+        const queue = yield* Merges;
+        yield* TestClock.adjust("1 second");
+        yield* sql`update runs set status = 'passed' where id = 'app-t1'`;
+        // The queue's next look lands it, and the one after says so.
+        yield* TestClock.adjust("30 seconds");
+        expect(pushed.at(-1)).toBe("train-1 refs/heads/main");
+        yield* TestClock.adjust("30 seconds");
+
+        return yield* queue.list("app");
+      }).pipe(Effect.provide(layer));
+
+      expect(requests.map((r) => r.status)).toEqual(["merged", "merged"]);
+      expect(merged).toEqual([]);
+      expect(comments.filter((c) => c.includes("didn't merge"))).toEqual([]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
   it.effect("says which update holds the base, and what its run waits for", () =>
     Effect.gen(function* () {
       const { sql, layer } = yield* setup({ contained: false });

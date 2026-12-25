@@ -634,7 +634,7 @@ The controller logs each run it doesn't trust.
 `On.pullRequest({ notInto: "main" }, [release])` leaves `release` out of pull requests, checks and merge
 trains into `main`, such as when production runs another branch. A step omitted from the plan has no
 commit status, so keep it out of branch protection's required checks. If that omits every step,
-the run still reports success as `calder`. No rule filters by changed files: a step whose key or derivation is
+a pull request's run still reports success as `calder`. No rule filters by changed files: a step whose key or derivation is
 unchanged is reused anyway, and a list of paths misses some of what the step depends on.
 
 `On.preview` rules run next to the pull-request rules, but only for pull requests from a branch of the
@@ -658,6 +658,8 @@ Each step of a run sets its own commit status, `calder/<step>`, and the run sets
 fails as soon as a step fails or dies, since the run can no longer pass, while its other steps run on: it reads
 `failed: lint; 3 steps left` and then `failed: lint` once the run ended. A skipped step doesn't fail it. A rerun
 sets it back to pending, unless a step it doesn't run again still failed, and to success once the run passes. A run a newer one superseded doesn't fail it early.
+A `calder check` and a train of the merge queue set none, so neither changes what a pull request's own run said of
+the same commit; that run reuses their results and sets its statuses itself.
 
 Gitea doesn't send a webhook again that the controller missed, such as while a host switch restarted it.
 30 s after it starts and every 5 minutes, the controller catches up. Each default branch head and open
