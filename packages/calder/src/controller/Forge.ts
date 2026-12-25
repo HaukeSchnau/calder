@@ -83,6 +83,8 @@ export interface PullHead {
 export interface Pull extends PullHead {
   readonly title: string;
   readonly state: "open" | "closed" | "merged";
+  /** Its author marked it as not ready to merge, which Gitea does by its title. Tangled has no drafts. */
+  readonly draft: boolean;
 }
 
 /** A pull request's closing, merged or not, at `closedAt` in milliseconds. */

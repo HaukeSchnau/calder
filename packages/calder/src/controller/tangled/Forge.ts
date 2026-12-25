@@ -35,6 +35,7 @@ export const pullOf = (
     number: ticket.number,
     title: ticket.title,
     state: ticket.state === "completed" ? "merged" : ticket.state,
+    draft: false,
     base: ticket.targetBranch,
     head: own && tip !== undefined ? round.source.branch : `refs/pull/${ticket.number}/head`,
     sha: tip ?? round.head,

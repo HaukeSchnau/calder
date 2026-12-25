@@ -953,6 +953,7 @@ calder merge <project> <pr>            # merges the pull request once its run on
                                      # it was dropped because main conflicts with it, in which files; one it
                                      # queues again it had refused or set aside says why it had; it ends
                                      # by saying to watch the pull request, which hears the rest
+calder merge --cancel <project> <pr>   # takes the pull request out of the merge queue; its own run goes on
 calder merge <project>                 # lists the merge queue: each base, what holds it, its requests in order
 calder cancel <run>                    # run ids look like studienbuch-12
 calder audit <project>                 # checks the footprint records the default branch head's plan would take
@@ -1180,7 +1181,7 @@ use `https://ci.schnau.dev` on the Tailnet (`$CALDER_URL`).
 
 ### The operator token
 
-`calder merge`, `check`, `trigger`, `rerun`, `cancel` and `audit` carry the operator token. The controller reads its
+`calder merge` (also with `--cancel`), `check`, `trigger`, `rerun`, `cancel` and `audit` carry the operator token. The controller reads its
 own from the file `operator.tokenFile` names, and the CLI from `$CALDER_OPERATOR_TOKEN_FILE`, else
 `~/.config/calder/token`, anew for each call. In the app the sign-in stands for it. `operator.calls` says what
 becomes of a call on `listen` without it, or with another one:
@@ -1366,7 +1367,10 @@ conflicts with is dropped: `calder merge` lists it as `dropped`, with the files,
 request says so. A push to it queues it again. Asked to merge it again at the same head, Calder checks the
 conflict anew and keeps it dropped while the base still conflicts in one of those files. A merge Gitea refuses
 ends the request with a comment. So does a change of the pull request's base, which whoever opened it may make
-without write access: Calder merges only into the base it had when the merge was requested. `calder merge` on a
+without write access: Calder merges only into the base it had when the merge was requested. And so does a pull
+request that becomes a draft, which `calder merge` also refuses to queue. `calder merge --cancel` takes a request
+back: the pull request's own run goes on, a train that has it is made again without it, and one that landed
+already is refused. `calder merge` on a
 pull request Calder dropped, set aside or refused queues
 it again and first says what Calder said then; asked again for one that waits, it keeps its place and what
 Calder said of it. A pull request from a fork is refused at once. How a request ends reaches its pull request:

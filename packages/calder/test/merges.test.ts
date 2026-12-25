@@ -53,6 +53,8 @@ const setup = (
     readonly branchRefused?: { readonly movedTo?: string };
     /** What a generate job answers: each update's merge then builds its first output with it. */
     readonly generate?: JobResult;
+    /** Happens while Calder makes a merge or a train. */
+    readonly whileMerging?: Effect.Effect<void>;
     /** Happens while a merge job runs. */
     readonly whileJob?: Effect.Effect<void>;
     /** Pull request #1's head moves to this while Calder merges the base into it. */
@@ -199,6 +201,7 @@ const setup = (
             merge: (_project, ours, _theirs, _message, { generated: attr, build }) =>
               Effect.gen(function* () {
                 generated.push(attr);
+                yield* options.whileMerging ?? Effect.void;
 
                 if (options.movedWhileMerging !== undefined)
                   state.heads[1] = options.movedWhileMerging;
@@ -220,7 +223,7 @@ const setup = (
             conflicts: () => Effect.sync(() => options.conflictsNow?.files ?? null),
             // Train n's merge of its i-th member is train-n.i, and of its last train-n.
             train: (_project, base, heads, { generated: attr }, start = base) =>
-              Effect.sync(() => {
+              Effect.map(options.whileMerging ?? Effect.void, () => {
                 generated.push(attr);
                 const sha = `train-${++built}`;
 
@@ -314,6 +317,7 @@ const setup = (
                 base: (options.retargeted ?? []).includes(pr) ? "release" : "main",
                 fork: (options.forks ?? []).includes(pr),
                 offered: !(options.unoffered ?? []).includes(pr),
+                draft: false,
               }),
             head: () =>
               options.baseDies === true
@@ -1386,6 +1390,45 @@ describe("the merge queue", () => {
         ]);
         expect(branches).toEqual(["update-sha-1 refs/heads/pr-1 from sha-1"]);
       }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("says nothing more of a request that was taken back while its merge conflicted", () =>
+    Effect.gen(function* () {
+      // One is updated alone, two go in a train that merges neither.
+      for (const count of [1, 2]) {
+        const queue: { asks?: Merges["Service"] } = {};
+        const prs = [1, 2].slice(0, count);
+
+        const { sql, comments, generated, layer } = yield* setup({
+          contained: false,
+          conflicts: prs,
+          updateConflicts: prs,
+          whileMerging: Effect.suspend(() =>
+            Effect.forEach(prs, (pr) => queue.asks!.cancel("app", pr), { discard: true }),
+          ).pipe(Effect.orDie),
+        });
+
+        yield* sql`delete from runs`;
+        yield* sql`delete from run_plans`;
+        yield* sql`delete from merges`;
+
+        for (const pr of prs) {
+          yield* insertRun(`app-${pr}`, { at: pr, status: "passed", sha: `sha-${pr}` });
+          yield* sql`insert into merges (project, pr, base, status, message, requested_at)
+            values ('app', ${pr}, 'main', 'waiting', null, ${pr})`;
+        }
+
+        yield* sql`update runs set pr = substr(id, 5)`;
+        yield* Effect.gen(function* () {
+          queue.asks = yield* Merges;
+          yield* TestClock.adjust("31 seconds");
+        }).pipe(Effect.provide(layer));
+        expect(comments).toEqual(
+          prs.map((pr) => expect.stringContaining(`#${pr}: This is out of`)),
+        );
+        expect(generated).toHaveLength(1);
+      }
+    }).pipe(Effect.provide(sqlite)),
   );
 
   it.effect("says which output it builds for which update, and for how long already", () =>

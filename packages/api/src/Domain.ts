@@ -92,7 +92,16 @@ export type Commit = typeof Commit.Type;
 export const MergeRequest = Schema.Struct({
   project: Schema.String,
   pr: Schema.Number,
-  status: Schema.Literals(["waiting", "updating", "dropped", "merged", "failed", "closed"]),
+  status: Schema.Literals([
+    "waiting",
+    "updating",
+    "dropped",
+    "merged",
+    "failed",
+    "closed",
+    /** Taken back with `calder merge --cancel`. */
+    "cancelled",
+  ]),
   message: Schema.NullOr(Schema.String),
   requestedAt: Schema.Number,
 });

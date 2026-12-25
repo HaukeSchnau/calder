@@ -406,6 +406,8 @@ const Handlers = UiRpcs.toLayer(
       audit: () => Effect.succeed([]),
       check: () => Effect.fail(Refused.make({ reason: "the mock has no working copies to check" })),
       merge: () => Effect.fail(Refused.make({ reason: "the mock has no pull requests to merge" })),
+      cancelMerge: () =>
+        Effect.fail(Refused.make({ reason: "the mock has no pull requests to merge" })),
       merges: () => Effect.succeed([]),
       mergeQueue: () => Effect.succeed([]),
       cancel: ({ runId }) =>
