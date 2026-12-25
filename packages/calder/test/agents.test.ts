@@ -4,6 +4,7 @@ import * as Deferred from "effect/Deferred";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Scheduler from "effect/Scheduler";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Agents from "#/controller/Agents.ts";
@@ -3726,6 +3727,58 @@ describe("an agent with memory", () => {
         yield* later("5 minutes");
         expect(last.pollUnsafe()).toBeDefined();
         expect(yield* Fiber.join(last)).toBe(-2);
+      }),
+    );
+
+    it.effect("starts when it gets its place during its own first look at the queue", () =>
+      Effect.gen(function* () {
+        const lost: Array<number> = [];
+
+        // Effect lets other fibers run once one did so many operations. One of these budgets ends just as the place is given.
+        for (let budget = 12; budget <= 60; budget++) {
+          const { agents, job, started } = yield* setup;
+          let writes = 0;
+          let written = false;
+
+          // As above, but the write asks each turn whether it is done: a Deferred would resume the job's look at once,
+          // before its place is given. The hold stays, or its end would give the job its place.
+          yield* Effect.forkChild(
+            Effect.scoped(
+              agents
+                .hold("tasks", 12 * GiB, {
+                  label: "hold",
+                  onWaiting: () =>
+                    writes++ === 0
+                      ? Effect.void
+                      : Effect.yieldNow.pipe(
+                          Effect.repeat({ until: () => written }),
+                          Effect.asVoid,
+                        ),
+                })
+                .pipe(Effect.andThen(Effect.never)),
+            ),
+          );
+
+          yield* ticks;
+          yield* agents.stop("busy");
+          yield* job("last", 1);
+          expect(writes).toBe(2);
+
+          const freed = yield* Effect.forkChild(
+            Effect.suspend(() => {
+              written = true;
+
+              return agents.exited(auth("tasks"), "busy", 0);
+            }).pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, budget)),
+          );
+
+          yield* Fiber.join(freed);
+          yield* ticks;
+
+          if (!started().includes("last")) lost.push(budget);
+        }
+
+        expect(lost).toEqual([]);
       }),
     );
 

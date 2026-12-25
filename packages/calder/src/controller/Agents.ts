@@ -1832,7 +1832,8 @@ export const make = (
 
       // The agent hears of it from the job's own fiber, once it is journaled (`start`).
       placed.set(waiter.job.id, p);
-      yield* Deferred.succeed(waiter.placed, p);
+      // In one step with it, or the job's own look at the queue could take it for stopped (`run`).
+      Deferred.doneUnsafe(waiter.placed, Effect.succeed(p));
     }
 
     // A job that still waits stops the background evaluations of an agent that would take it without them.
