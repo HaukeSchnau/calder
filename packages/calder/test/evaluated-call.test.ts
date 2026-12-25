@@ -17,7 +17,7 @@ import { handlers, Reported } from "#/controller/WorkerServer.ts";
 import { type EvaluatedBuilds, type Job, type Pool, WorkerRpcs } from "#/Protocol.ts";
 import { config } from "./config.ts";
 import * as forge from "./forge.ts";
-import { noEstimates, noHosts } from "./drive.ts";
+import { noEstimates, noHosts, noMirror } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -50,6 +50,7 @@ const call = (spec: Partial<Extract<Job, { _tag: "Step" }>>, builds: EvaluatedBu
       Layer.succeed(Cache)({} as unknown as Cache["Service"]),
       Layer.succeed(Comments)({} as unknown as Comments["Service"]),
       noHosts,
+      noMirror,
       noEstimates,
       Layer.succeed(Reported)({
         reported: (runId, reported, pool) =>

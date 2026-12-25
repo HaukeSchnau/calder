@@ -223,7 +223,7 @@ export const awaitReadiness = Effect.fn("Release.awaitReadiness")(function* (
  * older run gives way to a newer one), fails when a host can't be reached, none runs the app or one's
  * system has no release (`releases` per system; a single path is the controller's system's),
  * preflights every host, puts each release a host needs in the binary cache for hosts other than the controller's,
- * checks once that the branch still points at this revision, and hands every host the release at once
+ * checks once that this revision is still the one to deploy (`Git.head`), and hands every host the release at once
  * with the lease's fencing token.
  *
  * A host queues the release and updates in the background, so the promotion then reads each host's
@@ -235,7 +235,7 @@ export const awaitReadiness = Effect.fn("Release.awaitReadiness")(function* (
  * checked only when every host activated.
  *
  * A host that refuses the release only for its topology is waiting for infra's lock bump, so the
- * promotion asks again every 30 seconds for an hour, until a newer push supersedes it.
+ * promotion asks again every 30 seconds for an hour, until a newer run is ready to promote instead.
  */
 export const promote = Effect.fn("Release.promote")(function* (
   releases: StorePath | Releases,

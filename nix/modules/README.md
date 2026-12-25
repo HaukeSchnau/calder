@@ -5,7 +5,7 @@ files, slot counts and ids, go in the modules' options; nothing in them names a 
 
 | Output                       | Option                        | Runs                                                                                                                                                                                                                     |
 | ---------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `nixosModules.controller`    | `services.calder.controller`  | The controller (`calder.service`), its worker template units `calder-job-<pool>@`, their users, polkit rule and state under `/var/lib/calder`; with `retention.enable`, the daily workspace retention                    |
+| `nixosModules.controller`    | `services.calder.controller`  | The controller (`calder.service`), its worker template units `calder-job-<pool>@`, their users, polkit rule and state under `/var/lib/calder`; with `retention.enable`, the hourly workspace retention                   |
 | `nixosModules.agent`         | `services.calder.agent`       | An agent (`calder agent --units`) that starts each job in this host's `calder-job-<pool>@` unit, sandboxed like the controller's, with a daily retention per pool, and with `deploys` switches this host for Deploy.host |
 | `nixosModules.switch`        | `services.calder.switch`      | `calder-switch <system>`, which a deploying agent passes as `--switch`; the agent module imports it                                                                                                                      |
 | `nixosModules.rollbackDrill` |                               | A unit that fails, for a drill system whose deploy must go back                                                                                                                                                          |
@@ -62,7 +62,7 @@ them alone. `operator.calls = "log"` only writes a line per call without it, whi
 Workers take a shared lease (`flock --shared /run/lock/calder-workspaces.lock`) while retention is
 on. Retention removes generated slots and dependency snapshots unused for seven days, by their
 modification time, which the worker sets whenever a job opens a slot. It takes the exclusive lease
-without waiting and skips while workers are busy.
+without waiting and skips while workers are busy, so it tries every hour.
 
 ## Agents follow the controller
 
@@ -71,7 +71,8 @@ agent's SDK. The controller writes `agentsDir/agents.json`, the store paths of `
 system, when it starts; serve it at the URL agents' `agentsUrl` names, and publish those paths to a
 binary cache agents substitute from. An agent starts through `calder-agent-follow run`, which
 fetches its platform's path, or starts `package` while it can't. Every 30 seconds
-`calder-agent-follow check` restarts the agent onto a new build once no job runs.
+`calder-agent-follow check` restarts the agent onto a new build once no job runs, which the controller sees to by
+giving it no new ones for a while.
 
 ## Agents and deploys
 

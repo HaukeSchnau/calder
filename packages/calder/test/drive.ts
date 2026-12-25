@@ -79,6 +79,11 @@ export const noReports: Layer.Layer<Reported> = Layer.succeed(Reported)({
 });
 
 /** Hosts nothing promotes or tries. */
+/** A mirror no call of the test asks. */
+export const noMirror: Layer.Layer<Mirror> = Layer.succeed(Mirror)(
+  {} as unknown as Mirror["Service"],
+);
+
 export const noHosts: Layer.Layer<Hosts> = Layer.succeed(Hosts)({
   promote: unused,
   applied: unused,
@@ -126,6 +131,10 @@ export interface Drive {
   readonly plans?: (job: Extract<Job, { _tag: "Plan" }>) => Effect.Effect<JobResult | undefined>;
   /** Whether a step's job started, as when an agent took it; one that didn't comes back with `result` unstarted. */
   readonly placed?: (step: string, job: Extract<Job, { _tag: "Step" }>) => boolean;
+  /** What a step's job asks for its place in the agents' queue, as it asks. */
+  readonly ranked?: (rank: Partial<Slots.Rank>) => void;
+  /** An agents' job that `placed` leaves waits until its placement takes it back, for good if it never does. */
+  readonly queues?: boolean;
   /** What happens as a step's job got its slot, before its worker starts, such as reading the step's row. */
   readonly before?: (step: string) => Effect.Effect<void, unknown, SqlClient.SqlClient>;
   /** Keeps reading the steps after the run ended until this holds, for work the run doesn't wait for. */
@@ -140,6 +149,8 @@ export interface Drive {
   readonly unplanned?: boolean;
   /** Fills the database before the workflow starts. */
   readonly seed?: Effect.Effect<void, unknown, SqlClient.SqlClient>;
+  /** `app-2` is from a controller that didn't note whether it was of the branch's head. */
+  readonly headUnknown?: boolean;
   /** Reads the database once the run's steps settled, returned as `read`. */
   readonly read?: Effect.Effect<unknown, unknown, SqlClient.SqlClient>;
   /** Changes `app-2`'s step rows before the workflow starts, such as to resume a step after a restart. */
@@ -330,6 +341,8 @@ export const drive = ({
   result = () => undefined,
   plans = () => Effect.undefined,
   placed = () => true,
+  ranked = () => {},
+  queues = false,
   before = () => Effect.void,
   settled = () => true,
   event = { _tag: "Push", branch: "main" },
@@ -337,6 +350,7 @@ export const drive = ({
   plan: extra = {},
   unplanned = false,
   seed = Effect.void,
+  headUnknown = false,
   read = Effect.void,
   resume = Effect.void,
   project: configured = {},
@@ -435,10 +449,10 @@ export const drive = ({
 
     const fork = untrusted || (event._tag === "PullRequest" && event.fork) ? 1 : 0;
     yield* sql`insert into runs (id, project, number, event, sha, branch, pr, commit_title, author, commit_time, trust, status, created_at,
-        started_at, trace_id, span_id, rerun_of, fork, reuse, app, shells)
+        started_at, trace_id, span_id, rerun_of, fork, reuse, app, shells, head)
       values ('app-2', 'app', ${number}, ${JSON.stringify(event)}, ${sha}, 'main', ${pr}, 'title', 'hauke', 2, ${trust}, ${unplanned ? "queued" : "running"},
         2, 2, 't', 's', ${rerunOf === undefined ? null : "app-1"}, ${fork}, ${unplanned ? null : plan.reuse}, ${unplanned ? null : plan.app},
-        ${unplanned ? null : JSON.stringify(Rows.shellsOf(plan))})`;
+        ${unplanned ? null : JSON.stringify(Rows.shellsOf(plan))}, ${headUnknown ? null : 1})`;
 
     if (!unplanned)
       yield* sql`insert into run_plans (run_id, plan, provenance)
@@ -456,6 +470,8 @@ export const drive = ({
     const applied: Array<ApplyJob> = [];
     /** The lines the hosts' reconcilers wrote into promotions' steps' logs, as `<run> <step>: <text>`. */
     const logs: Array<string> = [];
+    /** What the steps' own logs say. */
+    const lines: Array<string> = [];
     /** Every command Calder ran, with its arguments. */
     const commands: Array<ReadonlyArray<string>> = [];
 
@@ -643,7 +659,14 @@ export const drive = ({
     /** Every commit status Calder reported, in order, as `context: state: description`. */
     const history: Array<string> = [];
 
-    const main = { head: defaultBranch?.head ?? sha, ancestors: defaultBranch?.ancestors ?? [] };
+    const main = {
+      // Read as it is asked: a test may move it.
+      get head() {
+        return defaultBranch?.head ?? sha;
+      },
+      ancestors: defaultBranch?.ancestors ?? [],
+    };
+
     let unanswered = defaultBranch?.unanswered ?? 0;
 
     /** Whether the mirror fetched, which shows it the default branch's history. */
@@ -711,6 +734,7 @@ export const drive = ({
                   running: 0,
                   connected: true,
                   graced: false,
+                  switching: false,
                   build: "b",
                   compatibility,
                   current: true,
@@ -903,7 +927,7 @@ export const drive = ({
       }),
       Layer.succeed(Telemetry)({
         exportSpan: () => Effect.void,
-        log: () => Effect.void,
+        log: (record) => Effect.sync(() => void lines.push(record.text)),
         gauge: () => Effect.void,
         histogram: () => Effect.void,
         span: (_parent, _name, _attributes, effect) => effect,
@@ -1058,6 +1082,7 @@ export const drive = ({
               });
               prefers.set(job.step, options.prefer ?? []);
               ranks.push({ step: job.step, ...options.rank });
+              ranked(options.rank ?? {});
               workspaces.set(job.step, {
                 workspace: job.workspace,
                 workspaces: options.workspaces,
@@ -1093,6 +1118,16 @@ export const drive = ({
               );
 
               if (row !== undefined) yield* tookLease(job.run, Rows.spec(row)).pipe(Effect.orDie);
+            }
+
+            if (queues && job._tag === "Step" && options.agent === true && !placed(job.step, job)) {
+              yield* options.withdraw ?? Effect.never;
+
+              return {
+                result: { _tag: "Lost", message: "no agent had a free slot" },
+                usage: { cpuSeconds: null, memoryPeakBytes: null },
+                id: `job-${jobs.length}`,
+              };
             }
 
             if (job._tag === "Step") yield* work(job.step, options.onEvent, options.gate, job);
@@ -1213,6 +1248,7 @@ export const drive = ({
       jobs,
       applied,
       logs,
+      lines,
       handed,
       statuses,
       history,

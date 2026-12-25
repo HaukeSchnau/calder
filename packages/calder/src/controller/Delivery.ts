@@ -35,7 +35,8 @@ export const failure = (
 /**
  * The newest passed run of the default branch that deployed. A push runs the branch's whole pipeline. A
  * schedule or manual run, such as a nightly, may run only checks, and a closed pull request's run at the
- * merge only cleans up: they count when they deploy.
+ * merge only cleans up: they count when they deploy. A run passes also when its deploy gave way to a newer
+ * run's, which may have failed since: it counts for none.
  */
 export const deployedRun = (project: Project) =>
   Effect.gen(function* () {
@@ -49,6 +50,7 @@ export const deployedRun = (project: Project) =>
       where project = ${project.name} and branch = ${project.defaultBranch} and trust = 'trusted' and status = 'passed'
         and (event like ${'{"_tag":"Push"%'} or ((event like ${'{"_tag":"Schedule"%'} or event like ${'{"_tag":"Manual"%'})
           and exists (select 1 from steps where steps.run_id = runs.id and json_extract(steps.spec, '$.critical') = 1)))
+        and gave_way is null
       order by created_at desc limit 1`;
 
     return rows[0];

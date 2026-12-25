@@ -6,9 +6,10 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { onTestFinished } from "vite-plus/test";
 import type { Job as JobSpec } from "#/Protocol.ts";
 import { inShell } from "#/worker/Steps.ts";
 
@@ -113,6 +114,39 @@ describe("a task's dev shell", () => {
           "-c",
           "true",
         ]);
+      }).pipe(Effect.provide(processes)),
+  );
+
+  it.live(
+    "is the flake's once Nix collected the derivation while the shell's bash was looked up",
+    () =>
+      Effect.gen(function* () {
+        const workspace = mkdtempSync(join(tmpdir(), "calder-devshell-"));
+        const drv = join(workspace, "0000-nix-shell.drv");
+        writeFileSync(drv, "");
+        writeFileSync(
+          join(workspace, "flake.lock"),
+          JSON.stringify({
+            version: 7,
+            root: "root",
+            nodes: { root: { inputs: { nixpkgs: "nixpkgs" } }, nixpkgs: { locked: github(a) } },
+          }),
+        );
+
+        const bin = join(workspace, "bin");
+        mkdirSync(bin);
+        writeFileSync(join(bin, "nix"), `#!/bin/sh\nrm ${drv}\n`, { mode: 0o755 });
+        const path = process.env.PATH;
+        process.env.PATH = `${bin}:${path}`;
+        onTestFinished(() => void (process.env.PATH = path));
+
+        const job = {
+          run: { flake: "git+file:///mirror?rev=abc", revision: "abc", system: "aarch64-darwin" },
+          shells: { "devShells.aarch64-darwin.ci": drv },
+        } as unknown as Extract<JobSpec, { _tag: "Step" }>;
+
+        const command = yield* inShell(job, workspace, shell, ["true"], join(workspace, "profile"));
+        expect(command[2]).toBe("git+file:///mirror?rev=abc#devShells.aarch64-darwin.ci");
       }).pipe(Effect.provide(processes)),
   );
 });

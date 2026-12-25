@@ -56,6 +56,7 @@ const agent = (
   running: 0,
   connected: true,
   graced: false,
+  switching: false,
   build: "b",
   compatibility,
   current: true,
@@ -363,6 +364,33 @@ describe("a task that may run on another Linux system", () => {
       }),
   );
 
+  it.live("counts as its merge queue's once the queue comes to wait for its run", () =>
+    Effect.gen(function* () {
+      let head: (() => boolean) | undefined;
+      let counted = false;
+
+      const { status } = yield* drive({
+        event: { _tag: "PullRequest", number: 7, base: "main", head: "feature", fork: false },
+        steps: [task("test", ["aarch64-linux"])],
+        agents: () => [agent("other", "aarch64-linux", 1, false, ["pr"])],
+        ranked: (rank) => (head = rank.head),
+        // Its job hasn't ended when `calder merge` comes, nor when the request leaves the queue again.
+        work: () => until(() => counted && head?.() === false),
+        meanwhile: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* until(() => head !== undefined);
+          expect(head?.()).toBe(false);
+          yield* sql`insert into merges (project, pr, base, status, requested_at) values ('app', 7, 'main', 'waiting', 1)`;
+          yield* until(() => head?.() === true);
+          counted = true;
+          yield* sql`update merges set status = 'closed' where pr = 7`;
+        }).pipe(Effect.orDie),
+      });
+
+      expect(status).toBe("passed");
+    }),
+  );
+
   it.live("counts those 20 minutes from before a restart of the controller", () =>
     Effect.gen(function* () {
       const { status, placements } = yield* drive({
@@ -441,28 +469,247 @@ describe("a task that may run on another Linux system", () => {
     }),
   );
 
-  it.live("that an agent lost runs again here while that agent stays busy", () =>
+  const lost = { _tag: "Lost", message: "the agent lost the worker" } as const;
+
+  it.live("that an agent lost as it restarted waits for it, though this host has a slot free", () =>
     Effect.gen(function* () {
       let tries = 0;
 
       const { status, jobs, placements } = yield* drive({
+        event: branchPush,
         steps: [task("test", ["aarch64-linux"])],
+        // Gone for a second as its worker is lost.
         agents: () => [
           tries === 0
             ? agent("m1-linux", "aarch64-linux", 1)
-            : { ...agent("m1-linux", "aarch64-linux", 1), running: 1, free: 0 },
+            : { ...agent("m1-linux", "aarch64-linux", 1), connected: false, graced: true, free: 0 },
         ],
-        result: () =>
-          tries++ === 0
-            ? { _tag: "Lost", message: "the worker exited with 1 on the agent without a result" }
-            : undefined,
+        result: () => (tries++ === 0 ? lost : undefined),
       });
 
       expect(status).toBe("passed");
       expect(jobs).toEqual(["test", "test"]);
-      expect(placements.get("test")).toEqual({ remote: false, offload: false, systems: [] });
+      expect(placements.get("test")).toMatchObject({ remote: true, systems: ["aarch64-linux"] });
     }),
   );
+
+  it.live("that is critical runs here at once after an agent lost it", () =>
+    Effect.gen(function* () {
+      let tries = 0;
+
+      const { status, placements } = yield* drive({
+        event: branchPush,
+        steps: [{ ...task("smoke", ["aarch64-linux"]), critical: true }],
+        agents: () => [
+          { ...agent("m1-linux", "aarch64-linux", 1), running: tries, free: tries === 0 ? 1 : 0 },
+        ],
+        result: () => (tries++ === 0 ? lost : undefined),
+      });
+
+      expect(status).toBe("passed");
+      expect(placements.get("smoke")?.remote).toBe(false);
+    }),
+  );
+
+  it.live("that agents lost twice may run its last attempt here at once", () =>
+    Effect.gen(function* () {
+      const remote: Array<boolean> = [];
+
+      const { status, placements, lines } = yield* drive({
+        event: branchPush,
+        steps: [task("test", ["aarch64-linux"])],
+        agents: () => [{ ...agent("m1-linux", "aarch64-linux", 1), running: 1, free: 0 }],
+        meanwhile: Effect.void,
+        result: (_step, job) => {
+          remote.push(job.run.mirror.startsWith("http"));
+
+          return remote.length < 3 ? lost : undefined;
+        },
+        seed: insertStep("app-1", "test", { started: 1000, finished: 7000 }),
+        resume: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`update steps set queued_at = ${Date.now() - 21 * 60_000}, status = 'queued' where run_id = 'app-2'`;
+        }),
+      });
+
+      expect(status).toBe("passed");
+      expect(remote).toEqual([true, true, false]);
+      expect(lines.filter((l) => l.startsWith("running on"))).toEqual([
+        "running on test, the controller's host",
+      ]);
+      expect(placements.get("test")?.remote).toBe(false);
+    }),
+  );
+
+  describe("and usually takes long", () => {
+    const usual = insertStep("app-1", "test", { started: 60_000, finished: 11 * 60_000 });
+
+    const left = (minutes: number) => ({
+      ...agent("m1-linux", "aarch64-linux", 1),
+      connected: false,
+      leftAt: Date.now() - minutes * 60_000,
+      free: 0,
+    });
+
+    it.live("waits for an agent that left up to half an hour ago, also a critical one", () =>
+      Effect.gen(function* () {
+        const { placements, lines } = yield* drive({
+          event: branchPush,
+          steps: [{ ...task("test", ["aarch64-linux"]), critical: true }],
+          seed: usual,
+          agents: () => [left(20)],
+        });
+
+        expect(placements.get("test")).toMatchObject({ remote: true, systems: ["aarch64-linux"] });
+        expect(lines.filter((l) => l.includes("may take much longer"))).toEqual([]);
+      }),
+    );
+
+    it.live("runs here once none was around for that long, and says so", () =>
+      Effect.gen(function* () {
+        const { status, placements, lines } = yield* drive({
+          event: branchPush,
+          steps: [task("test", ["aarch64-linux"])],
+          seed: usual,
+          agents: () => [left(31)],
+        });
+
+        expect(status).toBe("passed");
+        expect(placements.get("test")?.remote).toBe(false);
+        expect(lines.filter((l) => l.includes("may take much longer"))).toEqual([
+          expect.stringContaining("than its usual 10 minutes"),
+        ]);
+      }),
+    );
+
+    it.live("waits for agents to connect again after the controller restarted", () =>
+      Effect.gen(function* () {
+        const started = Date.now();
+
+        const { status, placements } = yield* drive({
+          event: branchPush,
+          steps: [task("test", ["aarch64-linux"])],
+          seed: usual,
+          agents: () => (Date.now() - started > 300 ? [agent("m1-linux", "aarch64-linux", 1)] : []),
+          refuseAfterStart: "1 minute",
+        });
+
+        expect(status).toBe("passed");
+        expect(placements.get("test")).toMatchObject({ remote: true, systems: ["aarch64-linux"] });
+      }),
+    );
+
+    it.live("doesn't wait for an agent whose host admits no jobs", () =>
+      Effect.gen(function* () {
+        const { status, placements } = yield* drive({
+          event: branchPush,
+          steps: [task("test", ["aarch64-linux"])],
+          seed: usual,
+          agents: () => [
+            { ...agent("m1-linux", "aarch64-linux", 1), free: 0, refusing: "its disk is full" },
+          ],
+        });
+
+        expect(status).toBe("passed");
+        expect(placements.get("test")?.remote).toBe(false);
+      }),
+    );
+
+    it.live.each([
+      { how: "died on an agent", here: false },
+      { how: "exited here", here: true },
+    ])("runs again on an agent after its worker $how", ({ here }) =>
+      Effect.gen(function* () {
+        const remote: Array<boolean> = [];
+
+        const { status } = yield* drive({
+          event: branchPush,
+          steps: [task("test", ["aarch64-linux"])],
+          seed: usual,
+          // Busy by the time it runs again, so only the wait for it keeps the task off this host.
+          agents: () =>
+            remote.length === 0
+              ? here
+                ? []
+                : [agent("m1-linux", "aarch64-linux", 1)]
+              : [{ ...agent("m1-linux", "aarch64-linux", 1), running: 1, free: 0 }],
+          result: (_step, job) => {
+            remote.push(job.run.mirror.startsWith("http"));
+
+            return remote.length === 1
+              ? { _tag: "Died", message: "the worker exited", ...(here ? { exited: true } : {}) }
+              : undefined;
+          },
+        });
+
+        expect(status).toBe("passed");
+        expect(remote).toEqual([!here, true]);
+      }),
+    );
+
+    // A host in trouble can cause both.
+    it.live("runs a third time when an agent loses the retry of one whose worker died", () =>
+      Effect.gen(function* () {
+        const results = [{ _tag: "Died", message: "the worker ran out of memory" }, lost] as const;
+        let tries = 0;
+
+        const { status, jobs, steps } = yield* drive({
+          event: branchPush,
+          steps: [task("test", ["aarch64-linux"])],
+          seed: usual,
+          agents: () => [agent("m1-linux", "aarch64-linux", 1)],
+          result: () => results[tries++],
+        });
+
+        expect(status).toBe("passed");
+        expect(jobs).toHaveLength(3);
+        expect(steps.get("test")).toMatchObject({ attempts: 3 });
+      }),
+    );
+
+    it.live("is a part of a split task only when the part itself takes long", () =>
+      Effect.gen(function* () {
+        const split = task("test", ["aarch64-linux"]);
+
+        const { status, placements } = yield* drive({
+          event: branchPush,
+          steps: [{ ...split, task: { ...split.task!, shards: 2 } }],
+          seed: Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* usual;
+
+            for (const shard of [1, 2])
+              yield* sql`insert into executions (project, measure, name, id, finished_at, value)
+                values ('app', 'shard', 'test', ${`app-1/${shard}`}, 5, 60000)`;
+          }),
+          agents: () => [left(20)],
+        });
+
+        expect(status).toBe("passed");
+        expect(placements.get("test")?.remote).toBe(false);
+      }),
+    );
+
+    it.live("stays off this host in its last attempt too", () =>
+      Effect.gen(function* () {
+        const remote: Array<boolean> = [];
+
+        yield* drive({
+          event: branchPush,
+          steps: [task("test", ["aarch64-linux"])],
+          seed: usual,
+          agents: () => [{ ...agent("m1-linux", "aarch64-linux", 1), running: 1, free: 0 }],
+          result: (_step, job) => {
+            remote.push(job.run.mirror.startsWith("http"));
+
+            return remote.length < 3 ? lost : undefined;
+          },
+        });
+
+        expect(remote).toEqual([true, true, true]);
+      }),
+    );
+  });
 
   it.live("of this system alone doesn't wait for a busy agent of it", () =>
     Effect.gen(function* () {
@@ -963,6 +1210,88 @@ describe("a task larger than this host's jobs may hold", () => {
         systems: ["aarch64-linux"],
       });
     }),
+  );
+
+  it.live(
+    "goes to the agent that holds it when that comes back while it waits for a slot here",
+    () =>
+      Effect.gen(function* () {
+        let back = false;
+
+        const { status, placements } = yield* drive({
+          steps: [task("lint"), task("static")],
+          seed: measured,
+          jobMemory: 5.5 * GiB,
+          // Busy, so only the wait for it keeps the task from the slot that frees up here.
+          agents: () =>
+            back ? [{ ...sized("dev-hauke-tasks", 7.5 * GiB, 0), platform: "x86_64-linux" }] : [],
+          work: (name) =>
+            name === "lint"
+              ? Effect.sleep("200 millis").pipe(
+                  Effect.andThen(Effect.sync(() => (back = true))),
+                  Effect.andThen(Effect.sleep("200 millis")),
+                )
+              : Effect.void,
+          event: pullRequest,
+        });
+
+        expect(status).toBe("passed");
+        expect(placements.get("lint")?.remote).toBe(false);
+        expect(placements.get("static")).toMatchObject({ remote: true, offload: false });
+      }),
+  );
+
+  it.live("and that takes long runs again on an agent after its worker died there", () =>
+    Effect.gen(function* () {
+      let tries = 0;
+
+      const { status, jobs, placements } = yield* drive({
+        steps: [task("static", ["aarch64-linux"])],
+        seed: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* insertStep("app-1", "static", { started: 1000, finished: 11 * 60_000 });
+          yield* sql`update steps set memory_peak = ${6 * GiB} where run_id = 'app-1' and name = 'static'`;
+        }),
+        jobMemory: 5.5 * GiB,
+        agents: () => [sized("dev-hauke-tasks", 7.5 * GiB, 2, true)],
+        result: () => (tries++ === 0 ? { _tag: "Died", message: "the worker is gone" } : undefined),
+        event: pullRequest,
+      });
+
+      expect(status).toBe("passed");
+      expect(jobs).toEqual(["static", "static"]);
+      expect(placements.get("static")?.remote).toBe(true);
+    }),
+  );
+
+  // Before, nothing took it out of the agents' queue again.
+  it.live.each([2000, 11 * 60_000])(
+    "runs here once the agent it waited for is gone for good (usually %i ms)",
+    (took) =>
+      Effect.gen(function* () {
+        let gone = false;
+
+        const { status, jobs, placements } = yield* drive({
+          steps: [task("static", ["aarch64-linux"])],
+          seed: Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* insertStep("app-1", "static", { started: 1000, finished: 1000 + took });
+            yield* sql`update steps set memory_peak = ${6 * GiB} where run_id = 'app-1' and name = 'static'`;
+          }),
+          jobMemory: 5.5 * GiB,
+          agents: () => (gone ? [] : [sized("dev-hauke-tasks", 7.5 * GiB, 0, true)]),
+          meanwhile: Effect.sleep("200 millis").pipe(
+            Effect.andThen(Effect.sync(() => (gone = true))),
+          ),
+          queues: true,
+          placed: (_step, job) => !job.run.mirror.startsWith("http"),
+          event: pullRequest,
+        });
+
+        expect(status).toBe("passed");
+        expect(jobs).toEqual(["static", "static"]);
+        expect(placements.get("static")?.remote).toBe(false);
+      }),
   );
 
   it.live("runs here while no agent could hold the whole of it", () =>

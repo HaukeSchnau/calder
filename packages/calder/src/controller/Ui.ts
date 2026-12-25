@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { hostname } from "node:os";
+import * as Build from "#/Build.ts";
 import type { Mismatch } from "#/Protocol.ts";
 import { Agents } from "./Agents.ts";
 import { Config } from "./Config.ts";
@@ -421,6 +422,7 @@ export const handlers = UiRpcs.toLayer(
               ).length,
               buildsMax: config.jobs.slots.builds,
             },
+            build: Build.id,
             agents: usage,
             reservations: (yield* agents.reservations).map((r) => ({
               agent: r.agent,

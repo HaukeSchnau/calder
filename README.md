@@ -139,6 +139,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   and drops the git objects of revisions earlier jobs checked out once a slot's git passes 512 MiB. A task is reused
   when its key matches: git tree ids of its inputs (`inputs: Files.workspace(...)`, the whole
   repository by default), its setup's key, the dev shell, the command and the values it interpolates.
+  The dev shell is that of the task's `platform`, or of the controller's system for a task without one, also
+  where that may run on another Linux system's agents: a change to only their shell doesn't run it again. A
+  prepared workspace on an agent also names the shell the agent enters, so that change sets it up again.
   A task with a setup needn't list manifests or lockfiles, since the setup's key covers them. A path
   or pattern in a step's files that matches no file fails the plan, since that part of the key would
   never change; `calder plan` checks the working copy for this before you push. Wrap files that may be
@@ -175,8 +178,13 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   runs. It takes one only once no such agent is left: from 20 to 24 Dec tasks took six times as long on srv-2
   as on dev-hauke, and tests that take seconds there ran into their timeouts. After 20 minutes, or at
   once for a push to the default branch, it joins the agents' own queue, where an agent keeps room for the
-  job that goes first. Critical work, such as a step a
-  preview or deploy waits for, and a job an agent lost don't wait so. Pull-request
+  job that goes first. An agent that left less than 5 minutes ago still counts, so a job it lost as it restarted
+  waits for it; only its third and last attempt may run on the controller at once. Critical work, such as a step a
+  preview or deploy waits for, waits in neither case. A task whose jobs usually take 5 minutes or more always does,
+  also a critical one: for 30 minutes after the last agent for it left, and for 3 minutes after the controller
+  started, while agents connect again. Then it runs on the controller, and its log says that it may take much
+  longer there. A task that never ran counts as short. An agent whose host admits no jobs counts for none of this.
+  Pull-request
   tasks run on the controller, or on an agent that sandboxes them like it: `--units` starts each job in its
   host's systemd unit of its pool, and on a host without systemd, such as a Mac, `--sandbox <command>` runs
   it through the host's command (`<command> run <pool> <job> <dir> <calder...>`, then `<command> stop <pool>
@@ -235,7 +243,14 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   it runs, like `Release.promote`: one deploy at a time, and latest wins per step. The controller grants it
   only while the run's revision is its branch's head (a scheduled run's branch is the default branch, a
   manual run's the branch it was triggered on); a run of another revision, a rerun of an older one included, is skipped without counting as the
-  step's newest. A check Gitea can't answer within 10 s counts as current. The task gets the lease's
+  step's newest. A push's run of the default branch also gets the project's lease once the branch moved on, as long
+  as the branch still has its revision, but never after a newer revision's run began a deploy of the project,
+  however that ended: it may have migrated a database before it failed. It gives way to one that has only the
+  same deploy left. A rerun, a run whose failed steps ran again, and one whose push the forge told only after a
+  newer one don't deploy once the branch moved on, and a run that gave one deploy up deploys nothing more: when
+  that leaves the branch's head undeployed, `calder rerun --force <run>` deploys it (see "A newer revision supersedes" below).
+  While Gitea doesn't answer within 4 s, the newest revision Calder knows
+  counts as the branch's head; for any other branch, a run counts as current after 10 s without an answer. The task gets the lease's
   fencing token as `FLEET_FENCE` for whatever it deploys to. In a pull request's run and when it closes,
   the lease is the pull request's own, so its previews and their removal take turns beside the project's
   deploys, and a preview deploys only while the pull request is open at the run's revision. `lease: "<name>"`
@@ -249,6 +264,8 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   looks at the head once more. Publishing signs what this host's store holds, so a path the step reused from
   the binary cache, such as one this store lost to its nightly collection, comes back from there first and
   stays until the run ends; one neither has fails the step, saying so. A promotion's release does the same.
+  When only other hosts read the path, as a task's on an agent or a release this host doesn't run, the
+  controller pins the one the binary cache has and fetches nothing.
   A task on the controller's host that reads artifacts without holding the lease, such as `Alchemy.plan`'s,
   fetches the ones this store lost before its command runs, giving up after 30 minutes. Once the same step of a
   newer run held the lease, an older run's step is skipped instead of running; another step of a newer run,
@@ -286,7 +303,7 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   newest generation in `host_generations`, drawn from the counter the host's fences come from, so the
   host's record of the newest fence it deployed with refuses every older worker. A newer run's promotion
   of the same step replaces an older one's, which is skipped (`#12 promoted deploy-tower of tower since`),
-  and so is a run whose branch moved on; a check Gitea can't answer within 10 s counts as current. The
+  and so is a run whose branch moved on, by the rules of the deploy lease (`lease: true`). The
   same step asking again, as after a restart, gets the generation it has, without pinning again, until a
   retry of the step promotes anew. A host keeps its newest 50 generations.
   One reconciler per host, in the controller, applies the host's newest generation whenever the agent
@@ -419,7 +436,8 @@ large evaluations never share the jobs' memory. A push to the default branch goe
 isn't one, so it waits for at most the plan that runs. A push to another branch that no push rule names,
 such as a pull request's branch, whose pull request has a run of its own, ends without waiting for a plan
 slot: the controller keeps which branches the push rules of each `.calder/` tree name from its trusted
-runs, and for a tree it hasn't seen, a job that only loads ci.ts tells it. A plan that takes longer than 30 minutes is stopped
+runs, and for a tree it hasn't seen, a job that only loads ci.ts tells it. So does the run of a closed pull
+request when the tree has no `On.pullRequestClosed` rule. A plan that takes longer than 30 minutes is stopped
 and ends its run. A job whose systemd unit timed out starting, such as when a loaded host keeps the unit's
 start step past systemd's timeout, never ran its code, so it starts again after 15 s, 30 s and 60 s, saying
 so in its log, before its step dies with the unit's result. A unit that failed to start otherwise doesn't
@@ -427,9 +445,11 @@ start again. A step that deploys (a task with `lease`, an action with a deploy g
 task or action) and every step whose value it reads, such as the build it deploys, is on the critical
 path; the controller marks it, and a fork's run has none. Among the projects under their share of slots,
 critical steps go first, and they may take one slot beyond the number, so a preview never queues behind a
-long check. The steps of the run a project's merge queue waits for, a train's or an update's, count as having
-waited an hour longer, as does its plan, since every other merge of the project waits for that run, and they join critical work
-in the agents' queue; work that waited still longer keeps its turn. A step that runs again, such as for its
+long check. The steps of the run a project's merge queue waits for count as having waited an hour longer, as
+does its plan, since every other merge of the project waits for that run, and they join critical work in the
+agents' queue; work that waited still longer keeps its turn. That is a train's or an update's run, or while
+none runs, the first request's own that hasn't ended. A step that queued before its run became that one counts
+so from then on. A step that runs again, such as for its
 failed files or after an agent lost it, keeps the place its first job had. Among the jobs that wait for an
 agent, those of a push to a default branch go first, however long the others waited, and among them the ones
 on the critical path: what the branch last merged ships only once its run is through. They take no slot a
@@ -450,7 +470,28 @@ dependencies, an agent or the deploy lease.
 
 A newer revision supersedes the runs of older ones. A pull request's new revision supersedes the pull
 request's older runs. A push supersedes the older pushes and scheduled runs of its branch, and a check the
-older checks. Manual runs are never superseded. A superseded run's waiting steps never start, and its
+older checks. Manual runs are never superseded. A push to the default branch keeps the oldest push run that still
+deploys, beside its own: superseding that too left a project undeployed for as long as something merged more often
+than a run takes. That run goes on until the deploys under the project's lease and to its hosts ended, unless one
+they wait for failed or they only wait for a host that is away; what comes after them, and steps with a named
+lease such as store uploads, protects no run. So at most two runs of a default branch's pushes go on, and what
+merged is deployed after two runs' length at the latest, by the rules of the deploy lease (`lease: true`).
+
+Three cases leave a revision of the default branch undeployed or are not covered by those rules:
+
+- After a force-push back to a revision that ran before, Calder starts no new run of it. The old run doesn't deploy
+  any more once a run of a newer revision began to, nor ever if its revision wasn't the branch's head as the run
+  came. A retry of its failed steps skips them with the reason. `calder rerun --force <run>` starts a new run of the
+  revision, which deploys, as it is the branch's head again.
+- When two runs give way or are superseded within the same few milliseconds, or the older one gives way to a run
+  whose revision a force-push takes off the branch just then, neither may deploy. The run of the
+  newest push does, and if that fails too, `calder rerun --force <run>` of the branch's head.
+- A deploy with `shards` or `each` that takes all its results from earlier runs doesn't count as begun, so an
+  older run may still deploy after it. So give a deploy neither. When it happened with `shards`,
+  `calder rerun --force <run>` of the newer run deploys again; with `each`, that takes the files' results once
+  more, and only a push that changes the files deploys them.
+
+A superseded run's waiting steps never start, and its
 running jobs stop at once, plans, evaluations, tasks and setups alike, so their slots go to the runs that go
 on, and their logs say `stopped: superseded by #<n>`. infra-891's builds, superseded, once held both of the
 Macs' build slots for 25 minutes while the rerun of another pull request waited. Deploys finish, as actions
@@ -1094,7 +1135,12 @@ controller drops an agent's evaluation that reports one, since those paths go to
 An agent gets jobs only while it has the controller's compatibility version (`compatibility` in
 `packages/calder/src/Protocol.ts`), so deploying the controller stalls agents only when that version
 changed. The UI lists each agent's version and Calder build and marks an agent of another version as
-incompatible. A reconnecting agent reports the workers it still runs, and the controller stops those it
+incompatible. An agent on another build still gets jobs, whose worker then may not know an option their pipeline
+uses, so the controller has such agents switch, one at a time and the one with the most jobs first: it takes no
+new jobs but its host's deploys, and restarts onto the controller's build once its own have ended
+(`calder-agent-follow`, nix/modules/README.md). A job only it has room for waits for it. After an hour, or 10
+minutes without a job, it takes jobs again, and is asked anew two hours later. `calder hosts`
+lists the agents on another build. A reconnecting agent reports the workers it still runs, and the controller stops those it
 doesn't know before it gives that agent new jobs. An agent that restarts stops the workers its earlier run
 left behind before it takes jobs, from the pids it keeps in `<workspaces>/.workers`.
 
@@ -1424,7 +1470,8 @@ any other file still drops the pull request. The command has to exit 0 and leave
 without conflict markers, or the merge isn't made and the request ends with why.
 
 A project whose pushes deploy converges on its default branch's head. Its deployed revision is that of the newest
-passed push, or of a passed schedule or manual run that deploys (a nightly that only checks doesn't count).
+passed push, or of a passed schedule or manual run that deploys (a nightly that only checks doesn't count), whose deploy
+didn't give way to a newer run's.
 `calder projects`, the overview and the project's page say how many first-parent commits and how long the head is
 ahead of it. When the head's push run failed at a step on a deploy's critical path, such as the deploy or the build
 it ships, the controller reruns that run, which repeats only what didn't pass: 10 minutes after the first failure,
