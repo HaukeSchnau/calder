@@ -39,6 +39,44 @@ describe("a run's counts", () => {
 });
 
 describe("the run a project's merge queue waits for", () => {
+  it.live(
+    "is the first request's own while no train or update runs and nothing else holds it",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+
+        const request = (pr: number, requested: number) =>
+          insertRun(`app-${pr}`, { at: 10 - pr }).pipe(
+            Effect.andThen(sql`update runs set status = 'running', pr = ${pr},
+            event = ${JSON.stringify({ _tag: "PullRequest", number: pr, base: "main", head: `b${pr}` })} where id = ${`app-${pr}`}`),
+            Effect.andThen(sql`insert into merges (project, pr, base, status, requested_at)
+            values ('app', ${pr}, 'main', 'waiting', ${requested})`),
+          );
+
+        // Asked first, though its run is the newest.
+        yield* request(1, 1);
+        yield* request(2, 2);
+        yield* request(3, 3);
+        expect(yield* mergeHead("app")).toBe("app-1");
+        // Its last run failed, or a failed train set it aside, so the next request goes before it.
+        yield* sql`update merges set message = 'its run app-0 failed' where pr = 1`;
+        expect(yield* mergeHead("app")).toBe("app-2");
+        yield* sql`update merges set aside = 'sha' where pr = 2`;
+        expect(yield* mergeHead("app")).toBe("app-3");
+        // Pushed to while its older run goes on, and then no longer into the branch it was requested for.
+        yield* insertRun("app-4", { at: 19 });
+        yield* sql`update runs set status = 'running', pr = 3, sha = 'pushed',
+        event = (select event from runs where id = 'app-3') where id = 'app-4'`;
+        expect(yield* mergeHead("app")).toBe("app-4");
+        yield* sql`update runs set event = json_set(event, '$.base', 'dev') where pr = 3`;
+        expect(yield* mergeHead("app")).toBeNull();
+        yield* insertRun("app-9", { at: 20 });
+        yield* sql`update runs set status = 'running', branch = 'calder/check/train-main',
+        event = '{"_tag":"Check","ref":"calder/check/train-main","base":"main"}' where id = 'app-9'`;
+        expect(yield* mergeHead("app")).toBe("app-9");
+      }).pipe(Effect.provide(sqlite)),
+  );
+
   it.live("is a train's or an updated pull request's, the oldest that hasn't ended", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -58,8 +96,7 @@ describe("the run a project's merge queue waits for", () => {
       const pull = (number: number) => ({ _tag: "PullRequest", number, base: "main", head: "x" });
       yield* run("app-1", 1, pull(7), "x", 7);
       yield* sql`insert into merges (project, pr, base, status, requested_at) values ('app', 7, 'main', 'waiting', 1)`;
-      // A request whose own run goes first holds nobody.
-      expect(yield* mergeHead("app")).toBeNull();
+      expect(yield* mergeHead("app")).toBe("app-1");
       yield* sql`update merges set status = 'updating' where pr = 7`;
       expect(yield* mergeHead("app")).toBe("app-1");
       const ref = "calder/check/train-live";

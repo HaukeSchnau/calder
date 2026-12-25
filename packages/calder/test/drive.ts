@@ -126,6 +126,8 @@ export interface Drive {
   readonly plans?: (job: Extract<Job, { _tag: "Plan" }>) => Effect.Effect<JobResult | undefined>;
   /** Whether a step's job started, as when an agent took it; one that didn't comes back with `result` unstarted. */
   readonly placed?: (step: string, job: Extract<Job, { _tag: "Step" }>) => boolean;
+  /** What a step's job asks for its place in the agents' queue, as it asks. */
+  readonly ranked?: (rank: Partial<Slots.Rank>) => void;
   /** What happens as a step's job got its slot, before its worker starts, such as reading the step's row. */
   readonly before?: (step: string) => Effect.Effect<void, unknown, SqlClient.SqlClient>;
   /** Keeps reading the steps after the run ended until this holds, for work the run doesn't wait for. */
@@ -330,6 +332,7 @@ export const drive = ({
   result = () => undefined,
   plans = () => Effect.undefined,
   placed = () => true,
+  ranked = () => {},
   before = () => Effect.void,
   settled = () => true,
   event = { _tag: "Push", branch: "main" },
@@ -1057,6 +1060,7 @@ export const drive = ({
               });
               prefers.set(job.step, options.prefer ?? []);
               ranks.push({ step: job.step, ...options.rank });
+              ranked(options.rank ?? {});
               workspaces.set(job.step, {
                 workspace: job.workspace,
                 workspaces: options.workspaces,

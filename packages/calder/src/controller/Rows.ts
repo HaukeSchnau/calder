@@ -691,21 +691,28 @@ export const loadSteps = (runId: string) =>
 
 /**
  * The run the project's merge queue waits for: a train's, or that of a pull request Calder brought up to date
- * with its base (Merges `update`). At most one, the oldest, also where the project merges into two branches.
+ * with its base (Merges `update`), the oldest. While none runs, the first request's own run that hasn't ended,
+ * where nothing else holds the request: the next merge waits for it. At most one, also where the project
+ * merges into two branches.
  */
 export const mergeHead = (project: string) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
 
     // The `+` keeps SQLite from walking all of the project's runs: few haven't ended (`runs_status`).
-    const rows = yield* sql<{ readonly id: string }>`select id from runs
-      where status in ('queued', 'planning', 'running') and +project = ${project}
-        and ((event like ${'{"_tag":"Check",%'} and branch like 'calder/check/train-%')
-          or (event like ${'{"_tag":"PullRequest",%'}
-            and pr in (select pr from merges where project = ${project} and status = 'updating')))
+    const rows = yield* sql<{ readonly id: string }>`select runs.id from runs
+      left join merges on merges.project = runs.project and merges.pr = runs.pr
+        and runs.event like ${'{"_tag":"PullRequest",%'} and json_extract(runs.event, '$.base') = merges.base
+      where runs.status in ('queued', 'planning', 'running') and +runs.project = ${project}
+        and ((runs.event like ${'{"_tag":"Check",%'} and runs.branch like 'calder/check/train-%')
+          or merges.status = 'updating'
+          or (merges.status = 'waiting' and merges.message is null and merges.aside is null))
         and not exists (select 1 from runs as newer where newer.project = ${project}
           and newer.sha = runs.sha and newer.event = runs.event and newer.created_at > runs.created_at)
-      order by +created_at limit 1`;
+        and not exists (select 1 from runs as newer where newer.status in ('queued', 'planning', 'running')
+          and +newer.project = ${project} and newer.pr = merges.pr and newer.created_at > runs.created_at)
+      order by merges.status is 'waiting',
+        case when merges.status = 'waiting' then merges.requested_at else runs.created_at end limit 1`;
 
     return rows[0]?.id ?? null;
   }).pipe(Effect.orDie);

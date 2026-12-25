@@ -88,3 +88,77 @@ describe("a push to a branch other than the default", () => {
     }),
   );
 });
+
+describe("a closed pull request", () => {
+  const event = { _tag: "PullRequestClosed", number: 5, base: "main", head: "feature" } as const;
+
+  /** What an earlier plan of the pipeline said about rules for closed pull requests. */
+  const closes = (closes: number | null) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`insert into pipeline_pushes (project, tree, branches, closes) values ('app', 'tree', '["main"]', ${closes})`;
+    });
+
+  it.live("isn't planned when no rule of the pipeline is for it", () =>
+    Effect.gen(function* () {
+      const run = yield* drive({
+        steps: [],
+        event,
+        unplanned: true,
+        planSlots: 0,
+        seed: closes(0),
+      });
+
+      expect(run.status).toBe("missing");
+      expect(run.jobs).toEqual([]);
+    }),
+  );
+
+  it.live("reads the rules without a plan slot when no plan said, as one from before did", () =>
+    Effect.gen(function* () {
+      const plan = { pushes: ["main"], closes: false };
+      let kept: number | null | undefined;
+
+      const run = yield* drive({
+        steps: [],
+        event,
+        plan,
+        unplanned: true,
+        planSlots: 0,
+        seed: closes(null),
+        // For the next closed pull request of the same pipeline.
+        meanwhile: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+
+          const rows = yield* sql<{
+            closes: number | null;
+          }>`select closes from pipeline_pushes where project = 'app' and tree = 'tree'`.pipe(
+            Effect.repeat({
+              until: (rows) => typeof rows[0]?.closes === "number",
+              schedule: Schedule.spaced("10 millis"),
+            }),
+            Effect.timeout("5 seconds"),
+            Effect.orDie,
+          );
+
+          kept = rows[0]?.closes;
+        }),
+      });
+
+      expect(kept).toBe(0);
+
+      expect(run.status).toBe("missing");
+      expect(run.jobs).toEqual(["rules"]);
+    }),
+  );
+
+  it.live("is planned when a rule is for it, or when an older worker doesn't say", () =>
+    Effect.gen(function* () {
+      const named = yield* drive({ steps: [], event, unplanned: true, seed: closes(1) });
+      expect(named.jobs).toEqual(["plan"]);
+
+      const older = yield* drive({ steps: [], event, plan: { pushes: ["main"] }, unplanned: true });
+      expect(older.jobs).toEqual(["rules", "plan"]);
+    }),
+  );
+});

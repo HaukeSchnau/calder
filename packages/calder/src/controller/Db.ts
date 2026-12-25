@@ -588,6 +588,11 @@ export const migrations = {
     yield* sql`create table executions (project text not null, measure text not null, name text not null, id text not null,
       finished_at integer not null, value integer not null, primary key (project, measure, name, id)) without rowid`;
   }),
+  "0053_pipeline_closes": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Whether a rule of the pipeline is for closed pull requests, null until a plan says so.
+    yield* sql`alter table pipeline_pushes add column closes integer`;
+  }),
 };
 
 /**

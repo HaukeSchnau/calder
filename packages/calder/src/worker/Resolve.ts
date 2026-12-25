@@ -3062,6 +3062,7 @@ export const resolve = (
       reuse: plan.reuse,
       schedules: plan.schedules,
       pushes: plan.pushes,
+      closes: plan.closes,
       steps,
       derivations: Object.fromEntries(evaluated),
       ...(recorded === undefined ? {} : { recorded }),

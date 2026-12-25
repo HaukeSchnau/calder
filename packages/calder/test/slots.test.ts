@@ -150,7 +150,7 @@ describe("Slots", () => {
           project: "studienbuch",
           expected: 0,
           run: 9,
-          head: true,
+          head: () => true,
         });
         yield* job("deploy", { project: "infra", expected: minutes(5), run: 10, critical: true });
         yield* Effect.yieldNow;
@@ -166,6 +166,26 @@ describe("Slots", () => {
           "lint",
         ]);
       }),
+  );
+
+  it.effect("puts a claim first once the merge queue waits for its run, also while it waits", () =>
+    Effect.gen(function* () {
+      let at = 0;
+      let head = false;
+      const slots = Slots.make({ capacity: 1, now: () => at });
+      const { order, hold, job } = yield* harness(slots);
+      yield* job("busy", { project: "app", expected: 0, run: 0 });
+      yield* Effect.yieldNow;
+      yield* job("older", { project: "app", expected: 0, run: 1 });
+      yield* Effect.yieldNow;
+      at = minutes(30);
+      yield* job("merge", { project: "app", expected: 0, run: 2, head: () => head });
+      yield* Effect.yieldNow;
+      head = true;
+      yield* Deferred.succeed(hold, undefined);
+      yield* Effect.yieldNow;
+      expect(order).toEqual(["busy", "merge", "older"]);
+    }),
   );
 
   it.effect("counts a retry's wait from when its step first asked", () =>

@@ -103,27 +103,6 @@ describe("a step that queued before a restart", () => {
   );
 });
 
-describe("a step of a pull request the merge queue brought up to date", () => {
-  it.live("goes before other work, since every other merge waits for its run", () =>
-    Effect.gen(function* () {
-      const merging = (status: string) =>
-        drive({
-          steps: [task("test")],
-          event: { _tag: "PullRequest", number: 7, base: "main", head: "x" },
-          seed: Effect.gen(function* () {
-            const sql = yield* SqlClient.SqlClient;
-            yield* sql`insert into merges (project, pr, base, status, requested_at)
-              values ('app', 7, 'main', ${status}, 1)`;
-          }),
-          result: () => undefined,
-        });
-
-      expect((yield* merging("updating")).ranks).toMatchObject([{ step: "test", head: true }]);
-      expect((yield* merging("waiting")).ranks).toMatchObject([{ step: "test", head: false }]);
-    }),
-  );
-});
-
 describe("a step whose worker died on an agent", () => {
   it.live(
     "runs once more, not three times, since the worker may have reported its own defect",

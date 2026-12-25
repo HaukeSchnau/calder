@@ -755,6 +755,12 @@ export const layerCore = Layer.effectContext(
       return event._tag === "Push" && event.branch === projects.get(run.project)?.defaultBranch;
     };
 
+    /** The run each project's merge queue waits for (Rows `mergeHead`), looked up every `spillEvery` below. */
+    const heads = new Map<string, string | null>();
+
+    /** Whether that is this run, asked each time a queue picks, since it changes while a job waits. */
+    const asHead = (run: Rows.RunRow) => () => heads.get(run.project) === run.id;
+
     /** A background check's run: its jobs take only slots nothing else wants (Slots `background`). */
     const backgroundOf = (run: Rows.RunRow) => {
       const event = JSON.parse(run.event) as Domain.Event;
@@ -902,14 +908,20 @@ export const layerCore = Layer.effectContext(
       });
 
     /**
-     * Keeps which branches the push rules of `.calder/` tree `tree` name. A pull request's plan job runs the
-     * pull request's code, so only a trusted run's answer is kept.
+     * Keeps which branches the push rules of `.calder/` tree `tree` name, and whether it has a rule for closed
+     * pull requests, which an older worker doesn't say. A pull request's plan job runs the pull request's code,
+     * so only a trusted run's answer is kept.
      */
-    const rememberPushes = (run: Rows.RunRow, tree: string, pushes: ReadonlyArray<string>) =>
+    const rememberRules = (
+      run: Rows.RunRow,
+      tree: string,
+      { pushes, closes }: Pick<PlanSpec, "pushes" | "closes">,
+    ) =>
       run.trust !== "trusted"
         ? Effect.void
-        : db(sql`insert into pipeline_pushes (project, tree, branches)
-      values (${run.project}, ${tree}, ${JSON.stringify(pushes)}) on conflict do update set branches = excluded.branches`);
+        : db(sql`insert into pipeline_pushes (project, tree, branches, closes)
+      values (${run.project}, ${tree}, ${JSON.stringify(pushes)}, ${closes === undefined ? null : Number(closes)})
+      on conflict do update set branches = excluded.branches, closes = coalesce(excluded.closes, closes)`);
 
     const plan = (runId: string) =>
       Effect.gen(function* () {
@@ -1029,74 +1041,84 @@ export const layerCore = Layer.effectContext(
           );
 
         // A push to another branch than the default, such as one with a pull request open, which has its own
-        // run, mostly matches no rule. Which branches the push rules name comes from an earlier plan of the
-        // same pipeline, or else from a job that only reads ci.ts and needs no plan slot, so such a push
-        // never waits behind another run's evaluation of the flake.
+        // run, mostly matches no rule, and nor does a closed pull request in a project without previews. Which
+        // branches the push rules name, and whether a rule is for closed pull requests, comes from an earlier
+        // plan of the same pipeline, or else from a job that only reads ci.ts and needs no plan slot, so such
+        // a run never waits behind another run's evaluation of the flake.
         const tree = yield* mirror.pipelineTree(run.project, run.sha);
 
         if (
           taken === undefined &&
-          event._tag === "Push" &&
-          event.branch !== projects.get(run.project)?.defaultBranch &&
-          tree !== null
+          tree !== null &&
+          (event._tag === "PullRequestClosed" ||
+            (event._tag === "Push" && event.branch !== projects.get(run.project)?.defaultBranch))
         ) {
-          const known = yield* db(
+          const [row] = yield* db(
             sql<{
               branches: string;
-            }>`select branches from pipeline_pushes where project = ${run.project} and tree = ${tree}`,
+              closes: number | null;
+            }>`select branches, closes from pipeline_pushes where project = ${run.project} and tree = ${tree}`,
           );
+
+          const known: Pick<PlanSpec, "pushes" | "closes"> = {
+            pushes: row === undefined ? undefined : JSON.parse(row.branches),
+            closes: typeof row?.closes === "number" ? row.closes === 1 : undefined,
+          };
+
+          /** Whether a rule is for the event, or undefined where the rules don't say. */
+          const named = ({ pushes, closes }: typeof known) =>
+            event._tag === "Push"
+              ? pushes?.some((pattern) => On.matchesBranch(pattern, event.branch))
+              : closes;
 
           const stopped = Effect.raceFirst(
             Deferred.await(cancelSignal(runId)),
             Deferred.await(supersedeSignal(runId)),
           ).pipe(Effect.as("stopped" as const));
 
-          const pushes =
-            known[0] === undefined
-              ? yield* Effect.raceFirst(
-                  slots.unslotted
-                    .with(
-                      {
-                        project: run.project,
-                        expected: 0,
-                        run: run.created_at,
-                        label: `${run.id}'s branch rules`,
-                        owner: run.id,
-                      },
-                      jobs.run(
-                        {
-                          _tag: "Plan",
-                          run: runInfo(run, pipelineDir.dir),
-                          rules: true,
-                        },
-                        { pool, onEvent: log },
-                      ),
-                    )
-                    .pipe(
-                      Effect.timeoutOption(planTimeout),
-                      Effect.map((done) =>
-                        Option.isSome(done) && done.value.result._tag === "Planned"
-                          ? done.value.result.plan.pushes
-                          : undefined,
-                      ),
-                      Effect.tap((pushes) =>
-                        pushes === undefined ? Effect.void : rememberPushes(run, tree, pushes),
-                      ),
-                    ),
-                  stopped,
+          const matches =
+            named(known) ??
+            (yield* Effect.raceFirst(
+              slots.unslotted
+                .with(
+                  {
+                    project: run.project,
+                    expected: 0,
+                    run: run.created_at,
+                    label: `${run.id}'s rules`,
+                    owner: run.id,
+                  },
+                  jobs.run(
+                    {
+                      _tag: "Plan",
+                      run: runInfo(run, pipelineDir.dir),
+                      rules: true,
+                    },
+                    { pool, onEvent: log },
+                  ),
                 )
-              : (JSON.parse(known[0].branches) as ReadonlyArray<string>);
+                .pipe(
+                  Effect.timeoutOption(planTimeout),
+                  Effect.map((done) =>
+                    Option.isSome(done) && done.value.result._tag === "Planned"
+                      ? done.value.result.plan
+                      : undefined,
+                  ),
+                  Effect.tap((plan) =>
+                    plan?.pushes === undefined ? Effect.void : rememberRules(run, tree, plan),
+                  ),
+                  Effect.map((plan) => (plan === undefined ? undefined : named(plan))),
+                ),
+              stopped,
+            ));
 
-          if (pushes === "stopped") {
+          if (matches === "stopped") {
             live.finish(runId, "plan");
 
             return null;
           }
 
-          if (
-            pushes !== undefined &&
-            !pushes.some((pattern) => On.matchesBranch(pattern, event.branch))
-          ) {
+          if (matches === false) {
             live.finish(runId, "plan");
 
             return yield* matchesNoRule(run, event);
@@ -1116,7 +1138,7 @@ export const layerCore = Layer.effectContext(
           // A push to the default branch goes before every plan that isn't one, so it waits for at most the
           // plan that runs, which the timeout bounds.
           critical: pushOfMain(run),
-          head: (yield* db(Rows.mergeHead(run.project))) === run.id,
+          head: asHead(run),
           label: `${run.id}'s plan`,
           owner: run.id,
         };
@@ -1258,8 +1280,7 @@ export const layerCore = Layer.effectContext(
           ...(trusted === undefined ? {} : { trusted }),
         };
 
-        if (tree !== null && spec.pushes !== undefined)
-          yield* rememberPushes(run, tree, spec.pushes);
+        if (tree !== null && spec.pushes !== undefined) yield* rememberRules(run, tree, spec);
 
         // What a merge into the branch builds, kept apart from the plan, which retention prunes, and kept also
         // when the branch's run runs nothing. A push of a branch other than the default that the push rules don't
@@ -2649,7 +2670,7 @@ export const layerCore = Layer.effectContext(
           run: run.created_at,
           background: backgroundOf(run),
           critical: options.critical ?? Rows.spec(row).critical === true,
-          head: (yield* db(Rows.mergeHead(run.project))) === run.id,
+          head: asHead(run),
           main: pushOfMain(run),
           // A task's: a build or evaluation that follows a deploy is shared with work that doesn't.
           follows:
@@ -6682,6 +6703,27 @@ export const layerCore = Layer.effectContext(
 
     yield* Effect.suspend(() => Effect.sleep(nextNight())).pipe(
       Effect.andThen(Effect.forEach(projects.all(), (p) => audit(p.name), { discard: true })),
+      Effect.forever,
+      Effect.forkScoped,
+    );
+
+    yield* Effect.gen(function* () {
+      const queues = yield* db(
+        sql<{
+          project: string;
+        }>`select distinct project from merges where status in ('waiting', 'updating')`,
+      );
+
+      const waiting = new Set(queues.map((q) => q.project));
+
+      for (const project of heads.keys()) if (!waiting.has(project)) heads.delete(project);
+
+      for (const project of waiting) heads.set(project, yield* db(Rows.mergeHead(project)));
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("looking up what the merge queues wait for failed", cause),
+      ),
+      Effect.andThen(Effect.sleep(spillEvery)),
       Effect.forever,
       Effect.forkScoped,
     );

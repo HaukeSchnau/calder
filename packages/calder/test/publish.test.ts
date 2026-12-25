@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import { vi } from "vite-plus/test";
 import * as Workflow from "#/controller/Workflow.ts";
@@ -97,6 +98,7 @@ describe("publishing", () => {
     Effect.gen(function* () {
       const kept: Array<string> = [];
       let after = 0;
+      const promoting = yield* Deferred.make<void>();
 
       const { status, steps } = yield* drive({
         steps: [
@@ -114,9 +116,14 @@ describe("publishing", () => {
           pin: unused,
         },
         renewEvery: "20 millis",
-        work: (name) => (name === "promote" ? Effect.sleep("500 millis") : Effect.void),
+        work: (name) =>
+          name === "promote"
+            ? Effect.andThen(Deferred.succeed(promoting, undefined), Effect.sleep("10 seconds"))
+            : Effect.void,
         meanwhile: Effect.gen(function* () {
-          yield* Effect.sleep("150 millis");
+          // Once it runs, nothing reads `done-with` any more; a renewal may be under way.
+          yield* Deferred.await(promoting);
+          yield* Effect.sleep("50 millis");
           kept.length = 0;
           yield* Effect.sleep("150 millis");
           yield* (yield* Workflow.Runs).cancel("app-2", "superseded");

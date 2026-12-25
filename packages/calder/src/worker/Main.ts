@@ -103,6 +103,7 @@ export const plan = (spec: Extract<JobSpec, { readonly _tag: "Plan" }>) =>
       reuse: planned.reuse,
       schedules: planned.schedules,
       pushes: planned.pushes,
+      closes: planned.closes,
       generated,
       regenerated: project.regenerated,
       steps: [],

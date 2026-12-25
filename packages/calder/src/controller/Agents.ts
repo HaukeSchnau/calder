@@ -987,13 +987,15 @@ export const make = (
    * The waiters in the order agents take them (Slots `fairly`), of the `foremost` runs' evaluations before all
    * others (`ahead`), since their builds wait for them and they take minutes, and background evaluations
    * last. Each is picked once those before it were placed or not, so a project's share counts the jobs placed
-   * just now. Builds come before the rest and don't count in its order: they share neither slots nor memory
-   * with it.
+   * just now. Host deploys, builds and the rest each have an order of their own.
    */
   function* inTurn(list: ReadonlyArray<Waiter>, at: number) {
-    const isBuild = (w: Waiter) => w.build !== null;
-
-    for (const left of [list.filter(isBuild), list.filter((w) => !isBuild(w))])
+    // Each shares neither slots nor memory with the others.
+    for (const left of [
+      list.filter((w) => w.host !== null),
+      list.filter((w) => w.build !== null),
+      list.filter((w) => w.host === null && w.build === null),
+    ])
       while (left.length > 0) {
         const urgent = left.filter((w) => !w.background);
         const claims = Slots.foremost(urgent.length > 0 ? urgent : left);
@@ -2683,6 +2685,9 @@ export const make = (
             // What is free changes all the time, so a job that waits for room looks again at every report.
             if (changed || turned || buildsTurned || reservedChanged || connection.live !== null)
               yield* assign;
+
+            // An agent without slots isn't named to those that wait (`ofKind`).
+            if (changed) yield* retellAll;
           }),
         ),
       ),
