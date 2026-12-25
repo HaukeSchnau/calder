@@ -5455,12 +5455,13 @@ export const layerCore = Layer.effectContext(
 
             for (let i = 0; i < names.length; i += 400) {
               // The `+` keeps SQLite on the keys' index: with several keys it would walk all of the project's
-              // files (`file_results_file`).
+              // files (`file_results_file`). A file that passed only on its second try proves nothing for a
+              // later run, which runs it again.
               const hits = yield* db(sql<{
                 key: string;
                 run_id: string;
               }>`select key, run_id from file_results
-              where ${sql.in("key", names.slice(i, i + 400))} and status in ('passed', 'flaky')
+              where ${sql.in("key", names.slice(i, i + 400))} and status = 'passed'
                 and ${sql.in("provenance", takes)} and +project = ${run.project}`);
 
               for (const hit of hits) passed.set(recorded.get(hit.key)!, hit.run_id);

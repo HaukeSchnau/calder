@@ -370,6 +370,36 @@ describe("a step's test records", () => {
     }),
   );
 
+  it.live("run a flaky file again in a later run, and take the others' results", () =>
+    Effect.gen(function* () {
+      const files: Array<ReadonlyArray<string> | null> = [];
+
+      const each = ["flaky.test.ts", "steady.test.ts"].map((file) => ({
+        file,
+        key: file,
+        always: false,
+      }));
+
+      const { status } = yield* drive({
+        steps: [{ ...task, neverReuse: false, task: { ...task.task!, each } }],
+        seed: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+
+          for (const [file, was] of [
+            ["flaky.test.ts", "flaky"],
+            ["steady.test.ts", "passed"],
+          ] as const)
+            yield* sql`insert into file_results (key, project, step, file, run_id, trust, status, duration_ms, created_at, provenance)
+              values (${file}, 'app', 'test', ${file}, 'app-1', 'trusted', ${was}, 1, 1, 'default-branch')`;
+        }),
+        work: (_, _emit, _gate, job) => Effect.sync(() => void files.push(job.files)),
+      });
+
+      expect(status).toBe("passed");
+      expect(files).toEqual([["flaky.test.ts"]]);
+    }),
+  );
+
   /** A run whose only job exits with 1, with what Vitest 5.1.2 wrote for it. */
   const failedCommand = (
     testResults: ReadonlyArray<unknown>,
