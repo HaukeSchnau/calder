@@ -519,6 +519,7 @@ fi
       : `# The archive is signed for development; only the export signs for the App Store. So this exports once
 # as the upload will, but to a file, and reads that app's entitlements.
 signed=$(mktemp -d)
+trap 'rm -rf "$signed"' EXIT
 plutil -replace destination -string export -o "$signed/export.plist" "$options"
 xcodebuild -exportArchive -quiet -archivePath "$archive" -exportPath "$signed" -exportOptionsPlist "$signed/export.plist" "\${auth[@]}"
 ditto -x -k "$signed"/*.ipa "$signed/ipa"
