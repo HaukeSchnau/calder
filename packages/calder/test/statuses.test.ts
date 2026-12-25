@@ -3,9 +3,11 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import type * as HttpClientError from "effect/http/HttpClientError";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import { RunsCore } from "#/controller/Runs.ts";
 import * as Statuses from "#/controller/Statuses.ts";
+import { taskKey } from "#/Keys.ts";
 import type { JobResult, PlannedStep } from "#/Protocol.ts";
 import { drive, step, unused } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";
@@ -216,6 +218,56 @@ describe("the run's status", () => {
       expect(
         history.filter((h) => h.startsWith("calder: failure") && h.includes("steps left")),
       ).toEqual([]);
+    }),
+  );
+
+  it.live("stays the pull request's when a check of the same commit is cancelled after it", () =>
+    Effect.gen(function* () {
+      const pull = yield* drive({
+        steps: [task("test")],
+        event: { _tag: "PullRequest", number: 5, base: "main", head: "feature", fork: false },
+      });
+
+      const started = yield* Deferred.make<void>();
+
+      const check = yield* drive({
+        steps: [task("test")],
+        event: { _tag: "Check", ref: "calder/check/x", base: "main" },
+        work: () => Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+        meanwhile: Effect.gen(function* () {
+          yield* Deferred.await(started);
+          yield* (yield* RunsCore).cancel("app-2", "cancelled by its caller");
+        }),
+      });
+
+      expect([pull.status, check.status]).toEqual(["passed", "cancelled"]);
+      expect(check.history).toEqual([]);
+
+      // Gitea shows the newest status of each name.
+      const shown = new Map([...pull.statuses, ...check.statuses]);
+      expect([...shown.keys()].toSorted()).toEqual(["calder", "calder/test"]);
+      expect(shown.get("calder")).toMatch(/^success: /);
+      expect(shown.get("calder/test")).toMatch(/^success: /);
+    }),
+  );
+
+  it.live("says every step passed when a pull request's run takes them all from a check", () =>
+    Effect.gen(function* () {
+      const { jobs, statuses } = yield* drive({
+        steps: [task("test")],
+        event: { _tag: "PullRequest", number: 5, base: "main", head: "feature", fork: false },
+        seed: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`update runs set trust = 'pr', event = '{"_tag":"Check","ref":"calder/check/x","base":"main"}'
+            where id = 'app-1'`;
+          yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status, provenance)
+            values (${taskKey("test", {}, null)}, 'app-1', 'test', 'pr', 'null', '{}', 1, 'passed', 'pr')`;
+        }),
+      });
+
+      expect(jobs).toEqual([]);
+      expect(statuses.get("calder/test")).toMatch(/^success: /);
+      expect(statuses.get("calder")).toMatch(/^success: /);
     }),
   );
 });
