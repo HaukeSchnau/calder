@@ -23,7 +23,17 @@ describe("sessions", () => {
 });
 
 describe("admit", () => {
-  const base = { prefix: "/app", users: [alice], mode: undefined };
+  const origin = "https://calder.test";
+
+  const base = {
+    prefix: "/app",
+    users: [alice],
+    mode: undefined,
+    socket: false,
+    from: origin,
+    origin,
+  };
+
   const session = { user: alice, expires: now + 1000 };
 
   it("lets allowed users and sign-in through", () => {
@@ -32,6 +42,17 @@ describe("admit", () => {
     expect(admit({ ...base, path: "/app/auth/callback", method: "GET", session: undefined })).toBe(
       "pass",
     );
+  });
+
+  it("lets only the app's own page open its RPC, also with a session", () => {
+    const rpc = { ...base, path: "/app/rpc", method: "GET", socket: true, session };
+
+    for (const from of [undefined, "null", "https://other.calder.test", "http://calder.test"])
+      for (const path of ["/app/rpc", "/app/RPC", "/app//rpc", "/app/auth/x"])
+        expect(admit({ ...rpc, path, from })).toBe("refuse");
+
+    expect(admit(rpc)).toBe("pass");
+    expect(admit({ ...base, path: "/app/", method: "GET", session, from: undefined })).toBe("pass");
   });
 
   it("sends pages to sign-in and refuses everything else", () => {

@@ -1,5 +1,5 @@
 import { BunHttpServer } from "@effect/platform-bun";
-import { UiRpcs } from "@calder-ci/api";
+import { type Operator as OperatorTag, UiRpcs } from "@calder-ci/api";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -14,6 +14,7 @@ import * as RpcServer from "effect/rpc/RpcServer";
 import { AgentRpcs } from "#/Protocol.ts";
 import { Config } from "./Config.ts";
 import * as Idle from "./Idle.ts";
+import * as Operator from "./Operator.ts";
 import * as Outputs from "./Outputs.ts";
 import * as Remote from "./Remote.ts";
 import * as Ui from "./Ui.ts";
@@ -28,11 +29,7 @@ export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* Config;
 
-    const rpc = RpcServer.layer(UiRpcs).pipe(
-      Layer.provide(Ui.handlers),
-      Layer.provide(RpcServer.layerProtocolWebsocket({ path: "/rpc" })),
-      Layer.provide(RpcSerialization.layerJson),
-    );
+    const rpc = uiRpc("/rpc", Operator.byToken).pipe(Layer.provide(Ui.handlers));
 
     const agents = RpcServer.layer(AgentRpcs).pipe(
       Layer.provide(Remote.agentHandlers),
@@ -74,6 +71,14 @@ export const layer = Layer.unwrap(
     );
   }),
 );
+
+/** The UI's RPC over a WebSocket at `path`, whose operator calls `operator` judges. */
+export const uiRpc = <E, R>(path: `/${string}`, operator: Layer.Layer<OperatorTag, E, R>) =>
+  RpcServer.layer(UiRpcs).pipe(
+    Layer.provide(operator),
+    Layer.provide(RpcServer.layerProtocolWebsocket({ path }).pipe(Layer.provide(Operator.caller))),
+    Layer.provide(RpcSerialization.layerJson),
+  );
 
 /**
  * The UI, built in `root`, under `prefix`. Browsers keep what is in `assets/`, whose names carry their content's

@@ -37,6 +37,7 @@ reach on any address over HTTPS, through an agent's proxy only (Task `reach`).
     gitea = { url = "https://git.example.org"; tokenFile = "/run/secrets/gitea-token"; webhookSecretFile = "/run/secrets/webhook"; };
     promotionTokenFile = "/run/secrets/promotion-token";
     agentKeyFile = "/run/secrets/agent-key";
+    operator.tokenFile = "/run/secrets/operator-token";
     owners = [ "alice" ];
     cache.url = "https://cache.example.org";
     slots = { plans = 2; builds = 2; tasks = 2; actions = 4; };
@@ -52,6 +53,11 @@ activation. The next controller takes over the plans, actions and agents' jobs t
 nobody adopts starts over, such as a push's plan that only reads ci.ts. `idle` exits 0 while a
 restart would cut nothing off, so a host can hold the restart until then. `ids` fixes the users' and
 groups' ids, so the state keeps its owners on a new system.
+
+`operator.tokenFile` holds the token that `calder merge`, `check`, `trigger`, `rerun`, `cancel` and
+`audit` carry. Put the same token into `~/.config/calder/token` of the users who run them, readable by
+them alone. `operator.calls = "log"` only writes a line per call without it, which starts with
+`operator call`.
 
 Workers take a shared lease (`flock --shared /run/lock/calder-workspaces.lock`) while retention is
 on. Retention removes generated slots and dependency snapshots unused for seven days, by their

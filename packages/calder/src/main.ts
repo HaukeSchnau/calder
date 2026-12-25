@@ -22,6 +22,7 @@ import * as Check from "./Check.ts";
 import * as Cli from "./Cli.ts";
 import * as Controller from "./controller/Main.ts";
 import * as Gen from "./Gen.ts";
+import * as Operator from "./Operator.ts";
 import { Pool } from "./Protocol.ts";
 import * as Remote from "./Remote.ts";
 import * as Watch from "./Watch.ts";
@@ -954,7 +955,7 @@ unknownSubcommand.pipe(
   // The parser has printed the help and what was wrong with the arguments.
   Effect.catchIf(CliError.isCliError, () => Effect.sync(() => (process.exitCode = 1))),
   Effect.catchIf(told, (e) =>
-    Console.error(`calder: ${e.message}`).pipe(
+    Console.error(`calder: ${Operator.explain(e)}`).pipe(
       Effect.andThen(Effect.sync(() => (process.exitCode = 1))),
     ),
   ),

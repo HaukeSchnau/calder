@@ -174,8 +174,11 @@ export const gitRef = (ref: string) => `refs/${ref}`;
 export const push = (copy: WorkingCopy, remote: string, ref: string) =>
   pushFromScratch(copy, [remote, `+${copy.sha}:${ref}`]);
 
+/** Deletes the ref unless a newer check replaced its commit. */
 export const drop = (copy: WorkingCopy, remote: string, ref: string) =>
-  pushFromScratch(copy, [remote, "--delete", ref]).pipe(Effect.ignore);
+  pushFromScratch(copy, [`--force-with-lease=${ref}:${copy.sha}`, remote, `:${ref}`]).pipe(
+    Effect.ignore,
+  );
 
 /**
  * Pushes `dir`'s working copy and starts its check run. `key` names the ref (`calder/check/<key>`), so a

@@ -20,6 +20,8 @@ import { Projects } from "#/controller/Projects.ts";
 import * as Rows from "#/controller/Rows.ts";
 import * as StepLog from "#/controller/StepLog.ts";
 import * as Telemetry from "#/controller/Telemetry.ts";
+import { Mirror } from "#/controller/Mirror.ts";
+import * as Operator from "#/controller/Operator.ts";
 import * as Ui from "#/controller/Ui.ts";
 import { Runs } from "#/controller/Workflow.ts";
 import { config } from "./config.ts";
@@ -80,9 +82,18 @@ const entries = (
         Layer.succeed(SqlClient.SqlClient)(sql),
         Layer.succeed(Live.Live)(live),
         Layer.succeed(Telemetry.Telemetry)(telemetry),
-        ...[Jobs, Agents, Leases, Fleet.Fleet, Hosting, Runs, Merges, Projects, Delivery].map((s) =>
-          Layer.succeed(s as never)({} as never),
-        ),
+        ...[
+          Jobs,
+          Agents,
+          Leases,
+          Fleet.Fleet,
+          Hosting,
+          Runs,
+          Merges,
+          Mirror,
+          Projects,
+          Delivery,
+        ].map((s) => Layer.succeed(s as never)({} as never)),
         Layer.succeed(Estimates.Estimates)({} as never),
       ]),
     );
@@ -91,7 +102,7 @@ const entries = (
       const client = yield* RpcTest.makeClient(UiRpcs);
 
       return yield* client.logs({ runId: "app-1", ...input }).pipe(Stream.runCollect);
-    }).pipe(Effect.scoped, Effect.provide(handlers));
+    }).pipe(Effect.scoped, Effect.provide([handlers, Operator.signedIn]));
   });
 
 /** Reads a step's log, or the run's, as `calder logs` does. */

@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
+import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
 import {
   AuditMismatch,
   Change,
@@ -28,6 +29,8 @@ export class NotFound extends Schema.TaggedError<NotFound>("@calder-ci/api/NotFo
 
 export class Refused extends Schema.TaggedError<Refused>("@calder-ci/api/Refused")("Refused", {
   reason: Schema.String,
+  /** What was wrong with the operator token, when that is why (`Operator`). */
+  token: Schema.optional(Schema.Literals(["missing", "wrong"])),
 }) {
   override get message() {
     return this.reason;
@@ -43,6 +46,14 @@ export class LogsUnread extends Schema.TaggedError<LogsUnread>("@calder-ci/api/L
     return `the stored log couldn't be read, try again: ${this.reason}`;
   }
 }
+
+/**
+ * On the calls that merge, start, repeat, stop or audit something. Each listener of the controller brings its own: the
+ * private one asks for the operator token as `authorization: Bearer <token>`, and the web app's sign-in is enough.
+ */
+export class Operator extends RpcMiddleware.Service<Operator>()("@calder-ci/api/Operator", {
+  error: Refused,
+}) {}
 
 /** What the web UI asks the controller. Served over a WebSocket at `/rpc`. */
 export class UiRpcs extends RpcGroup.make(
@@ -120,7 +131,7 @@ export class UiRpcs extends RpcGroup.make(
     },
     success: Run,
     error: Schema.Union([NotFound, Refused]),
-  }),
+  }).middleware(Operator),
   /**
    * Evaluates the project's default branch head afresh and drops the footprint records that disagree,
    * as the nightly audit does.
@@ -136,7 +147,7 @@ export class UiRpcs extends RpcGroup.make(
     },
     success: Schema.Array(AuditMismatch),
     error: NotFound,
-  }),
+  }).middleware(Operator),
   /**
    * Runs a working copy that `calder check` pushed as `ref` (under `calder/check/`) the way a pull request
    * would. A newer check of the same ref replaces an older one; a background check only takes slots
@@ -151,25 +162,24 @@ export class UiRpcs extends RpcGroup.make(
     },
     success: Run,
     error: Schema.Union([NotFound, Refused]),
-  }),
+  }).middleware(Operator),
   Rpc.make("cancel", {
     payload: { runId: Schema.String },
     error: Schema.Union([NotFound, Refused]),
-  }),
+  }).middleware(Operator),
   /** Merges a pull request once it is green, bringing it up to date with its base first when it falls behind. */
   Rpc.make("merge", {
     payload: { project: Schema.String, pr: Schema.Number },
     success: MergeRequested,
     error: Refused,
-  }),
+  }).middleware(Operator),
   Rpc.make("merges", { payload: { project: Schema.String }, success: Schema.Array(MergeRequest) }),
   /** The open merge requests, what each base waits for, and each request's newest run. */
   Rpc.make("mergeQueue", { payload: { project: Schema.String }, success: MergeQueue }),
-  /** Runs the same revision and event again. */
   /** Runs a run's revision and event again, taking the steps that passed in it unless `force`. */
   Rpc.make("rerun", {
     payload: { runId: Schema.String, force: Schema.optional(Schema.Boolean) },
     success: Run,
     error: Schema.Union([NotFound, Refused]),
-  }),
+  }).middleware(Operator),
 ) {}

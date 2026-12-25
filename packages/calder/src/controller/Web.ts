@@ -1,18 +1,16 @@
 import { BunHttpServer } from "@effect/platform-bun";
-import { UiRpcs } from "@calder-ci/api";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
-import * as RpcSerialization from "effect/rpc/RpcSerialization";
-import * as RpcServer from "effect/rpc/RpcServer";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Config } from "./Config.ts";
-import { pages, serve } from "./Http.ts";
+import { pages, serve, uiRpc } from "./Http.ts";
+import * as Operator from "./Operator.ts";
 import * as SignIn from "./SignIn.ts";
 import * as Ui from "./Ui.ts";
 
@@ -60,7 +58,8 @@ interface Started {
 
 /**
  * What the gate does with a request under `prefix`: sign-in routes and people with a session of an
- * allowed user pass, a page someone opens without one goes to sign-in, and anything else is refused.
+ * allowed user pass, a page someone opens without one goes to sign-in, and anything else is refused. Only the
+ * app's own page opens a WebSocket.
  */
 export const admit = (options: {
   readonly prefix: string;
@@ -68,9 +67,16 @@ export const admit = (options: {
   readonly method: string;
   /** The request's `Sec-Fetch-Mode`, which a browser sends. */
   readonly mode: string | undefined;
+  /** Whether the request opens a WebSocket. By its header, since the router takes a path in several spellings. */
+  readonly socket: boolean;
+  /** The request's `Origin`, which a browser sends as it opens a WebSocket, and the app's. */
+  readonly from: string | undefined;
+  readonly origin: string;
   readonly session: Session | undefined;
   readonly users: ReadonlyArray<string>;
 }): "pass" | "sign-in" | "refuse" => {
+  if (options.socket && options.from !== options.origin) return "refuse";
+
   if (options.path.startsWith(`${options.prefix}/auth/`)) return "pass";
 
   if (options.session !== undefined && options.users.includes(options.session.user)) return "pass";
@@ -125,6 +131,7 @@ const sessionKey = (stateDir: string) => {
 
 /** Lets through what `admit` passes, under `prefix`, and sends to sign-in or refuses the rest. */
 export const gate = (options: {
+  readonly origin: string;
   readonly prefix: `/${string}`;
   readonly key: Buffer;
   readonly users: ReadonlyArray<string>;
@@ -146,6 +153,9 @@ export const gate = (options: {
             path: url.pathname,
             method: request.method,
             mode: request.headers["sec-fetch-mode"],
+            socket: request.headers["upgrade"] !== undefined,
+            from: request.headers["origin"],
+            origin: options.origin,
             session,
             users: options.users,
           })
@@ -286,7 +296,7 @@ export const signIn = (options: {
       }).pipe(failed);
 
       return Layer.mergeAll(
-        gate({ prefix, key, users }),
+        gate({ origin: app.origin, prefix, key, users }),
         HttpRouter.add(
           "GET",
           `${prefix}/auth/client-metadata.json`,
@@ -328,11 +338,7 @@ export const layer = Layer.unwrap(
         new Error(`publicUrl ${config.publicUrl} needs a path, such as /app, for the web UI`),
       );
 
-    const rpc = RpcServer.layer(UiRpcs).pipe(
-      Layer.provide(Ui.handlers),
-      Layer.provide(RpcServer.layerProtocolWebsocket({ path: `${prefix}/rpc` })),
-      Layer.provide(RpcSerialization.layerJson),
-    );
+    const rpc = uiRpc(`${prefix}/rpc`, Operator.signedIn).pipe(Layer.provide(Ui.handlers));
 
     const routes = Layer.mergeAll(
       signIn({ app, prefix, key: sessionKey(config.stateDir), pds: web.pds, users: web.users }),

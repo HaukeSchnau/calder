@@ -1108,15 +1108,16 @@ list optional endpoints last.
 ## Two addresses
 
 The controller listens twice, and a third time with a Tangled knot (below). `listen` is for the private network: Gitea's webhook, agents and their
-workers (who fetch revisions at `url`), the CLI and the UI at `/`, none of it behind a sign-in. `web`
-is the UI for everyone else, at the path of `publicUrl` (`/app`), for a proxy to expose: it serves only
+workers (who fetch revisions at `url`), the CLI and the UI at `/`, which shows runs and leads to the app for what
+changes one. `web` is the UI for everyone else, at the path of `publicUrl` (`/app`), for a proxy to expose: it serves only
 the UI and its RPC, and sends people to `url` for outputs. It lets in only the accounts in `web.users`, once
 they signed in at `web.pds`.
 
 People sign in with an AT Protocol account, through OAuth at their account server. Calder asks for the scope
 `atproto`, which proves the account's DID and grants nothing else, and revokes the grant once it has the DID.
 It looks up which account server that DID names, and refuses the sign-in unless it is the one that answered.
-Then the DID has to be in `web.users`; handles don't count. The account server knows Calder by
+Then the DID has to be in `web.users`; handles don't count. The app's RPC
+takes connections from the app's own page alone (its `Origin`). The account server knows Calder by
 `<publicUrl>/auth/client-metadata.json`, so it has to reach `publicUrl`. With a `publicUrl` of
 `http://127.0.0.1:<port>/app` a controller on your machine signs you in without that.
 
@@ -1126,6 +1127,25 @@ browser, and taking an account out of `web.users` ends all of its sessions.
 
 In the fleet, `https://calder.schnau.dev` serves the website at `/` and the app at `/app/`, and agents and the CLI
 use `https://ci.schnau.dev` on the Tailnet (`$CALDER_URL`).
+
+### The operator token
+
+`calder merge`, `check`, `trigger`, `rerun`, `cancel` and `audit` carry the operator token. The controller reads its
+own from the file `operator.tokenFile` names, and the CLI from `$CALDER_OPERATOR_TOKEN_FILE`, else
+`~/.config/calder/token`, anew for each call. In the app the sign-in stands for it. `operator.calls` says what
+becomes of a call on `listen` without it, or with another one:
+
+- `log`: the controller writes a line and lets the call pass. This is how to find the callers that still need the
+  token before you change to `refuse`.
+- `refuse`: it writes the line and refuses the call. The CLI then says which file it read, and what is wrong with it.
+
+The line names the call, its project, run or repository, the address it came from, and the build of the CLI:
+`operator call passed, token missing: merge ebb from 100.64.0.7 through 127.0.0.1, build 6ys2g2bqvg8b`. The address
+before `through` is the one a proxy on the controller's host saw. `build unnamed` is a CLI from before it sent the
+token, such as an open shell's, or a page someone opened before the controller restarted.
+
+`calder check` also has to have pushed its commit: the controller runs only the one that `refs/calder/check/<key>`
+has at the forge.
 
 ## Tangled
 
