@@ -91,7 +91,15 @@ const nix = (
         });
       }
 
-      const requisites = argv.includes("--requisites") ? closure(drvs[0]!).join("\n") : "";
+      const references = argv.includes("--recursive")
+        ? JSON.stringify(
+            Object.fromEntries(
+              drvs
+                .flatMap(closure)
+                .map((path) => [path, { references: drvs.includes(path) ? closure(path) : [] }]),
+            ),
+          )
+        : "";
 
       if (argv.includes("copy")) {
         copied.push(drvs);
@@ -109,7 +117,7 @@ const nix = (
         isRunning: Effect.succeed(false),
         kill: () => Effect.void,
         stdin: Sink.drain,
-        stdout: Stream.make(new TextEncoder().encode(requisites)),
+        stdout: Stream.make(new TextEncoder().encode(references)),
         stderr,
         all: Stream.empty,
         getInputFd: () => Sink.drain,

@@ -42,6 +42,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import * as Exec from "#/Exec.ts";
+import { sha256 } from "#/Keys.ts";
 import * as Publish from "#/Publish.ts";
 import { fetchWithin, only } from "#/StorePaths.ts";
 import { nixSettings, nixVersion } from "#/NixSettings.ts";
@@ -454,7 +455,7 @@ export const evaluate = (job: StepJob, what: NonNullable<StepJob["evaluate"]>) =
           derivation(b.attr) === null ? [] : [{ name: b.name, drv: derivation(b.attr)!.drv }],
         ),
       ],
-      stream.closures,
+      stream.graph,
     );
 
     const result = {
@@ -518,9 +519,9 @@ const streaming = (what: NonNullable<StepJob["evaluate"]>) =>
   Effect.gen(function* () {
     const self = yield* Job;
     const landed = yield* Queue.unbounded<readonly [string, Resolve.Derivation] | "ended">();
-    /** Derivations it pushed that the controller holds roots of, and the closures it found uses from. */
+    /** Derivations it pushed that the controller holds roots of, and the references it found uses from. */
     const pushed = new Set<string>();
-    const closures = new Map<string, ReadonlySet<string>>();
+    const graph = new Map<string, ReadonlyArray<string>>();
     const known = [...what.planned];
     /** The derivations it reported, by build: an edge to one names it again (Runs `applyEvaluated`). */
     const given = new Map<string, Resolve.Derivation>();
@@ -539,7 +540,7 @@ const streaming = (what: NonNullable<StepJob["evaluate"]>) =>
         if (!sent.ok) return yield* Effect.fail(`pushing them failed: ${sent.message}`);
         known.push(...builds.map((b) => ({ name: b.name, drv: b.derivation.drv })));
         builds.forEach((b) => given.set(b.name, b.derivation));
-        const uses = yield* Resolve.buildEdges(known, closures);
+        const uses = yield* Resolve.buildEdges(known, graph);
         const used = builds.flatMap((b) => uses.get(b.name) ?? []);
 
         const held = yield* reconnecting(
@@ -592,7 +593,7 @@ const streaming = (what: NonNullable<StepJob["evaluate"]>) =>
         Effect.andThen(Fiber.join(reporting)),
         Effect.as(pushed as ReadonlySet<string>),
       ),
-      closures,
+      graph,
     };
   });
 
@@ -1025,13 +1026,15 @@ export const inShell = (
     if (drv !== undefined && existsSync(drv)) {
       const nixpkgs = yield* lockedNixpkgs(workspace);
 
-      return [
-        "nix",
-        "develop",
-        `${drv}^*`,
-        ...(nixpkgs === undefined ? [] : ["--override-flake", "nixpkgs", nixpkgs]),
-        ...rooted,
-      ];
+      // Nothing roots the derivation on an agent, so a garbage collection may have taken it meanwhile.
+      if (existsSync(drv))
+        return [
+          "nix",
+          "develop",
+          `${drv}^*`,
+          ...(nixpkgs === undefined ? [] : ["--override-flake", "nixpkgs", nixpkgs]),
+          ...rooted,
+        ];
     }
 
     // An agent's workspace is a shallow checkout, which Nix only takes when told so.
@@ -1081,13 +1084,25 @@ const prepare = (
     const { log, redact, remote } = yield* Job;
 
     if (job.workspace === null) return yield* Effect.die(new Error(`${name} needs a workspace`));
+    const shell = setup === undefined ? legacyShell : setup.shell;
+
+    // The derivation of the shell that sets the slot up. A job that may run on another Linux system has a key
+    // that names the controller's system's, and on an agent it enters the agent's.
+    const entered =
+      remote === null || shell === undefined
+        ? undefined
+        : job.shells?.[Flake.attrPath(shell, job.run.system)];
+
+    const deps =
+      job.deps === null || entered === undefined ? job.deps : sha256([job.deps, entered]);
+
     const opened = Date.now();
 
     const slot = yield* Workspace.open(
       isAbsolute(job.workspace) || remote === null
         ? job.workspace
         : join(remote.workspaces, job.workspace),
-      job.deps,
+      deps,
     );
 
     if (slot.restored)
@@ -1138,7 +1153,7 @@ const prepare = (
         yield* inShell(
           job,
           workspace,
-          setup === undefined ? legacyShell : setup.shell,
+          shell,
           ["bash", "-c", script, "calder-setup", ...command],
           profile,
         ),
@@ -1161,7 +1176,7 @@ const prepare = (
       );
     }
 
-    if (slot.fresh && job.deps !== null) yield* remember(slot, job.deps);
+    if (slot.fresh && deps !== null) yield* remember(slot, deps);
 
     return {
       _tag: "Ready",

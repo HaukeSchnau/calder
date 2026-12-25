@@ -131,6 +131,7 @@ describe("Calder.plan", () => {
       expect(names(nightly)).toEqual(["qa"]);
       expect(nightly.reuse).toBe("none");
       expect(nightly.schedules).toEqual(["0 3 * * *"]);
+      expect(nightly.closes).toBe(false);
       const manual = yield* Calder.plan(project, Event.manual({ reason: "hotfix" }));
       expect(manual.runs(promote)).toBe(true);
       const bad = yield* Effect.exit(Calder.plan(project, Event.manual({ reason: 1 })));
@@ -286,6 +287,7 @@ describe("Calder.plan", () => {
       });
 
       const plan = yield* Calder.plan(closing, Event.pullRequestClosed({ number: 5 }));
+      expect(plan.closes).toBe(true);
       expect(plan.trust).toBe("trusted");
       expect(names(plan)).toEqual(["destroy-preview"]);
       expect(Event.pullRequestNumber(plan.event)).toBe(5);

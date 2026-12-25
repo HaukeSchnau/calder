@@ -363,6 +363,33 @@ describe("a task that may run on another Linux system", () => {
       }),
   );
 
+  it.live("counts as its merge queue's once the queue comes to wait for its run", () =>
+    Effect.gen(function* () {
+      let head: (() => boolean) | undefined;
+      let counted = false;
+
+      const { status } = yield* drive({
+        event: { _tag: "PullRequest", number: 7, base: "main", head: "feature", fork: false },
+        steps: [task("test", ["aarch64-linux"])],
+        agents: () => [agent("other", "aarch64-linux", 1, false, ["pr"])],
+        ranked: (rank) => (head = rank.head),
+        // Its job hasn't ended when `calder merge` comes, nor when the request leaves the queue again.
+        work: () => until(() => counted && head?.() === false),
+        meanwhile: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* until(() => head !== undefined);
+          expect(head?.()).toBe(false);
+          yield* sql`insert into merges (project, pr, base, status, requested_at) values ('app', 7, 'main', 'waiting', 1)`;
+          yield* until(() => head?.() === true);
+          counted = true;
+          yield* sql`update merges set status = 'closed' where pr = 7`;
+        }).pipe(Effect.orDie),
+      });
+
+      expect(status).toBe("passed");
+    }),
+  );
+
   it.live("counts those 20 minutes from before a restart of the controller", () =>
     Effect.gen(function* () {
       const { status, placements } = yield* drive({
