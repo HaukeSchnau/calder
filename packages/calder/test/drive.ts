@@ -128,6 +128,8 @@ export interface Drive {
   readonly placed?: (step: string, job: Extract<Job, { _tag: "Step" }>) => boolean;
   /** What a step's job asks for its place in the agents' queue, as it asks. */
   readonly ranked?: (rank: Partial<Slots.Rank>) => void;
+  /** An agents' job that `placed` leaves waits until its placement takes it back, for good if it never does. */
+  readonly queues?: boolean;
   /** What happens as a step's job got its slot, before its worker starts, such as reading the step's row. */
   readonly before?: (step: string) => Effect.Effect<void, unknown, SqlClient.SqlClient>;
   /** Keeps reading the steps after the run ended until this holds, for work the run doesn't wait for. */
@@ -333,6 +335,7 @@ export const drive = ({
   plans = () => Effect.undefined,
   placed = () => true,
   ranked = () => {},
+  queues = false,
   before = () => Effect.void,
   settled = () => true,
   event = { _tag: "Push", branch: "main" },
@@ -1099,6 +1102,16 @@ export const drive = ({
               );
 
               if (row !== undefined) yield* tookLease(job.run, Rows.spec(row)).pipe(Effect.orDie);
+            }
+
+            if (queues && job._tag === "Step" && options.agent === true && !placed(job.step, job)) {
+              yield* options.withdraw ?? Effect.never;
+
+              return {
+                result: { _tag: "Lost", message: "no agent had a free slot" },
+                usage: { cpuSeconds: null, memoryPeakBytes: null },
+                id: `job-${jobs.length}`,
+              };
             }
 
             if (job._tag === "Step") yield* work(job.step, options.onEvent, options.gate, job);

@@ -177,8 +177,11 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   once for a push to the default branch, it joins the agents' own queue, where an agent keeps room for the
   job that goes first. An agent that left less than 5 minutes ago still counts, so a job it lost as it restarted
   waits for it; only its third and last attempt may run on the controller at once. Critical work, such as a step a
-  preview or deploy waits for, doesn't wait so. A task that usually takes 5 minutes or more always does, and for
-  30 minutes after the last agent for it left. Then it runs on the controller, and its log says so. Pull-request
+  preview or deploy waits for, waits in neither case. A task whose jobs usually take 5 minutes or more always does,
+  also a critical one: for 30 minutes after the last agent for it left, and for 3 minutes after the controller
+  started, while agents connect again. Then it runs on the controller, and its log says that it may take much
+  longer there. A task that never ran counts as short. An agent whose host admits no jobs counts for none of this.
+  Pull-request
   tasks run on the controller, or on an agent that sandboxes them like it: `--units` starts each job in its
   host's systemd unit of its pool, and on a host without systemd, such as a Mac, `--sandbox <command>` runs
   it through the host's command (`<command> run <pool> <job> <dir> <calder...>`, then `<command> stop <pool>
