@@ -993,7 +993,7 @@ export const make = (
     // Each shares neither slots nor memory with the others.
     for (const left of [
       list.filter((w) => w.host !== null),
-      list.filter((w) => w.build !== null),
+      list.filter((w) => w.host === null && w.build !== null),
       list.filter((w) => w.host === null && w.build === null),
     ])
       while (left.length > 0) {

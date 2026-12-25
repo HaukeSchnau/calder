@@ -152,6 +152,41 @@ describe("a closed pull request", () => {
     }),
   );
 
+  it.live(
+    "keeps what a plan said of its rule when an older worker plans next, which doesn't say",
+    () =>
+      Effect.gen(function* () {
+        let kept: number | null | undefined;
+
+        yield* drive({
+          steps: [],
+          event,
+          plan: { pushes: ["release/*"] },
+          unplanned: true,
+          seed: closes(1),
+          meanwhile: Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+
+            const rows = yield* sql<{
+              branches: string;
+              closes: number | null;
+            }>`select branches, closes from pipeline_pushes where project = 'app' and tree = 'tree'`.pipe(
+              Effect.repeat({
+                until: (rows) => rows[0]?.branches === '["release/*"]',
+                schedule: Schedule.spaced("10 millis"),
+              }),
+              Effect.timeout("5 seconds"),
+              Effect.orDie,
+            );
+
+            kept = rows[0]?.closes;
+          }),
+        });
+
+        expect(kept).toBe(1);
+      }),
+  );
+
   it.live("is planned when a rule is for it, or when an older worker doesn't say", () =>
     Effect.gen(function* () {
       const named = yield* drive({ steps: [], event, unplanned: true, seed: closes(1) });

@@ -68,12 +68,19 @@ describe("the run a project's merge queue waits for", () => {
         yield* sql`update runs set status = 'running', pr = 3, sha = 'pushed',
         event = (select event from runs where id = 'app-3') where id = 'app-4'`;
         expect(yield* mergeHead("app")).toBe("app-4");
-        yield* sql`update runs set event = json_set(event, '$.base', 'dev') where pr = 3`;
+        // The older one is of no use either once the newer ended.
+        yield* sql`update runs set status = 'passed' where id = 'app-4'`;
         expect(yield* mergeHead("app")).toBeNull();
+        yield* sql`update runs set status = 'running' where id = 'app-4'`;
+        // A train goes before the request, whenever that was asked for.
         yield* insertRun("app-9", { at: 20 });
         yield* sql`update runs set status = 'running', branch = 'calder/check/train-main',
         event = '{"_tag":"Check","ref":"calder/check/train-main","base":"main"}' where id = 'app-9'`;
         expect(yield* mergeHead("app")).toBe("app-9");
+        yield* sql`update runs set status = 'passed' where id = 'app-9'`;
+        expect(yield* mergeHead("app")).toBe("app-4");
+        yield* sql`update runs set event = json_set(event, '$.base', 'dev') where pr = 3`;
+        expect(yield* mergeHead("app")).toBeNull();
       }).pipe(Effect.provide(sqlite)),
   );
 
@@ -99,6 +106,14 @@ describe("the run a project's merge queue waits for", () => {
       expect(yield* mergeHead("app")).toBe("app-1");
       yield* sql`update merges set status = 'updating' where pr = 7`;
       expect(yield* mergeHead("app")).toBe("app-1");
+      // An updated one goes before a request asked for earlier, unless a failed train set it aside.
+      yield* run("app-0", 0, pull(6), "y", 6);
+      yield* sql`insert into merges (project, pr, base, status, requested_at) values ('app', 6, 'main', 'waiting', 0)`;
+      expect(yield* mergeHead("app")).toBe("app-1");
+      yield* sql`update merges set aside = 'sha' where pr = 7`;
+      expect(yield* mergeHead("app")).toBe("app-0");
+      yield* sql`update merges set aside = null where pr = 7`;
+      yield* sql`update runs set status = 'passed' where id = 'app-0'`;
       const ref = "calder/check/train-live";
       yield* run("app-2", 2, { _tag: "Check", ref, base: "live" }, ref, null);
       expect(yield* mergeHead("app")).toBe("app-1");
