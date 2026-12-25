@@ -1,10 +1,39 @@
-import { cmd, Files, type Flake, Secret, type Setup, type Step, Task } from "@calder-ci/core";
+import {
+  type Calder,
+  cmd,
+  Files,
+  type Flake,
+  Secret,
+  type Setup,
+  type Step,
+  Task,
+} from "@calder-ci/core";
 import { strict } from "@calder-ci/core/Options";
 import * as Schema from "effect/Schema";
+import type { AppStoreConnectKey, ReleaseNotes } from "./AppStore.ts";
+import { playNotesScript, rolloutProblem } from "./PlayStore.ts";
+
+export {
+  appStorePause,
+  appStoreRelease,
+  appStoreSubmit,
+  type AppStoreConnectKey,
+  type AppStoreOptions,
+  type AppStoreReleaseOptions,
+  type AppStoreSubmitOptions,
+  type ReleaseNotes,
+} from "./AppStore.ts";
+
+export {
+  playHalt,
+  playPromote,
+  type PlayPromoteOptions,
+  type PlayStoreOptions,
+} from "./PlayStore.ts";
 
 /**
- * Releases of an Expo app: its runtime versions, over-the-air updates through EAS Update, TestFlight
- * and Google Play's tracks. Each is a step, so a pipeline puts them where it wants:
+ * Releases of an Expo app: its runtime versions, over-the-air updates through EAS Update, TestFlight and
+ * Google Play's tracks. Each is a step, so a pipeline puts them where it wants:
  *
  * ```ts
  * const ios = Expo.runtimeVersion("ios", { shell, setup: install })
@@ -14,36 +43,37 @@ import * as Schema from "effect/Schema";
  * const testflight = Expo.testflight({ runtime: ios, appId: "6818526671", appStoreConnect })
  * const play = Expo.playInternal({ shell, runtime: android, keystore, password, serviceAccount })
  * const production = Expo.playPromote({ package: "dev.example.hop", versionCode, track: "production", rollout: 0.2, serviceAccount })
+ * const stop = Expo.playHalt({ package: "dev.example.hop", versionCode, track: "production", serviceAccount })
  * ```
  *
- * The app's runtime version policy is `fingerprint`: Expo's hash of its native code, which store
- * builds embed and updates are published to. The store builds interpolate it and read no other files,
- * so Calder keys them by it: a push that changes only JavaScript reuses the last builds and reaches
- * phones as an update alone. The app's fingerprint config should leave out the version and the build
- * numbers (`sourceSkips: ["ExpoConfigVersions"]`). Every store build stamps its own build number, and App
- * Store Connect takes no new build of a version that passed review, so each store release raises the
- * version: hashed, that alone would cut installed apps off from updates until their next store build. A
- * push that raises only the version then builds nothing. An app that wants a store build for it gives the
- * store builds the file that holds the version as `inputs`. The app config takes the build numbers from
- * the environment:
+ * The app's runtime version policy is `fingerprint`: Expo's hash of its native code, which store builds
+ * embed and updates are published to. The store builds interpolate it and read no other files, so Calder
+ * keys them by it: a push that changes only JavaScript reuses the last builds and reaches phones as an
+ * update alone. The app's fingerprint config should leave out the version and the build numbers
+ * (`sourceSkips: ["ExpoConfigVersions"]`). Every store build stamps its own build number, and App Store
+ * Connect takes no new build of a version that passed review, so each store release raises the version:
+ * hashed, that alone would cut installed apps off from updates until their next store build. A push that
+ * raises only the version then builds nothing. An app that wants a store build for it gives the store
+ * builds the file that holds the version as `inputs`. The app config takes the build numbers from the
+ * environment:
  *
  * ```ts
  * ios: { ...config.ios, buildNumber: process.env.IOS_BUILD_NUMBER ?? config.ios?.buildNumber },
  * android: { ...config.android, versionCode: Number(process.env.ANDROID_VERSION_CODE) || config.android?.versionCode },
  * ```
  *
- * Updates export on x86_64 Linux by default, where React Native's hermesc runs, or on a Mac. The
- * steps install with the app's package manager, pnpm or Bun, and eas-cli comes from the app's
- * devDependencies, so its lockfile pins it. Either way node runs the Expo tools.
- * Give every step of an app the same `env`: the runtime versions, the export, the publish and the
- * store builds evaluate the app config, and a variable one of them lacks can change what it computes.
+ * Updates export on x86_64 Linux by default, where React Native's hermesc runs, or on a Mac. The steps
+ * install with the app's package manager, pnpm or Bun, and eas-cli comes from the app's devDependencies,
+ * so its lockfile pins it. Either way node runs the Expo tools. Give every step of an app the same `env`:
+ * the runtime versions, the export, the publish and the store builds evaluate the app config, and a
+ * variable one of them lacks can change what it computes.
  *
- * The publish, the store builds and the promotion each hold a deploy lease named after the step,
- * `<project>#<name>`, such as `#testflight` and `#play`, so steps of another channel, which take
- * another name, never wait for them: each runs one at a time, a newer run's replaces an older one's
- * that still waits, and a run whose branch moved on skips it, so an older commit never ships last.
- * None of them waits for the project's environment deploys or holds them up, although a store build
- * holds its lease for as long as it builds. A superseded run's store build stops until it starts its
+ * The publish, the store builds and the steps that submit, release or promote each hold a deploy lease
+ * named after the step, `<project>#<name>`, such as `#testflight` and `#play`, so steps of another
+ * channel, which take another name, never wait for them: each runs one at a time, a newer run's replaces
+ * an older one's that still waits, and a run whose branch moved on skips it, so an older commit never
+ * ships last. None of them waits for the project's environment deploys or holds them up, although a store
+ * build holds its lease for as long as it builds. A superseded run's store build stops until it starts its
  * upload, once the newer run builds another key, and its lease goes to that run's build; otherwise it
  * finishes, and a newer run of the same key takes its result. Once uploading it finishes, so Calder
  * records what reached the store.
@@ -127,7 +157,10 @@ field() {
     console.log(value)' "$1"
 }`;
 
-/** `same_runtime <what> <found> <expected>` fails unless a build or host has the runtime version CI computed. */
+/**
+ * `same_runtime <what> <found> <expected>` fails unless a build or host has the runtime version CI
+ * computed.
+ */
 const sameRuntimeFunction = `same_runtime() {
   if [ "$2" != "$3" ]; then
     echo "$1 has the runtime version $2, but CI computed $3 for this commit" >&2
@@ -378,13 +411,6 @@ const storeBuild = (options: StoreBuildOptions) => ({
   inputs: options.inputs ?? Files.of(),
 });
 
-export interface AppStoreConnectKey {
-  /** The project's secret with the API key's `.p8` file. */
-  readonly key: string;
-  readonly keyId: string;
-  readonly issuerId: string;
-}
-
 /** TestFlight builds run on a Mac agent, the only platform with Xcode. */
 export interface TestflightOptions extends Omit<StoreBuildOptions, "platform"> {
   /** The iOS runtime version: `runtimeVersion("ios", ...)`. */
@@ -393,6 +419,22 @@ export interface TestflightOptions extends Omit<StoreBuildOptions, "platform"> {
   readonly appId: string;
   /** An API key that may sign and upload, for xcodebuild and `asc`. Only this step receives it. */
   readonly appStoreConnect: AppStoreConnectKey;
+  /**
+   * The internal TestFlight group that gets the build, by name. The group must not have access to all
+   * builds, or it would get every other channel's too: the step fails before it builds when it has. With
+   * a group, the step's value is the build number, which `appStoreSubmit` takes.
+   */
+  readonly group?: string;
+  /** The bundle id this channel ships as. The step builds nothing when the app config has another. */
+  readonly bundleId?: string;
+  /**
+   * Entitlements the signed app must have, as it has them, such as `{ "keychain-access-groups":
+   * ["TEAM42.dev.example.shared"] }`. Of a list, the app may have more. The step uploads nothing without
+   * them.
+   */
+  readonly entitlements?: {
+    readonly [entitlement: string]: string | boolean | ReadonlyArray<string>;
+  };
 }
 
 // A platform from options the app's steps share stays unused: TestFlight builds run on a Mac.
@@ -409,6 +451,86 @@ const checkTestflight = strict<TestflightOptions & Pick<Host, "platform">>("Expo
   runtime: true,
   appId: true,
   appStoreConnect: true,
+  group: true,
+  bundleId: true,
+  entitlements: true,
+});
+
+const buildNumberFile = ".calder-expo-build-number.json";
+
+/**
+ * `node -e <script> <group> <app>` reads `asc testflight groups list` and prints the group's id, or fails
+ * when the group doesn't suit a channel.
+ */
+const groupCheck = `
+const [name, app] = process.argv.slice(1)
+const groups = JSON.parse(require("fs").readFileSync(0, "utf8")).data.filter(({ attributes }) => attributes.name === name)
+const [group] = groups
+const problem = groups.length !== 1
+  ? "app " + app + " has " + groups.length + " groups of that name"
+  : group.attributes.isInternalGroup !== true
+    ? "it is external, so its builds need a beta review"
+    : group.attributes.hasAccessToAllBuilds === true
+      ? "it has access to all builds, so it gets the builds of other channels too"
+      : undefined
+if (problem !== undefined) {
+  console.error("the TestFlight group " + JSON.stringify(name) + " cannot take this build: " + problem)
+  process.exit(1)
+}
+console.log(group.id)`;
+
+/**
+ * `node -e <script> <wanted>` reads the signed app's entitlements as JSON and fails unless it has the
+ * wanted ones.
+ */
+const entitlementsCheck = `
+const wanted = JSON.parse(process.argv[1])
+const signed = JSON.parse(require("fs").readFileSync(0, "utf8"))
+const missing = Object.entries(wanted).filter(([key, value]) => Array.isArray(value)
+  ? !Array.isArray(signed[key]) || value.some((one) => !signed[key].includes(one))
+  : signed[key] !== value)
+for (const [key, value] of missing)
+  console.error("the signed app has " + key + " as " + JSON.stringify(signed[key]) + ", but the channel needs " + JSON.stringify(value))
+process.exit(missing.length === 0 ? 0 : 1)`;
+
+/**
+ * What a channel's options add to the TestFlight script, each at its place. The script is the step's
+ * cache key, so without them its text stays what it was.
+ */
+const testflightChannel = (options: TestflightOptions) => ({
+  start: options.group === undefined ? "" : `value=$PWD/$4\n`,
+  config:
+    options.bundleId === undefined
+      ? ""
+      : `bundle=$(field ios.bundleIdentifier)
+if [ "$bundle" != "$5" ]; then
+  echo "the app config's bundle id is $bundle, but this channel ships $5" >&2
+  exit 1
+fi
+`,
+  group:
+    options.group === undefined
+      ? ""
+      : `group=$(asc testflight groups list --app "$app" --name "$6" --output json | node -e '${groupCheck}' "$6" "$app")
+`,
+  signed:
+    options.entitlements === undefined
+      ? ""
+      : `# The archive is signed for development; only the export signs for the App Store. So this exports once
+# as the upload will, but to a file, and reads that app's entitlements.
+signed=$(mktemp -d)
+trap 'rm -rf "$signed"' EXIT
+plutil -replace destination -string export -o "$signed/export.plist" "$options"
+xcodebuild -exportArchive -quiet -archivePath "$archive" -exportPath "$signed" -exportOptionsPlist "$signed/export.plist" "\${auth[@]}"
+ditto -x -k "$signed"/*.ipa "$signed/ipa"
+codesign -d --entitlements - --xml "$signed"/ipa/Payload/*.app | plutil -convert json -o - - | node -e '${entitlementsCheck}' "$7"
+`,
+  end:
+    options.group === undefined
+      ? ""
+      : `
+asc builds add-groups --app "$app" --version "$version" --build-number "$IOS_BUILD_NUMBER" --platform IOS --group "$group"
+printf '"%s"\\n' "$IOS_BUILD_NUMBER" >"$value"`,
 });
 
 /**
@@ -422,19 +544,23 @@ const width = 4;
 /**
  * `$1` is the app's directory, `$2` the runtime version CI computed and `$3` the app's Apple ID. The
  * team comes from the Expo config's `ios.appleTeamId`, the workspace and scheme from what prebuild
- * generates.
+ * generates. A channel's options follow: `$4` is the value's file relative to the repository, `$5` the
+ * bundle id, `$6` the group and `$7` the entitlements as JSON.
  */
-const testflightScript = (install: string) => `set -euo pipefail
+const testflightScript = (
+  install: string,
+  channel: ReturnType<typeof testflightChannel>,
+) => `set -euo pipefail
 expected=$2
 app=$3
-${install}
+${channel.start}${install}
 ${enter}
 ${runtimeFunction}
 ${fieldFunction}
 ${sameRuntimeFunction}
 version=$(field version)
 team=$(field ios.appleTeamId)
-
+${channel.config}${channel.group}
 # App Store Connect takes no new builds of a version once it passed review; fail now rather than at the
 # upload. Apple reports a version's state as appVersionState, and as the deprecated appStoreState.
 approved=$(asc versions list --app "$app" --platform IOS --version "$version" --output json | node -e '
@@ -501,9 +627,9 @@ cat >"$options" <<PLIST
 </dict>
 </plist>
 PLIST
-calder-pass
+${channel.signed}calder-pass
 xcodebuild -exportArchive -quiet -archivePath "$archive" -exportPath ios/build/upload -exportOptionsPlist "$options" "\${auth[@]}"
-asc builds wait --app "$app" --version "$version" --build-number "$IOS_BUILD_NUMBER" --platform IOS --timeout 45m --fail-on-invalid`;
+asc builds wait --app "$app" --version "$version" --build-number "$IOS_BUILD_NUMBER" --platform IOS --timeout 45m --fail-on-invalid${channel.end}`;
 
 /**
  * Archives a Release build with a fresh build number, uploads it to App Store Connect and waits until
@@ -512,14 +638,25 @@ asc builds wait --app "$app" --version "$version" --build-number "$IOS_BUILD_NUM
  * there already holds the builder's admission for the job. Only this step receives the App Store
  * Connect key, as `ASC_PRIVATE_KEY_PATH` with `ASC_KEY_ID` and `ASC_ISSUER_ID`, which `asc` reads too.
  * It builds only when the host's install has the runtime version CI computed.
+ *
+ * A second channel gives its own `appId`, `bundleId`, `entitlements` and `group`. A run that starts again
+ * after its upload uploads another build, which nobody gets before a later step names it.
  */
-export const testflight = (options: TestflightOptions) => {
+export function testflight(
+  options: TestflightOptions & { readonly group: string },
+): Step.Step<string, Calder.TaskFailed>;
+export function testflight(options: TestflightOptions): Step.Step<void, Calder.TaskFailed>;
+export function testflight(
+  options: TestflightOptions,
+): Step.Step<string, Calder.TaskFailed> | Step.Step<void, Calder.TaskFailed> {
   checkTestflight(options, options.name);
   const name = options.name ?? "testflight";
+  const script = testflightScript(installLine(options), testflightChannel(options));
+  const dir = options.dir ?? ".";
 
-  return Task.make(name, {
+  const task = {
     ...storeBuild(options),
-    platform: "aarch64-darwin",
+    platform: "aarch64-darwin" as const,
     lease: name,
     pointOfNoReturn: true,
     env: {
@@ -531,9 +668,24 @@ export const testflight = (options: TestflightOptions) => {
       ...options.env,
     },
     secrets: { ASC_PRIVATE_KEY_PATH: Secret.file(options.appStoreConnect.key) },
-    run: cmd`bash -c ${testflightScript(installLine(options))} calder-expo ${options.dir ?? "."} ${options.runtime} ${options.appId}`,
-  });
-};
+  };
+
+  if (
+    options.group === undefined &&
+    options.bundleId === undefined &&
+    options.entitlements === undefined
+  )
+    return Task.make(name, {
+      ...task,
+      run: cmd`bash -c ${script} calder-expo ${dir} ${options.runtime} ${options.appId}`,
+    });
+
+  const run = cmd`bash -c ${script} calder-expo ${dir} ${options.runtime} ${options.appId} ${buildNumberFile} ${options.bundleId ?? ""} ${options.group ?? ""} ${JSON.stringify(options.entitlements ?? {})}`;
+
+  return options.group === undefined
+    ? Task.make(name, { ...task, run })
+    : Task.make(name, { ...task, run, value: { path: buildNumberFile, schema: Schema.String } });
+}
 
 export interface PlayOptions extends StoreBuildOptions {
   /** The Android runtime version: `runtimeVersion("android", ...)`. */
@@ -559,6 +711,20 @@ export interface PlayOptions extends StoreBuildOptions {
   readonly finishesWhenSuperseded?: boolean;
 }
 
+export interface PlayBuildOptions extends PlayOptions {
+  /** The track it goes to, such as `production`. */
+  readonly track: string;
+  /** The share of users who get it, above 0 and at most 1. Below 1 it is a staged rollout. 1 by default. */
+  readonly rollout?: number;
+  /**
+   * `draft` leaves the release on the track for `playPromote` to roll out. Without it, it goes out once
+   * Google approved it.
+   */
+  readonly status?: "draft";
+  /** What's new, by locale, at most 500 characters each. The files are part of the step's key. */
+  readonly releaseNotes?: ReleaseNotes;
+}
+
 /**
  * Pins every Android module to React Native's NDK and build tools. A builder's SDK holds only those,
  * and modules that don't pin their own, such as expo-updates, would get the Android Gradle plugin's
@@ -573,25 +739,71 @@ const sdkInit = `allprojects {
   }
 }`;
 
+const versionCodeFile = ".calder-expo-version-code.json";
+
+/**
+ * `node -e <script> <release>` reads `gplay tracks releases list`, which opens no edit, and prints the
+ * versionCode of the release named `<release>`, if there is one.
+ */
+const releasedScript = `
+const { releases = [] } = JSON.parse(require("fs").readFileSync(0, "utf8"))
+const release = releases.find(({ releaseName }) => releaseName === process.argv[1])
+const codes = release === undefined ? [] : (release.activeArtifacts || []).map(({ versionCode }) => versionCode)
+if (codes.length > 0) console.log(Math.max(...codes))`;
+
+/**
+ * What a track of its own adds to the Play script, each at its place. The release's name holds the commit,
+ * by which a run that starts again finds what an earlier one released.
+ */
+const playTrack = (options: PlayBuildOptions) => ({
+  start: `value=$PWD/$3
+notes=$(node -e '${playNotesScript}' "$4")
+`,
+  released: `release="$(field version) (\${CALDER_REVISION:0:12})"
+releases=$(gplay tracks releases list --package "$package" --track "$5" --output json)
+code=$(node -e '${releasedScript}' "$release" <<<"$releases")
+if [ -n "$code" ]; then
+  echo "$5 has $release already, as versionCode $code"
+  echo "$code" >"$value"
+  exit
+fi
+`,
+  release: `printf %s "$notes" >"$key/notes.json"
+${options.finishesWhenSuperseded === true ? "" : "calder-pass\n"}gplay release --package "$package" --track "$5" --bundle "$aab" --version-name "$release"${
+    options.status === "draft"
+      ? " --status draft"
+      : options.rollout === undefined || options.rollout === 1
+        ? ""
+        : ` --rollout ${options.rollout}`
+  }${Object.keys(options.releaseNotes ?? {}).length === 0 ? "" : ` --release-notes "@$key/notes.json"`}${
+    options.changesNotSentForReview === true ? " --changes-not-sent-for-review" : ""
+  }
+echo "$ANDROID_VERSION_CODE" >"$value"`,
+});
+
+/** The internal track's part, whose text beta builds are keyed by. */
+const playInternalTrack = (options: PlayOptions) => ({
+  start: "",
+  released: "",
+  release: `${options.finishesWhenSuperseded === true ? "" : "calder-pass\n"}gplay release --package "$package" --track internal --bundle "$aab" ${options.changesNotSentForReview === true ? "--changes-not-sent-for-review" : "--wait"}`,
+});
+
 /**
  * `$1` is the app's directory and `$2` the runtime version CI computed. The package comes from the
  * Expo config's `android.package`. Gradle takes the upload key from `android.injected.signing.*`
  * properties, which go into the generated gradle.properties rather than onto a command line. The
- * script is the step's cache key, so its text without either option stays what it was.
+ * script is the step's cache key. `playBuild` adds the value's file `$3`, the notes' files `$4` as JSON
+ * and the track `$5`.
  */
-const playScript = (
-  install: string,
-  changesNotSentForReview: boolean,
-  asks: boolean,
-) => `set -euo pipefail
+const playScript = (install: string, track: ReturnType<typeof playTrack>) => `set -euo pipefail
 expected=$2
-${install}
+${track.start}${install}
 ${enter}
 ${runtimeFunction}
 ${fieldFunction}
 ${sameRuntimeFunction}
 package=$(field android.package)
-
+${track.released}
 # Play caps versionCode at 2100000000. Minutes since 1970 stay below it until the year 5962 and grow with every upload.
 ANDROID_VERSION_CODE=$(( $(date -u +%s) / 60 ))
 export ANDROID_VERSION_CODE
@@ -642,9 +854,9 @@ aab=android/app/build/outputs/bundle/release/app-release.aab
 # Updates for this commit go to the runtime version CI computed, so the build must report the same one.
 embedded=$(unzip -p "$aab" base/assets/fingerprint)
 same_runtime "the build" "$embedded" "$expected"
-${asks ? "calder-pass\n" : ""}gplay release --package "$package" --track internal --bundle "$aab" ${changesNotSentForReview ? "--changes-not-sent-for-review" : "--wait"}`;
+${track.release}`;
 
-const checkPlay = strict<PlayOptions>("Expo.playInternal", {
+const knownPlay = {
   platform: true,
   shell: true,
   dir: true,
@@ -660,6 +872,26 @@ const checkPlay = strict<PlayOptions>("Expo.playInternal", {
   serviceAccount: true,
   changesNotSentForReview: true,
   finishesWhenSuperseded: true,
+} as const;
+
+const checkPlay = strict<PlayOptions>("Expo.playInternal", knownPlay);
+
+/** What the Play builds share: their toolchain, their lease and the keys only they receive. */
+const playBuildStep = (options: PlayOptions, name: string) => ({
+  platform: "x86_64-linux" as const,
+  ...storeBuild(options),
+  lease: name,
+  offload: "always" as const,
+  pointOfNoReturn: options.finishesWhenSuperseded !== true,
+  env: { LANG: "en_US.UTF-8", ...options.env },
+  secrets: {
+    UPLOAD_KEYSTORE: Secret.file(options.keystore),
+    UPLOAD_KEYSTORE_PASSWORD: Secret.file(options.password),
+    GPLAY_SERVICE_ACCOUNT_JSON: Secret.file(options.serviceAccount),
+  },
+  // infra's gplay exits with 6 when Play refuses the commit for the app's review state in the Console:
+  // a rejected change without `changesNotSentForReview`, or the flag with none. A person decides.
+  noRetryCode: 6,
 });
 
 /**
@@ -677,119 +909,46 @@ export const playInternal = (options: PlayOptions) => {
   const name = options.name ?? "play";
 
   return Task.make(name, {
-    platform: "x86_64-linux",
-    ...storeBuild(options),
-    lease: name,
-    offload: "always",
-    pointOfNoReturn: options.finishesWhenSuperseded !== true,
-    env: { LANG: "en_US.UTF-8", ...options.env },
-    secrets: {
-      UPLOAD_KEYSTORE: Secret.file(options.keystore),
-      UPLOAD_KEYSTORE_PASSWORD: Secret.file(options.password),
-      GPLAY_SERVICE_ACCOUNT_JSON: Secret.file(options.serviceAccount),
-    },
-    run: cmd`bash -c ${playScript(installLine(options), options.changesNotSentForReview === true, options.finishesWhenSuperseded !== true)} calder-expo ${options.dir ?? "."} ${options.runtime}`,
-    // infra's gplay exits with 6 when Play refuses the commit for the app's review state in the Console:
-    // a rejected change without `changesNotSentForReview`, or the flag with none. A person decides.
-    noRetryCode: 6,
+    ...playBuildStep(options, name),
+    run: cmd`bash -c ${playScript(installLine(options), playInternalTrack(options))} calder-expo ${options.dir ?? "."} ${options.runtime}`,
   });
 };
 
-export interface PlayPromoteOptions {
-  /** The agent's platform, x86_64 Linux by default, whose host provides `gplay`. */
-  readonly platform?: Step.Platform;
-  /** The step's name, and its lease's: `play-<track>` by default. */
-  readonly name?: string;
-  readonly after?: ReadonlyArray<Step.Any>;
-  /** The app's package, its Expo config's `android.package`. */
-  readonly package: string;
-  /**
-   * The build that goes out, by its versionCode: a number, or a step whose value is one, such as an
-   * action that reads it from the run's inputs. Play must have the bundle already, from an upload to
-   * any track, such as `playInternal`'s.
-   */
-  readonly versionCode: number | Step.Step<string | number, any, any, any, any>;
-  /** The track it goes to, such as `production`. */
-  readonly track: string;
-  /** The share of users who get it, above 0 and at most 1. Below 1 it is a staged rollout. 1 by default. */
-  readonly rollout?: number;
-  /** The project's secret with the JSON key of a Play Console service account that may release. */
-  readonly serviceAccount: string;
-  /** As `playInternal`'s: commits without sending the app's queued changes to Google's review. */
-  readonly changesNotSentForReview?: boolean;
-}
-
-const checkPromote = strict<PlayPromoteOptions>("Expo.playPromote", {
-  platform: true,
-  name: true,
-  after: true,
-  package: true,
-  versionCode: true,
+const checkPlayBuild = strict<PlayBuildOptions>("Expo.playBuild", {
+  ...knownPlay,
   track: true,
   rollout: true,
-  serviceAccount: true,
-  changesNotSentForReview: true,
+  status: true,
+  releaseNotes: true,
 });
 
 /**
- * `$1` is the package, `$2` the track, `$3` the versionCode and `$4` the release's other fields as
- * JSON. Each attempt's edit holds nothing but the track, and goes if the attempt fails. Committing
- * another edit of the app, such as a store build's upload, replaces an open one, so an attempt that
- * failed for another reason than the Console's review state (gplay's 6) tries once more.
+ * Builds as `playInternal` does and releases the bundle to `track`, named `play-<track>-build`. Its value
+ * is the versionCode, which `playPromote` and `playHalt` take. It ends once Play took the commit, since
+ * Google's review comes after it. Unless `changesNotSentForReview` is set, the commit sends every change
+ * queued in the app's Console to review, and starts a review that already runs over.
+ *
+ * A run that starts again after its commit builds nothing: the track has the release named after this
+ * version and commit, whatever became of its rollout. A new commit's build is a release of its own, so it
+ * replaces the track's rollout, also a halted one.
  */
-const promoteScript = (changesNotSentForReview: boolean) => `set -euo pipefail
-package=$1 track=$2 code=$3 release=$4
-case $code in
-  "" | *[!0-9]*) echo "the versionCode to promote is \\"$code\\", not a number" >&2; exit 1 ;;
-esac
-drop() { gplay edits delete --package "$package" --edit "$edit" --confirm >/dev/null 2>&1 || true; }
-attempt() {
-  edit=$(gplay edits create --package "$package" --output json | sed -n 's/.*"id": *"\\([^"]*\\)".*/\\1/p') || return
-  if [ -z "$edit" ]; then
-    echo "gplay created no edit" >&2
-    return 1
-  fi
-  gplay tracks update --package "$package" --edit "$edit" --track "$track" --releases "[{\\"versionCodes\\":[\\"$code\\"],$release}]" &&
-    gplay edits commit --package "$package" --edit "$edit"${changesNotSentForReview ? " --changes-not-sent-for-review" : ""} || { status=$?; drop; return "$status"; }
-}
-echo "releasing versionCode $code of $package to $track"
-attempt && exit
-status=$?
-if [ "$status" = 6 ]; then exit 6; fi
-echo "trying once more, since another edit of $package may have replaced this one" >&2
-attempt`;
+export const playBuild = (options: PlayBuildOptions) => {
+  checkPlayBuild(options, options.name);
+  const name = options.name ?? `play-${options.track}-build`;
 
-/**
- * Releases the build `versionCode` to the Play track `track`, to all users or to the share `rollout`,
- * and replaces what the track held. Unlike `gplay promote`, which copies whatever another track holds
- * at the time, it names the build, so a newer upload in between never goes out in its place. It holds
- * the lease named after it and runs every time its rule does, since Play's track may have changed
- * since. The host provides `gplay`; the step brings the service account as
- * `GPLAY_SERVICE_ACCOUNT_JSON`. Steps of the app's other channels hold other leases, so a store
- * build's upload may commit an edit of the same app meanwhile, which replaces this one's; any other
- * failure gets one more attempt. When Play refuses the commit for the app's review state in the
- * Console, it fails as `playInternal` does, and Calder doesn't retry it.
- */
-export const playPromote = (options: PlayPromoteOptions) => {
-  checkPromote(options, options.name);
-  const name = options.name ?? `play-${options.track}`;
-  const rollout = options.rollout ?? 1;
+  const problem =
+    options.status === "draft" && options.rollout !== undefined
+      ? "a draft has no rollout"
+      : rolloutProblem(options.rollout ?? 1);
 
-  if (!(rollout > 0 && rollout <= 1))
-    throw new Error(`${name}: rollout ${rollout} is not above 0 and at most 1`);
-
-  const release =
-    rollout === 1 ? `"status":"completed"` : `"status":"inProgress","userFraction":${rollout}`;
+  if (problem !== undefined) throw new Error(`${name}: ${problem}`);
+  const notes = options.releaseNotes ?? {};
+  const step = playBuildStep(options, name);
 
   return Task.make(name, {
-    platform: options.platform ?? "x86_64-linux",
-    after: options.after ?? [],
-    inputs: Files.of(),
-    lease: name,
-    reuse: "never",
-    offload: "always",
-    secrets: { GPLAY_SERVICE_ACCOUNT_JSON: Secret.file(options.serviceAccount) },
-    run: cmd`bash -c ${promoteScript(options.changesNotSentForReview === true)} calder-expo ${options.package} ${options.track} ${options.versionCode} ${release}`,
-    noRetryCode: 6,
+    ...step,
+    inputs: Files.union(step.inputs, Files.of(...Object.values(notes))),
+    run: cmd`bash -c ${playScript(installLine(options), playTrack(options))} calder-expo ${options.dir ?? "."} ${options.runtime} ${versionCodeFile} ${JSON.stringify(notes)} ${options.track}`,
+    value: { path: versionCodeFile, schema: Schema.Number },
   });
 };
