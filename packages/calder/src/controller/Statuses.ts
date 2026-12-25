@@ -27,6 +27,11 @@ export class Statuses extends Context.Service<
      * reports is written.
      */
     readonly post: (repo: string, sha: string, status: Status) => Effect.Effect<void>;
+    /**
+     * Whether a status posted for the commit in the last `lateAfter` still waits for Gitea, which then may not
+     * know how its run ended.
+     */
+    readonly unsent: (repo: string, sha: string) => Effect.Effect<boolean>;
     /** Completes once every status posted so far reached Gitea, was refused by it, or was given up. */
     readonly drained: Effect.Effect<void>;
   }
@@ -56,6 +61,9 @@ const attemptFor = "30 seconds";
  * Gitea no longer has.
  */
 const giveUpAfter = 24 * 3_600_000;
+
+/** How long what needs a commit's statuses waits for them: Gitea took up to 5 minutes while it restarted. */
+const lateAfter = 10 * 60_000;
 
 /** When a status whose `attempts`th attempt failed is tried again: 1 second, doubling up to a minute. */
 const backoff = (attempts: number) => Math.min(1_000 * 2 ** (attempts - 1), 60_000);
@@ -154,6 +162,11 @@ export const layer = Layer.effect(Statuses)(
             values (${repo}, ${sha}, ${status.context}, ${status.state}, ${status.description}, ${status.targetUrl},
               ${Date.now()}, 0)`).pipe(Effect.andThen(Queue.offer(posted, undefined))),
         ).pipe(Effect.asVoid),
+      unsent: (repo, sha) =>
+        db(sql`select 1 from statuses where repo = ${repo} and sha = ${sha}
+          and created_at > ${Date.now() - lateAfter} limit 1`).pipe(
+          Effect.map((rows) => rows.length > 0),
+        ),
       drained: db(sql<{ n: number }>`select count(*) as n from statuses`).pipe(
         Effect.repeat({
           until: (rows) => (rows[0]?.n ?? 0) === 0,

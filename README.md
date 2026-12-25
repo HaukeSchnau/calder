@@ -1411,7 +1411,8 @@ request: Calder says so once on the pull request and merges it once a rerun of t
 a new push does. Meanwhile the request doesn't hold its base, so other requests merge. A head the base
 conflicts with is dropped: `calder merge` lists it as `dropped`, with the files, and one comment on the pull
 request says so. A push to it queues it again. Asked to merge it again at the same head, Calder checks the
-conflict anew and keeps it dropped while the base still conflicts in one of those files. A merge Gitea refuses
+conflict anew and keeps it dropped while the base still conflicts in one of those files. While Gitea hasn't
+taken all statuses of the head, the merge waits for them for up to 10 minutes. A merge Gitea refuses
 ends the request with a comment. So does a change of the pull request's base, which whoever opened it may make
 without write access: Calder merges only into the base it had when the merge was requested. And so does a pull
 request that becomes a draft, which `calder merge` also refuses to queue. `calder merge --cancel` takes a request
