@@ -130,6 +130,7 @@ describe("a pull request as Gitea answers for it", () => {
                 title: "a change",
                 state: "closed",
                 merged: false,
+                draft: false,
                 head: {
                   ref: "feature",
                   label: "feature",
@@ -165,7 +166,9 @@ describe("a pull request as Gitea answers for it", () => {
         sha: "head",
         fork: false,
         offered: true,
+        draft: false,
       });
+      expect((yield* read({ state: "open", draft: true })).draft).toBe(true);
       expect((yield* read({})).state).toBe("closed");
       expect((yield* read({ merged: true })).state).toBe("merged");
 

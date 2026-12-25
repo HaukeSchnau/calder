@@ -66,6 +66,7 @@ describe("the knot's own answers about Satori", () => {
         sha: round,
         fork: false,
         offered: true,
+        draft: false,
       });
       const closedAt = Date.parse("2026-12-20T22:37:05Z");
       expect(yield* pulls.closedSince(satori, closedAt)).toEqual([

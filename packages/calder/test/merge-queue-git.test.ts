@@ -104,11 +104,18 @@ const setup = (count: number, bad: number) =>
         values ('app', ${pr}, 'main', 'waiting', null, ${pr})`;
     }
 
-    /** Each generation waits here first. */
-    const gate: { wait: Effect.Effect<void> } = { wait: Effect.void };
+    /** Pull requests that are drafts now, and closed ones. */
+    const drafts = new Set<number>();
+    const closed = new Set<number>();
+
+    /** `generate`: each generation waits for it first. `read`: happens once, as the queue next reads main. */
+    const hooks: { generate: Effect.Effect<void>; read: Effect.Effect<void> } = {
+      generate: Effect.void,
+      read: Effect.void,
+    };
 
     const build: Mirror.Build = (sha, _attr, link) =>
-      gate.wait.pipe(
+      Effect.suspend(() => hooks.generate).pipe(
         Effect.map(() => {
           const names = inputs(join(state, "mirrors", "app.git"), sha);
           builds.push(names.replaceAll("\n", " "));
@@ -149,15 +156,22 @@ const setup = (count: number, bad: number) =>
           return {
             number: pr,
             title: "title",
-            state: landed.includes(sha) ? "merged" : "open",
+            state: landed.includes(sha) ? "merged" : closed.has(pr) ? "closed" : "open",
             sha,
             head: `pr-${pr}`,
             base: "main",
             fork: false,
             offered: true,
+            draft: drafts.has(pr),
           };
         }),
-      head: () => Effect.sync(() => at("main")),
+      head: () =>
+        Effect.suspend(() => {
+          const { read } = hooks;
+          hooks.read = Effect.void;
+
+          return Effect.as(read, at("main"));
+        }),
       mergePull: (_repo, pr) =>
         Effect.sync(() => {
           const sha = at(`pr-${pr}`);
@@ -319,7 +333,9 @@ const setup = (count: number, bad: number) =>
     return {
       sql,
       layer,
-      gate,
+      drafts,
+      closed,
+      hooks,
       builds,
       comments,
       trains,
@@ -444,7 +460,7 @@ describe("the merge queue over Git", () => {
     Effect.gen(function* () {
       const queue = yield* setup(2, 0);
       const generated = yield* Deferred.make<void>();
-      queue.gate.wait = Deferred.await(generated);
+      queue.hooks.generate = Deferred.await(generated);
       const before = Date.now();
 
       const [making, after] = yield* Effect.gen(function* () {
@@ -465,5 +481,273 @@ describe("the merge queue over Git", () => {
       expect(making?._tag === "Making" && making.since! >= before).toBe(true);
       expect(after).toMatchObject({ _tag: "Train", prs: [1, 2] });
     }).pipe(Effect.provide(sqlite)),
+  );
+
+  /** The queue while it generates for what it makes: `during` runs then, and the generation ends after it. */
+  const whileMaking = <A, E>(
+    queue: Effect.Success<ReturnType<typeof setup>>,
+    during: Effect.Effect<A, E, Merges>,
+  ) =>
+    Effect.gen(function* () {
+      const generated = yield* Deferred.make<void>();
+      queue.hooks.generate = Deferred.await(generated);
+      yield* TestClock.adjust("30 seconds");
+
+      yield* queue.idle;
+      const result = yield* during;
+      yield* Deferred.succeed(generated, undefined);
+
+      yield* queue.idle;
+
+      return result;
+    });
+
+  const cancel = (pr: number) => Effect.flatMap(Merges, (queue) => queue.cancel("app", pr));
+
+  const refusal = (pr: number) =>
+    cancel(pr).pipe(
+      Effect.flip,
+      Effect.map((refused) => refused.reason),
+    );
+
+  it.effect(
+    "takes a request back, lets its run go on, and merges it once asked again",
+    () =>
+      Effect.gen(function* () {
+        const queue = yield* setup(1, 0);
+        const { sql, comments, tick, turn, contains } = queue;
+        yield* sql`update runs set status = 'running' where id = 'app-1'`;
+
+        yield* Effect.gen(function* () {
+          yield* tick;
+          expect(yield* cancel(1)).toMatchObject({ pr: 1, status: "cancelled" });
+          expect(yield* refusal(1)).toBe(
+            "pull request #1 isn't in the merge queue: its request ended as cancelled",
+          );
+          expect(yield* refusal(2)).toBe("pull request #2 isn't in the merge queue");
+          yield* tick;
+          expect(yield* sql`select id, status from runs`).toEqual([
+            { id: "app-1", status: "running" },
+          ]);
+          // Its run passes, and nothing merges it or brings it up to date.
+          yield* turn;
+          yield* turn;
+          expect(contains(1)).toBe(false);
+          expect(yield* sql`select id, status from runs`).toEqual([
+            { id: "app-1", status: "passed" },
+          ]);
+          expect(yield* (yield* Merges).queue("app")).toEqual([]);
+          expect(yield* (yield* Merges).request("app", 1)).toMatchObject({ status: "waiting" });
+          yield* Effect.repeat(turn, { times: 2 });
+        }).pipe(Effect.provide(queue.layer));
+
+        expect(contains(1)).toBe(true);
+        expect(comments).toEqual([
+          "#1: This is out of the merge queue: its request was taken back with `calder merge --cancel`. `calder merge app 1` queues it again.",
+        ]);
+      }).pipe(Effect.provide(sqlite)),
+    30_000,
+  );
+
+  it.effect(
+    "makes a running train again without a member whose request was taken back",
+    () =>
+      Effect.gen(function* () {
+        const queue = yield* setup(3, 0);
+        const { sql, tick, turn, contains, good, at } = queue;
+
+        yield* Effect.gen(function* () {
+          yield* tick;
+          yield* cancel(2);
+          // The train passes before the queue looks again.
+          yield* turn;
+          expect([1, 2, 3].filter(contains)).toEqual([]);
+          yield* Effect.repeat(turn, { times: 2 });
+        }).pipe(Effect.provide(queue.layer));
+
+        expect([1, 2, 3].filter(contains)).toEqual([1, 3]);
+        expect(good(at("main"))).toBe(true);
+        expect(yield* sql`select pr, status from merges order by pr`).toEqual([
+          { pr: 1, status: "merged" },
+          { pr: 2, status: "cancelled" },
+          { pr: 3, status: "merged" },
+        ]);
+      }).pipe(Effect.provide(sqlite)),
+    30_000,
+  );
+
+  it.effect(
+    "cancels a running train once every request in it was taken back",
+    () =>
+      Effect.gen(function* () {
+        const queue = yield* setup(2, 0);
+
+        yield* Effect.gen(function* () {
+          yield* queue.tick;
+          yield* cancel(1);
+          yield* cancel(2);
+          yield* queue.tick;
+        }).pipe(Effect.provide(queue.layer));
+
+        expect(yield* queue.sql`select id, status from runs where pr is null`).toEqual([
+          { id: "app-101", status: "cancelled" },
+        ]);
+      }).pipe(Effect.provide(sqlite)),
+    30_000,
+  );
+
+  it.effect(
+    "runs no train with a member that became a draft while it was made",
+    () =>
+      Effect.gen(function* () {
+        const queue = yield* setup(3, 0);
+
+        yield* whileMaking(
+          queue,
+          Effect.sync(() => queue.drafts.add(2)),
+        ).pipe(Effect.provide(queue.layer));
+
+        expect(yield* queue.sql`select id from runs where pr is null`).toEqual([]);
+        expect(queue.comments).toEqual([]);
+      }).pipe(Effect.provide(sqlite)),
+    30_000,
+  );
+
+  it.effect(
+    "refuses to take back the request of a closed pull request, which ends on its own",
+    () =>
+      Effect.gen(function* () {
+        const queue = yield* setup(1, 0);
+        yield* queue.sql`update runs set status = 'running' where id = 'app-1'`;
+
+        yield* Effect.gen(function* () {
+          yield* queue.tick;
+          queue.closed.add(1);
+          expect(yield* refusal(1)).toBe("pull request #1 is closed, which ends its request");
+          yield* queue.tick;
+        }).pipe(Effect.provide(queue.layer));
+
+        expect(yield* queue.sql`select status from merges`).toEqual([{ status: "closed" }]);
+        expect(queue.comments).toEqual([]);
+      }).pipe(Effect.provide(sqlite)),
+    30_000,
+  );
+
+  it.effect(
+    "runs no train with a member whose request was taken back while it was made",
+    () =>
+      Effect.gen(function* () {
+        const queue = yield* setup(3, 0);
+        const { sql, comments, hooks, tick } = queue;
+
+        yield* Effect.gen(function* () {
+          yield* whileMaking(queue, cancel(2));
+          expect(yield* sql`select id from runs where status = 'running'`).toEqual([]);
+          hooks.generate = Effect.void;
+          yield* tick;
+        }).pipe(Effect.provide(queue.layer));
+
+        expect(comments.filter((c) => c.includes("in a train"))).toEqual([
+          "#1: Calder lands this in a train with #3: run app-101.",
+          "#3: Calder lands this in a train with #1: run app-101.",
+        ]);
+      }).pipe(Effect.provide(sqlite)),
+    30_000,
+  );
+
+  it.effect(
+    "leaves a branch as it is when its request is taken back while main is merged in",
+    () =>
+      Effect.gen(function* () {
+        const queue = yield* setup(1, 0);
+        const before = queue.at("pr-1");
+        yield* whileMaking(queue, cancel(1)).pipe(Effect.provide(queue.layer));
+        expect(queue.at("pr-1")).toBe(before);
+        expect(queue.builds).toHaveLength(1);
+        expect(yield* queue.sql`select status from merges`).toEqual([{ status: "cancelled" }]);
+      }).pipe(Effect.provide(sqlite)),
+    30_000,
+  );
+
+  it.effect(
+    "merges nothing that was taken back between the queue's look and the merge",
+    () =>
+      Effect.gen(function* () {
+        const queue = yield* setup(1, 0);
+        const { hooks, push, at, turn, contains } = queue;
+        push("pr-1", at("main"), "current");
+
+        yield* Effect.gen(function* () {
+          const merges = yield* Merges;
+          hooks.read = merges.cancel("app", 1).pipe(Effect.orDie, Effect.asVoid);
+          yield* turn;
+          yield* turn;
+        }).pipe(Effect.provide(queue.layer));
+
+        expect(contains(1)).toBe(false);
+        expect(yield* queue.sql`select status from merges`).toEqual([{ status: "cancelled" }]);
+      }).pipe(Effect.provide(sqlite)),
+    30_000,
+  );
+
+  it.effect(
+    "refuses to take back a request whose pull request landed already",
+    () =>
+      Effect.gen(function* () {
+        const queue = yield* setup(1, 0);
+        const { push, at } = queue;
+        yield* queue.sql`update runs set status = 'running' where id = 'app-1'`;
+
+        yield* Effect.gen(function* () {
+          yield* queue.tick;
+          push("main", at("pr-1"), "after");
+          expect(yield* refusal(1)).toBe("pull request #1 is in main already");
+        }).pipe(Effect.provide(queue.layer));
+
+        expect(queue.comments).toEqual([]);
+      }).pipe(Effect.provide(sqlite)),
+    30_000,
+  );
+
+  it.effect(
+    "ends the request of a pull request that becomes a draft, also in a running train",
+    () =>
+      Effect.gen(function* () {
+        const queue = yield* setup(3, 0);
+        const { sql, comments, drafts, tick, turn, contains } = queue;
+
+        const why = "it became a draft; once it is ready, `calder merge app 2` merges it";
+
+        yield* Effect.gen(function* () {
+          const merges = yield* Merges;
+          yield* tick;
+          drafts.add(2);
+          yield* tick;
+          expect(yield* sql`select status from runs where id = 'app-101'`).toEqual([
+            { status: "cancelled" },
+          ]);
+          expect(yield* Effect.flip(merges.request("app", 2))).toMatchObject({
+            reason: "pull request #2 is a draft",
+          });
+          yield* Effect.repeat(turn, { times: 2 });
+          expect([1, 2, 3].filter(contains)).toEqual([1, 3]);
+          expect(yield* sql`select status, message from merges where pr = 2`).toEqual([
+            { status: "failed", message: why },
+          ]);
+          // Ready again, it stays out until it is requested.
+          drafts.clear();
+          yield* turn;
+          expect(contains(2)).toBe(false);
+          expect(yield* merges.request("app", 2)).toMatchObject({
+            status: "waiting",
+            refused: why,
+          });
+        }).pipe(Effect.provide(queue.layer));
+
+        expect(comments.filter((c) => c.startsWith("#2") && !c.includes("in a train"))).toEqual([
+          `#2: Calder didn't merge this: ${why}`,
+        ]);
+      }).pipe(Effect.provide(sqlite)),
+    30_000,
   );
 });

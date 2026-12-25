@@ -42,6 +42,7 @@ const PullState = Schema.Struct({
   title: Schema.String,
   state: Schema.String,
   merged: Schema.Boolean,
+  draft: Schema.Boolean,
   head: Schema.Struct({
     ref: Schema.String,
     label: Schema.optional(Schema.String),
@@ -341,6 +342,7 @@ export const layer = Layer.effect(Gitea)(
             number,
             title: p.title,
             state: p.merged ? "merged" : p.state === "open" ? "open" : "closed",
+            draft: p.draft,
             base: p.base.ref,
             head: Trust.head(number, p.head),
             sha: p.head.sha,
