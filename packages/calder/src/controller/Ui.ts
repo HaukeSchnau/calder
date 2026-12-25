@@ -15,6 +15,7 @@ import { type ActiveJob, Jobs, unitOf } from "./Jobs.ts";
 import { Leases } from "./Leases.ts";
 import { combine, Live } from "./Live.ts";
 import { Merges } from "./Merges.ts";
+import { Mirror } from "./Mirror.ts";
 import * as Rows from "./Rows.ts";
 import * as Telemetry from "./Telemetry.ts";
 import * as Estimates from "./Estimates.ts";
@@ -79,6 +80,7 @@ export const handlers = UiRpcs.toLayer(
     const hosting = yield* Hosting;
     const runs = yield* Runs;
     const merges = yield* Merges;
+    const mirror = yield* Mirror;
     const enrolled = yield* Projects;
     const delivery = yield* Delivery;
     const telemetry = yield* Telemetry.Telemetry;
@@ -421,6 +423,7 @@ export const handlers = UiRpcs.toLayer(
           return {
             seq,
             host: config.host,
+            app: config.web === null ? null : config.publicUrl,
             projects,
             active: yield* listed(active),
             recent: yield* listed(recent),
@@ -676,6 +679,20 @@ export const handlers = UiRpcs.toLayer(
           const p = yield* enrolled.byRepo(repo, { sha });
 
           if (p === undefined) return yield* NotFound.make({ what: `a project for ${repo}` });
+
+          // A check runs only what its ref has at the forge.
+          yield* mirror
+            .fetch(p.name)
+            .pipe(
+              Effect.mapError((e) =>
+                Refused.make({ reason: `Calder couldn't fetch ${repo}: ${e.message}` }),
+              ),
+            );
+
+          if ((yield* mirror.ref(p.name, `refs/${ref}`)) !== sha)
+            return yield* Refused.make({
+              reason: `refs/${ref} of ${repo} doesn't point at ${sha}: push the commit there first, as calder check does, or check again if a newer check replaced it`,
+            });
 
           const event: Domain.Event = {
             _tag: "Check",

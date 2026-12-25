@@ -64,6 +64,7 @@ const world = Effect.gen(function* () {
           fetch: () => Effect.void,
           hasPipeline: () => Effect.succeed(true),
           mergeBase: unused,
+          ref: unused,
           join: unused,
           pipelineTree: unused,
           commit: unused,

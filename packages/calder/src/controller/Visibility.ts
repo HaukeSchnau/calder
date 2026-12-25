@@ -100,13 +100,21 @@ export const layer = Layer.effect(Visibility)(
   }),
 );
 
+/**
+ * Whether what an effect logs goes to the journal whatever it says. Its author leaves out of it what stays on this
+ * host, by `keepsLine` of each part.
+ */
+export const journaled = Context.Reference<boolean>("calder/controller/Visibility/journaled", {
+  defaultValue: () => false,
+});
+
 /** The controller's log: the journal, except for the lines that stay on this host. */
 export const logger = Logger.layer([
   Effect.map(Visibility, (visibility) =>
     Logger.make<unknown, void>((entry) => {
       const line = Logger.formatSimple.log(entry);
 
-      if (visibility.keepsLine(line))
+      if (!entry.fiber.getRef(journaled) && visibility.keepsLine(line))
         visibility.write(`controller-${entry.date.toISOString().slice(0, 10)}`, [line]);
       else Logger.defaultLogger.log(entry);
     }),

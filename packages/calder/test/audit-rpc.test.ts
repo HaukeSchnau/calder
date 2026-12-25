@@ -15,6 +15,8 @@ import { Jobs } from "#/controller/Jobs.ts";
 import { Leases } from "#/controller/Leases.ts";
 import { Live } from "#/controller/Live.ts";
 import { Merges } from "#/controller/Merges.ts";
+import { Mirror } from "#/controller/Mirror.ts";
+import * as Operator from "#/controller/Operator.ts";
 import { type Project, Projects } from "#/controller/Projects.ts";
 import * as Telemetry from "#/controller/Telemetry.ts";
 import * as Ui from "#/controller/Ui.ts";
@@ -77,6 +79,7 @@ describe("calder audit", () => {
             local: (_claim, effect) => effect,
           }),
           Layer.succeed(Merges)({} as never),
+          Layer.succeed(Mirror)({} as never),
           Layer.succeed(Projects)({
             get: () => project,
             all: () => [project],
@@ -106,7 +109,7 @@ describe("calder audit", () => {
         const another = yield* client.audit({ project: "app", request: "r3" });
 
         return { again, rejoined, another };
-      }).pipe(Effect.scoped, Effect.provide(handlers));
+      }).pipe(Effect.scoped, Effect.provide([handlers, Operator.signedIn]));
 
       expect(results.again).toEqual([wrong]);
       expect(results.rejoined).toEqual([wrong]);

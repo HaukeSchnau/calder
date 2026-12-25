@@ -182,6 +182,7 @@ const setup = (
           Layer.succeed(Mirror)({
             path: () => "/mirror",
             fetch: () => Effect.void,
+            ref: unused,
             hasPipeline: (_project, sha) =>
               Effect.succeed(!(options.noPipeline ?? []).some((pr) => sha === `sha-${pr}`)),
             mergeBase: unused,

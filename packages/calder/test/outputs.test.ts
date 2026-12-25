@@ -185,7 +185,7 @@ describe("outputs on the two listeners", () => {
 
         const web = HttpRouter.toWebHandler(
           Layer.mergeAll(
-            gate({ prefix: "/app", key, users: ["schnau"] }),
+            gate({ origin: "https://calder.test", prefix: "/app", key, users: ["schnau"] }),
             outputs("/app", "https://ci.test"),
           ),
           { disableLogger: true },

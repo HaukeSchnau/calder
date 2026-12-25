@@ -53,6 +53,11 @@ nobody adopts starts over, such as a push's plan that only reads ci.ts. `idle` e
 restart would cut nothing off, so a host can hold the restart until then. `ids` fixes the users' and
 groups' ids, so the state keeps its owners on a new system.
 
+`operator.tokenFile` holds the token that `calder merge`, `check`, `trigger`, `rerun`, `cancel` and
+`audit` carry. Put the same token into `~/.config/calder/token` of the users who run them, readable by
+them alone. `operator.calls = "log"` only writes a line per call without it, which starts with
+`operator call`.
+
 Each pool keeps a home and workspaces for each project, in `projects/<pool>/<project>/` of the state
 directory, on agents of `/var/lib/calder-jobs`. A job's unit has its project's two at the paths of the
 pool's own, `home/<pool>` and `workspaces/<pool>`, and sees no other project's (project-state.nix). Its shared

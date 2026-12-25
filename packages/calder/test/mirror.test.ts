@@ -310,14 +310,21 @@ describe("Mirror", () => {
         Layer.provide([BunFileSystem.layer, BunPath.layer]),
       );
 
-      yield* Effect.flatMap(Mirror.Mirror, (mirror) => mirror.fetch("app")).pipe(
+      const refs = yield* Effect.gen(function* () {
+        const mirror = yield* Mirror.Mirror;
+        yield* mirror.fetch("app");
+
+        return yield* Effect.forEach(
+          ["refs/calder/check/x", "refs/calder/check/y", "refs/calder/check/x~1", "--help"],
+          (name) => mirror.ref("app", name),
+        );
+      }).pipe(
         Effect.provide(
           Mirror.layer.pipe(Layer.provide([controller(state, forge), projects, processes])),
         ),
       );
-      expect(
-        git("--git-dir", join(state, "mirrors", "app.git"), "rev-parse", "refs/calder/check/x"),
-      ).toBe(checked);
+
+      expect(refs).toEqual([checked, null, null, null]);
     }).pipe(Effect.provide(sqlite)),
   );
 
