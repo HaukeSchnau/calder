@@ -331,6 +331,11 @@ export interface Reservations {
   readonly live: boolean;
   /** Bytes its host has free past its headroom, null while it hasn't said so lately; else its `memory`. */
   readonly free: number | null;
+  /**
+   * What of `free` the next job may take (`roomOn`), below 0 while more is promised than there is. Null while the
+   * agent would take one whatever its size (`firstOn`).
+   */
+  readonly room: number | null;
   /** The jobs that reserved some of it, by id. */
   readonly jobs: ReadonlyArray<{ readonly job: string; readonly bytes: number }>;
   readonly holds: ReadonlyArray<{
@@ -2844,6 +2849,10 @@ export const make = (
           agent: c.name,
           live: c.live !== null,
           free: c.live === null ? c.memory : (sampleOf(c, now)?.free ?? null),
+          room:
+            firstOn(c, drains) || (c.live !== null && sampleOf(c, now) === null)
+              ? null
+              : roomOn(c, drains),
           jobs: [...placed]
             .filter(([, p]) => p.agent === c.name && p.reserves > 0)
             .map(([job, p]) => ({ job, bytes: p.reserves })),

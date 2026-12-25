@@ -215,13 +215,20 @@ export const reservationLine = (r: NonNullable<Domain.Overview["reservations"]>[
         ? `${gib(r.free)} free on its host past its headroom`
         : `may hold ${gib(r.free)}`;
 
+  const next =
+    typeof r.room !== "number"
+      ? ""
+      : r.room > 0
+        ? `, ${gib(r.room)} of it for the next job`
+        : ", none of it for the next job";
+
   return [
     `${r.agent}'s jobs: `,
     ...(r.slots === undefined ? [] : [`${r.slots.taken} of ${r.slots.of} slots taken, `]),
     ...(typeof r.evaluations !== "object" || r.evaluations === null
       ? []
       : [`${r.evaluations.taken} of ${r.evaluations.of} evaluations, `]),
-    `${memory}, ${gib(total)} reserved`,
+    `${memory}${next}, ${gib(total)} reserved`,
     ...(r.by.length === 0 ? [] : [` by ${list(r.by)}`]),
     ...(r.waiting.length === 0 ? [] : [`; keeps room for ${list(r.waiting)}`]),
     ...(r.stalls === true ? ["; starts no job beside others while its host stalls on memory"] : []),

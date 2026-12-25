@@ -4184,6 +4184,8 @@ describe("an agent that admits by its host's memory", () => {
     Effect.gen(function* () {
       const agents = Agents.make("key", 1);
       yield* connect(agents, devHauke({ free: 6 * GiB, pressure: 0 }));
+      // It would take its first job whatever its size.
+      expect((yield* agents.reservations)[0]?.room).toBeNull();
       yield* job(agents, "a", 4 * GiB);
       yield* ticks;
       yield* job(agents, "b", 5 * GiB);
@@ -4194,6 +4196,8 @@ describe("an agent that admits by its host's memory", () => {
           agent: "dev-hauke-tasks",
           live: true,
           free: 6 * GiB,
+          // Neither what the first may still take nor what the second waits for is the next one's.
+          room: -3 * GiB,
           jobs: [{ job: "a", bytes: 4 * GiB }],
           holds: [],
           drain: { job: "b", bytes: 5 * GiB },

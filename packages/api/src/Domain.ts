@@ -609,6 +609,12 @@ export const Overview = Schema.Struct({
         agent: Schema.String,
         live: Schema.Boolean,
         free: Schema.NullOr(Schema.Number),
+        /**
+         * What of `free` the next job may take, beside what running jobs reserved but don't hold yet and what is kept
+         * for waiting ones. Null as `free` is, and while the agent runs nothing, since its first job may be of any size;
+         * older controllers don't send it.
+         */
+        room: Schema.optional(Schema.NullOr(Schema.Number)),
         by: Schema.Array(Schema.Struct({ what: Schema.String, bytes: Schema.Number })),
         waiting: Schema.Array(Schema.Struct({ what: Schema.String, bytes: Schema.Number })),
         /** How many of its slots jobs take, and of its evaluations' own. Older controllers send neither. */
