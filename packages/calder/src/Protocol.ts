@@ -237,7 +237,7 @@ export const PlanSpec = Schema.Struct({
   generated: Schema.optional(Schema.Array(Schema.String)),
   /** The pipeline's `regenerated` files and their commands, which the merge queue runs on a conflict in them. Older plans lack it. */
   regenerated: Schema.optional(Schema.Array(Regenerated)),
-  /** A pull request or check whose file filters skipped all targets still needs a result for the merge queue. */
+  /** A pull request or check whose rules `notInto` all left out still needs a result for the merge queue. */
   filtered: Schema.optional(Schema.Boolean),
   steps: Schema.Array(PlannedStep),
   /**

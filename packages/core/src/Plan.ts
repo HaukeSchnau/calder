@@ -59,8 +59,6 @@ export interface Plan {
 }
 
 export interface Options {
-  /** Pull request filters known to be unchanged. Without a diff every rule runs. */
-  readonly unchanged?: ReadonlySet<Files.Files>;
   /**
    * "pr" when the controller doesn't trust the run's code, such as a push of a branch a bot pushes, which
    * then runs like a pull request. A pull request or check is "pr" either way.
@@ -77,7 +75,7 @@ export const leavesOut = ({ trigger }: Rule<any, any>, event: Event): boolean =>
   trigger.notInto !== undefined &&
   matchesBranch(trigger.notInto, event.base);
 
-const matches = (rule: Rule<any, any>, event: Event, options: Options): boolean => {
+const matches = (rule: Rule<any, any>, event: Event): boolean => {
   const t = rule.trigger;
 
   switch (event._tag) {
@@ -85,11 +83,7 @@ const matches = (rule: Rule<any, any>, event: Event, options: Options): boolean 
     case "Check":
       if (t._tag === "Preview") return event._tag === "PullRequest" && event.fork === false;
 
-      return (
-        t._tag === "PullRequest" &&
-        !leavesOut(rule, event) &&
-        (t.when === undefined || !options.unchanged?.has(t.when))
-      );
+      return t._tag === "PullRequest" && !leavesOut(rule, event);
     case "PullRequestClosed":
       return t._tag === "PullRequestClosed";
     case "Push":
@@ -155,15 +149,6 @@ export const universe = (project: Project): Effect.Effect<Map<string, Step.Any>,
     };
 
     for (const rule of project.rules) {
-      if (rule.trigger._tag === "PullRequest" && rule.trigger.when !== undefined) {
-        const lists = Files.includeless(rule.trigger.when);
-
-        if (lists.length > 0)
-          return yield* fail(
-            `On.pullRequest's when has globs that only leave files out, ${lists.map((l) => JSON.stringify(l)).join(", ")}: add one that includes files`,
-          );
-      }
-
       for (const target of rule.targets) {
         if (!isStep(target))
           return yield* fail(`a rule lists something that isn't a step: ${String(target)}`);
@@ -189,7 +174,7 @@ export const plan = (
     const all = yield* universe(project);
     const canonical = (step: Step.Any) => all.get(step.name) ?? step;
 
-    const rules = project.rules.filter((rule) => matches(rule, event, options));
+    const rules = project.rules.filter((rule) => matches(rule, event));
 
     const trust: "pr" | "trusted" =
       event._tag === "PullRequest" || event._tag === "Check" || options.trust === "pr"
