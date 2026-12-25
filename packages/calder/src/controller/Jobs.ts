@@ -423,6 +423,28 @@ export const layer = Layer.effect(Jobs)(
     const db = <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
       effect.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
 
+    /**
+     * Drops a job's row. When that fails, as on a full disk, it goes on trying in the background: what the job holds
+     * goes now, and a restart would adopt it from the row, beside whoever holds its deploy lease by then.
+     */
+    const erase = (row: Effect.Effect<unknown, unknown, SqlClient.SqlClient>) =>
+      db(row).pipe(
+        Effect.asVoid,
+        Effect.catchCause((cause) =>
+          Effect.logWarning("could not drop a job from the journal, so it tries again", cause).pipe(
+            Effect.andThen(
+              Effect.forkDetach(
+                Effect.exit(db(row)).pipe(
+                  Effect.repeat({ until: Exit.isSuccess, schedule: Schedule.spaced("5 seconds") }),
+                  Effect.delay("5 seconds"),
+                ),
+              ),
+            ),
+            Effect.asVoid,
+          ),
+        ),
+      );
+
     const jobs = new Map<string, ActiveJob>();
     // Workers outlive a stopping controller; the next one adopts or stops them. Effect interrupts every fiber
     // on the signal, and only this tells that apart from cancelling a job.
@@ -705,7 +727,7 @@ export const layer = Layer.effect(Jobs)(
         adoptable.delete(id);
         sinks.delete(id);
         // One that reported its result keeps its row until its step's outcome commits (Rows `forgetJobs`).
-        yield* db(sql`delete from jobs where id = ${id} and result is null`);
+        yield* erase(sql`delete from jobs where id = ${id} and result is null`);
 
         if (job !== undefined) yield* Scope.close(job.scope, Exit.void);
 
@@ -881,7 +903,7 @@ export const layer = Layer.effect(Jobs)(
 
         if (job?.remote === true) yield* agents.stop(id);
         else if (job !== undefined) yield* stopUnit(job.template, id);
-        yield* db(sql`delete from jobs where id = ${id}`);
+        yield* erase(sql`delete from jobs where id = ${id}`);
         yield* forget(id);
       });
 
@@ -988,9 +1010,9 @@ export const layer = Layer.effect(Jobs)(
             if (existsSync(tokenFile)) rmSync(tokenFile);
 
             // One that reported its result keeps its row until its step's outcome commits (Rows `forgetJobs`).
-            if (persisted && withResult) yield* db(sql`delete from jobs where id = ${id}`);
+            if (persisted && withResult) yield* erase(sql`delete from jobs where id = ${id}`);
             else if (persisted)
-              yield* db(sql`delete from jobs where id = ${id} and result is null`);
+              yield* erase(sql`delete from jobs where id = ${id} and result is null`);
           });
 
         const forget = forgetting(false);

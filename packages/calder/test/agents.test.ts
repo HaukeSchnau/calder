@@ -3704,6 +3704,47 @@ describe("an agent with memory", () => {
       }),
     );
 
+    it.effect("ends when stopped while its own first look at the queue waits for a write", () =>
+      Effect.gen(function* () {
+        const { agents, job } = yield* setup;
+        let writes = 0;
+
+        // It says that it waits for a job to stop, once that was told to, and the next look at the queue writes so.
+        yield* Effect.forkChild(
+          Effect.scoped(
+            agents.hold("tasks", 12 * GiB, {
+              label: "hold",
+              onWaiting: () => (writes++ === 0 ? Effect.void : Effect.sleep("1 minute")),
+            }),
+          ),
+        );
+
+        yield* ticks;
+        yield* agents.stop("busy");
+        const last = yield* job("last", 1);
+        yield* agents.stop("last");
+        yield* later("5 minutes");
+        expect(last.pollUnsafe()).toBeDefined();
+        expect(yield* Fiber.join(last)).toBe(-2);
+      }),
+    );
+
+    it.effect("keeps its turn when what it waits for can't be written", () =>
+      Effect.gen(function* () {
+        const { agents, job, started } = yield* setup;
+        const full = () => Effect.die(new Error("the disk is full"));
+        yield* job("unwritten", 12, { onWaiting: full });
+        yield* job("next", 6);
+        expect(started()).toEqual([]);
+        yield* agents.exited(auth("tasks"), "busy", 0);
+        yield* ticks;
+        expect(started()).toEqual(["unwritten"]);
+        yield* agents.exited(auth("tasks"), "unwritten", 0);
+        yield* ticks;
+        expect(started()).toEqual(["unwritten", "next"]);
+      }),
+    );
+
     it.effect("ends the wait of a job stopped by itself", () =>
       Effect.gen(function* () {
         const { agents, job, jobs } = yield* setup;
@@ -3714,6 +3755,35 @@ describe("an agent with memory", () => {
       }),
     );
   });
+
+  it.effect("one that drops while it still registers is gone", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+
+      // The second waits for the agent, and once that is there for the first, which takes a slow write to say.
+      for (const label of ["first", "second"]) {
+        let writes = 0;
+
+        yield* Effect.forkChild(
+          Effect.scoped(
+            agents
+              .hold("tower", 4 * GiB, {
+                label,
+                onWaiting: () => (writes++ === 0 ? Effect.void : Effect.sleep("1 minute")),
+              })
+              .pipe(Effect.andThen(Effect.never)),
+          ),
+        );
+
+        yield* ticks;
+      }
+
+      const tower = yield* connect(agents, { name: "tower", slots: 2, memory: 6 * GiB });
+      yield* Fiber.interrupt(tower.fiber);
+      yield* later("10 minutes");
+      expect(agents.usage().map((a) => [a.name, a.connected])).toEqual([["tower", false]]);
+    }),
+  );
 
   it.effect("a waiting job keeps room on one agent that holds it, not on every one", () =>
     Effect.gen(function* () {

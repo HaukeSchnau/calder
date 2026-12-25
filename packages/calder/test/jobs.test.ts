@@ -286,6 +286,44 @@ const testServer = {
 } as unknown as Job;
 
 describe("a job on an agent", () => {
+  it.effect(
+    "gives back what its scope holds, such as a deploy lease, though its row can't go yet, and drops that later",
+    () =>
+      Effect.gen(function* () {
+        const { jobs, connect, sql } = yield* controller();
+        const tower = yield* connect();
+
+        const job = yield* Effect.forkChild(
+          jobs.run(testServer, {
+            pool: "trusted",
+            agent: true,
+            adoptable: true,
+            onEvent: () => Effect.void,
+          }),
+        );
+
+        yield* later("1 second");
+        const [started] = tower.orders;
+        const scope = jobs.get(started?._tag === "Start" ? started.job : "")!.scope;
+        let released = false;
+        yield* Scope.addFinalizer(
+          scope,
+          Effect.sync(() => (released = true)),
+        );
+        yield* Effect.orDie(
+          sql`create trigger full before delete on jobs begin select raise(abort, 'full'); end`,
+        );
+        yield* Fiber.interrupt(job);
+        expect(released).toBe(true);
+        const left = Effect.map(Effect.orDie(sql`select id from jobs`), (rows) => rows.length);
+        yield* later("1 minute");
+        expect(yield* left).toBe(1);
+        yield* Effect.orDie(sql`drop trigger full`);
+        yield* later("10 seconds");
+        expect(yield* left).toBe(0);
+      }).pipe(Effect.scoped),
+  );
+
   // A cancel and a newer push both interrupt the jobs of the run. On 25 Dec each cancel left jobs that held an agent's
   // slots and memory until it connected again.
   it.effect.each([
