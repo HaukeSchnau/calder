@@ -32,11 +32,11 @@ export interface Claim {
    */
   readonly follows?: boolean;
   /**
-   * Of the run its project's merge queue waits for (Rows `mergeHead`), such as a train's: every other merge
-   * of the project waits for it, so it scores as if it had waited `followsHeadStart` longer too, and agents
-   * take it with critical and overdue work (`fairly`).
+   * Whether it is of the run its project's merge queue waits for now (Rows `mergeHead`), such as a train's:
+   * every other merge of the project waits for it, so it scores as if it had waited `followsHeadStart` longer
+   * too, and agents take it with critical and overdue work (`fairly`). Asked each time a queue picks.
    */
-  readonly head?: boolean;
+  readonly head?: () => boolean;
   /** Of a push to a default branch: agents take it before all others (`foremost`). */
   readonly main?: boolean;
   /** When its job first asked for a slot, for one that asks again, such as a retry: its wait counts from then. */
@@ -194,7 +194,7 @@ export interface Queued {
   readonly run: number;
   readonly critical?: boolean | undefined;
   readonly follows?: boolean | undefined;
-  readonly head?: boolean | undefined;
+  readonly head?: (() => boolean) | undefined;
   readonly main?: boolean | undefined;
   /** When it queued. */
   readonly since: number;
@@ -211,7 +211,7 @@ export type Rank = Pick<
 
 /** What the claim is expected to take less what it has waited, and the head start of one that `follows` or is a merge's. */
 const score = (w: Queued, at: number) =>
-  w.expected - (at - w.since) - (w.follows === true || w.head === true ? followsHeadStart : 0);
+  w.expected - (at - w.since) - (w.follows === true || w.head?.() === true ? followsHeadStart : 0);
 
 /** Lower goes first: the score, then the older run. */
 const before = (a: Queued, b: Queued, at: number) =>
@@ -303,7 +303,7 @@ export const fairly = <W extends Queued>(
   at: number,
   load: (claim: W) => number,
 ): W | undefined => {
-  const late = (w: W) => w.head === true || at - w.since - w.expected > overdue;
+  const late = (w: W) => w.head?.() === true || at - w.since - w.expected > overdue;
   const claims = foremost(waiting);
   const urgent = claims.filter((w) => w.critical === true || late(w));
   const from = urgent.length > 0 ? urgent : claims;
@@ -402,10 +402,10 @@ export const make = (options: {
   };
 
   /**
-   * Whether the claim waits for an agent elsewhere, not for a slot here (`Claim.spill.elsewhere`). Critical
-   * work, such as a step a preview waits for, takes its slot or the lane here.
+   * Whether the claim waits for an agent elsewhere, not for a slot here (`Claim.spill.elsewhere`). Runs `place`
+   * has critical work, such as a step a preview waits for, do so only when it takes long.
    */
-  const away = (c: Claim) => c.critical !== true && c.spill?.elsewhere?.() === true;
+  const away = (c: Claim) => c.spill?.elsewhere?.() === true;
 
   /** Whether the claim is background work that nothing else waits for yet. */
   const yields = (c: Claim) =>

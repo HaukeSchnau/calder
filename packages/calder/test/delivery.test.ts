@@ -617,6 +617,23 @@ describe("converge", () => {
     }).pipe(Effect.provide(Layer.merge(layer, services)));
   });
 
+  it.effect("counts no run as deployed whose deploy gave way to a newer one that failed", () => {
+    const { services } = fakes();
+
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* failedHead();
+      // Between the deployed m1 and the head, whose deploy failed.
+      yield* insertRun("p-9", { at: 1.5 * hour, branch: "main", sha: "m1b", planned: true });
+      yield* insertStep("p-9", "deploy", { status: "skipped", critical: true });
+      yield* sql`update runs set gave_way = 1 where id = 'p-9'`;
+      expect(yield* converge(project, 2 * hour)).toMatchObject({ revision: "m1" });
+      // One that had nothing to deploy counts.
+      yield* sql`update runs set gave_way = null where id = 'p-9'`;
+      expect(yield* converge(project, 2 * hour)).toMatchObject({ revision: "m1b" });
+    }).pipe(Effect.provide(Layer.merge(layer, services)));
+  });
+
   it.effect("says a deploy that is still running isn't stalled", () => {
     const { services } = fakes();
 

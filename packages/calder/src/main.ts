@@ -708,10 +708,12 @@ const hosts = Command.make("hosts", { url }, ({ url }) =>
       yield* Console.log(line);
 
     for (const r of overview.reservations ?? []) yield* Console.log(Cli.reservationLine(r));
+
+    for (const line of Cli.behindLines(overview)) yield* Console.log(line);
   }).pipe(Effect.scoped, Effect.provide(Remote.layer(url))),
 ).pipe(
   Command.withDescription(
-    "List the hosts agents deploy with their agent, the system each runs and boots, when its agent reported it, whether it runs its newest promotion or since when it hasn't, and its last switch; then what each agent's jobs reserved of its memory, and which waiting job it keeps room for",
+    "List the hosts agents deploy with their agent, the system each runs and boots, when its agent reported it, whether it runs its newest promotion or since when it hasn't, and its last switch; then what each agent's jobs reserved of its memory, and which waiting job it keeps room for; then the agents on another Calder build than the controller's",
   ),
 );
 

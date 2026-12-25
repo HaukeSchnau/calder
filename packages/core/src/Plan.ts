@@ -52,6 +52,8 @@ export interface Plan {
   readonly schedules: ReadonlyArray<string>;
   /** The branches the project's push rules name, so the controller can drop a push to another branch without planning it. */
   readonly pushes: ReadonlyArray<string>;
+  /** Whether a rule is for closed pull requests, so the controller can drop such a run without planning it. */
+  readonly closes: boolean;
   readonly get: (step: Step.Any | string) => PlannedStep | undefined;
   readonly runs: (step: Step.Any) => boolean;
   readonly needs: (step: Step.Any) => ReadonlyArray<Step.Any>;
@@ -371,6 +373,7 @@ export const plan = (
       pushes: unique(
         project.rules.flatMap((r) => (r.trigger._tag === "Push" ? [r.trigger.branch] : [])),
       ),
+      closes: project.rules.some((r) => r.trigger._tag === "PullRequestClosed"),
       get,
       runs: (step) => planned.has(step.name),
       needs: (step) => (get(step)?.needs ?? []).map((n) => all.get(n)!),

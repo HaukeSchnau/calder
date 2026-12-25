@@ -230,6 +230,8 @@ export const PlanSpec = Schema.Struct({
   schedules: Schema.Array(Schema.String),
   /** The branch patterns of the pipeline's push rules. Older plans lack it. */
   pushes: Schema.optional(Schema.Array(Schema.String)),
+  /** Whether a rule of the pipeline is for closed pull requests. Older plans lack it. */
+  closes: Schema.optional(Schema.Boolean),
   /**
    * The attribute paths of the pipeline's `generated` outputs for the run's system, which the merge queue
    * builds for each merge it makes. Older plans lack it.

@@ -23,7 +23,7 @@ import { handlers } from "#/controller/WorkerServer.ts";
 import { type JobResult, WorkerRpcs } from "#/Protocol.ts";
 import { config } from "./config.ts";
 import * as forge from "./forge.ts";
-import { noEstimates, noHosts, noReports, step } from "./drive.ts";
+import { noEstimates, noHosts, noMirror, noReports, step } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -134,6 +134,7 @@ const acquire = (
       noHosts,
       noEstimates,
       noReports,
+      noMirror,
       Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(ChildProcessSpawner.make(unused)),
     );
 

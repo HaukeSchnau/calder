@@ -28,7 +28,10 @@ export class CurrentRun extends Context.Service<
 export class Git extends Context.Service<
   Git,
   {
-    /** The branch's current head on Gitea. */
+    /**
+     * The branch's current head on Gitea. While the step holds the project's deploy lease and its run may still
+     * deploy though the branch moved on, the run's own revision.
+     */
     readonly head: (branch: string) => Effect.Effect<Sha>;
   }
 >()("@calder-ci/core/Git") {

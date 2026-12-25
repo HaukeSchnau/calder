@@ -150,7 +150,7 @@ describe("Slots", () => {
           project: "studienbuch",
           expected: 0,
           run: 9,
-          head: true,
+          head: () => true,
         });
         yield* job("deploy", { project: "infra", expected: minutes(5), run: 10, critical: true });
         yield* Effect.yieldNow;
@@ -166,6 +166,26 @@ describe("Slots", () => {
           "lint",
         ]);
       }),
+  );
+
+  it.effect("puts a claim first once the merge queue waits for its run, also while it waits", () =>
+    Effect.gen(function* () {
+      let at = 0;
+      let head = false;
+      const slots = Slots.make({ capacity: 1, now: () => at });
+      const { order, hold, job } = yield* harness(slots);
+      yield* job("busy", { project: "app", expected: 0, run: 0 });
+      yield* Effect.yieldNow;
+      yield* job("older", { project: "app", expected: 0, run: 1 });
+      yield* Effect.yieldNow;
+      at = minutes(30);
+      yield* job("merge", { project: "app", expected: 0, run: 2, head: () => head });
+      yield* Effect.yieldNow;
+      head = true;
+      yield* Deferred.succeed(hold, undefined);
+      yield* Effect.yieldNow;
+      expect(order).toEqual(["busy", "merge", "older"]);
+    }),
   );
 
   it.effect("counts a retry's wait from when its step first asked", () =>
@@ -421,7 +441,7 @@ describe("Slots", () => {
     "gives no slot to a claim an agent elsewhere may take, which holds no other work back",
     () =>
       Effect.gen(function* () {
-        const slots = Slots.make({ capacity: 3 });
+        const slots = Slots.make({ capacity: 4 });
         const { order, hold, job } = yield* harness(slots);
         let elsewhere = true;
 
@@ -442,15 +462,17 @@ describe("Slots", () => {
         yield* job("check", { project: "t3code", expected: 0, run: 1, background: true });
         yield* Effect.yieldNow;
         expect(order).toEqual(["check"]);
-        // Critical work takes its slot whatever an agent elsewhere may take.
-        yield* job("smoke", { project: "t3code", expected: 0, run: 2, critical: true, spill });
+        // Critical work that waits for no agent takes its slot, and a long critical task waits like the others.
+        yield* job("e2e", { project: "t3code", expected: 0, run: 3, critical: true, spill });
+        const now = { ...spill, elsewhere: () => false };
+        yield* job("smoke", { project: "t3code", expected: 0, run: 2, critical: true, spill: now });
         yield* Effect.yieldNow;
         expect(order).toEqual(["check", "smoke"]);
         // Once no agent elsewhere may take it, it takes a free slot.
         elsewhere = false;
         slots.poke();
         yield* Effect.yieldNow;
-        expect(order).toEqual(["check", "smoke", "test"]);
+        expect(order).toEqual(["check", "smoke", "e2e", "test"]);
         yield* Deferred.succeed(hold, undefined);
       }),
   );
