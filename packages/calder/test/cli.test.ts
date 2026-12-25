@@ -344,6 +344,24 @@ describe("calder status", () => {
 
     expect(Cli.timings([retried], 100_000)[0]!.at(-1)).toBe("2 attempts; `calder logs` says why");
   });
+
+  it("says why a build that passed isn't in the binary cache", () => {
+    const unpublished = {
+      kind: "build",
+      status: "passed",
+      name: "release",
+      queuedAt: 0,
+      startedAt: 1_000,
+      finishedAt: 61_000,
+      error: null,
+      publishError: "error: No space left on device",
+      attempts: 1,
+    } as unknown as Domain.StepRun;
+
+    expect(Cli.timings([unpublished], 100_000)[0]!.at(-1)).toBe(
+      "not in the binary cache: error: No space left on device",
+    );
+  });
 });
 
 describe("calder merge", () => {

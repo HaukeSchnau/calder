@@ -32,6 +32,7 @@ import { type ActiveJob, Jobs, notStarted, workersGroup } from "./Jobs.ts";
 import { Leases } from "./Leases.ts";
 import { Live } from "./Live.ts";
 import * as Outputs from "./Outputs.ts";
+import { fetchWithin } from "#/StorePaths.ts";
 import { Projects } from "./Projects.ts";
 import * as Rows from "./Rows.ts";
 import { named, tracked } from "./Stopping.ts";
@@ -369,27 +370,27 @@ export const handlers = WorkerRpcs.toLayer(
 
           // Publishing signs what this store holds. A build reused from the binary cache, such as one this store
           // lost to its nightly collection, comes back from there first and stays until the run ends. The job holds
-          // its deploy lease meanwhile, so a substituter that stalls gives up after a few minutes. A stop signal
+          // its deploy lease meanwhile, so a fetch doesn't go on for good (`fetchWithin`). A stop signal
           // ends the fetch without failing it, as it does a publish (Cache `publish`).
           if (!existsSync(path)) {
             yield* Outputs.realiseBuilt(config.stateDir, active.spec.run.id, path).pipe(
               Effect.provideService(Exec.SpawnerTag, spawner),
               Effect.catchIf(Exec.stopped, () => Effect.interrupt),
               Effect.timeoutOrElse({
-                duration: "5 minutes",
+                duration: fetchWithin,
                 orElse: () =>
                   Effect.fail(
                     Exec.CommandFailed.make({
                       command: `nix-store --realise ${path}`,
                       exitCode: -1,
-                      stderr: "timed out after 5 minutes",
+                      stderr: `timed out after ${fetchWithin}`,
                     }),
                   ),
               }),
               Effect.mapError(
                 (e) =>
                   new Error(
-                    `${path} isn't in this store, and fetching it from the binary cache failed: ${e.message}`,
+                    `${path} isn't in this store, and fetching it from the binary cache failed; \`calder rerun ${active.spec.run.id}\` builds it again: ${e.message}`,
                   ),
               ),
               Effect.orDie,

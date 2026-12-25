@@ -25,3 +25,10 @@ export const malformed = (d: {
       : typeof d.system !== "string" || !/^[A-Za-z0-9_-]+$/.test(d.system)
         ? `its system ${JSON.stringify(d.system)} isn't a system`
         : null;
+
+/**
+ * How long fetching a path from the binary cache may take in all, as long as a publish. On 25 Dec 5 minutes ended the
+ * fetch of t3code's release while it still arrived, on srv-2 at load 45, and its promotion with it. Nix ends a
+ * download that gets nothing for 5 minutes, but tries it 5 times, so one that stalls may take most of this too.
+ */
+export const fetchWithin = "30 minutes";

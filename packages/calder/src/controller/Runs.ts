@@ -22,7 +22,7 @@ import * as Exec from "#/Exec.ts";
 import * as HostMemory from "#/HostMemory.ts";
 import { nixSettings } from "#/NixSettings.ts";
 import * as Roots from "#/Roots.ts";
-import { malformed, only, storeDrv, storePath } from "#/StorePaths.ts";
+import { fetchWithin, malformed, only, storeDrv, storePath } from "#/StorePaths.ts";
 import { placementToken, secretsDigest, sha256, taskKey } from "#/Keys.ts";
 import * as Values from "#/Values.ts";
 import type {
@@ -290,6 +290,11 @@ export const RouseAfterStart = Context.Reference<Duration.Input>(
   "calder/controller/RouseAfterStart",
   { defaultValue: () => "3 minutes" },
 );
+
+/** How often the controller has the binary cache keep the builds that unfinished steps still read (Cache `keep`). */
+export const RenewEvery = Context.Reference<Duration.Input>("calder/controller/RenewEvery", {
+  defaultValue: () => "10 minutes",
+});
 
 /**
  * How long after it starts the controller refuses no step for want of an agent of its platform
@@ -5667,7 +5672,7 @@ export const layerCore = Layer.effectContext(
         if (!existsSync(path))
           yield* Outputs.realiseBuilt(config.stateDir, run.id, path).pipe(
             Effect.provideService(Exec.SpawnerTag, spawner),
-            Effect.timeout("5 minutes"),
+            Effect.timeout(fetchWithin),
           );
         yield* cache.publish(path, { urgent: true });
 
@@ -6239,7 +6244,7 @@ export const layerCore = Layer.effectContext(
               // A build counts its infrastructure attempts on from `attempts` (`step`), so one that runs again gets them all again.
               yield* sql`update steps set status = 'pending', started_at = null, finished_at = null, queued_at = null, waiting = null,
             value = null, outputs = null, reused_from = null, error_tag = null, error_message = null, error_json = null, excerpt = null,
-            contradicts = null, tests_passed = null, tests_failed = null, tests_skipped = null, tests_flaky = null,
+            publish_error = null, contradicts = null, tests_passed = null, tests_failed = null, tests_skipped = null, tests_flaky = null,
             files_total = null, files_ran = null, files_flaky = null,
             attempts = 0
           where run_id = ${runId} and ${sql.in("name", picked)}`;
@@ -6325,6 +6330,31 @@ export const layerCore = Layer.effectContext(
 
         return build !== null && build.out !== null && (yield* available(build.out));
       });
+
+    // A run may wait longer for its last steps than the cache keeps what it built or reused: on 24 Dec a run reused
+    // t3code's release, the cache deleted it 43 minutes later, and the promotion died of it.
+    yield* Effect.sleep(yield* RenewEvery).pipe(
+      Effect.andThen(
+        db(sql<{
+          value: string;
+        }>`select distinct b.value from steps s,
+            json_each(json_array(json_extract(s.spec, '$.needs'), json_extract(s.spec, '$.exits'))) l, json_each(l.value) n
+          join steps b on b.run_id = s.run_id and b.name = n.value
+          where s.run_id in (select id from runs where status = 'running')
+            and s.status in ('pending', 'queued', 'running') and s.kind != 'build'
+            and b.kind = 'build' and b.status in ('passed', 'reused') and b.value is not null`),
+      ),
+      Effect.flatMap((rows) =>
+        cache.keep(
+          rows.map((r) => String(JSON.parse(r.value))).filter((out) => hashOf(out) !== undefined),
+        ),
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("could not have the binary cache keep the runs' builds", cause),
+      ),
+      Effect.forever,
+      Effect.forkScoped,
+    );
 
     /** One audit at a time, the nightly ones' and `calder audit`'s. */
     const auditing = yield* Semaphore.make(1);
