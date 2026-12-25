@@ -79,6 +79,11 @@ export const noReports: Layer.Layer<Reported> = Layer.succeed(Reported)({
 });
 
 /** Hosts nothing promotes or tries. */
+/** A mirror no call of the test asks. */
+export const noMirror: Layer.Layer<Mirror> = Layer.succeed(Mirror)(
+  {} as unknown as Mirror["Service"],
+);
+
 export const noHosts: Layer.Layer<Hosts> = Layer.succeed(Hosts)({
   promote: unused,
   applied: unused,
@@ -142,6 +147,8 @@ export interface Drive {
   readonly unplanned?: boolean;
   /** Fills the database before the workflow starts. */
   readonly seed?: Effect.Effect<void, unknown, SqlClient.SqlClient>;
+  /** `app-2` is from a controller that didn't note whether it was of the branch's head. */
+  readonly headUnknown?: boolean;
   /** Reads the database once the run's steps settled, returned as `read`. */
   readonly read?: Effect.Effect<unknown, unknown, SqlClient.SqlClient>;
   /** Changes `app-2`'s step rows before the workflow starts, such as to resume a step after a restart. */
@@ -340,6 +347,7 @@ export const drive = ({
   plan: extra = {},
   unplanned = false,
   seed = Effect.void,
+  headUnknown = false,
   read = Effect.void,
   resume = Effect.void,
   project: configured = {},
@@ -438,10 +446,10 @@ export const drive = ({
 
     const fork = untrusted || (event._tag === "PullRequest" && event.fork) ? 1 : 0;
     yield* sql`insert into runs (id, project, number, event, sha, branch, pr, commit_title, author, commit_time, trust, status, created_at,
-        started_at, trace_id, span_id, rerun_of, fork, reuse, app, shells)
+        started_at, trace_id, span_id, rerun_of, fork, reuse, app, shells, head)
       values ('app-2', 'app', ${number}, ${JSON.stringify(event)}, ${sha}, 'main', ${pr}, 'title', 'hauke', 2, ${trust}, ${unplanned ? "queued" : "running"},
         2, 2, 't', 's', ${rerunOf === undefined ? null : "app-1"}, ${fork}, ${unplanned ? null : plan.reuse}, ${unplanned ? null : plan.app},
-        ${unplanned ? null : JSON.stringify(Rows.shellsOf(plan))})`;
+        ${unplanned ? null : JSON.stringify(Rows.shellsOf(plan))}, ${headUnknown ? null : 1})`;
 
     if (!unplanned)
       yield* sql`insert into run_plans (run_id, plan, provenance)
@@ -646,7 +654,14 @@ export const drive = ({
     /** Every commit status Calder reported, in order, as `context: state: description`. */
     const history: Array<string> = [];
 
-    const main = { head: defaultBranch?.head ?? sha, ancestors: defaultBranch?.ancestors ?? [] };
+    const main = {
+      // Read as it is asked: a test may move it.
+      get head() {
+        return defaultBranch?.head ?? sha;
+      },
+      ancestors: defaultBranch?.ancestors ?? [],
+    };
+
     let unanswered = defaultBranch?.unanswered ?? 0;
 
     /** Whether the mirror fetched, which shows it the default branch's history. */

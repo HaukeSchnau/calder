@@ -1360,12 +1360,13 @@ export const deploying = (
       );
     }
 
-    // Like the controller's check, Gitea not answering in time doesn't stop the deploy.
+    // Like the controller's check, Gitea not answering in time doesn't stop the deploy. The controller answers
+    // for it within 10 s (Landing `current`), so it has to hear that first.
     const branch = job.run.event._tag === "PullRequestClosed" ? null : job.run.branch;
 
     if (artifacts.length > 0 && branch !== null) {
       const head = yield* Effect.exit(
-        reconnecting(self.client.gitHead({ ...auth, branch })).pipe(Effect.timeout("10 seconds")),
+        reconnecting(self.client.gitHead({ ...auth, branch })).pipe(Effect.timeout("20 seconds")),
       );
 
       if (Exit.isFailure(head))

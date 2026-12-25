@@ -29,8 +29,10 @@ import { Estimates } from "./Estimates.ts";
 import * as Fleet from "./Fleet.ts";
 import { Hosting, type Pull, Pulls } from "./Forge.ts";
 import { type ActiveJob, Jobs, notStarted, workersGroup } from "./Jobs.ts";
+import * as Landing from "./Landing.ts";
 import { Leases } from "./Leases.ts";
 import { Live } from "./Live.ts";
+import { Mirror } from "./Mirror.ts";
 import * as Outputs from "./Outputs.ts";
 import { fetchWithin } from "#/StorePaths.ts";
 import { Projects } from "./Projects.ts";
@@ -40,7 +42,8 @@ import { named, tracked } from "./Stopping.ts";
 /**
  * Which lease a deploy takes, and what its run must still be current against when its turn comes. A
  * task deploys its branch's head, so a run of another revision gives way, a rerun of an older one
- * included. A manual run is of the branch it was triggered on, a scheduled one of the default branch. A
+ * included, but for a push's run of the default branch with the project's lease (Landing `current`). A
+ * manual run is of the branch it was triggered on, a scheduled one of the default branch. A
  * task with a named lease (`lease: "testflight"`) takes the project's lease of that name, so it neither
  * waits for the project's other deploys nor holds them up. What another branch than the default one deploys
  * takes a lease of the branch's own, `<project>@<branch>`, or `<project>@<branch>:<name>`, so it never
@@ -48,7 +51,7 @@ import { named, tracked } from "./Stopping.ts";
  * request's previews and their removal take the pull request's own lease, so they take turns without
  * waiting for the project's deploys; a preview deploys only while the pull request is open and its head
  * is the run's revision, so none follows the stage's removal, and removing it checks nothing. Actions
- * (`Release.promote`) check the head themselves.
+ * (`Release.promote`) check the head themselves; the default branch's also before they hold the lease.
  */
 export const leaseOf = (
   run: Pick<RunInfo, "project" | "branch" | "event">,
@@ -153,9 +156,25 @@ export const handlers = WorkerRpcs.toLayer(
     const comments = yield* Comments;
     const spawner = yield* Exec.SpawnerTag;
     const { reported } = yield* Reported;
+    const mirror = yield* Mirror;
 
     const db = <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
       effect.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
+
+    /** Whether a default branch's run still deploys with `step` (Landing `current`). */
+    const landing = (run: RunInfo, branch: string, step: string) => {
+      const { stale, unsure, begin, head } = Landing.current(
+        { ...run, sha: run.revision, branch, step },
+        { hosting, mirror, repo: projects.get(run.project)!.repo },
+      );
+
+      return {
+        stale: stale.pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+        unsure: unsure.pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+        begin: begin.pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+        head: head.pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+      };
+    };
 
     const refuse = (reason: string) => Effect.fail(Unauthorized.make({ reason }));
 
@@ -326,7 +345,21 @@ export const handlers = WorkerRpcs.toLayer(
         Effect.gen(function* () {
           const active = yield* trusted(job, token);
 
-          return yield* hosting.head(projects.get(runOf(active).project)!.repo, branch);
+          const run = runOf(active);
+          const { repo, defaultBranch } = projects.get(run.project)!;
+
+          // A job that holds the project's lease asks whether its run still deploys (Landing `current`).
+          if (
+            branch === defaultBranch &&
+            run.branch === branch &&
+            active.lease?.project === run.project
+          ) {
+            const step = active.spec._tag === "Step" ? active.spec.step : "";
+
+            return yield* landing(run, branch, step).head;
+          }
+
+          return yield* hosting.head(repo, branch);
         }),
       cachePublish: ({ job, token, path, artifact, system }) =>
         Effect.gen(function* () {
@@ -491,27 +524,37 @@ export const handlers = WorkerRpcs.toLayer(
 
           const { key, current } = leaseOf(run, lease, defaultBranch);
 
+          // A default branch's run may deploy though the branch moved on, but never after a newer one began
+          // (Landing). A promotion asks too, though it looks at the head again: a rerun of an old revision that
+          // held the lease would count as the step's newest deploy.
+          const lands =
+            key === project && Rows.ofDefaultBranch(run.event, defaultBranch)
+              ? landing(run, defaultBranch, step)
+              : undefined;
+
           // Why the run no longer deploys what it was for; Leases treats a slow or failing Gitea as current.
           const stale =
-            current === null
-              ? undefined
-              : "branch" in current
-                ? hosting
-                    .head(repo, current.branch)
-                    .pipe(
-                      Effect.map((head) =>
-                        head === run.revision
-                          ? undefined
-                          : `${current.branch} moved on to ${head.slice(0, 12)}`,
-                      ),
-                    )
-                : pulls
-                    .get(repo, current.pullRequest)
-                    .pipe(
-                      Effect.map((pull) =>
-                        pullRequestStale(current.pullRequest, pull, run.revision),
-                      ),
-                    );
+            lands !== undefined
+              ? lands.stale
+              : current === null
+                ? undefined
+                : "branch" in current
+                  ? hosting
+                      .head(repo, current.branch)
+                      .pipe(
+                        Effect.map((head) =>
+                          head === run.revision
+                            ? undefined
+                            : `${current.branch} moved on to ${head.slice(0, 12)}`,
+                        ),
+                      )
+                  : pulls
+                      .get(repo, current.pullRequest)
+                      .pipe(
+                        Effect.map((pull) =>
+                          pullRequestStale(current.pullRequest, pull, run.revision),
+                        ),
+                      );
 
           const holder = leases.holder(key);
 
@@ -544,6 +587,7 @@ export const handlers = WorkerRpcs.toLayer(
                 run: run.number,
                 step,
                 ...(stale === undefined ? {} : { stale }),
+                ...(lands === undefined ? {} : { unsure: lands.unsure, begin: lands.begin }),
               }),
             ).pipe(
               // Released when the job ends, however it ends, and at once if it already has.
@@ -556,6 +600,11 @@ export const handlers = WorkerRpcs.toLayer(
           );
 
           if (reason !== null) yield* waits(null);
+
+          if (grant._tag !== "Held" && lands !== undefined) yield* db(Landing.giveWay(run.id));
+
+          // An action hears that a newer run replaced it, the one reason to give way it knows.
+          if (grant._tag === "Stale" && !task) return { _tag: "Replaced" as const, by: run.number };
 
           if (grant._tag !== "Held") return grant;
 
