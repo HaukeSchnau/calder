@@ -466,7 +466,7 @@ describe("a controller restart", () => {
     "gives back what a worker held once it finished, before its step takes its result",
     () =>
       Effect.gen(function* () {
-        const { client, auth, srv1, srv2, waiting, after } = yield* restarted;
+        const { client, auth, srv1, srv2, waiting, after, published } = yield* restarted;
         const free = yield* after.jobs.settled(srv2).pipe(Effect.forkChild);
         const released = yield* after.jobs.released(srv2).pipe(Effect.forkChild);
         yield* TestClock.adjust("1 second");
@@ -480,6 +480,11 @@ describe("a controller restart", () => {
         expect((yield* Fiber.join(waiting))._tag).toBe("Held");
         expect(after.leases.holder("app")?.job).toBe(srv1);
         expect(released.pollUnsafe()).toBeUndefined();
+        // It publishes nothing any more, now that another deploys.
+        const path = "/nix/store/0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c-app";
+        const publish = client.cachePublish({ ...auth(srv2), path, artifact: "APP" });
+        expect((yield* Effect.exit(publish))._tag).toBe("Failure");
+        expect(published).toEqual([]);
 
         expect((yield* after.jobs.reattach(srv2, () => Effect.void)).result._tag).toBe("Passed");
         yield* Fiber.join(released);

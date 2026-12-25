@@ -818,11 +818,16 @@ export const layer = Layer.effect(Jobs)(
       // slot and its deploy lease. Its step (`reattach`) lets go of them itself, once a worker that timed out stopped.
       yield* Deferred.await(result).pipe(
         Effect.andThen(
-          Effect.suspend(() =>
-            stopping || !adoptable.has(row.id)
-              ? Effect.void
-              : Effect.andThen(Scope.close(scope, Exit.void), Deferred.succeed(settled, undefined)),
-          ),
+          Effect.suspend(() => {
+            if (stopping || !adoptable.has(row.id)) return Effect.void;
+            // Before the next holder gets the lease: it lets a worker publish a release.
+            jobs.get(row.id)!.lease = undefined;
+
+            return Effect.andThen(
+              Scope.close(scope, Exit.void),
+              Deferred.succeed(settled, undefined),
+            );
+          }),
         ),
         Effect.forkScoped,
       );
