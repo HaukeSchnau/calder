@@ -37,6 +37,8 @@ export interface Claim {
    * take it with critical and overdue work (`fairly`).
    */
   readonly head?: boolean;
+  /** Of a push to a default branch: agents take it before all others (`foremost`). */
+  readonly main?: boolean;
   /** When its job first asked for a slot, for one that asks again, such as a retry: its wait counts from then. */
   readonly since?: number;
   /** Who asks, such as `studienbuch-21 lint`, for the reason others wait. */
@@ -193,6 +195,7 @@ export interface Queued {
   readonly critical?: boolean | undefined;
   readonly follows?: boolean | undefined;
   readonly head?: boolean | undefined;
+  readonly main?: boolean | undefined;
   /** When it queued. */
   readonly since: number;
   /** Counts the claims as they queue: the last tie-break. */
@@ -200,7 +203,10 @@ export interface Queued {
 }
 
 /** What a job tells a queue it doesn't wait in from the start, such as the agents', to be ordered there like a claim. */
-export type Rank = Pick<Queued, "project" | "expected" | "run" | "critical" | "follows" | "head"> &
+export type Rank = Pick<
+  Queued,
+  "project" | "expected" | "run" | "critical" | "follows" | "head" | "main"
+> &
   Pick<Claim, "background" | "since">;
 
 /** What the claim is expected to take less what it has waited, and the head start of one that `follows` or is a merge's. */
@@ -259,9 +265,37 @@ export const first = <W extends Queued>(
 export const overdue = 60 * 60_000;
 
 /**
- * The waiting claim that goes first where no project has a fixed share, as for agents' slots: critical
- * work, merges' heads and claims that waited `overdue` first, then the claims whose project runs the fewest jobs where
- * they may go (`load`), then by `first`. A project with few jobs running goes before one that holds most
+ * How much longer than a default branch's push another claim has waited to go before it. On 24 Dec, a busy
+ * day, pushes made 14 % of all step hours, and no other step waited longer than 150 minutes.
+ */
+export const behindMain = 3 * 60 * 60_000;
+
+/**
+ * The waiting claims an agent looks at first: those of a push to a default branch, its critical ones before
+ * the rest, or all while none waits. What main last merged ships only once its run is through, and behind
+ * older pull requests' steps it waited as long as they did. A push's claim that queued `behindMain` after
+ * another waits for that one, so a busy default branch can't hold a pull request back for good.
+ */
+export const foremost = <W extends Queued>(waiting: ReadonlyArray<W>): ReadonlyArray<W> => {
+  const main = waiting.filter((w) => w.main === true);
+
+  if (main.length === 0) return waiting;
+  const critical = main.filter((w) => w.critical === true);
+  const next = critical.length > 0 ? critical : main;
+  const others = waiting.filter((w) => w.main !== true);
+  const until = Math.min(...others.map((w) => w.since)) + behindMain;
+  const first = next.filter((w) => w.since <= until);
+
+  if (first.length > 0) return first;
+  const from = Math.min(...next.map((w) => w.since)) - behindMain;
+
+  return others.filter((w) => w.since < from);
+};
+
+/**
+ * The waiting claim that goes first where no project has a fixed share, as for agents' slots: of the
+ * `foremost`, critical work, merges' heads and claims that waited `overdue` first, then the claims whose
+ * project runs the fewest jobs where they may go (`load`), then by `first`. A project with few jobs running goes before one that holds most
  * of the slots.
  */
 export const fairly = <W extends Queued>(
@@ -270,8 +304,9 @@ export const fairly = <W extends Queued>(
   load: (claim: W) => number,
 ): W | undefined => {
   const late = (w: W) => w.head === true || at - w.since - w.expected > overdue;
-  const urgent = waiting.filter((w) => w.critical === true || late(w));
-  const from = urgent.length > 0 ? urgent : waiting;
+  const claims = foremost(waiting);
+  const urgent = claims.filter((w) => w.critical === true || late(w));
+  const from = urgent.length > 0 ? urgent : claims;
   const loads = new Map(from.map((w) => [w, load(w)]));
   const fewest = Math.min(...loads.values());
   const fit = from.filter((w) => loads.get(w) === fewest || late(w));

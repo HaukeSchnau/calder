@@ -742,6 +742,13 @@ export const layerCore = Layer.effectContext(
         defaultBranchOf(run.project),
       ).key;
 
+    /** Whether a run is one of a push to its project's default branch. */
+    const pushOfMain = (run: Rows.RunRow) => {
+      const event = JSON.parse(run.event) as Domain.Event;
+
+      return event._tag === "Push" && event.branch === projects.get(run.project)?.defaultBranch;
+    };
+
     /** A background check's run: its jobs take only slots nothing else wants (Slots `background`). */
     const backgroundOf = (run: Rows.RunRow) => {
       const event = JSON.parse(run.event) as Domain.Event;
@@ -1102,8 +1109,7 @@ export const layerCore = Layer.effectContext(
           run: run.created_at,
           // A push to the default branch goes before every plan that isn't one, so it waits for at most the
           // plan that runs, which the timeout bounds.
-          critical:
-            event._tag === "Push" && event.branch === projects.get(run.project)?.defaultBranch,
+          critical: pushOfMain(run),
           head: (yield* db(Rows.mergeHead(run.project))) === run.id,
           label: `${run.id}'s plan`,
           owner: run.id,
@@ -1892,6 +1898,8 @@ export const layerCore = Layer.effectContext(
      * until none of them is left (`gone`). `until` is null for a job that may run here at once: a critical
      * one, and one an agent lost, which a broken agent may lose again. A setup another run's critical step
      * waits for (`once`, `urgent`) waits no longer.
+     * A step of a push to the default branch joins that queue at once, since it goes before the others there
+     * (Slots `foremost`), and here it only gets what that queue leaves.
      * One that runs on agents only (`agentsOnly`), such as a task that reaches hosts this host's egress proxy
      * doesn't admit (Task `reach`) or needs a toolchain only their hosts have (Task `offload: "always"`),
      * waits for one of them however long.
@@ -2031,7 +2039,9 @@ export const layerCore = Layer.effectContext(
         const since = options.since ?? row.queued_at ?? Date.now();
 
         const until =
-          Rows.spec(row).critical === true ? null : since + Duration.toMillis(agentsFirst);
+          Rows.spec(row).critical === true
+            ? null
+            : since + (pushOfMain(run) ? 0 : Duration.toMillis(agentsFirst));
 
         const runs = (first: Placement) =>
           Effect.gen(function* () {
@@ -2634,6 +2644,7 @@ export const layerCore = Layer.effectContext(
           background: backgroundOf(run),
           critical: options.critical ?? Rows.spec(row).critical === true,
           head: (yield* db(Rows.mergeHead(run.project))) === run.id,
+          main: pushOfMain(run),
           // A task's: a build or evaluation that follows a deploy is shared with work that doesn't.
           follows:
             row.kind === "task" &&

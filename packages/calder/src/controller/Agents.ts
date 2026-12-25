@@ -984,23 +984,27 @@ export const make = (
     ).length;
 
   /**
-   * The waiters in the order agents take them (Slots `first`), runs' evaluations before all others (`ahead`),
-   * since their builds wait for them and they take minutes, and background evaluations last. Each is picked once
-   * those before it were placed or not, so a project's share counts the jobs placed just now.
+   * The waiters in the order agents take them (Slots `fairly`), of the `foremost` runs' evaluations before all
+   * others (`ahead`), since their builds wait for them and they take minutes, and background evaluations
+   * last. Each is picked once those before it were placed or not, so a project's share counts the jobs placed
+   * just now. Builds come before the rest and don't count in its order: they share neither slots nor memory
+   * with it.
    */
   function* inTurn(list: ReadonlyArray<Waiter>, at: number) {
-    const left = [...list];
+    const isBuild = (w: Waiter) => w.build !== null;
 
-    while (left.length > 0) {
-      const urgent = left.filter((w) => !w.background);
-      const ahead = urgent.filter((w) => w.ahead);
-      const from = ahead.length > 0 ? ahead : urgent.length > 0 ? urgent : left;
+    for (const left of [list.filter(isBuild), list.filter((w) => !isBuild(w))])
+      while (left.length > 0) {
+        const urgent = left.filter((w) => !w.background);
+        const claims = Slots.foremost(urgent.length > 0 ? urgent : left);
+        const ahead = claims.filter((w) => w.ahead);
+        const from = ahead.length > 0 ? ahead : claims;
 
-      // A project's share counts on the agents a job may go to only: jobs of other platforms take other slots.
-      const w = Slots.fairly(from, at, (w) => load(w.project, w.platform, ...w.also))!;
-      left.splice(left.indexOf(w), 1);
-      yield w;
-    }
+        // A project's share counts on the agents a job may go to only: jobs of other platforms take other slots.
+        const w = Slots.fairly(from, at, (w) => load(w.project, w.platform, ...w.also))!;
+        left.splice(left.indexOf(w), 1);
+        yield w;
+      }
   }
 
   /** The builds the agent runs, each in one of its build slots. */
@@ -1202,12 +1206,14 @@ export const make = (
   /** What of a waiter decides the room it needs. */
   type Asking = Pick<Waiter, "evaluation" | "background" | "memory" | "order">;
 
-  /** Room one agent keeps for the oldest job that waits for it (`drainFor`). */
+  /** Room an agent keeps for a job that waits for it (`drainFor`). */
   interface Drain {
-    readonly agent: string;
     readonly job: string;
     readonly bytes: number;
   }
+
+  /** By agent. */
+  type Drains = ReadonlyMap<string, Drain>;
 
   /**
    * The room a job that no agent takes keeps on one of its `holders`, against the jobs that queued after
@@ -1215,42 +1221,45 @@ export const make = (
    * all of it. A job no agent holds whole keeps it on the agent of its kind with the most room, where it
    * runs alone once that agent's jobs end: otherwise it waits for a moment that agent runs nothing, which a
    * busy one never has (a cold Play build of 5.7 GiB beside the tower's 5.5 GiB reach, 11 Dec). Only the
-   * oldest such job keeps any (`assign`, `drained`), on one agent. An evaluation keeps
-   * it on an agent that evaluates and has memory, the one with the most room left of those it fits whole
-   * first: tasks, which come and go all the time, would otherwise keep a fleet evaluation's 5 GiB from ever
-   * coming free, and everything else in its run waits for it.
+   * first such job in turn keeps any, and those of a default branch's push (`keep`). An evaluation keeps it on
+   * an agent that evaluates and has memory, the one with the most room left of those it fits whole first:
+   * tasks, which come and go all the time, would otherwise keep a fleet evaluation's 5 GiB from ever coming
+   * free, and everything else in its run waits for it.
    */
-  const drainFor = (w: Waiter): Drain | null => {
+  const drainFor = (
+    w: Waiter,
+    drains: Drains,
+  ): { readonly agent: string; readonly drain: Drain } | null => {
+    // Not where a hold waits, for an evaluation one that asked first: the hold may wait for an older
+    // evaluation (`evaluationBefore`), which the drain would keep off the agent.
+    const free = (c: Connection) =>
+      (c.memory !== null || c.live !== null) &&
+      !drains.has(c.name) &&
+      awaited(c.name, w.evaluation ? w.order : Number.POSITIVE_INFINITY) === 0;
+
+    const freeOf = (names: ReadonlyArray<string>) =>
+      names.flatMap((name) => connections.get(name) ?? []).filter(free);
+
     const agent = w.evaluation
       ? roomiest(
           [...connections.values()].filter(
             (c) =>
-              c.memory !== null &&
               runsKind(c, w) &&
               c.compatibility === version &&
               c.slots > 0 &&
               c.refusing === null &&
               holdsBack(c.name, w.order).length === 0 &&
-              // Nor where a hold that asked first waits: it may wait for an older evaluation (`evaluationBefore`),
-              // which the drain would keep off the agent.
-              (c.live === null || awaited(c.name, w.order) === 0),
+              free(c),
           ),
           w,
         )
       : holders(w).length > 0
-        ? pick(
-            holders(w).flatMap((name) => connections.get(name) ?? []),
-            w,
-          )
-        : roomiest(
-            // Not where a hold waits: it may wait for an evaluation the drain would keep off the agent.
-            ofKind(w, false)
-              .filter((name) => awaited(name) === 0)
-              .flatMap((name) => connections.get(name) ?? []),
-            w,
-          );
+        ? pick(freeOf(holders(w)), w)
+        : roomiest(freeOf(ofKind(w, false)), w);
 
-    return agent === undefined ? null : { agent: agent.name, job: w.job.id, bytes: need(agent, w) };
+    return agent === undefined
+      ? null
+      : { agent: agent.name, drain: { job: w.job.id, bytes: need(agent, w) } };
   };
 
   /**
@@ -1320,21 +1329,21 @@ export const make = (
   };
 
   /** Whether the waiter fits beside the agent's running jobs, holds and drain. */
-  const fits = (c: Connection, w: Asking, drain: Drain | null) => {
+  const fits = (c: Connection, w: Asking, drains: Drains) => {
     if (c.memory === null && c.live === null) return true;
-    const kept = heldFrom(c, w) + (drain?.agent === c.name ? drain.bytes : 0);
+    const kept = heldFrom(c, w) + (drains.get(c.name)?.bytes ?? 0);
 
     // Granted holds make the agent busy, so only waiting ones and the drain keep it from being the first.
     return admitsOn(c, kept, need(c, w), kept === holding(c.name, true));
   };
 
   /** Bytes the holds that wait for the agent and its drain keep. */
-  const waitingOn = (c: Connection, drain: Drain | null) =>
-    awaited(c.name) + (drain?.agent === c.name ? drain.bytes : 0);
+  const waitingOn = (c: Connection, drains: Drains) =>
+    awaited(c.name) + (drains.get(c.name)?.bytes ?? 0);
 
   /** Bytes a job may still take on the agent (`fits`) beside its work, its first job aside (`firstOn`). */
-  const roomOn = (c: Connection, drain: Drain | null) => {
-    const kept = holding(c.name, true) + waitingOn(c, drain);
+  const roomOn = (c: Connection, drains: Drains) => {
+    const kept = holding(c.name, true) + waitingOn(c, drains);
 
     if (c.live === null) return c.memory! - jobsReserved(c.name) - kept;
     const sample = sampleOf(c);
@@ -1347,16 +1356,16 @@ export const make = (
    * it needs, since a new one goes on before it outgrows its share (Resolve.ts `evaluate`). More only make it
    * faster, so they take only room for all each may hold that no waiting job could use there.
    */
-  const evaluatorsOn = (c: Connection, w: Waiter, drain: Drain | null) =>
+  const evaluatorsOn = (c: Connection, w: Waiter, drains: Drains) =>
     waiters.some(
       (o) => o !== w && !o.background && o.host === null && o.build === null && runsKind(c, o),
     )
       ? 1
-      : Math.max(1, Math.min(w.evaluators, Math.floor(roomOn(c, drain) / Evaluators.memory)));
+      : Math.max(1, Math.min(w.evaluators, Math.floor(roomOn(c, drains) / Evaluators.memory)));
 
   /** Whether the agent takes its first job whatever its size (`admitsOn`). */
-  const firstOn = (c: Connection, drain: Drain | null) =>
-    c.live !== null && !busy(c) && waitingOn(c, drain) === 0;
+  const firstOn = (c: Connection, drains: Drains) =>
+    c.live !== null && !busy(c) && waitingOn(c, drains) === 0;
 
   /**
    * A run's evaluation (`ahead`) that asked before the hold and may run on its agent, if that says its host's
@@ -1542,7 +1551,7 @@ export const make = (
       | "build"
       | "reach"
     >,
-    drain: Drain | null = null,
+    drains: Drains = new Map(),
   ) => {
     const jobs = on(c.name);
 
@@ -1581,7 +1590,7 @@ export const make = (
                 evaluatorsApart(h.agent).includes(c.name),
             )
           : holdsBack(c.name, waiter.order).length === 0)) &&
-      fits(c, waiter, drain) &&
+      fits(c, waiter, drains) &&
       !jobs.some((p) => p.stopping)
     );
   };
@@ -1605,27 +1614,42 @@ export const make = (
    * The agents that take the waiter now. While `holders` has one, only those that hold all of it: a job
    * runs alone on a smaller one only while none is there.
    */
-  const candidates = (w: Waiter, drain: Drain | null) => {
-    const able = [...connections.values()].filter((c) => takes(c, w, drain));
+  const candidates = (w: Waiter, drains: Drains) => {
+    const able = [...connections.values()].filter((c) => takes(c, w, drains));
 
     if (awaitsPreferred(w)) return able.filter((c) => w.prefer.includes(c.name));
 
     return holders(w).length > 0 ? able.filter((c) => holdsWhole(c, w.memory)) : able;
   };
 
-  /** The room the first job in turn (`inTurn`) that no agent takes keeps, as `assign` sees it (`drainFor`). */
-  const drained = () => {
-    for (const w of inTurn(
-      waiters.filter((w) => !w.background && w.build === null),
-      clock,
-    ))
-      if (pick(candidates(w, null), w) === undefined) {
-        const drain = drainFor(w);
+  /**
+   * Keeps room for a job no agent takes (`drainFor`): for the first in turn, and for those of a default
+   * branch's push, one on each agent. Otherwise small jobs, which keep coming, pass a push's larger one on
+   * its agent for as long as another agent keeps the room.
+   */
+  const keep = (drains: Map<string, Drain>, w: Waiter) => {
+    if (w.background || w.build !== null || (drains.size > 0 && w.main !== true)) return;
+    const kept = drainFor(w, drains);
 
-        if (drain !== null) return drain;
-      }
+    if (kept !== null) drains.set(kept.agent, kept.drain);
+  };
 
-    return null;
+  /** The room the agents keep for waiting jobs, as `assign` sees it (`keep`). */
+  const drained = (): Drains => {
+    const drains = new Map<string, Drain>();
+    const waiting = waiters.filter((w) => !w.background && w.build === null);
+    let pushes = waiting.filter((w) => w.main === true).length;
+
+    for (const w of inTurn(waiting, clock)) {
+      // After the first, only a push's keep any.
+      if (drains.size > 0 && pushes === 0) break;
+
+      if (w.main === true) pushes--;
+
+      if (pick(candidates(w, drains), w) === undefined) keep(drains, w);
+    }
+
+    return drains;
   };
 
   /** Takes a job out of the queue. */
@@ -1699,17 +1723,17 @@ export const make = (
     // Holds first, so the jobs see the room they leave.
     yield* grantHolds;
 
-    let drain: Drain | null = null;
+    const drains = new Map<string, Drain>();
 
     // In turn, from a copy, since assigning a waiter takes it out of the list; background evaluations
     // only while no other evaluation waits.
     for (const waiter of inTurn(waiters, now)) {
       if (waiter.background && waiters.some((w) => w.evaluation && !w.background)) continue;
 
-      const agent = pick(candidates(waiter, drain), waiter);
+      const agent = pick(candidates(waiter, drains), waiter);
 
       if (agent === undefined) {
-        drain ??= waiter.background || waiter.build !== null ? null : drainFor(waiter);
+        keep(drains, waiter);
         continue;
       }
 
@@ -1717,7 +1741,7 @@ export const make = (
 
       const evaluators =
         waiter.evaluation && (agent.memory !== null || agent.live !== null)
-          ? evaluatorsOn(agent, waiter, drain)
+          ? evaluatorsOn(agent, waiter, drains)
           : null;
 
       const reserves =
@@ -1763,7 +1787,7 @@ export const make = (
         without = c.name;
 
         try {
-          return candidates(w, null).includes(c);
+          return candidates(w, new Map()).includes(c);
         } finally {
           without = null;
         }
@@ -2091,6 +2115,7 @@ export const make = (
           critical: options?.rank?.critical,
           follows: options?.rank?.follows,
           head: options?.rank?.head,
+          main: options?.rank?.main,
         };
 
         waiters.push(waiter);
@@ -2663,7 +2688,7 @@ export const make = (
       ),
     load,
     usage: () => {
-      const drain = drained();
+      const drains = drained();
 
       return [...seen].map(([name, a]) => {
         const { allowsReservedBuilds: _, evaluations: __, ...summary } = a;
@@ -2687,20 +2712,20 @@ export const make = (
           free: taking ? Math.max(0, slotsLeft({ ...a, name }, false)) : 0,
           freeBuilds:
             taking && a.refusingBuilds === null ? Math.max(0, a.builds - building(name)) : 0,
-          // As `fits` sees it: what the waiting holds and the oldest waiting job keep is no job's room.
+          // As `fits` sees it: what the waiting holds and jobs keep is no job's room.
           room:
             a.memory === null && !a.live
               ? null
               : taking
-                ? Math.max(0, roomOn(connections.get(name)!, drain))
+                ? Math.max(0, roomOn(connections.get(name)!, drains))
                 : 0,
-          first: taking && firstOn(connections.get(name)!, drain),
+          first: taking && firstOn(connections.get(name)!, drains),
           stale: taking && a.live && sampleOf(connections.get(name)!) === null,
         };
       });
     },
     reservations: Effect.map(Clock.currentTimeMillis, (now) => {
-      const drain = drained();
+      const drains = drained();
 
       return [...connections.values()]
         .filter((c) => c.memory !== null || c.live !== null)
@@ -2714,7 +2739,7 @@ export const make = (
           holds: holds
             .filter((h) => h.agent === c.name && holdSize(h) > 0)
             .map((h) => ({ label: h.label, bytes: holdSize(h), granted: since(h) !== null })),
-          drain: drain?.agent === c.name ? { job: drain.job, bytes: drain.bytes } : null,
+          drain: drains.get(c.name) ?? null,
           slots: { taken: inSlots(c).length, of: c.slots },
           evaluations:
             c.evaluations === 0
