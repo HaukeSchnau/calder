@@ -273,7 +273,14 @@ const controller = (
 
 const testServer = {
   _tag: "Step",
-  run: { id: "t3code-1949", project: "t3code", trust: "trusted", system: "x86_64-linux" },
+  run: {
+    id: "t3code-1949",
+    project: "t3code",
+    trust: "trusted",
+    system: "x86_64-linux",
+    mirror: "/mirror",
+    mirrors: {},
+  },
   step: "test-server",
   shard: null,
 } as unknown as Job;

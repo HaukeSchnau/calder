@@ -23,7 +23,7 @@ import {
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import * as Exec from "#/Exec.ts";
 import { Hosting } from "#/controller/Forge.ts";
 import * as GiteaForge from "#/controller/gitea/Forge.ts";
@@ -139,6 +139,111 @@ const directories = (state: string, dirs: ReadonlyArray<string>) => {
 };
 
 describe("Mirror", () => {
+  it.effect("gives a project its own mirror and those its revision's flake.lock names", () =>
+    Effect.gen(function* () {
+      const state = mkdtempSync(join(tmpdir(), "calder-state-"));
+      const work = mkdtempSync(join(tmpdir(), "calder-work-"));
+      const forge = mkdtempSync(join(tmpdir(), "calder-forge-"));
+
+      const git = (...args: ReadonlyArray<string>) =>
+        execFileSync("git", args, {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            GIT_CONFIG_GLOBAL: "/dev/null",
+            GIT_AUTHOR_NAME: "t",
+            GIT_AUTHOR_EMAIL: "t@t",
+            GIT_COMMITTER_NAME: "t",
+            GIT_COMMITTER_EMAIL: "t@t",
+          },
+        }).trim();
+
+      const names = ["app", "lib", "lib-secret", "secret"];
+
+      for (const name of names)
+        git("init", "-q", "--bare", "-b", "main", join(state, "mirrors", `${name}.git`));
+
+      const commit = (lock: string | null) => {
+        if (lock !== null) writeFileSync(join(work, "flake.lock"), lock);
+        git("-C", work, "add", "-A");
+        git("-C", work, "commit", "-q", "--allow-empty", "-m", "commit");
+
+        return git("-C", work, "rev-parse", "HEAD");
+      };
+
+      const input = (url: string) => ({
+        original: { type: "git", url },
+        locked: { type: "git", url },
+      });
+
+      git("init", "-q", "-b", "main", work);
+      const without = commit(null);
+
+      const named = commit(
+        JSON.stringify({
+          nodes: {
+            root: { inputs: { lib: "lib" } },
+            lib: input(`file://${forge}/schnau/lib.git`),
+            nixpkgs: { locked: { type: "github", owner: "NixOS", repo: "nixpkgs" } },
+          },
+          root: "root",
+          version: 7,
+        }),
+      );
+
+      // Longer than the URL of the mirrored lib, and another repository.
+      const longer = commit(
+        JSON.stringify({ nodes: { other: input(`file://${forge}/schnau/lib.git-secret`) } }),
+      );
+
+      const broken = commit("{");
+      git("-C", work, "push", "-q", join(state, "mirrors", "app.git"), "main");
+
+      const project = (name: string) => ({
+        name,
+        repo: `schnau/${name}` as const,
+        defaultBranch: "main",
+        targets: null,
+        secrets: {},
+      });
+
+      const projects = Layer.succeed(Projects)({
+        get: project,
+        all: () => names.map(project),
+        byRepo: () => Effect.die("unused"),
+        moved: () => Effect.die("unused"),
+      });
+
+      const processes = BunChildProcessSpawner.layer.pipe(
+        Layer.provide([BunFileSystem.layer, BunPath.layer]),
+      );
+
+      const read = yield* Effect.gen(function* () {
+        const mirror = yield* Mirror.Mirror;
+
+        return yield* Effect.forEach(
+          [without, named, longer, broken, "refs/heads/gone"],
+          (revision) =>
+            Effect.map(mirror.inputs("app", revision), (inputs) => [
+              ...new Set(Object.values(inputs).map((path) => basename(path))),
+            ]),
+        );
+      }).pipe(
+        Effect.provide(
+          Mirror.layer.pipe(Layer.provide([controller(state, forge), projects, processes])),
+        ),
+      );
+
+      expect(read).toEqual([
+        ["app.git"],
+        ["app.git", "lib.git"],
+        ["app.git"],
+        ["app.git"],
+        ["app.git"],
+      ]);
+    }).pipe(Effect.provide(sqlite)),
+  );
+
   it.effect("removes the mirror and revisions of a repository that is no longer a project", () =>
     Effect.gen(function* () {
       const state = mkdtempSync(join(tmpdir(), "calder-state-"));

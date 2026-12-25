@@ -484,7 +484,7 @@ export const drive = ({
               keepsResult: false,
               spec: {
                 _tag: "Step",
-                run: { id: "app-2", project: "app", trust },
+                run: { id: "app-2", project: "app", trust, mirrors: {} },
                 step: adoptedEvaluations[0]!,
                 shard: null,
                 files: null,
@@ -861,7 +861,14 @@ export const drive = ({
           ),
         pipelineDir: () => Effect.succeed("/calder"),
         flake: () => "git+file:///mirror",
-        byUrl: () => ({ "ssh://git@gitea.test/schnau/lib.git": "/state/mirrors/lib.git" }),
+        // The default branch's flake names one input, and a run's revision another.
+        inputs: (_project, revision) => {
+          const input = revision === "refs/heads/main" ? "trusted" : "lib";
+
+          return Effect.succeed({
+            [`ssh://git@gitea.test/schnau/${input}.git`]: `/state/mirrors/${input}.git`,
+          });
+        },
         train: unused,
         merge: unused,
         conflicts: unused,
