@@ -1615,11 +1615,12 @@ export const layerCore = Layer.effectContext(
 
                   if (updated.length === 0) return false;
 
-                  if (Object.keys(s.outputs ?? {}).length > 0)
-                    yield* Outputs.limit(
+                  if (Rows.succeeded(s.status) && Object.keys(s.outputs ?? {}).length > 0)
+                    yield* Outputs.kept(
                       run,
                       poolOf(run),
                       row.name,
+                      s.outputs!,
                       Rows.spec(row).task?.keepOutputs,
                     );
 
@@ -6402,9 +6403,15 @@ export const layerCore = Layer.effectContext(
             const task = specs.get(name)?.output?.task;
 
             if (task === undefined || again.includes(task) || gone.has(task)) continue;
-            gone.set(task, `${out} left this store`);
-            kept.delete(task);
             readers.push(task);
+
+            // With its other outputs, or the steps would read those of two different runs of it.
+            for (const [name, { output }] of specs) {
+              if (name !== task && output?.task !== task) continue;
+              kept.delete(name);
+
+              if (!again.includes(name)) gone.set(name, `${out} left this store`);
+            }
           }
         }
 

@@ -14,6 +14,7 @@ import {
   utimesSync,
 } from "node:fs";
 import { basename, join } from "node:path";
+import type { Domain } from "@calder-ci/api";
 import * as Exec from "#/Exec.ts";
 import type { Pool } from "#/Protocol.ts";
 import { only } from "#/StorePaths.ts";
@@ -197,30 +198,39 @@ export const sweepDeploys = (stateDir: string, days: number) =>
   });
 
 /**
- * Notes how long the store keeps the outputs of the run's step (Task `keepOutputs`), with the row that names them. The
- * default branch says so for its project, a pull request only for its own outputs, and another branch or a check not
- * at all.
+ * Notes with the row of a step that passed with `outputs` how long the store keeps them (Task `keepOutputs`), and that
+ * they are its branch's newest. The default branch says how long for its project, a pull request only for its own
+ * outputs, and another branch or a check not at all. What a newer run said stands, as when an older one runs again.
  */
-export const limit = (run: Rows.RunRow, pool: Pool, step: string, keep: number | undefined) =>
+export const kept = (
+  run: Rows.RunRow,
+  pool: Pool,
+  step: string,
+  outputs: Record<string, string>,
+  keep: number | undefined,
+) =>
   Effect.gen(function* () {
-    if (run.pr === null && pool !== "default-branch") return;
     const sql = yield* SqlClient.SqlClient;
-    const pr = run.pr ?? 0;
 
-    yield* keep === undefined
-      ? sql`delete from output_limits where project = ${run.project} and step = ${step} and pr = ${pr}`
-      : sql`insert into output_limits (project, step, pr, keep) values (${run.project}, ${step}, ${pr}, ${keep})
-          on conflict do update set keep = excluded.keep where keep != excluded.keep`;
+    if (run.pr !== null || pool === "default-branch")
+      yield* sql`insert into output_limits (project, step, pr, keep, run)
+        values (${run.project}, ${step}, ${run.pr ?? 0}, ${keep ?? null}, ${run.number})
+        on conflict do update set keep = excluded.keep, run = excluded.run where excluded.run >= run`;
+
+    if (run.pr === null && (JSON.parse(run.event) as Domain.Event)._tag !== "Check")
+      yield* sql`insert into newest_outputs (project, step, branch, outputs, run)
+        values (${run.project}, ${step}, ${run.branch ?? ""}, ${JSON.stringify(outputs)}, ${run.number})
+        on conflict do update set outputs = excluded.outputs, run = excluded.run where excluded.run >= run`;
   });
 
-/** A step or a result that names outputs a `limit` counts for, and its run. */
+/** A step or a result that names outputs a limit counts for (`kept`), and its run. */
 interface Limited {
   readonly source: "steps" | "results";
   readonly id: number;
   readonly project: string;
   readonly step: string;
   readonly pr: number;
-  readonly keep: number;
+  readonly keep: number | null;
   readonly run: string;
   /** The run's branch, or null for a pull request's or a check's, none of whose outputs is the newest of anything. */
   readonly branch: string | null;
@@ -231,8 +241,8 @@ interface Limited {
 }
 
 /**
- * The rows of `steps` and `results` whose outputs the store no longer keeps for them, by `limit`: those of runs that
- * ended longer ago. A branch's newest that passed stay, and so do those of its newest passed run, which
+ * The rows of `steps` and `results` whose outputs the store no longer keeps for them, by their limit (`kept`): those
+ * of runs that ended longer ago. A branch's newest that passed stay, and so do those of its newest passed run, which
  * `<project>-latest` stands for (`latestRun`).
  */
 const expired = (now: number) =>
@@ -243,13 +253,14 @@ const expired = (now: number) =>
       project: string;
       step: string;
       pr: number;
-    }>`select project, step, pr from output_limits`;
+      keep: number | null;
+    }>`select project, step, pr, keep from output_limits`;
 
-    if (limits.length === 0) return [];
+    if (limits.every((l) => l.keep === null)) return [];
     const rows: Array<Limited> = [];
 
     // Ids from the indexes on outputs alone, then the rows in chunks: a cold read of them all took srv-2's disk four
-    // seconds, which every other query would wait for.
+    // seconds, which every other query would wait for. Every step that settles waits until the last (`sweep`).
     for (const { source, ids, step, passed } of [
       {
         source: "steps",
@@ -275,7 +286,7 @@ const expired = (now: number) =>
             where ${sql.in("named.rowid", chunk)}`.pipe(
             Effect.tap((found) => Effect.sync(() => rows.push(...found))),
           ),
-        200,
+        1000,
       );
 
     /** Runs whose outputs stay, by project, step and branch: of the newest of `from`. */
@@ -303,12 +314,16 @@ const expired = (now: number) =>
     return rows.filter(
       (r) =>
         r.finished_at !== null &&
+        r.keep !== null &&
         r.finished_at + r.keep < now &&
         !stays.has(JSON.stringify([r.run, r.step])),
     );
   });
 
-/** The outputs that steps name, and passed results, which later runs may reuse, but for those past their `limit`. */
+/**
+ * The outputs that steps name, and passed results, which later runs may reuse, but for those past their limit
+ * (`kept`), and each branch's newest.
+ */
 export const named = (now = Date.now()) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -322,13 +337,14 @@ export const named = (now = Date.now()) =>
           and rowid not in (select value from json_each(${ids("steps")}))
         union all select outputs from results where status = 'passed'
           and rowid not in (select value from json_each(${ids("results")}))
+        union all select outputs from newest_outputs
       ) as named, json_each(named.outputs) as each`;
 
     return new Set(rows.map((r) => r.path));
   });
 
 /**
- * Drops the roots of outputs nothing names any more, after the retention prune, or longer than a `limit` allows, and
+ * Drops the roots of outputs nothing names any more, after the retention prune, or longer than their limit allows, and
  * roots the named ones still in the store that have none, such as outputs from before Calder kept roots.
  */
 export const sweep = (stateDir: string, now?: number) =>

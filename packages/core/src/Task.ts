@@ -52,7 +52,7 @@ export interface Options<R, O extends { readonly [name: string]: string }, A = v
    * app's package of every release. Each branch's newest that passed stay however old they are. The default branch
    * says so for all of the project's outputs of the task but pull requests', and a pull request only for its own.
    * Without it they stay while a run inside retention names them, and those a later run may reuse for good. A task
-   * whose outputs are gone runs again.
+   * whose outputs are gone runs again, also in a rerun of a later step, so leave this out of a deploy.
    */
   readonly keepOutputs?: Duration.Input;
   /**

@@ -438,7 +438,7 @@ describe("a task's keepOutputs", () => {
             // What an earlier run said.
             seed: Effect.gen(function* () {
               const sql = yield* SqlClient.SqlClient;
-              yield* sql`insert into output_limits (project, step, pr, keep) values ('app', 'package', ${pr ?? 0}, 5)`;
+              yield* sql`insert into output_limits (project, step, pr, keep, run) values ('app', 'package', ${pr ?? 0}, 5, 1)`;
             }),
             read: Effect.gen(function* () {
               const sql = yield* SqlClient.SqlClient;
@@ -453,7 +453,7 @@ describe("a task's keepOutputs", () => {
         });
 
       expect(yield* limits(1000)).toEqual([{ pr: pr ?? 0, keep: pr === null ? 5 : 1000 }]);
-      expect(yield* limits()).toEqual(pr === null ? [{ pr: 0, keep: 5 }] : []);
+      expect(yield* limits()).toEqual([{ pr: pr ?? 0, keep: pr === null ? 5 : null }]);
     }),
   );
 });
@@ -688,6 +688,57 @@ describe("a rerun in place of a step that reads a build", () => {
 
       expect(status).toBe("passed");
       expect(jobs).toEqual(["package", "publish", ...(again ? ["package"] : []), "publish"]);
+    }),
+  );
+
+  it.live("takes all outputs of a task that runs again from the same run of it", () =>
+    Effect.gen(function* () {
+      let packages = 0;
+      let publishes = 0;
+      const packaged = task("package");
+      const again = "/nix/store/1pnbk1rns4wk6azih0kcz7136aid5x6f-again";
+
+      const output = (name: string): PlannedStep => ({
+        ...step,
+        name: `package.${name}`,
+        kind: "output",
+        needs: ["package"],
+        detail: name,
+        output: { task: "package", output: name },
+      });
+
+      const { status, steps } = yield* drive({
+        steps: [
+          { ...packaged, task: { ...packaged.task!, outputs: ["app", "map"] } },
+          output("app"),
+          output("map"),
+          task("publish", ["package.app", "package.map"]),
+        ],
+        // The map of the first package is still here, its app isn't.
+        valid: (path) => path === held,
+        result: (s) =>
+          s === "package"
+            ? {
+                _tag: "Passed",
+                value: null,
+                outputs: packages++ === 0 ? { app: lost, map: held } : { app: again, map: again },
+                key: null,
+              }
+            : publishes++ === 0
+              ? failed
+              : undefined,
+        meanwhile: Effect.gen(function* () {
+          yield* until(runOf, (r) => r.status === "failed");
+          yield* rerun;
+          yield* until(runOf, (r) => r.status !== "running" && r.retries === 1);
+        }),
+      });
+
+      expect(status).toBe("passed");
+      expect(["package.app", "package.map"].map((s) => steps.get(s)?.value?.text)).toEqual([
+        again,
+        again,
+      ]);
     }),
   );
 });

@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, readdirSync, realpathSync, symlinkSync } from "
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { vi } from "vite-plus/test";
+import { prune } from "#/controller/Db.ts";
 import * as Outputs from "#/controller/Outputs.ts";
 import * as Rows from "#/controller/Rows.ts";
 import { insertRun, insertStep, layer } from "./sqlite.ts";
@@ -85,11 +86,13 @@ describe("outputs with a limit", () => {
           yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status)
             values (${`${step}-${name}`}, ${id}, ${step}, 'trusted', 'null', ${json}, ${at * day}, 'passed')`;
 
-        if ("keep" in options)
-          yield* Outputs.limit(
+        // As a step that passed says it (Runs `settle`).
+        if ("keep" in options && options.step === undefined)
+          yield* Outputs.kept(
             run,
             Rows.provenanceOf(run, "main"),
             step,
+            { release: path(name) },
             options.keep === undefined ? undefined : options.keep * day,
           );
       }
@@ -148,6 +151,49 @@ describe("outputs with a limit", () => {
       const names = ["before", "last", "checked", "newest", "branch", "check"];
       expect(yield* kept(names, 9 * day)).toEqual(names.slice(1));
       expect(yield* kept(names, 100 * day)).toEqual(["last", "newest", "branch"]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  /** A step of `id` that takes the output `name` of an earlier run, so it has no result of its own. */
+  const reuses = (id: string, name: string) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`update steps set status = 'reused', reused_from = 'x' where run_id = ${id}`;
+      yield* sql`delete from results where run_id = ${id} and key = ${`app-${name}`}`;
+    });
+
+  it.live.each([
+    { made: "a merge train", by: { check: true }, keep: 7 },
+    { made: "an older run", by: {}, keep: 7 },
+    { made: "a pull request that keeps none", by: { pr: 7, keep: 0 }, keep: undefined },
+  ])("stay as main's newest once its run is pruned, though $made made them", ({ by, keep }) =>
+    Effect.gen(function* () {
+      yield* ran("p-1", 1, { app: "taken" }, by);
+      yield* ran("p-2", 2, { app: "between" }, { keep });
+      yield* ran("p-3", 3, { app: "taken" }, { keep });
+      yield* reuses("p-3", "taken");
+      // Main is quiet while pull requests go on.
+      yield* ran("p-4", 90, { other: "other" }, { pr: 9 });
+      yield* prune(30, 95 * day);
+      expect(yield* Rows.loadSteps("p-3")).toEqual([]);
+      expect(yield* kept(["taken"], 95 * day)).toEqual(["taken"]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.live("follow what the newest run said, also after an older one runs again", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* ran("p-1", 1, { app: "old" });
+      yield* ran("p-3", 3, { app: "newest" }, { keep: undefined });
+      yield* ran("p-2", 2, { app: "again" }, { keep: 0 });
+      expect(yield* kept(["old", "newest", "again"], 100 * day)).toEqual([
+        "old",
+        "newest",
+        "again",
+      ]);
+      expect(yield* sql`select outputs from newest_outputs`).toEqual([
+        { outputs: JSON.stringify({ release: path("newest") }) },
+      ]);
     }).pipe(Effect.provide(layer)),
   );
 
