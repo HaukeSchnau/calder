@@ -4,6 +4,7 @@ import * as Deferred from "effect/Deferred";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Scheduler from "effect/Scheduler";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Agents from "#/controller/Agents.ts";
@@ -3704,6 +3705,99 @@ describe("an agent with memory", () => {
       }),
     );
 
+    it.effect("ends when stopped while its own first look at the queue waits for a write", () =>
+      Effect.gen(function* () {
+        const { agents, job } = yield* setup;
+        let writes = 0;
+
+        // It says that it waits for a job to stop, once that was told to, and the next look at the queue writes so.
+        yield* Effect.forkChild(
+          Effect.scoped(
+            agents.hold("tasks", 12 * GiB, {
+              label: "hold",
+              onWaiting: () => (writes++ === 0 ? Effect.void : Effect.sleep("1 minute")),
+            }),
+          ),
+        );
+
+        yield* ticks;
+        yield* agents.stop("busy");
+        const last = yield* job("last", 1);
+        yield* agents.stop("last");
+        yield* later("5 minutes");
+        expect(last.pollUnsafe()).toBeDefined();
+        expect(yield* Fiber.join(last)).toBe(-2);
+      }),
+    );
+
+    it.effect("starts when it gets its place during its own first look at the queue", () =>
+      Effect.gen(function* () {
+        const lost: Array<number> = [];
+
+        // Effect lets other fibers run once one did so many operations. One of these budgets ends just as the place is given.
+        for (let budget = 12; budget <= 60; budget++) {
+          const { agents, job, started } = yield* setup;
+          let writes = 0;
+          let written = false;
+
+          // As above, but the write asks each turn whether it is done: a Deferred would resume the job's look at once,
+          // before its place is given. The hold stays, or its end would give the job its place.
+          yield* Effect.forkChild(
+            Effect.scoped(
+              agents
+                .hold("tasks", 12 * GiB, {
+                  label: "hold",
+                  onWaiting: () =>
+                    writes++ === 0
+                      ? Effect.void
+                      : Effect.yieldNow.pipe(
+                          Effect.repeat({ until: () => written }),
+                          Effect.asVoid,
+                        ),
+                })
+                .pipe(Effect.andThen(Effect.never)),
+            ),
+          );
+
+          yield* ticks;
+          yield* agents.stop("busy");
+          yield* job("last", 1);
+          expect(writes).toBe(2);
+
+          const freed = yield* Effect.forkChild(
+            Effect.suspend(() => {
+              written = true;
+
+              return agents.exited(auth("tasks"), "busy", 0);
+            }).pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, budget)),
+          );
+
+          yield* Fiber.join(freed);
+          yield* ticks;
+
+          if (!started().includes("last")) lost.push(budget);
+        }
+
+        expect(lost).toEqual([]);
+      }),
+    );
+
+    it.effect("keeps its turn when what it waits for can't be written", () =>
+      Effect.gen(function* () {
+        const { agents, job, started } = yield* setup;
+        const full = () => Effect.die(new Error("the disk is full"));
+        yield* job("unwritten", 12, { onWaiting: full });
+        yield* job("next", 6);
+        expect(started()).toEqual([]);
+        yield* agents.exited(auth("tasks"), "busy", 0);
+        yield* ticks;
+        expect(started()).toEqual(["unwritten"]);
+        yield* agents.exited(auth("tasks"), "unwritten", 0);
+        yield* ticks;
+        expect(started()).toEqual(["unwritten", "next"]);
+      }),
+    );
+
     it.effect("ends the wait of a job stopped by itself", () =>
       Effect.gen(function* () {
         const { agents, job, jobs } = yield* setup;
@@ -3714,6 +3808,35 @@ describe("an agent with memory", () => {
       }),
     );
   });
+
+  it.effect("one that drops while it still registers is gone", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+
+      // The second waits for the agent, and once that is there for the first, which takes a slow write to say.
+      for (const label of ["first", "second"]) {
+        let writes = 0;
+
+        yield* Effect.forkChild(
+          Effect.scoped(
+            agents
+              .hold("tower", 4 * GiB, {
+                label,
+                onWaiting: () => (writes++ === 0 ? Effect.void : Effect.sleep("1 minute")),
+              })
+              .pipe(Effect.andThen(Effect.never)),
+          ),
+        );
+
+        yield* ticks;
+      }
+
+      const tower = yield* connect(agents, { name: "tower", slots: 2, memory: 6 * GiB });
+      yield* Fiber.interrupt(tower.fiber);
+      yield* later("10 minutes");
+      expect(agents.usage().map((a) => [a.name, a.connected])).toEqual([["tower", false]]);
+    }),
+  );
 
   it.effect("a waiting job keeps room on one agent that holds it, not on every one", () =>
     Effect.gen(function* () {

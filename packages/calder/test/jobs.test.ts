@@ -20,6 +20,7 @@ import { join } from "node:path";
 import { vi } from "vite-plus/test";
 import * as Evaluators from "#/Evaluators.ts";
 import * as Agents from "#/controller/Agents.ts";
+import * as Gate from "#/controller/Gate.ts";
 import * as Jobs from "#/controller/Jobs.ts";
 import { startUnit } from "#/controller/Jobs.ts";
 import { agentToken } from "#/Keys.ts";
@@ -286,6 +287,75 @@ const testServer = {
 } as unknown as Job;
 
 describe("a job on an agent", () => {
+  it.effect(
+    "gives back what its scope holds, such as a deploy lease, though its row can't go yet, and drops that later",
+    () =>
+      Effect.gen(function* () {
+        const { jobs, connect, sql } = yield* controller();
+        const tower = yield* connect();
+
+        const job = yield* Effect.forkChild(
+          jobs.run(testServer, {
+            pool: "trusted",
+            agent: true,
+            adoptable: true,
+            onEvent: () => Effect.void,
+          }),
+        );
+
+        yield* later("1 second");
+        const [started] = tower.orders;
+        const scope = jobs.get(started?._tag === "Start" ? started.job : "")!.scope;
+        let released = false;
+        yield* Scope.addFinalizer(
+          scope,
+          Effect.sync(() => (released = true)),
+        );
+        yield* Effect.orDie(
+          sql`create trigger full before delete on jobs begin select raise(abort, 'full'); end`,
+        );
+        yield* Fiber.interrupt(job);
+        expect(released).toBe(true);
+        const left = Effect.map(Effect.orDie(sql`select id from jobs`), (rows) => rows.length);
+        yield* later("1 minute");
+        expect(yield* left).toBe(1);
+        yield* Effect.orDie(sql`drop trigger full`);
+        yield* later("10 seconds");
+        expect(yield* left).toBe(0);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("counts as withdrawn by a supersede only once its row is gone", () =>
+    Effect.gen(function* () {
+      const { jobs, connect, sql } = yield* controller();
+      yield* connect();
+      const gate = Gate.make();
+
+      yield* Effect.forkChild(
+        jobs.run(testServer, {
+          pool: "trusted",
+          agent: true,
+          adoptable: true,
+          gate,
+          onEvent: () => Effect.void,
+        }),
+      );
+      yield* later("1 second");
+      yield* Effect.orDie(
+        sql`create trigger full before delete on jobs begin select raise(abort, 'full'); end`,
+      );
+      gate.stoppable();
+      const withdrawal = yield* Effect.forkChild(gate.withdraw);
+      yield* later("1 minute");
+      expect(gate.pass()).toBe(false);
+      expect(withdrawal.pollUnsafe()).toBeUndefined();
+      yield* Effect.orDie(sql`drop trigger full`);
+      yield* later("10 seconds");
+      expect(withdrawal.pollUnsafe()).toEqual(Exit.void);
+      expect(yield* Effect.orDie(sql`select id from jobs`)).toEqual([]);
+    }).pipe(Effect.scoped),
+  );
+
   // A cancel and a newer push both interrupt the jobs of the run. On 25 Dec each cancel left jobs that held an agent's
   // slots and memory until it connected again.
   it.effect.each([

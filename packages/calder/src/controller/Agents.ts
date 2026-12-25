@@ -1832,7 +1832,8 @@ export const make = (
 
       // The agent hears of it from the job's own fiber, once it is journaled (`start`).
       placed.set(waiter.job.id, p);
-      yield* Deferred.succeed(waiter.placed, p);
+      // In one step with it, or the job's own look at the queue could take it for stopped (`run`).
+      Deferred.doneUnsafe(waiter.placed, Effect.succeed(p));
     }
 
     // A job that still waits stops the background evaluations of an agent that would take it without them.
@@ -1891,15 +1892,30 @@ export const make = (
       });
     });
 
+  /** Not to be interrupted, or its place would be free with nobody handing it out. */
   const finish = (job: string, code: number) =>
-    Effect.gen(function* () {
-      const p = placed.get(job);
+    Effect.uninterruptible(
+      Effect.gen(function* () {
+        const p = placed.get(job);
 
-      if (p === undefined) return;
-      placed.delete(job);
-      yield* Deferred.succeed(p.exited, code);
-      yield* assign;
-    });
+        if (p === undefined) return;
+        placed.delete(job);
+        yield* Deferred.succeed(p.exited, code);
+        yield* assign;
+      }),
+    );
+
+  /**
+   * What tells a job why it waits. A write that failed, as on a full disk, only leaves the old reason: it would end
+   * the job's wait otherwise, or whatever handed places out just then, and the job would stay queued for good.
+   */
+  const telling =
+    (onWaiting: ((reason: string) => Effect.Effect<void>) | undefined) => (reason: string) =>
+      (onWaiting?.(reason) ?? Effect.void).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("could not say what a job waits for", cause),
+        ),
+      );
 
   /**
    * The jobs placed on an agent that is away count as lost once it stayed away for `reconnectGrace`, its
@@ -2162,7 +2178,7 @@ export const make = (
               patience > 0,
             placed: Deferred.makeUnsafe<Placed>(),
             abandoned: Deferred.makeUnsafe<void>(),
-            onWaiting: options?.onWaiting ?? (() => Effect.void),
+            onWaiting: telling(options?.onWaiting),
             told: null,
             onLog: options?.onLog ?? (() => Effect.void),
             ahead:
@@ -2185,6 +2201,13 @@ export const make = (
           yield* assign;
           const now = yield* Clock.currentTimeMillis;
           const waits = waiters.includes(waiter);
+
+          // Stopped while places were handed out.
+          if (!waits && !Deferred.isDoneUnsafe(waiter.placed)) {
+            yield* assign;
+
+            return -2;
+          }
 
           // An evaluation that no agent that evaluates is around for runs on the controller instead of
           // waiting, unless the last one left less than `evaluatorAbsence` ago.
@@ -2297,7 +2320,7 @@ export const make = (
             return -2;
           }
 
-          const taken = p ?? (yield* Deferred.await(waiter.placed));
+          const taken = p ?? placed.get(job.id)!;
 
           // Journaled before the agent hears of it, and both or neither. A stop that comes meanwhile keeps it
           // from starting: the agent answers that it doesn't run it. One the journal didn't take never
@@ -2357,7 +2380,7 @@ export const make = (
               granted: Deferred.makeUnsafe<void>(),
               state: "waiting",
               order: asked++,
-              onWaiting: options?.onWaiting ?? (() => Effect.void),
+              onWaiting: telling(options?.onWaiting),
               told: null,
             };
 
@@ -2521,6 +2544,28 @@ export const make = (
               };
 
               connections.set(auth.name, connection);
+              // At once: an agent that drops while the rest waits for a write would count as connected for good.
+              yield* Effect.addFinalizer(() =>
+                Effect.gen(function* () {
+                  // Read first: between taking the connection away and recording when, nothing may run, or
+                  // `rouse` would see the agent neither connected nor just gone, and wake its host.
+                  const now = yield* Clock.currentTimeMillis;
+
+                  if (connections.get(auth.name) !== connection) return;
+                  connections.delete(auth.name);
+                  leftAt.set(auth.name, now);
+                  graced.add(auth.name);
+                  yield* Effect.logInfo(`agent ${auth.name} disconnected`);
+
+                  if (evaluates(connection) && connection.compatibility === version)
+                    yield* evaluatorGone(now, connection);
+                  yield* away(auth.name, generation);
+
+                  // A build that waited for this agent goes to another.
+                  if (waiters.some((w) => w.patient && w.prefer.includes(auth.name)))
+                    yield* Effect.forkDetach(assign);
+                }),
+              );
               const onNewestSocket = socket >= (newestSocket.get(auth.name) ?? socket);
 
               if (onNewestSocket) newestSocket.set(auth.name, socket);
@@ -2634,28 +2679,6 @@ export const make = (
                   `${auth.name} takes no builds: ${refusingBuilds}`,
                   true,
                 );
-              yield* Effect.addFinalizer(() =>
-                Effect.gen(function* () {
-                  // Read first: between taking the connection away and recording when, nothing may run, or
-                  // `rouse` would see the agent neither connected nor just gone, and wake its host.
-                  const now = yield* Clock.currentTimeMillis;
-
-                  if (connections.get(auth.name) !== connection) return;
-                  connections.delete(auth.name);
-                  leftAt.set(auth.name, now);
-                  graced.add(auth.name);
-                  yield* Effect.logInfo(`agent ${auth.name} disconnected`);
-
-                  if (evaluates(connection) && connection.compatibility === version)
-                    yield* evaluatorGone(now, connection);
-                  yield* away(auth.name, generation);
-
-                  // A build that waited for this agent goes to another.
-                  if (waiters.some((w) => w.patient && w.prefer.includes(auth.name)))
-                    yield* Effect.forkDetach(assign);
-                }),
-              );
-
               yield* retellAll;
 
               // After the finalizer, so an agent that drops while this writes still leaves.
