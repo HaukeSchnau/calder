@@ -647,6 +647,26 @@ describe("a task that may run on another Linux system", () => {
       }),
     );
 
+    // A host in trouble can cause both.
+    it.live("runs a third time when an agent loses the retry of one whose worker died", () =>
+      Effect.gen(function* () {
+        const results = [{ _tag: "Died", message: "the worker ran out of memory" }, lost] as const;
+        let tries = 0;
+
+        const { status, jobs, steps } = yield* drive({
+          event: branchPush,
+          steps: [task("test", ["aarch64-linux"])],
+          seed: usual,
+          agents: () => [agent("m1-linux", "aarch64-linux", 1)],
+          result: () => results[tries++],
+        });
+
+        expect(status).toBe("passed");
+        expect(jobs).toHaveLength(3);
+        expect(steps.get("test")).toMatchObject({ attempts: 3 });
+      }),
+    );
+
     it.live("is a part of a split task only when the part itself takes long", () =>
       Effect.gen(function* () {
         const split = task("test", ["aarch64-linux"]);
@@ -1189,6 +1209,58 @@ describe("a task larger than this host's jobs may hold", () => {
         offload: false,
         systems: ["aarch64-linux"],
       });
+    }),
+  );
+
+  it.live(
+    "goes to the agent that holds it when that comes back while it waits for a slot here",
+    () =>
+      Effect.gen(function* () {
+        let back = false;
+
+        const { status, placements } = yield* drive({
+          steps: [task("lint"), task("static")],
+          seed: measured,
+          jobMemory: 5.5 * GiB,
+          // Busy, so only the wait for it keeps the task from the slot that frees up here.
+          agents: () =>
+            back ? [{ ...sized("dev-hauke-tasks", 7.5 * GiB, 0), platform: "x86_64-linux" }] : [],
+          work: (name) =>
+            name === "lint"
+              ? Effect.sleep("200 millis").pipe(
+                  Effect.andThen(Effect.sync(() => (back = true))),
+                  Effect.andThen(Effect.sleep("200 millis")),
+                )
+              : Effect.void,
+          event: pullRequest,
+        });
+
+        expect(status).toBe("passed");
+        expect(placements.get("lint")?.remote).toBe(false);
+        expect(placements.get("static")).toMatchObject({ remote: true, offload: false });
+      }),
+  );
+
+  it.live("and that takes long runs again on an agent after its worker died there", () =>
+    Effect.gen(function* () {
+      let tries = 0;
+
+      const { status, jobs, placements } = yield* drive({
+        steps: [task("static", ["aarch64-linux"])],
+        seed: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* insertStep("app-1", "static", { started: 1000, finished: 11 * 60_000 });
+          yield* sql`update steps set memory_peak = ${6 * GiB} where run_id = 'app-1' and name = 'static'`;
+        }),
+        jobMemory: 5.5 * GiB,
+        agents: () => [sized("dev-hauke-tasks", 7.5 * GiB, 2, true)],
+        result: () => (tries++ === 0 ? { _tag: "Died", message: "the worker is gone" } : undefined),
+        event: pullRequest,
+      });
+
+      expect(status).toBe("passed");
+      expect(jobs).toEqual(["static", "static"]);
+      expect(placements.get("static")?.remote).toBe(true);
     }),
   );
 

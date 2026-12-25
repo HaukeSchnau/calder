@@ -2029,8 +2029,9 @@ export const layerCore = Layer.effectContext(
                 memory,
                 // An agent on this host would take no load off it. An older agent, which doesn't say its
                 // host, counts as one elsewhere.
-                elsewhere,
-                joins,
+                // One too large for this host goes to the agent that holds it, also when that comes back only now.
+                elsewhere: () => elsewhere() || tooLarge(),
+                joins: () => joins() || tooLarge(),
                 usual: long,
               }
             : undefined,
@@ -2173,9 +2174,9 @@ export const layerCore = Layer.effectContext(
           ),
         );
 
-        // Whether the job ran again after it died (`there` or `exited`), which it does once: the next death or
-        // loss ends it. Resumed after a restart, it can't tell a death's retry from a loss's, so only a death
-        // ends it then, and a loss keeps its budget.
+        // Whether the job ran again after it died (`there` or `exited`), which it does once: the next death ends
+        // it, and so does a loss, unless it is a long one, whose retry went to an agent. Resumed after a restart,
+        // it can't tell a death's retry from a loss's, so only a death ends it then, and a loss keeps its budget.
         let once = false;
         const resumed = tries > 1;
         // A task that holds a deploy lease may have deployed before its worker exited.
@@ -2184,7 +2185,10 @@ export const layerCore = Layer.effectContext(
         while (!stopped(r)) {
           const { result } = r;
 
-          if ((result._tag === "Died" && (once || resumed)) || (result._tag === "Lost" && once))
+          if (
+            (result._tag === "Died" && (once || resumed)) ||
+            (result._tag === "Lost" && once && long === null)
+          )
             return {
               ...r,
               result: {
@@ -2229,21 +2233,21 @@ export const layerCore = Layer.effectContext(
           const local = result._tag === "Died" && result.exited === true;
           const exited = local && !leased;
 
+          // A long one would run into its timeout here, so it goes to an agent again.
+          const stays = !exited && (long === null || result._tag === "Failed");
+
           // One larger than this host's jobs may hold would only swap here, and one for agents only can't run here.
           const there =
             ((placement.remote && result._tag === "Died" && !local) ||
               (options.setup === true &&
                 (placement.offload || placement.gone !== undefined) &&
                 result._tag === "Failed")) &&
-            fitsHere(memory) &&
+            (!stays || fitsHere(memory)) &&
             options.agents !== true;
 
           if (once || (!exited && !there)) return r;
           once = true;
           tries++;
-
-          // A long one would run into its timeout here, so it goes to an agent again.
-          const stays = !exited && (long === null || result._tag === "Failed");
 
           yield* again(
             r,
