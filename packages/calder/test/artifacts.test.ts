@@ -65,7 +65,11 @@ const fetched = (paths: ReadonlyArray<string>, fetch: "substitutes" | "fails" | 
       ),
     );
 
-    yield* TestClock.adjust("5 minutes");
+    // A slow one goes on past the 5 minutes that ended t3code's release on 25 Dec.
+    yield* TestClock.adjust("29 minutes");
+
+    if (fetch === "stalls") expect(fiber.pollUnsafe()).toBeUndefined();
+    yield* TestClock.adjust("1 minute");
     yield* Fiber.join(fiber);
 
     return { ran, logged };
@@ -87,16 +91,16 @@ describe("a task's artifacts on the controller's host", () => {
     Effect.gen(function* () {
       const { logged } = yield* fetched([bundle], "fails");
       expect(logged).toEqual([
-        `${bundle} isn't in this store, and fetching it from the binary cache failed: error: path '${bundle}' is required, but there is no substituter that can build it`,
+        `${bundle} isn't in this store, and fetching it from the binary cache failed; a rerun of the run builds it again: error: path '${bundle}' is required, but there is no substituter that can build it`,
       ]);
     }),
   );
 
-  it.effect("give up fetching after 5 minutes", () =>
+  it.effect("give up fetching after 30 minutes", () =>
     Effect.gen(function* () {
       const { logged } = yield* fetched([bundle], "stalls");
       expect(logged).toEqual([
-        `${bundle} isn't in this store, and fetching it from the binary cache failed: timed out after 5 minutes`,
+        `${bundle} isn't in this store, and fetching it from the binary cache failed; a rerun of the run builds it again: timed out after 30 minutes`,
       ]);
     }),
   );

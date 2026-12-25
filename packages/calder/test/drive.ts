@@ -37,6 +37,7 @@ import {
   layerCore,
   RefuseAfterStart,
   ReportLimit,
+  RenewEvery,
   RouseAfterStart,
   type RunsCore,
   SpillEvery,
@@ -44,7 +45,7 @@ import {
 import type * as Slots from "#/controller/Slots.ts";
 import * as Statuses from "#/controller/Statuses.ts";
 import { Telemetry } from "#/controller/Telemetry.ts";
-import { Reported } from "#/controller/WorkerServer.ts";
+import { leaseOf, Reported } from "#/controller/WorkerServer.ts";
 import * as Workflow from "#/controller/Workflow.ts";
 import type * as HostMemory from "#/HostMemory.ts";
 import { taskKey } from "#/Keys.ts";
@@ -59,6 +60,7 @@ import {
   type PlannedStep,
   type PlanSpec,
   type Pool,
+  type RunInfo,
 } from "#/Protocol.ts";
 import { config } from "./config.ts";
 import * as forge from "./forge.ts";
@@ -104,7 +106,8 @@ export interface Drive {
   readonly steps: ReadonlyArray<PlannedStep>;
   /** Steps that passed with the same keys in `app-1`. */
   readonly passed?: ReadonlyArray<string>;
-  readonly cache?: Cache["Service"];
+  /** The binary cache; its `keep` does nothing by default. */
+  readonly cache?: Omit<Cache["Service"], "keep"> & Partial<Pick<Cache["Service"], "keep">>;
   /** The value a step's job passes with. */
   readonly value?: (step: string) => unknown;
   /**
@@ -211,6 +214,8 @@ export interface Drive {
   readonly stateDir?: string;
   /** How many plan slots the controller has, one by default. */
   readonly planSlots?: number;
+  /** How many evaluation slots the controller has, as many as plan slots by default. */
+  readonly evaluationSlots?: number;
   /** How many build slots the controller has, one by default. */
   readonly buildSlots?: number;
   /** Bytes one of the controller's jobs may hold (Config `jobs.memory`), unlimited by default. */
@@ -273,6 +278,8 @@ export interface Drive {
    * starting, as Jobs reports a job no agent had a free slot for. Every one is taken by default.
    */
   readonly takes?: (step: string) => Effect.Effect<boolean>;
+  /** RenewEvery: the controller's own unless a test asks for less. */
+  readonly renewEvery?: Duration.Input;
   /** RouseAfterStart: none, unless a test asks for the controller's hold. */
   readonly rouseAfterStart?: Duration.Input;
   /** RefuseAfterStart: none, unless a test asks for the controller's wait for agents. */
@@ -347,6 +354,7 @@ export const drive = ({
   placementKey,
   stateDir: suppliedStateDir,
   planSlots,
+  evaluationSlots,
   buildSlots,
   jobMemory,
   hostMemory,
@@ -358,6 +366,7 @@ export const drive = ({
   hold,
   takes = () => Effect.succeed(true),
   rouseAfterStart = "0 millis",
+  renewEvery = "1 hour",
   refuseAfterStart = "0 millis",
   reportLimit,
   adoptedEvaluations = [],
@@ -389,12 +398,27 @@ export const drive = ({
       ...extra,
     };
 
+    /** Records the lease a leased task's worker takes before its command runs, as Leases `held` does. */
+    const tookLease = (
+      run: Pick<RunInfo, "project" | "number" | "branch" | "event">,
+      { name, task }: PlannedStep,
+    ) =>
+      Rows.leased(task)
+        ? sql`insert into lease_steps (project, step, run)
+            values (${leaseOf(run, task!.lease, "main").key}, ${name}, ${run.number})
+            on conflict (project, step) do update set run = max(run, excluded.run)`
+        : Effect.void;
+
     yield* seed;
     yield* insertRun("app-1", { at: 1 });
 
     for (const name of passed) {
       yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status, provenance)
         values (${taskKey(name, {}, null)}, 'app-1', ${name}, 'trusted', 'null', '{}', 1, 'passed', 'default-branch')`;
+      yield* tookLease(
+        { project: "app", number: 1, branch: "main", event },
+        planned.find((s) => s.name === name)!,
+      );
     }
 
     for (const s of rerunOf ?? []) {
@@ -644,6 +668,7 @@ export const drive = ({
           : {}),
         stateDir,
         ...(planSlots === undefined &&
+        evaluationSlots === undefined &&
         buildSlots === undefined &&
         jobMemory === undefined &&
         hostMemory === undefined
@@ -651,7 +676,13 @@ export const drive = ({
           : {
               jobs: {
                 mode: "process",
-                slots: { plans: planSlots ?? 1, builds: buildSlots ?? 1, tasks: 1, actions: 1 },
+                slots: {
+                  plans: planSlots ?? 1,
+                  builds: buildSlots ?? 1,
+                  tasks: 1,
+                  actions: 1,
+                  ...(evaluationSlots === undefined ? {} : { evaluations: evaluationSlots }),
+                },
                 ...(jobMemory === undefined ? {} : { memory: jobMemory }),
                 ...(hostMemory === undefined ? {} : { headroom: 1 }),
               },
@@ -663,6 +694,7 @@ export const drive = ({
       Layer.succeed(SpillEvery)("10 millis"),
       ...(hostMemory === undefined ? [] : [Layer.succeed(HostLive)(() => hostMemory.live())]),
       Layer.succeed(RouseAfterStart)(rouseAfterStart),
+      Layer.succeed(RenewEvery)(renewEvery),
       Layer.succeed(RefuseAfterStart)(refuseAfterStart),
       ...(reportLimit === undefined ? [] : [Layer.succeed(ReportLimit)(reportLimit)]),
       Layer.succeed(Workflow.GiteaPatience)({ within: "1 second", again: "20 millis" }),
@@ -709,7 +741,7 @@ export const drive = ({
         rouse: (kind) => Effect.sync(() => void roused.push(kind.platform, ...kind.also)),
         ...(hold === undefined ? {} : { hold }),
       }),
-      Layer.succeed(Cache)(cache),
+      Layer.succeed(Cache)({ keep: () => Effect.void, ...cache }),
       Layer.succeed(Comments)({ note: unused, touch: () => Effect.void }),
       // Only the store answers, holding nothing, so a build's output exists only where `cache` has it.
       Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(
@@ -836,6 +868,7 @@ export const drive = ({
         fetch: () => Effect.sync(() => void (fetched = true)),
         hasPipeline: () => Effect.succeed(true),
         mergeBase: unused,
+        ref: unused,
         join: unused,
         pipelineTree: () =>
           Effect.sync(() => {
@@ -1052,6 +1085,14 @@ export const drive = ({
             if (job._tag === "Step" && options.background === true) background.push(jobs.at(-1)!);
 
             if (job._tag !== "Step" || placed(job.step, job)) yield* options.onStart ?? Effect.void;
+
+            if (job._tag === "Step" && job.evaluate === undefined && placed(job.step, job)) {
+              const row = yield* Rows.loadStep(job.run.id, job.step).pipe(
+                Effect.provideService(SqlClient.SqlClient, sql),
+              );
+
+              if (row !== undefined) yield* tookLease(job.run, Rows.spec(row)).pipe(Effect.orDie);
+            }
 
             if (job._tag === "Step") yield* work(job.step, options.onEvent, options.gate, job);
 

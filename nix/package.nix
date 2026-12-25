@@ -45,7 +45,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
       "arm64"
     ];
     libc = "glibc";
-    hash = "sha256-BnGYLVphbVlALLM4vts80h1i+Y44OfdBZTgXXxatIw0=";
+    hash = "sha256-km03bhsuX68h3sh7NJkGQucwDEmYUttM9T83n8xLZcw=";
   };
 
   nativeBuildInputs = [

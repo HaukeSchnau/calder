@@ -25,7 +25,7 @@
     "@schnau/oxlint": "catalog:",
     "@schnau/tsconfig": "catalog:",
     "@types/bun": "1.4.2",
-    "tsrs": "7.1.0-rc.5",
+    "tsrs": "7.1.0",
     "vite-plus": "catalog:"
   },
   "overrides": {

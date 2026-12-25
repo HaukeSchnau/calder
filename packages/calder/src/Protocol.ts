@@ -75,6 +75,8 @@ export const PlannedStep = Schema.Struct({
       reserve: Schema.optional(
         Schema.Struct({ agent: Schema.String, memory: Schema.Int.check(Schema.isGreaterThan(0)) }),
       ),
+      /** The agent that should build it (`Nix.build`'s `prefer`). Older plans lack it. */
+      prefer: Schema.optional(Schema.String),
     }),
   ),
   /** A setup: the key its prepared workspace is kept under, and where it runs. */
@@ -235,7 +237,7 @@ export const PlanSpec = Schema.Struct({
   generated: Schema.optional(Schema.Array(Schema.String)),
   /** The pipeline's `regenerated` files and their commands, which the merge queue runs on a conflict in them. Older plans lack it. */
   regenerated: Schema.optional(Schema.Array(Regenerated)),
-  /** A pull request or check whose file filters skipped all targets still needs a result for the merge queue. */
+  /** A pull request or check whose rules `notInto` all left out still needs a result for the merge queue. */
   filtered: Schema.optional(Schema.Boolean),
   steps: Schema.Array(PlannedStep),
   /**
@@ -557,7 +559,12 @@ export class Unauthorized extends Schema.TaggedError<Unauthorized>("calder/Unaut
   {
     reason: Schema.String,
   },
-) {}
+) {
+  /** A step it fails shows the message in its log. */
+  override get message() {
+    return this.reason;
+  }
+}
 
 export class FleetBusy extends Schema.TaggedError<FleetBusy>("calder/FleetBusy")("FleetBusy", {
   target: Schema.String,

@@ -11,14 +11,15 @@ export const ProjectConfig = Schema.Struct({
     Schema.TemplateLiteral(["did:", Schema.String]),
     Schema.TemplateLiteral([Schema.String, "/", Schema.String]),
   ]),
-  defaultBranch: Schema.optional(Schema.String),
+  /** What its releases, `defaultBranchSecrets` and derived placement token go by, so its forge doesn't decide it. */
+  defaultBranch: Schema.String,
   /** Promotion endpoints in deploy order, instead of asking the fleet which hosts run the app. */
   targets: Schema.optional(Schema.Array(Schema.String)),
   /** Secrets steps of this project may be granted: name to a file the controller can read. */
   secrets: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   /**
    * Secrets only runs of the default branch get (its pushes, schedules and manual runs, `Rows.ofDefaultBranch`),
-   * like `secrets` otherwise. A name in both maps counts as this map's. Needs `defaultBranch`.
+   * like `secrets` otherwise. A name in both maps counts as this map's.
    */
   defaultBranchSecrets: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   /**
@@ -34,15 +35,7 @@ export const ProjectConfig = Schema.Struct({
    * must cover.
    */
   reach: Schema.optional(Schema.Array(Schema.String)),
-}).check(
-  Schema.makeFilter(
-    (p) =>
-      // Without it Calder takes `main` until it has asked Gitea, which may never answer.
-      p.defaultBranch !== undefined ||
-      Object.keys(p.defaultBranchSecrets ?? {}).length === 0 ||
-      "a project with defaultBranchSecrets names its defaultBranch",
-  ),
-);
+});
 
 export type ProjectConfig = typeof ProjectConfig.Type;
 
@@ -116,9 +109,17 @@ export const ConfigSchema = Schema.Struct({
   ).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
   promotion: Schema.Struct({ tokenFile: Schema.String }),
   /**
+   * The operator token, which the calls that change something (`Operator` in UiRpc.ts) carry on `listen`, and what
+   * becomes of a call without it: `log` writes a line and lets it pass, `refuse` writes the line and refuses it. In the web
+   * app the sign-in stands for it. Null without one.
+   */
+  operator: Schema.NullOr(
+    Schema.Struct({ tokenFile: Schema.String, calls: Schema.Literals(["log", "refuse"]) }),
+  ).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
+  /**
    * The key of the fleet's placement tokens. A project's token, HMAC-SHA256(key, project), is its
    * secret `placement-token` unless it configures one: the release's host accepts it for that
-   * project's placement only.
+   * project's placement only. Only runs of the default branch get it, like `defaultBranchSecrets`.
    */
   placementKeyFile: Schema.optional(Schema.NullOr(Schema.String)),
   /** The fleet's binary cache, which the hosts substitute from. */
@@ -154,6 +155,8 @@ export const ConfigSchema = Schema.Struct({
       builds: Schema.Number,
       tasks: Schema.Number,
       actions: Schema.Number,
+      /** Builds' evaluations that run here, as many as plans by default. One may take gigabytes and half an hour. */
+      evaluations: Schema.optional(Schema.Number),
     }),
     /**
      * Bytes one of this host's jobs may hold, such as its jobs' slice's MemoryHigh. A task whose expected
@@ -250,6 +253,7 @@ export class Config extends Context.Service<
     readonly giteaToken: string;
     readonly webhookSecret: string;
     readonly promotionToken: string;
+    readonly operatorToken: string | null;
     readonly placementKey: string | null;
     readonly botPassword: string | null;
   }
@@ -269,6 +273,7 @@ export const fromFile = (path: string) =>
         giteaToken: readSecret(config.gitea.tokenFile),
         webhookSecret: readSecret(config.gitea.webhookSecretFile),
         promotionToken: readSecret(config.promotion.tokenFile),
+        operatorToken: config.operator === null ? null : readSecret(config.operator.tokenFile),
         placementKey:
           config.placementKeyFile === null || config.placementKeyFile === undefined
             ? null

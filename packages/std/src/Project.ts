@@ -51,7 +51,8 @@ export interface StandardOptions {
   readonly placement?: Alchemy.Stack<unknown>;
   /**
    * Same-repo pull requests also plan the placement (`placement-plan`, `alchemy plan`), so one whose deploy
-   * can't work fails before it merges. On unless set to false.
+   * can't work fails before it merges. Off unless set: the plan reads the secrets the placement's deploy
+   * reads, so a pull request's run has to get them too.
    */
   readonly planDeploys?: boolean;
   /** Steps that run on the default branch after the release is live, such as app store builds. */
@@ -136,7 +137,7 @@ export const standard = (options: StandardOptions): Calder.Project => {
     ...shared,
     rules: [
       On.pullRequest([...checks, release, ...Object.values(releases)]),
-      ...(options.placement === undefined || options.planDeploys === false
+      ...(options.placement === undefined || options.planDeploys !== true
         ? []
         : [
             On.preview([

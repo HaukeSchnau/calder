@@ -25,32 +25,17 @@ const names = (plan: Calder.Plan) => plan.steps.map((s) => s.name);
 describe("Calder.plan", () => {
   it("rejects misspelled pull request options", () => {
     expect(() =>
-      // @ts-expect-error: the filter is named when
-      On.pullRequest({ wen: Files.all() }, [qa]),
-    ).toThrow(`On.pullRequest: this Calder doesn't know the option "wen"`);
+      // @ts-expect-error: the option is named notInto
+      On.pullRequest({ notinto: "main" }, [qa]),
+    ).toThrow(`On.pullRequest: this Calder doesn't know the option "notinto"`);
   });
 
-  it.effect("filters rules before expanding their targets and dependencies", () =>
-    Effect.gen(function* () {
-      const when = Files.of("boot");
-      const prepare = Task.make("prepare", { run: cmd`prepare` });
-      const drill = Task.make("drill", { after: [prepare], run: cmd`drill` });
-
-      const pipeline = Calder.project({
-        rules: [On.pullRequest({ when }, [drill, qa]), On.pullRequest([qa])],
-      });
-
-      for (const event of [Event.pullRequest({ number: 1 }), Event.check({ ref: "train" })]) {
-        const skipped = yield* Calder.plan(pipeline, event, { unchanged: new Set([when]) });
-        expect(skipped.runs(drill)).toBe(false);
-        expect(skipped.runs(prepare)).toBe(false);
-        expect(skipped.get(qa)?.target).toBe(true);
-        const unknown = yield* Calder.plan(pipeline, event);
-        expect(unknown.runs(drill)).toBe(true);
-        expect(unknown.runs(prepare)).toBe(true);
-      }
-    }),
-  );
+  it("tells a branch from before `when` went to merge main", () => {
+    expect(() =>
+      // @ts-expect-error: Calder dropped the option
+      On.pullRequest({ when: Files.all() }, [qa]),
+    ).toThrow(/no longer takes "when"\. Merge main/);
+  });
 
   it.effect("leaves a rule out of pull requests and merge trains into its notInto branch", () =>
     Effect.gen(function* () {
@@ -68,19 +53,6 @@ describe("Calder.plan", () => {
 
       for (const event of [...events("production"), ...events("feat/main")])
         expect(names(yield* Calder.plan(pipeline, event))).toEqual(["qa", "release"]);
-    }),
-  );
-
-  it.effect("rejects even optional pull request filters with only exclusions", () =>
-    Effect.gen(function* () {
-      const when = Files.optional(Files.glob("!docs/**"));
-      const pipeline = Calder.project({ rules: [On.pullRequest({ when }, [qa])] });
-
-      const error = yield* Calder.plan(pipeline, Event.pullRequest({ number: 1 })).pipe(
-        Effect.flip,
-      );
-
-      expect(error.message).toContain("On.pullRequest's when has globs that only leave files out");
     }),
   );
 
@@ -341,6 +313,18 @@ describe("Calder.plan", () => {
       );
 
       expect(names(ok)).toEqual(["projectRelease", "t"]);
+
+      // Not ones that would go to different agents.
+      const elsewhere = Nix.build(flake.packages.projectRelease, { prefer: "tower" });
+
+      const both = yield* Effect.exit(
+        Calder.plan(
+          Calder.project({ rules: [On.push("main", [r1, elsewhere])] }),
+          Event.push("main"),
+        ),
+      );
+
+      expect(String(both)).toContain("two different steps are named");
     }),
   );
 

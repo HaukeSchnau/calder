@@ -43,7 +43,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import * as Exec from "#/Exec.ts";
 import * as Publish from "#/Publish.ts";
-import { only } from "#/StorePaths.ts";
+import { fetchWithin, only } from "#/StorePaths.ts";
 import { nixSettings, nixVersion } from "#/NixSettings.ts";
 import { link, sdkPath } from "#/Gen.ts";
 import type { Job as JobSpec, JobResult, Outcome, Records, RunInfo } from "#/Protocol.ts";
@@ -1664,16 +1664,16 @@ export const fetchArtifacts = (self: Job["Service"], paths: ReadonlyArray<string
     (path) =>
       Exec.exec(["nix-store", "--realise", ...only([path])]).pipe(
         Effect.timeoutOrElse({
-          duration: "5 minutes",
+          duration: fetchWithin,
           orElse: () =>
-            Effect.succeed({ stdout: "", stderr: "timed out after 5 minutes", exitCode: -1 }),
+            Effect.succeed({ stdout: "", stderr: `timed out after ${fetchWithin}`, exitCode: -1 }),
         }),
         Effect.flatMap((r) =>
           self.log(
             "calder",
             r.exitCode === 0
               ? `fetched ${path} from the binary cache`
-              : `${path} isn't in this store, and fetching it from the binary cache failed: ${r.stderr.trim().split("\n").at(-1) || `exit code ${r.exitCode}`}`,
+              : `${path} isn't in this store, and fetching it from the binary cache failed; a rerun of the run builds it again: ${r.stderr.trim().split("\n").at(-1) || `exit code ${r.exitCode}`}`,
           ),
         ),
       ),
@@ -1809,7 +1809,13 @@ const services = (job: StepJob, project: Calder.Project, step: string, grants: S
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
     const descriptor = yield* Effect.cached(
-      Exec.run(["nix", "eval", "--json", `${run.flake}#lib.project`]).pipe(
+      Resolve.inPlace(run.flake).pipe(
+        Effect.flatMap(({ flake, env }) =>
+          Exec.run(["nix", "eval", "--json", `${flake}#lib.project`], {
+            env: { ...process.env, ...env },
+          }),
+        ),
+        Effect.scoped,
         Effect.map((s) => JSON.parse(s) as unknown),
         Effect.orDie,
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),

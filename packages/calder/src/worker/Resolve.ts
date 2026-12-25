@@ -6,6 +6,8 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { spawn } from "node:child_process";
@@ -205,47 +207,6 @@ export const paths = (
     }
   });
 
-const filters = (project: Calder.Project) =>
-  project.rules.flatMap(({ trigger }) =>
-    trigger._tag === "PullRequest" && trigger.when !== undefined ? [trigger.when] : [],
-  );
-
-export const pullRequestChanges = (project: Calder.Project, run: RunInfo, repo: RepoAt) =>
-  Effect.gen(function* () {
-    const { event } = run;
-    const unchanged = new Set<Files.Files>();
-    const when = filters(project);
-
-    if ((event._tag !== "PullRequest" && event._tag !== "Check") || when.length === 0)
-      return { unchanged, changed: [] };
-
-    const diff = yield* Repo.changes(run.mirror, event.base, run.revision);
-
-    if (diff === undefined) return { unchanged, changed: [] };
-
-    if (diff.paths.length === 0) return { unchanged: new Set(when), changed: [] };
-
-    // Resolved paths can be directories. Index their ancestors once for all the filters.
-    const touched = new Set<string>();
-
-    for (const file of diff.paths) {
-      for (let path = file; !touched.has(path); path = dirname(path)) touched.add(path);
-    }
-
-    // A deletion can remove the last match of a glob, or an import from the head's graph.
-    for (const files of when) {
-      const matches = (at: RepoAt) =>
-        Effect.map(paths(at, files), (selected) => selected.some((path) => touched.has(path)));
-
-      if (yield* matches(repo)) continue;
-      const before = yield* matches(diff.before).pipe(Effect.orElseSucceed(() => true));
-
-      if (!before) unchanged.add(files);
-    }
-
-    return { unchanged, changed: diff.paths };
-  });
-
 /** The paths and patterns of `files` that match nothing at the revision, except `optional` ones. */
 const unmatched = (
   candidates: RepoAt["files"],
@@ -279,22 +240,11 @@ const unmatched = (
  * Fails the plan when a path or pattern the project wrote matches no file: its key would never change.
  * Every task's and setup's files count, also those of steps this event doesn't run.
  */
-export const checkFiles = (
-  project: Calder.Project,
-  repo: RepoAt,
-  changed: ReadonlyArray<string> = [],
-) =>
+export const checkFiles = (project: Calder.Project, repo: RepoAt) =>
   Effect.gen(function* () {
     const universe = yield* Calder.universe(project);
 
-    // A deleted path still counts for a rule, but a step must read its inputs at the head.
-    const either =
-      changed.length === 0
-        ? repo.files
-        : yield* Effect.cached(Effect.map(repo.files, (all) => [...all, ...changed]));
-
     const written = [
-      ...filters(project).map((files) => ["On.pullRequest's when", files, either] as const),
       ...(project.shared === undefined
         ? []
         : [["the project's shared files", project.shared] as const]),
@@ -315,8 +265,8 @@ export const checkFiles = (
       }),
     ];
 
-    const found = (yield* Effect.forEach(written, ([where, files, candidates = repo.files]) =>
-      Effect.map(unmatched(candidates, files), (patterns) =>
+    const found = (yield* Effect.forEach(written, ([where, files]) =>
+      Effect.map(unmatched(repo.files, files), (patterns) =>
         patterns.map((u) => ({ ...u, where })),
       ),
     )).flat();
@@ -1909,6 +1859,47 @@ const contextOf = (settings: { readonly nix: string; readonly ifd: string }, sys
   });
 
 /**
+ * `flake` by a path at which Nix reads a bare repository in place, and what the command that reads it there
+ * needs in its environment. Nix clones a bare repository it is given by its own path, with its whole history:
+ * t3code's cost a plan 200 to 280 s of CPU and 2 GB of memory, and a promotion on a loaded host 13 minutes.
+ * Nix takes a directory with a `.git` for a repository that isn't bare.
+ */
+export const inPlace = (flake: string) =>
+  Effect.gen(function* () {
+    const mirror = /^git\+file:\/\/([^?]+)/.exec(flake)?.[1];
+
+    if (mirror === undefined || !existsSync(join(mirror, "HEAD"))) return { flake, env: {} };
+
+    const dir = yield* Effect.acquireRelease(
+      Effect.sync(() => mkdtempSync(join(tmpdir(), "calder-mirror-"))),
+      (dir) => Effect.sync(() => rmSync(dir, { recursive: true, force: true })),
+    );
+
+    symlinkSync(mirror, join(dir, ".git"));
+    const inside = flake.replace(mirror, dir);
+
+    // Its user's own Git configuration then holds, such as a development controller's.
+    if (statSync(mirror).uid === process.getuid?.()) return { flake: inside, env: {} };
+
+    // Nix's libgit2 opens a repository of another user, as the controller's mirrors are, only with this. It
+    // reads no GIT_CONFIG_* variables.
+    const config = join(dir, "config");
+    mkdirSync(join(config, "git"), { recursive: true });
+    writeFileSync(join(config, "git", "config"), "[safe]\n\tdirectory = *\n");
+
+    return {
+      flake: inside,
+      env: {
+        XDG_CONFIG_HOME: config,
+        // Nix's own configuration stays where it was.
+        NIX_CONFIG_HOME:
+          process.env.NIX_CONFIG_HOME ??
+          join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "nix"),
+      },
+    };
+  });
+
+/**
  * A recorder for the run's revision, or none where Calder can't record: not Linux, no strace, or a flake
  * Nix won't describe. Without one, a plan evaluates as before and records nothing. `path:<source>` with the
  * commit's `rev`, `revCount`, `lastModified` and `narHash` evaluates to the same derivations as the mirror's
@@ -1921,15 +1912,14 @@ export const recorder = (run: RunInfo, repo: RepoAt) =>
     if (process.platform !== "linux" || !/[?&]rev=/.test(run.flake)) return undefined;
 
     if ((yield* Exec.exec(["strace", "-V"])).exitCode !== 0) return undefined;
-    const fetching = { env: { ...process.env, ...(yield* FetchEnv) } };
+    const { flake, env } = yield* inPlace(run.flake);
+    const fetching = { env: { ...process.env, ...(yield* FetchEnv), ...env } };
 
     const {
       storePath: path,
       hash: narHash,
       locked,
-    } = JSON.parse(
-      yield* Exec.run(["nix", "flake", "prefetch", "--json", run.flake], fetching),
-    ) as {
+    } = JSON.parse(yield* Exec.run(["nix", "flake", "prefetch", "--json", flake], fetching)) as {
       readonly storePath?: string;
       readonly hash?: string;
       readonly locked?: {
@@ -1952,7 +1942,7 @@ export const recorder = (run: RunInfo, repo: RepoAt) =>
 
     // The inputs flake.lock pins, and Nix's own closure (its libraries and data).
     const archive = JSON.parse(
-      yield* Exec.run(["nix", "flake", "archive", "--json", "--dry-run", run.flake], fetching),
+      yield* Exec.run(["nix", "flake", "archive", "--json", "--dry-run", flake], fetching),
     ) as unknown;
 
     const inputs = (node: unknown): ReadonlyArray<string> => {
@@ -1996,7 +1986,10 @@ export const recorder = (run: RunInfo, repo: RepoAt) =>
       nonce: randomBytes(8).toString("hex"),
       read: repo.read,
     } satisfies Recorder;
-  }).pipe(Effect.orElseSucceed(() => undefined));
+  }).pipe(
+    Effect.scoped,
+    Effect.orElseSucceed(() => undefined),
+  );
 
 /** A footprint that might become a record: an attribute of an evaluator, with what it read of the store. */
 export interface Candidate {
@@ -2629,11 +2622,10 @@ export const resolve = (
   options: {
     /** Footprint records this run may trust. */
     readonly records?: Records | undefined;
-    readonly changed?: ReadonlyArray<string>;
   } = {},
 ) =>
   Effect.gen(function* () {
-    yield* checkFiles(project, repo, options.changed);
+    yield* checkFiles(project, repo);
     const shared = project.shared === undefined ? [] : yield* paths(repo, project.shared);
     const { shells, spares, attrs } = planAttrs(plan, run.system);
     const others = othersOf(run.system);
@@ -2898,6 +2890,7 @@ export const resolve = (
                   out: derivation?.out ?? null,
                   system,
                   ...(def.reserve === undefined ? {} : { reserve: def.reserve }),
+                  ...(def.prefer === undefined ? {} : { prefer: def.prefer }),
                 },
               };
             }

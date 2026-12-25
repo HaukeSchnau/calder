@@ -102,6 +102,14 @@ let
                 };
           };
       promotion.tokenFile = "${credentials}/promotion-token";
+      operator =
+        if cfg.operator.tokenFile == null then
+          null
+        else
+          {
+            tokenFile = "${credentials}/operator-token";
+            inherit (cfg.operator) calls;
+          };
       placementKeyFile = if cfg.placementKeyFile == null then null else "${credentials}/placement-key";
       agents = {
         keyFile = if cfg.agentKeyFile == null then null else "${credentials}/agent-key";
@@ -114,7 +122,7 @@ let
       inherit (cfg) host egress telemetry;
       jobs = {
         mode = "systemd";
-        inherit (cfg) slots;
+        slots = lib.filterAttrs (_: v: v != null) cfg.slots;
       }
       // lib.optionalAttrs (cfg.jobMemory != null) { memory = cfg.jobMemory; }
       // lib.optionalAttrs (cfg.headroom != null) { inherit (cfg) headroom; };
@@ -214,9 +222,8 @@ let
         description = "Gitea repository as owner/name, or the DID of a repository on `tangled.knot`.";
       };
       defaultBranch = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        description = "Branch whose head schedules and manual runs use, instead of the repository's default.";
+        type = lib.types.str;
+        description = "Branch whose head schedules and manual runs use, and whose runs alone release and get defaultBranchSecrets and the derived placement token.";
       };
       targets = lib.mkOption {
         type = lib.types.nullOr (lib.types.listOf lib.types.str);
@@ -231,7 +238,7 @@ let
       defaultBranchSecrets = lib.mkOption {
         type = lib.types.attrsOf lib.types.str;
         default = { };
-        description = "Secrets only runs of the default branch (its pushes, schedules and manual runs) get, like secrets otherwise. A name in both counts as this one's. Needs defaultBranch.";
+        description = "Secrets only runs of the default branch (its pushes, schedules and manual runs) get, like secrets otherwise. A name in both counts as this one's.";
       };
       largeEvaluations = lib.mkOption {
         type = lib.types.bool;
@@ -408,6 +415,22 @@ in
       description = "File with the promotion endpoints' bearer token.";
     };
 
+    operator = {
+      tokenFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "File with the operator token, which the CLI's calls that merge, check, trigger, rerun, cancel or audit carry. The CLI reads it from $CALDER_OPERATOR_TOKEN_FILE, else ~/.config/calder/token. The web app needs none: its sign-in stands for it.";
+      };
+      calls = lib.mkOption {
+        type = lib.types.enum [
+          "log"
+          "refuse"
+        ];
+        default = "refuse";
+        description = "What becomes of such a call without the token: `log` writes a line to the journal, which starts with `operator call`, `refuse` the line and refuses it. Start with `log` to find the callers that still need the token.";
+      };
+    };
+
     placementKeyFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -446,13 +469,21 @@ in
 
     slots = lib.mkOption {
       type = lib.types.submodule {
-        options = lib.genAttrs [ "plans" "builds" "tasks" "actions" ] (
-          kind:
-          lib.mkOption {
-            type = lib.types.ints.positive;
-            description = "How many ${kind} run at once on this host.";
-          }
-        );
+        options =
+          lib.genAttrs [ "plans" "builds" "tasks" "actions" ] (
+            kind:
+            lib.mkOption {
+              type = lib.types.ints.positive;
+              description = "How many ${kind} run at once on this host.";
+            }
+          )
+          // {
+            evaluations = lib.mkOption {
+              type = lib.types.nullOr lib.types.ints.positive;
+              default = null;
+              description = "How many builds' evaluations run at once on this host, which takes those no agent does. Null allows as many as plans.";
+            };
+          };
       };
       description = "How many workers of each kind run at once on this host. Agents take what else they can.";
     };
@@ -612,11 +643,7 @@ in
   config = lib.mkIf cfg.enable {
     # Calder refuses to start otherwise; this fails the build instead of the deploy.
     assertions =
-      lib.mapAttrsToList (name: p: {
-        assertion = p.defaultBranchSecrets == { } || p.defaultBranch != null;
-        message = "services.calder.controller.projects.${name} has defaultBranchSecrets, so it needs defaultBranch";
-      }) cfg.projects
-      ++ map (secret: {
+      map (secret: {
         assertion = cfg.secretFiles ? ${secret};
         message = "services.calder.controller.secretFiles has no file for the secret ${secret}, which projects name";
       }) projectSecrets
@@ -708,6 +735,7 @@ in
             "webhook-secret:${cfg.gitea.webhookSecretFile}"
             "promotion-token:${cfg.promotionTokenFile}"
           ]
+          ++ lib.optionals (cfg.operator.tokenFile != null) [ "operator-token:${cfg.operator.tokenFile}" ]
           ++ lib.optionals (cfg.agentKeyFile != null) [ "agent-key:${cfg.agentKeyFile}" ]
           ++ lib.optionals (cfg.placementKeyFile != null) [
             "placement-key:${cfg.placementKeyFile}"

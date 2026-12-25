@@ -1,5 +1,6 @@
 import { BunSocketServer } from "@effect/platform-bun";
 import type { Domain } from "@calder-ci/api";
+import { Event } from "@calder-ci/core";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -31,6 +32,7 @@ import { type ActiveJob, Jobs, notStarted, workersGroup } from "./Jobs.ts";
 import { Leases } from "./Leases.ts";
 import { Live } from "./Live.ts";
 import * as Outputs from "./Outputs.ts";
+import { fetchWithin } from "#/StorePaths.ts";
 import { Projects } from "./Projects.ts";
 import * as Rows from "./Rows.ts";
 import { named, tracked } from "./Stopping.ts";
@@ -38,9 +40,11 @@ import { named, tracked } from "./Stopping.ts";
 /**
  * Which lease a deploy takes, and what its run must still be current against when its turn comes. A
  * task deploys its branch's head, so a run of another revision gives way, a rerun of an older one
- * included; a manual or scheduled run's branch is the default branch, so `calder trigger` of another
- * branch's head deploys nothing. A task with a named lease (`lease: "testflight"`) takes the project's
- * lease of that name, so it neither waits for the project's other deploys nor holds them up. A pull
+ * included. A manual run is of the branch it was triggered on, a scheduled one of the default branch. A
+ * task with a named lease (`lease: "testflight"`) takes the project's lease of that name, so it neither
+ * waits for the project's other deploys nor holds them up. What another branch than the default one deploys
+ * takes a lease of the branch's own, `<project>@<branch>`, or `<project>@<branch>:<name>`, so it never
+ * replaces a deploy of the default branch or holds one up. No branch's name has a `:`. A pull
  * request's previews and their removal take the pull request's own lease, so they take turns without
  * waiting for the project's deploys; a preview deploys only while the pull request is open and its head
  * is the run's revision, so none follows the stage's removal, and removing it checks nothing. Actions
@@ -49,6 +53,7 @@ import { named, tracked } from "./Stopping.ts";
 export const leaseOf = (
   run: Pick<RunInfo, "project" | "branch" | "event">,
   lease: boolean | string | undefined,
+  defaultBranch: string | undefined,
 ) => {
   const event = run.event;
 
@@ -59,7 +64,12 @@ export const leaseOf = (
 
   if (event._tag === "PullRequestClosed")
     return { key: `${run.project}#pr-${event.number}`, current: null };
-  const key = lease === true ? run.project : `${run.project}#${lease}`;
+
+  const [own, separator] = Rows.ofDefaultBranch(event, defaultBranch)
+    ? [run.project, "#"]
+    : [`${run.project}@${run.branch}`, ":"];
+
+  const key = lease === true ? own : `${own}${separator}${lease}`;
 
   return { key, current: run.branch === null ? null : { branch: run.branch } };
 };
@@ -207,10 +217,6 @@ export const handlers = WorkerRpcs.toLayer(
     const targetUrl = (targets: ReadonlyArray<string>, host: string) =>
       targets.find((t) => Fleet.hostOf(t) === host);
 
-    /** The app a run's release deploys as: what its flake declares, else the project's name. */
-    const appOf = (runId: string, project: string) =>
-      Effect.map(db(Rows.loadRun(runId)), (row) => row?.app ?? project);
-
     return {
       job: ({ job, token }) =>
         Effect.gen(function* () {
@@ -343,8 +349,9 @@ export const handlers = WorkerRpcs.toLayer(
             );
 
           // A task's stack decides where it deploys, so the artifacts it declares always go to the cache,
-          // each kept as that artifact's release of the step; a pull request's previews keep none. A
-          // promotion's targets say whether a host other than this one substitutes the release.
+          // each kept as that artifact's release of the step in a run of the default branch; another branch's
+          // and a pull request's keep none. A promotion's targets say whether a host other than this one
+          // substitutes the release.
           const task = lease.targets === null;
 
           if (system !== undefined && (task || !(lease.systems ?? []).includes(system))) {
@@ -359,7 +366,9 @@ export const handlers = WorkerRpcs.toLayer(
             ? system === undefined || system === config.system
               ? project
               : Cache.pinName(`${project}-${system}`)
-            : lease.project === project && artifact !== undefined
+            : lease.project === project &&
+                artifact !== undefined &&
+                Rows.ofDefaultBranch(active.spec.run.event, projects.get(project)!.defaultBranch)
               ? Cache.pinName(`${project}-${active.spec.step}-${artifact}`)
               : undefined;
 
@@ -369,27 +378,27 @@ export const handlers = WorkerRpcs.toLayer(
 
           // Publishing signs what this store holds. A build reused from the binary cache, such as one this store
           // lost to its nightly collection, comes back from there first and stays until the run ends. The job holds
-          // its deploy lease meanwhile, so a substituter that stalls gives up after a few minutes. A stop signal
+          // its deploy lease meanwhile, so a fetch doesn't go on for good (`fetchWithin`). A stop signal
           // ends the fetch without failing it, as it does a publish (Cache `publish`).
           if (!existsSync(path)) {
             yield* Outputs.realiseBuilt(config.stateDir, active.spec.run.id, path).pipe(
               Effect.provideService(Exec.SpawnerTag, spawner),
               Effect.catchIf(Exec.stopped, () => Effect.interrupt),
               Effect.timeoutOrElse({
-                duration: "5 minutes",
+                duration: fetchWithin,
                 orElse: () =>
                   Effect.fail(
                     Exec.CommandFailed.make({
                       command: `nix-store --realise ${path}`,
                       exitCode: -1,
-                      stderr: "timed out after 5 minutes",
+                      stderr: `timed out after ${fetchWithin}`,
                     }),
                   ),
               }),
               Effect.mapError(
                 (e) =>
                   new Error(
-                    `${path} isn't in this store, and fetching it from the binary cache failed: ${e.message}`,
+                    `${path} isn't in this store, and fetching it from the binary cache failed; \`calder rerun ${active.spec.run.id}\` builds it again: ${e.message}`,
                   ),
               ),
               Effect.orDie,
@@ -454,8 +463,16 @@ export const handlers = WorkerRpcs.toLayer(
           const row = yield* db(Rows.loadStep(run.id, step));
           const lease = row === undefined ? undefined : Rows.spec(row).task?.lease;
           const task = Rows.leased(row === undefined ? undefined : Rows.spec(row).task);
-          const { key, current } = leaseOf(run, lease);
-          const repo = projects.get(project)!.repo;
+          const { repo, defaultBranch } = projects.get(project)!;
+
+          // The lease of a promotion, which has target hosts. A task's has none, such as a preview's.
+          if (!task && !Rows.ofDefaultBranch(run.event, defaultBranch)) {
+            return yield* refuse(
+              `${project} releases only from ${defaultBranch} (its pushes, schedules and manual runs), not from this ${Event.describe(run.event)}`,
+            );
+          }
+
+          const { key, current } = leaseOf(run, lease, defaultBranch);
 
           // Why the run no longer deploys what it was for; Leases treats a slow or failing Gitea as current.
           const stale =
@@ -534,11 +551,11 @@ export const handlers = WorkerRpcs.toLayer(
             return { _tag: "Held" as const, fence: grant.fence, targets: [], unreachable: [] };
           }
 
-          const app = yield* appOf(run.id, project);
-          const { targets, unreachable } = yield* fleet.deployTargets(projects.get(project)!, app);
+          const { targets, unreachable } = yield* fleet.deployTargets(projects.get(project)!);
+
           active.lease = {
             project,
-            app,
+            app: project,
             targets: targets.map((t) => t.url),
             systems: [...new Set(targets.map((t) => t.system))],
           };

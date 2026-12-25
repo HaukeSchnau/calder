@@ -171,6 +171,33 @@ describe("what a deploy reads stays in the store until the step deploys", () => 
     }),
   );
 
+  it.live(
+    "keeps nothing for another branch's run, and leaves alone what the default branch's kept",
+    () =>
+      Effect.gen(function* () {
+        const stateDir = mkdtempSync(join(tmpdir(), "calder-deploy-roots-"));
+
+        const run = (number: number, branch: string, ended?: JobResult) =>
+          drive({
+            steps: [closure, deployTower],
+            number,
+            stateDir,
+            event: { _tag: "Push", branch },
+            valid: (path) => path === held || path === `${held}.drv`,
+            value: (s) => (s === "deploy-tower" ? null : held),
+            result: (s) => (s === "deploy-tower" ? ended : undefined),
+          });
+
+        yield* run(2, "feature", asleep);
+        expect(kept(stateDir, "deploy-tower")).toEqual([]);
+
+        yield* run(3, "main", asleep);
+        const deployed = yield* run(4, "feature");
+        expect(deployed.steps.get("deploy-tower")?.status).toBe("passed");
+        expect(kept(stateDir, "deploy-tower")).toEqual(["3"]);
+      }),
+  );
+
   it.live("keeps nothing for a pull request's run", () =>
     Effect.gen(function* () {
       const stateDir = mkdtempSync(join(tmpdir(), "calder-deploy-roots-"));

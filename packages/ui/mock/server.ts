@@ -2,10 +2,11 @@
 // real controller uses, on deterministic fake data from ./scenario.ts.
 //
 //   bun mock/server.ts                       listens on 127.0.0.1:8791 (CALDER_MOCK_PORT overrides)
+//   CALDER_MOCK_APP=<url> bun mock/server.ts    the page is the private network's, and the app is at <url>
 //   CALDER_MOCK_MAC=offline bun mock/server.ts  the Mac agent is gone and t3code's testflight waits for it
 
 import { BunHttpServer, BunRuntime } from "@effect/platform-bun";
-import { type Domain, NotFound, Refused, UiRpcs } from "@calder-ci/api";
+import { type Domain, NotFound, Operator, Refused, UiRpcs } from "@calder-ci/api";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
@@ -59,6 +60,7 @@ function overview(world: World, now: number, seq: number): Domain.Overview {
   return {
     seq,
     host: CONTROLLER,
+    app: process.env["CALDER_MOCK_APP"] ?? null,
     projects: PROJECTS.map((name) => {
       const mains = visible.filter((r) => r.project === name && r.event._tag === "Push");
       const main = mains.at(-1);
@@ -436,6 +438,7 @@ const Handlers = UiRpcs.toLayer(
 
 const Rpc = RpcServer.layer(UiRpcs).pipe(
   Layer.provide(Handlers),
+  Layer.provide(Layer.succeed(Operator)((call) => call)),
   Layer.provideMerge(RpcServer.layerProtocolWebsocket({ path: "/rpc" })),
 );
 

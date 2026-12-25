@@ -75,7 +75,7 @@ describe("Fleet", () => {
           secrets: {},
         };
 
-        expect(yield* fleet.deployTargets(project, "calder")).toEqual({
+        expect(yield* fleet.deployTargets(project)).toEqual({
           targets: [
             { url: "http://m1:18100", system: "aarch64-darwin" },
             { url: "http://tower:18100", system: "x86_64-linux" },
@@ -127,7 +127,7 @@ describe("Fleet", () => {
         secrets: {},
       };
 
-      const resolving = yield* Effect.forkChild(fleet.deployTargets(project, "calder"));
+      const resolving = yield* Effect.forkChild(fleet.deployTargets(project));
       yield* TestClock.adjust("2 minutes");
       expect(yield* Fiber.join(resolving)).toEqual({
         targets: [

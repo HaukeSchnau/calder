@@ -106,6 +106,11 @@ describe("calder check", () => {
         // would, once the check deleted it, take the unbookmarked commit with it (F44).
         yield* jj("git", "fetch");
         expect(yield* log).toBe(before);
+        // A check whose commit a newer one replaced leaves the newer one's ref.
+        yield* drop({ ...copy, sha: "f".repeat(40) }, remote, gitRef("calder/check/x"));
+        expect(
+          yield* Exec.run(["git", "--git-dir", remote, "rev-parse", "refs/calder/check/x"]),
+        ).toContain(copy.sha);
         yield* drop(copy, "https://forge.invalid/app.git", gitRef("calder/check/x"));
         expect(
           (yield* Exec.exec([
@@ -224,15 +229,6 @@ describe("calder plan", () => {
         );
 
         expect(error.message).toContain(`No file matches "static" (build's inputs).`);
-
-        const filtered = (when: Files.Files) =>
-          Calder.project({
-            rules: [On.pullRequest({ when }, [Task.make("vm", { run: cmd`vm` })])],
-          });
-
-        yield* checkFiles(dir, filtered(Files.optional(Files.of("static"))));
-        const typo = yield* Effect.flip(checkFiles(dir, filtered(Files.glob("scr/**"))));
-        expect(typo.message).toContain(`"scr/**" (On.pullRequest's when)`);
       }).pipe(Effect.scoped, Effect.provide(processes)),
   );
 });

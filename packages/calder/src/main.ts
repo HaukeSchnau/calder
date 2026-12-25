@@ -22,6 +22,7 @@ import * as Check from "./Check.ts";
 import * as Cli from "./Cli.ts";
 import * as Controller from "./controller/Main.ts";
 import * as Gen from "./Gen.ts";
+import * as Operator from "./Operator.ts";
 import { Pool } from "./Protocol.ts";
 import * as Remote from "./Remote.ts";
 import * as Watch from "./Watch.ts";
@@ -898,6 +899,36 @@ const logs = Command.make(
   ),
 );
 
+/** `calder wait <run>`: blocks until the run or a step ends, then says how in one line. */
+const wait = Command.make(
+  "wait",
+  {
+    run: runId,
+    step: Flag.String("step").pipe(
+      Flag.withDescription("Wait for this step instead of the whole run"),
+      Flag.optional,
+    ),
+    url,
+  },
+  ({ run, step, url }) =>
+    Effect.gen(function* () {
+      const client = yield* Remote.client;
+
+      const end = yield* Cli.wait(client, {
+        run,
+        ...Option.match(step, { onNone: () => ({}), onSome: (s) => ({ step: s }) }),
+      });
+
+      yield* Console.log(end.line);
+
+      if (!end.passed) yield* Effect.sync(() => (process.exitCode = 1));
+    }).pipe(Effect.scoped, Effect.provide(Remote.layer(url))),
+).pipe(
+  Command.withDescription(
+    "Wait until a run, or one step of it, ends, and say in one line how; exits 1 unless it passed",
+  ),
+);
+
 const cancel = Command.make("cancel", { run: runId, url }, ({ run, url }) =>
   Effect.gen(function* () {
     const client = yield* Remote.client;
@@ -921,6 +952,7 @@ const subcommands = [
   hosts,
   status,
   logs,
+  wait,
   rerun,
   cancel,
   merge,
@@ -954,7 +986,7 @@ unknownSubcommand.pipe(
   // The parser has printed the help and what was wrong with the arguments.
   Effect.catchIf(CliError.isCliError, () => Effect.sync(() => (process.exitCode = 1))),
   Effect.catchIf(told, (e) =>
-    Console.error(`calder: ${e.message}`).pipe(
+    Console.error(`calder: ${Operator.explain(e)}`).pipe(
       Effect.andThen(Effect.sync(() => (process.exitCode = 1))),
     ),
   ),

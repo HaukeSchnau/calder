@@ -52,7 +52,8 @@ export interface Options<A> {
   readonly nightly?: string;
   /**
    * Same-repo pull requests also plan each stage that pushes to the default branch deploy (`plan-<stage>`,
-   * `alchemy plan`), so one whose deploy can't work fails before it merges. On unless set to false.
+   * `alchemy plan`), so one whose deploy can't work fails before it merges. Off unless set: the plan reads
+   * the secrets the stage's deploy reads, so a pull request's run has to get them too.
    */
   readonly planDeploys?: boolean;
   /** More rules of the project, such as a mobile pipeline's. */
@@ -249,7 +250,7 @@ export const project = <A = void>(options: Options<A>): Calder.Project => {
   });
 
   const plans =
-    options.planDeploys === false
+    options.planDeploys !== true
       ? []
       : Object.entries(options.environments)
           .flatMap(([name, environment]) =>

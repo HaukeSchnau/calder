@@ -38,7 +38,7 @@ system. `release` always builds the controller's system, so listing it is allowe
 `release-<system>` builds the same derivation, and the promotion deploys `release`. Pull requests build them all, and the promotion gives each host the release of the system its
 `/health` reports. A host whose system has none fails the promotion before any host is deployed. The
 binary cache keeps the controller's system's release pinned as `<project>` and another system's as
-`<project>-<system>`. With `placement`, an Alchemy stack with the release's `Fleet.Placement` (`@schnau/fleet`: its hostname, secret bindings and limits on its host, within the grant the host's configuration gives it), the default branch deploys that stack before the promotion. The stack reads the project's token from `FLEET_TOKEN_FILE` when its `secrets` map it to `placement-token`, which Calder derives for every project when the controller has a `placementKeyFile`. `afterDeploy` adds steps that run after the release is live. With `planDeploys: true`, a same-repo pull request also runs `placement-plan`, `alchemy plan` of the placement's production stage, which changes nothing, so a pull request whose deploy can't work fails before it merges; `Environments.project` and `Project.alchemy` take it too and plan each stage that pushes to the default branch deploy (`plan-<stage>`). It is off by default while Alchemy's state store fails every plan. A pipeline beyond
+`<project>-<system>`. With `placement`, an Alchemy stack with the release's `Fleet.Placement` (`@schnau/fleet`: its hostname, secret bindings and limits on its host, within the grant the host's configuration gives it), the default branch deploys that stack before the promotion. The stack reads the project's token from `FLEET_TOKEN_FILE` when its `secrets` map it to `placement-token`, which Calder derives for every project when the controller has a `placementKeyFile` and gives only to runs of the default branch. `afterDeploy` adds steps that run after the release is live. With `planDeploys: true`, a same-repo pull request also runs `placement-plan`, `alchemy plan` of the placement's production stage, which changes nothing, so a pull request whose deploy can't work fails before it merges; `Environments.project` and `Project.alchemy` take it too and plan each stage that pushes to the default branch deploy (`plan-<stage>`). It is off by default, since the plan reads the secrets the deploy reads, and a pull request's run would have to get them too: a placement's plan needs a `placement-token` in the project's own `secrets`. A pipeline beyond
 that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci/std` `Project.ts`).
 
 - **build** (`Nix.build`): a derivation of the repository's flake. Its value is the output path.
@@ -76,6 +76,10 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   Evaluations waiting for them keep waiting meanwhile instead of moving to the controller. Nix, not Calder, picks the builder, so a build with
   `reserve` must be one only the agent's host takes, such as one that requires a system feature only that
   builder offers.
+  `prefer: "tower"` names the agent that should build it, such as fleet's build of the tower's own system,
+  which dev-hauke built 13 times on 24 Dec, though only the tower keeps it. While that agent is connected and takes builds, the build
+  waits up to 5 minutes for one of its build slots, then goes to any agent that builds its system. An agent
+  that is away or refuses builds isn't waited for.
   A build that fails because Nix couldn't reach or use a builder or its store, such as a remote builder
   whose SSH connection failed or dropped in the middle of the build (Nix then says its daemon disconnected,
   and the build hook exits 1 after it) or a derivation the store lost, fails with `Infrastructure` and the cause
@@ -165,10 +169,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   however long. A task that may run on other systems
   (`systems`) gets no controller slot while an agent of them on another host offers slots and holds its
   expected peak: it waits for that agent, so the controller's slots stay for what only the controller
-  runs. It takes one once no such agent is left, or after 20 minutes if it is expected to take a minute at
-  most: from 20 to 24 Dec tasks took six times as long on srv-2 as on dev-hauke, so a longer one ends sooner
-  if it waits. That one then joins the agents' own queue, where an agent keeps room for the oldest job, and
-  comes back once none of them is left. Critical work, such as a step a
+  runs. It takes one only once no such agent is left: from 20 to 24 Dec tasks took six times as long on srv-2
+  as on dev-hauke, and tests that take seconds there ran into their timeouts. After 20 minutes it joins the
+  agents' own queue, where an agent keeps room for the oldest job. Critical work, such as a step a
   preview or deploy waits for, and a job an agent lost don't wait so. Pull-request
   tasks run on the controller, or on an agent that sandboxes them like it: `--units` starts each job in its
   host's systemd unit of its pool, and on a host without systemd, such as a Mac, `--sandbox <command>` runs
@@ -216,8 +219,8 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   restart cancels an unfinished one whose commit isn't, and a rerun of one is refused. An unfinished one that
   Gitea can't vouch for within 2 minutes of a restart starts nothing new until Gitea does, while the workers
   it had running finish, and a "no" then cancels it. A repository Calder
-  enrols by itself takes its default branch from Gitea, not from the webhook. A project with them names its `defaultBranch`,
-  since Calder otherwise takes it to be `main` until Gitea told it. The worker replaces the job's secrets and its token
+  enrols by itself takes its default branch from Gitea, not from the webhook. One the configuration declares names its
+  `defaultBranch`, which its releases go by too. The worker replaces the job's secrets and its token
   with `***` in what leaves it, also where JSON, a URL, a form or base64 encodes them: logs, test messages,
   pull-request comments and why a step failed or was skipped. A secret counts from 4
   characters. Of one with several, such as a dotenv file, a key or a service account's JSON, each line,
@@ -233,14 +236,17 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   the lease is the pull request's own, so its previews and their removal take turns beside the project's
   deploys, and a preview deploys only while the pull request is open at the run's revision. `lease: "<name>"`
   holds the project's lease of that name instead, `<project>#<name>`, with the same rules, for a deploy that
-  neither waits for the project's others nor holds them up, such as an app store build. `artifacts: { ENV: step }` names store paths a task
+  neither waits for the project's others nor holds them up, such as an app store build. Another branch than the
+  default one holds leases of its own, `<project>@<branch>`, so none of its deploys holds up or replaces one
+  of the default branch. `artifacts: { ENV: step }` names store paths a task
   deploys: it waits for those steps, gets each path in its variable, and holding the lease publishes them
-  to the binary cache first, outside a pull request each pinned as `<project>-<step>-<variable>`, and
+  to the binary cache first, in the default branch's runs each pinned as `<project>-<step>-<variable>`
+  unless its lease has a name, and
   looks at the head once more. Publishing signs what this host's store holds, so a path the step reused from
   the binary cache, such as one this store lost to its nightly collection, comes back from there first and
   stays until the run ends; one neither has fails the step, saying so. A promotion's release does the same.
   A task on the controller's host that reads artifacts without holding the lease, such as `Alchemy.plan`'s,
-  fetches the ones this store lost before its command runs, giving up after 5 minutes. Once the same step of a
+  fetches the ones this store lost before its command runs, giving up after 30 minutes. Once the same step of a
   newer run held the lease, an older run's step is skipped instead of running; another step of a newer run,
   or the same step still waiting for its turn, replaces nothing, so a deploy that waits for a slow build
   still happens when its turn comes. Deploys of the same run take the lease in turn. Who holds the lease
@@ -397,7 +403,7 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   const drill = Deploy.trial({ host: "tower", system: broken, name: "drill-tower" });
   ```
 
-Steps wait for a slot of their kind: plans, builds, tasks and actions each have a number the controller's
+Steps wait for a slot of their kind: plans, builds' evaluations, builds, tasks and actions each have a number the controller's
 `jobs.slots` sets. The waiting step expected to finish soonest goes first, minus the time it has waited, in
 a project as across projects: a short step of a newer run passes a long step of an older one, and a long
 step goes once it has waited about as long as it is expected to take. A build that would wait is sized by
@@ -418,7 +424,7 @@ task or action) and every step whose value it reads, such as the build it deploy
 path; the controller marks it, and a fork's run has none. Among the projects under their share of slots,
 critical steps go first, and they may take one slot beyond the number, so a preview never queues behind a
 long check. The steps of the run a project's merge queue waits for, a train's or an update's, count as having
-waited an hour longer, since every other merge of the project waits for that run, and they join critical work
+waited an hour longer, as does its plan, since every other merge of the project waits for that run, and they join critical work
 in the agents' queue; work that waited still longer keeps its turn. A step that runs again, such as for its
 failed files or after an agent lost it, keeps the place its first job had. Among the jobs that wait for an agent, a run's build evaluation goes before all others, however
 long they waited, unless the run is a background check: it takes minutes, and every build of its run waits
@@ -450,8 +456,9 @@ a deploy stops only once an active run of the project builds its step with anoth
 take an earlier result has a step with its key, which it asks every 30 s. A store build whose app a newer
 push didn't change thus finishes, and the newer run takes its result; one with a different key gives its
 lease to the newer run's as soon as that run knows its key. A newer run that fails before then stops
-nothing. One that asked finishes its upload first. A deploy takes an earlier result only when it is its
-step's latest and no build of another key runs, so a revert builds again. A deploy whose worker never said
+nothing. One that asked finishes its upload first. A deploy takes an earlier result only from the last run
+whose step held its lease, and while no build of another key runs. So a revert deploys again, also after a
+deploy that failed or was cancelled, which may have changed something. A deploy whose worker never said
 it asks, such as an older worker or one adopted after a restart, finishes. A running build stops once no run
 that goes on builds its derivation and either another step waits for its slots or no run of the project
 still plans or has builds left to evaluate, which it asks every 30 s. A run that replaces it supersedes it
@@ -503,7 +510,7 @@ without `/proc`, PSI or systemd, such as a Mac, leaves those parts out. A pull r
 needs more to evaluate, such as infra, whose srv-2 contract check alone holds 3 GiB, sets
 `largeEvaluations`: its pull requests' plans and build evaluations run in `calder-job-pr-large@` (a fork's in
 `calder-job-fork-large@`), which the host defines with more memory. Plans take plan slots and build evaluations
-evaluation slots, as many as plan slots, each one per project at a time. A plan evaluates only dev shells (infra's
+evaluation slots (`jobs.slots.evaluations`, by default as many as plan slots), each one per project at a time. A plan evaluates only dev shells (infra's
 hold at most 0.3 GiB), so it may run beside its project's build evaluation, which takes minutes, and a pull
 request's plan never waits for another run's builds to evaluate.
 
@@ -574,14 +581,11 @@ branch is never the bot's. Every other branch is trusted, so the repository's br
 the bot push only the branches `untrustedBranches` names, and only the trusted push every other branch.
 The controller logs each run it doesn't trust.
 
-`On.pullRequest({ when: Files.glob("boot/**") }, [drill])` runs `drill` when a pull request,
-`calder check` or a merge train changes a file under `boot/` since the merge base. Deletions and
-both sides of a rename count. Other rules can still request the same step. Without a usable diff,
-including in `calder plan --event pr`, Calder includes every rule with a `when`.
 `On.pullRequest({ notInto: "main" }, [release])` leaves `release` out of pull requests, checks and merge
 trains into `main`, such as when production runs another branch. A step omitted from the plan has no
-commit status, so keep it out of branch protection's required checks. If the filters omit every step,
-the run still reports success as `calder`.
+commit status, so keep it out of branch protection's required checks. If that omits every step,
+the run still reports success as `calder`. No rule filters by changed files: a step whose key or derivation is
+unchanged is reused anyway, and a list of paths misses some of what the step depends on.
 
 `On.preview` rules run next to the pull-request rules, but only for pull requests from a branch of the
 same repository that isn't a bot's, never for forks or `calder check`. Their tasks may read the project's
@@ -719,13 +723,47 @@ Mac, where React Native's Hermes compiler runs, and `Expo.publishUpdate` publish
 channel with the app's own `eas` (eas-cli in its devDependencies, so the lockfile pins it) on every run, after
 checking that its host resolves the runtime versions CI did. Only eas gets the Expo token. The publish warns
 when a reverted native change sends the update to an older runtime version, which builds of the newer one never
-load. Its value is each platform's update. `Expo.playPromote` releases one build, named by its versionCode (a
-number, or a step whose value is one), to a Play track, to everyone or to a `rollout` share; unlike `gplay
-promote`, which copies whatever another track holds at the time, a newer upload in between never goes out in
-its place. Another channel's upload can replace its open edit, so it tries once more after any failure but
-the Console's review-state refusal.
+load. Its value is each platform's update.
 
-The publish, the store builds and the promotion each hold a deploy lease named after the step,
+A production channel gives the same steps its own names, `env`, app id and bundle id, and then moves one build, named
+by its number, through review and rollout. Each step reads the store before it writes, so a run that died halfway
+can start again without a second version, a second submission or a wider rollout. Exit code 6 says that a person has
+to act in the store first, and Calder doesn't retry it.
+
+| Step                                                       | What it does                                                                                                                                                                                           |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `Expo.testflight` with `group`, `bundleId`, `entitlements` | Builds only for that bundle id, uploads only an app signed with those entitlements, and adds the build to that internal group, which must not have access to all builds. Its value is the build number |
+| `Expo.playBuild`                                           | Builds as `playInternal` does, for any `track`, with a `rollout` share or as a `draft`, and `releaseNotes` by locale. Its value is the versionCode                                                     |
+| `Expo.appStoreSubmit`                                      | Creates the build's App Store version if it is missing, writes the release and review notes, attaches the build and submits it, to be released by hand and in phases                                   |
+| `Expo.appStoreRelease`                                     | Releases the approved version in phases                                                                                                                                                                |
+| `Expo.playPromote`                                         | Releases a build to a track, to everyone or to a `rollout` share, or widens its rollout. `gplay promote` copies whatever another track holds at the time; this never sends out a newer upload instead  |
+| `Expo.appStorePause`, `Expo.playHalt`                      | Stop a rollout, read the store again and fail while it goes on. With nothing to stop they pass and say so                                                                                              |
+
+The two stops hold no lease, since Calder skips a step with one once its branch moved on. After a stop,
+`appStoreRelease` and `playPromote` fail until a step says `resume: true`. Play refuses a commit that raced a halt.
+App Store Connect has no such check, and it can't pause a version before its release: a pause that comes between
+`appStoreRelease`'s last read and its release has to run again. A commit to Play, also another channel's upload,
+takes the app's changes that are in review back and submits them anew.
+
+```ts
+const store = { appId: "1234567890", appStoreConnect };
+const build = Expo.testflight({
+  ...store,
+  name: "testflight-prod",
+  runtime: prodIos,
+  env: prodEnv,
+  bundleId: "dev.example.hop",
+  entitlements: { "keychain-access-groups": ["TEAM42.dev.example.shared"] },
+  group: "Release",
+});
+const submit = Expo.appStoreSubmit({
+  ...store,
+  build,
+  releaseNotes: { "de-DE": "release-notes/de-DE.txt" },
+});
+```
+
+The publish, the store builds, `appStoreSubmit`, `appStoreRelease` and `playPromote` each hold a deploy lease named after the step,
 `<project>#<name>`, such as `#ota-production`, `#testflight` and `#play`, so a second channel's steps, which take
 other names (`name: "testflight-prod"`), never wait for the first's: each runs one at a time, a newer run's replaces an older one's that still waits, and a run whose branch moved on
 skips it, so an older commit never ships last. None of them waits for the project's environment deploys or holds
@@ -889,9 +927,11 @@ calder status <run>                    # a run's steps, how long each waited for
 calder logs <run> [step] [-f] [--all]  # a step's output, or every step's with its name in front; of a failed
                                      # run only the failed steps', unless --all; -f follows until the step
                                      # ends, or the run without a step. It and the commands that follow a run
-                                     # (trigger, check) reconnect when the connection drops, as on each reload
+                                     # (trigger, check, wait) reconnect when the connection drops, as on each reload
                                      # of the proxy in front of the controller, and give up once it stayed
                                      # unreachable for 5 minutes
+calder wait <run> [--step name]        # blocks until the run, or that step, ends and says how in one line, such
+                                     # as "calder-7 failed: lint, test"; exits 0 when it passed, else 1
 calder rerun <run> [--force]           # runs the run's failed steps again in the same run, also while it still
                                      # runs, with the steps they blocked; passed steps keep their result. A run
                                      # with no failed step runs again as a new run, whose steps that passed in
@@ -1109,15 +1149,16 @@ list optional endpoints last.
 ## Two addresses
 
 The controller listens twice, and a third time with a Tangled knot (below). `listen` is for the private network: Gitea's webhook, agents and their
-workers (who fetch revisions at `url`), the CLI and the UI at `/`, none of it behind a sign-in. `web`
-is the UI for everyone else, at the path of `publicUrl` (`/app`), for a proxy to expose: it serves only
+workers (who fetch revisions at `url`), the CLI and the UI at `/`, which shows runs and leads to the app for what
+changes one. `web` is the UI for everyone else, at the path of `publicUrl` (`/app`), for a proxy to expose: it serves only
 the UI and its RPC, and sends people to `url` for outputs. It lets in only the accounts in `web.users`, once
 they signed in at `web.pds`.
 
 People sign in with an AT Protocol account, through OAuth at their account server. Calder asks for the scope
 `atproto`, which proves the account's DID and grants nothing else, and revokes the grant once it has the DID.
 It looks up which account server that DID names, and refuses the sign-in unless it is the one that answered.
-Then the DID has to be in `web.users`; handles don't count. The account server knows Calder by
+Then the DID has to be in `web.users`; handles don't count. The app's RPC
+takes connections from the app's own page alone (its `Origin`). The account server knows Calder by
 `<publicUrl>/auth/client-metadata.json`, so it has to reach `publicUrl`. With a `publicUrl` of
 `http://127.0.0.1:<port>/app` a controller on your machine signs you in without that.
 
@@ -1127,6 +1168,25 @@ browser, and taking an account out of `web.users` ends all of its sessions.
 
 In the fleet, `https://calder.schnau.dev` serves the website at `/` and the app at `/app/`, and agents and the CLI
 use `https://ci.schnau.dev` on the Tailnet (`$CALDER_URL`).
+
+### The operator token
+
+`calder merge`, `check`, `trigger`, `rerun`, `cancel` and `audit` carry the operator token. The controller reads its
+own from the file `operator.tokenFile` names, and the CLI from `$CALDER_OPERATOR_TOKEN_FILE`, else
+`~/.config/calder/token`, anew for each call. In the app the sign-in stands for it. `operator.calls` says what
+becomes of a call on `listen` without it, or with another one:
+
+- `log`: the controller writes a line and lets the call pass. This is how to find the callers that still need the
+  token before you change to `refuse`.
+- `refuse`: it writes the line and refuses the call. The CLI then says which file it read, and what is wrong with it.
+
+The line names the call, its project, run or repository, the address it came from, and the build of the CLI:
+`operator call passed, token missing: merge ebb from 100.64.0.7 through 127.0.0.1, build 6ys2g2bqvg8b`. The address
+before `through` is the one a proxy on the controller's host saw. `build unnamed` is a CLI from before it sent the
+token, such as an open shell's, or a page someone opened before the controller restarted.
+
+`calder check` also has to have pushed its commit: the controller runs only the one that `refs/calder/check/<key>`
+has at the forge.
 
 ## Tangled
 
@@ -1253,9 +1313,7 @@ The controller exports how long jobs wait and for what, every 15 seconds, withou
 
 - `pool` is the controller's pool (`plans`, `evaluations`, `builds`, `tasks`, `actions`, or `unslotted` for jobs that
   need only memory), `agents` for jobs that go to agents, `reserves` for a build's `reserve` on an agent, or `steps` for
-  steps that wait for other work before they queue. `builds`, `agents` and `reserves` also have a `platform`; `agents`
-  without one is the controller's own limit of 64 agent jobs at once, which a job passes before it joins the agents'
-  queue.
+  steps that wait for other work before they queue. `builds`, `agents` and `reserves` also have a `platform`.
 - `reason` is `slot`, `memory`, `refused` (an agent's host takes none for now, such as for its disk, its maintenance
   or its power), `agent` (none that runs such a job is connected, or a task waits here for one elsewhere) or
   `dependency`.
@@ -1282,6 +1340,13 @@ its connection to a remote builder runs again at once and not after the run's ot
 it ended, which reopens it. A run that has no failed step, or that was cancelled or never planned, runs again
 as a new run instead, and `--force` always starts a new run that isn't a rerun: deploys run again, and other
 steps are reused by their key as in any new run of its event.
+
+Every 10 minutes the controller has the binary cache keep, for its retention from then on, the builds that unfinished
+steps of its running runs still read, whether the run built or reused them (the publish command's `--renew <path>...`, which
+passes over paths the cache no longer has). On 24 Dec a run reused t3code's release, the cache deleted it 43 minutes later, and the
+promotion died of it. A step whose build is gone all the same, such as because the cache's disk ran full, says so, and
+`calder rerun <run>` builds it again. A build whose output couldn't be published passes, and `calder status` says why
+it isn't in the binary cache.
 
 `calder merge <project> <pr>` queues a pull request. Calder merges it once the newest run of its head passed
 and its head contains its base; a pull request behind its base gets the base merged in first, a merge Calder

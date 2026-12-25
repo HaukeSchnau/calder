@@ -135,7 +135,7 @@ describe("a task with a named lease", () => {
             head: () => Effect.sync(() => head),
           } as unknown as Gitea["Service"]),
           Layer.succeed(Projects)({
-            get: () => ({ name: "app", repo: "schnau/app" }),
+            get: () => ({ name: "app", repo: "schnau/app", defaultBranch: "main" }),
           } as unknown as Projects["Service"]),
           Layer.succeed(Cache)({ has: unused, publish: unused } as unknown as Cache["Service"]),
           Layer.succeed(Comments)({} as unknown as Comments["Service"]),
