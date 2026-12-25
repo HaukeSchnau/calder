@@ -5661,7 +5661,7 @@ export const layerCore = Layer.effectContext(
           .map(([file]) => file);
 
         let retry: (typeof first)[number] | undefined;
-        /** A file the first job didn't finish failed in the second, whose failure is the step's then. */
+        /** The second job failed where the first didn't finish, or for another reason: its failure is the step's then. */
         let failedAgain = false;
         /** What the second job left out, said beside the failure that stands because of it. */
         const missed: Array<string> = [];
@@ -5690,7 +5690,10 @@ export const layerCore = Layer.effectContext(
                 status: results.get(file)?.status === "unfinished" ? o.status : "flaky",
               });
               ranWith.set(file, retry.r.nix);
-            } else if (o.status === "failed" && results.get(file)?.status === "unfinished") {
+            } else if (
+              (o.status === "failed" && results.get(file)?.status === "unfinished") ||
+              (o.status === "unknown" && retry.r.result._tag === "Failed")
+            ) {
               results.set(file, o);
               ranWith.set(file, retry.r.nix);
               failedAgain = true;

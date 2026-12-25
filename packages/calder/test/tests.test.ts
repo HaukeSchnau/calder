@@ -1,10 +1,11 @@
-import { Report } from "@calder-ci/core";
+import { Calder, Report } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import * as Tests from "#/controller/Tests.ts";
 import type { JobEvent, PlannedStep } from "#/Protocol.ts";
+import { lastWords } from "#/worker/Steps.ts";
 import { drive, step } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -193,6 +194,7 @@ describe("a step's test records", () => {
         tests: { failed: 1 },
         files: { total: 2, ran: 2, flaky: 0 },
       });
+
       expect(read).toMatchObject({
         files: [
           { file: "a.test.ts", status: "passed" },
@@ -209,6 +211,7 @@ describe("a step's test records", () => {
         status: "passed",
         files: { total: 3, ran: 3, flaky: 0 },
       });
+
       expect(read).toMatchObject({
         files: many.slice(0, 3).map((file) => ({ file, status: "passed" })),
       });
@@ -321,6 +324,111 @@ describe("a step's test records", () => {
         status: "failed",
         error: { message: "failing tests; card.test.ts ran again in only 1 of 2 browsers" },
       });
+    }),
+  );
+
+  /** A run whose only job exits with 1, with what Vitest 5.1.2 wrote for it. */
+  const failedCommand = (
+    testResults: ReadonlyArray<unknown>,
+    lines: ReadonlyArray<string>,
+    files: ReadonlyArray<string>,
+  ) => {
+    const last = lastWords((text) => text);
+
+    for (const line of lines) last.see(line);
+
+    return drive({
+      steps: [
+        {
+          ...task,
+          task: { ...task.task!, each: files.map((file) => ({ file, key: file, always: false })) },
+        },
+      ],
+      work: (_, emit) =>
+        emit({
+          _tag: "Tests",
+          results: Report.parse(Report.vitest("r"), JSON.stringify({ testResults })).map((r) => ({
+            ...r,
+            file: r.file ?? null,
+            message: r.message ?? null,
+          })),
+        } satisfies JobEvent),
+      result: () => ({
+        _tag: "Failed",
+        error: null,
+        tag: "TaskFailed",
+        message: Calder.TaskFailed.make({ exitCode: 1, failures: [], ...last.said() }).message,
+        key: null,
+      }),
+      read: SqlClient.SqlClient.pipe(
+        Effect.flatMap(
+          (sql) => sql`select file, status from file_results where run_id = 'app-2' order by file`,
+        ),
+      ),
+    }).pipe(Effect.map((done) => ({ test: done.steps.get("test"), read: done.read })));
+  };
+
+  const passes = (name: string) => ({
+    name,
+    status: "passed",
+    message: "",
+    assertionResults: [{ title: "adds", status: "passed" }],
+  });
+
+  const fails = (name: string, message: string) => ({
+    name,
+    status: "failed",
+    message,
+    assertionResults: [],
+  });
+
+  it.live("fail a step for an error outside every test, and prove none of its files", () =>
+    Effect.gen(function* () {
+      const { test, read } = yield* failedCommand(
+        [passes("pass.test.ts"), passes("reject.test.ts")],
+        ["⎯⎯⎯⎯ Unhandled Rejection ⎯⎯⎯⎯⎯", "Error: the save was lost", " Tests  2 passed (2)"],
+        ["pass.test.ts", "reject.test.ts"],
+      );
+
+      expect(test).toMatchObject({
+        status: "failed",
+        error: { message: "exited with 1: Error: the save was lost" },
+      });
+
+      expect(read).toEqual([]);
+    }),
+  );
+
+  it.live("fail a step for a file that doesn't load, and keep the other file's pass", () =>
+    Effect.gen(function* () {
+      const { test, read } = yield* failedCommand(
+        [fails("load.test.ts", "Cannot find module './gone.ts'"), passes("pass.test.ts")],
+        [],
+        ["load.test.ts", "pass.test.ts"],
+      );
+
+      expect(test?.status).toBe("failed");
+      expect(read).toEqual([
+        { file: "load.test.ts", status: "failed" },
+        { file: "pass.test.ts", status: "passed" },
+      ]);
+    }),
+  );
+
+  it.live("fail a step whose browser didn't start, though its file passed in another project", () =>
+    Effect.gen(function* () {
+      const { test, read } = yield* failedCommand(
+        [passes("pass.test.ts"), fails("pass.test.ts", "")],
+        ["⎯⎯⎯⎯⎯⎯ Unhandled Error ⎯⎯⎯⎯⎯⎯⎯", "Error: browserType.launch: Failed to launch chromium"],
+        ["pass.test.ts"],
+      );
+
+      expect(test).toMatchObject({
+        status: "failed",
+        error: { message: "exited with 1: Error: browserType.launch: Failed to launch chromium" },
+      });
+
+      expect(read).toEqual([]);
     }),
   );
 });

@@ -56,7 +56,7 @@ export const projects = (file: string, tests: ReadonlyArray<TestOutcome>) =>
  * more than once: a failed test fails the file; one the test run ended before is unfinished, whatever
  * tests of it passed, such as in another browser; one that failed before it passed makes it flaky; any
  * result, or a job that exited cleanly, passes it; a file the report doesn't mention after a failed job
- * is unknown.
+ * is unknown. When the job failed and no file says why, such as for an error outside every test, all are.
  */
 export const outcomes = (
   files: ReadonlyArray<string>,
@@ -68,7 +68,7 @@ export const outcomes = (
     (t) => !t.superseded && !(exitedCleanly && t.name === Report.wholeFile),
   );
 
-  return new Map(
+  const said = new Map(
     files.map((file) => {
       const mine = latest.filter((t) => t.file === file);
 
@@ -85,4 +85,10 @@ export const outcomes = (
       return [file, { status, ms: mine.reduce((sum, t) => sum + t.durationMs, 0) }] as const;
     }),
   );
+
+  const explained = [...said.values()].some((o) => o.status !== "passed" && o.status !== "flaky");
+
+  return exitedCleanly || explained
+    ? said
+    : new Map([...said].map(([file, o]) => [file, { ...o, status: "unknown" as const }]));
 };
