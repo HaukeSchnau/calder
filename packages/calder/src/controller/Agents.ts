@@ -131,6 +131,9 @@ export interface Assigned {
   readonly memory: number | null;
 }
 
+/** The systems whose agents may take the job. */
+const systemsOf = (w: Pick<Waiter, "platform" | "also">) => [w.platform, ...w.also];
+
 /** A job that waits for an agent. Agents take the waiting jobs in the order the controller's pools take claims (Slots `first`). */
 interface Waiter extends Slots.Queued {
   readonly job: { readonly id: string; readonly token: string };
@@ -1695,7 +1698,7 @@ export const make = (
 
     // And the holds what the waiting evaluations wait for.
     for (const waiter of waiters.filter((w) => w.evaluation && w.told !== null)) {
-      const why = reason(waiter.platform, waiter.order);
+      const why = reason(waiter);
 
       if (why === waiter.told) continue;
       waiter.told = why;
@@ -1797,45 +1800,47 @@ export const make = (
     );
 
   /**
-   * What a job of `platform` waits for: an agent, how the wakes of the platform's sleepers went, and the
-   * platform's agents that take nothing; an evaluation that asked at `evaluation`, an agent with room for
-   * it, the holds that keep it from one, and the agents that evaluate but take nothing.
+   * What a waiting job waits for: an agent of a system it may run on, how the wakes of those systems'
+   * sleepers went, and their agents that take nothing; an evaluation, an agent with room for it, the holds
+   * that keep it from one, and the agents that evaluate but take nothing.
    */
-  const reason = (
-    platform: string,
-    evaluation: number | null = null,
-    memory: number | null = null,
-    build = false,
-  ) =>
-    evaluation !== null
-      ? [
-          "an agent with room to evaluate it",
-          ...[...connections.values()].flatMap((c) => {
-            const by = evaluates(c) ? holdsBack(c.name, evaluation).map((h) => h.label) : [];
+  const reason = (w: Waiter) => {
+    if (w.evaluation)
+      return [
+        "an agent with room to evaluate it",
+        ...[...connections.values()].flatMap((c) => {
+          const by = evaluates(c) ? holdsBack(c.name, w.order).map((h) => h.label) : [];
 
-            return by.length === 0 ? [] : [`${c.name} waits for ${by.join(", ")} on its host`];
-          }),
-          ...unavailable(evaluates),
-        ].join("; ")
-      : [
-          build
-            ? `an agent of ${platform} that builds to take it`
-            : // Said where some agents are too small for it, so a job that waits beside free slots says why.
-              memory !== null && [...connections.values()].some((c) => !holdsWhole(c, memory))
-              ? `an agent of ${platform} with room for its ${gib(memory)} to take it`
-              : `an agent of ${platform} to take it`,
-          ...sleepers.flatMap((s) => {
-            const wake = wakes.get(s.name);
+          return by.length === 0 ? [] : [`${c.name} waits for ${by.join(", ")} on its host`];
+        }),
+        ...unavailable(evaluates),
+      ].join("; ");
 
-            return s.platform !== platform || wake === undefined || wake.connected
-              ? []
-              : [wake.failure ?? `waking ${s.name}`];
-          }),
-          ...unavailable(
-            (a) => a.platform === platform && !a.evaluator && (!build || a.builds > 0),
-            build,
-          ),
-        ].join("; ");
+    const systems = systemsOf(w);
+    const build = w.build !== null;
+
+    const able = build
+      ? " that builds"
+      : // So a job that waits beside free slots says why.
+        w.memory === null
+        ? ""
+        : ` with room for its ${gib(w.memory)}`;
+
+    return [
+      `an agent of ${systems.join(" or ")}${able} to take it`,
+      ...sleepers.flatMap((s) => {
+        const wake = wakes.get(s.name);
+
+        return !systems.includes(s.platform) || wake === undefined || wake.connected
+          ? []
+          : [wake.failure ?? `waking ${s.name}`];
+      }),
+      ...unavailable(
+        (a) => systems.includes(a.platform) && !a.evaluator && (!build || a.builds > 0),
+        build,
+      ),
+    ].join("; ");
+  };
 
   /** What a deploy of `host` waits for: its agent, as it is now. */
   const hostReason = (host: string) => {
@@ -1853,7 +1858,7 @@ export const make = (
     Effect.forEach(
       waiters.filter(
         (w) =>
-          w.platform === platform &&
+          systemsOf(w).includes(platform) &&
           !w.evaluation &&
           w.host === null &&
           (!buildsOnly || w.build !== null),
@@ -1861,12 +1866,7 @@ export const make = (
       (w) =>
         Effect.suspend(() =>
           // A job an agent took meanwhile no longer waits.
-          waiters.includes(w)
-            ? Effect.andThen(
-                w.onLog(text),
-                w.onWaiting(reason(platform, null, w.memory, w.build !== null)),
-              )
-            : Effect.void,
+          waiters.includes(w) ? Effect.andThen(w.onLog(text), w.onWaiting(reason(w))) : Effect.void,
         ),
       { discard: true },
     );
@@ -2016,15 +2016,7 @@ export const make = (
 
         if (waits) {
           waiter.left = tracker.begin({ pool: "agents", platform }, () => waitsFor(waiter));
-          waiter.told =
-            waiter.host !== null
-              ? hostReason(waiter.host)
-              : reason(
-                  platform,
-                  waiter.evaluation ? waiter.order : null,
-                  waiter.memory,
-                  waiter.build !== null,
-                );
+          waiter.told = waiter.host !== null ? hostReason(waiter.host) : reason(waiter);
         }
 
         // While the job waits, no connected agent of its platforms has a free slot. An evaluation wakes no

@@ -165,10 +165,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   however long. A task that may run on other systems
   (`systems`) gets no controller slot while an agent of them on another host offers slots and holds its
   expected peak: it waits for that agent, so the controller's slots stay for what only the controller
-  runs. It takes one once no such agent is left, or after 20 minutes if it is expected to take a minute at
-  most: from 20 to 24 Dec tasks took six times as long on srv-2 as on dev-hauke, so a longer one ends sooner
-  if it waits. That one then joins the agents' own queue, where an agent keeps room for the oldest job, and
-  comes back once none of them is left. Critical work, such as a step a
+  runs. It takes one only once no such agent is left: from 20 to 24 Dec tasks took six times as long on srv-2
+  as on dev-hauke, and tests that take seconds there ran into their timeouts. After 20 minutes it joins the
+  agents' own queue, where an agent keeps room for the oldest job. Critical work, such as a step a
   preview or deploy waits for, and a job an agent lost don't wait so. Pull-request
   tasks run on the controller, or on an agent that sandboxes them like it: `--units` starts each job in its
   host's systemd unit of its pool, and on a host without systemd, such as a Mac, `--sandbox <command>` runs
@@ -1286,9 +1285,7 @@ The controller exports how long jobs wait and for what, every 15 seconds, withou
 
 - `pool` is the controller's pool (`plans`, `evaluations`, `builds`, `tasks`, `actions`, or `unslotted` for jobs that
   need only memory), `agents` for jobs that go to agents, `reserves` for a build's `reserve` on an agent, or `steps` for
-  steps that wait for other work before they queue. `builds`, `agents` and `reserves` also have a `platform`; `agents`
-  without one is the controller's own limit of 64 agent jobs at once, which a job passes before it joins the agents'
-  queue.
+  steps that wait for other work before they queue. `builds`, `agents` and `reserves` also have a `platform`.
 - `reason` is `slot`, `memory`, `refused` (an agent's host takes none for now, such as for its disk, its maintenance
   or its power), `agent` (none that runs such a job is connected, or a task waits here for one elsewhere) or
   `dependency`.

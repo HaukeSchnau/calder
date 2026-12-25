@@ -147,6 +147,28 @@ describe("a task that may run on another Linux system", () => {
     }),
   );
 
+  it.live("that waits for an agent keeps no other job from asking for one, however many wait", () =>
+    Effect.gen(function* () {
+      const names = Array.from({ length: 80 }, (_, i) => `task-${i}`);
+      const ran = new Set<string>();
+
+      const { status } = yield* drive({
+        steps: names.map((name) => {
+          const step = task(name);
+
+          return { ...step, task: { ...step.task!, agentsOnly: true } };
+        }),
+        // None ends before all of them reached the agents, which decide what they take.
+        work: (name) =>
+          Effect.sync(() => ran.add(name)).pipe(
+            Effect.andThen(until(() => ran.size === names.length)),
+          ),
+      });
+
+      expect(status).toBe("passed");
+    }),
+  );
+
   it.live("that waits for this host's slot goes to an agent once one has a free slot", () =>
     Effect.gen(function* () {
       // The controller has one task slot. Whichever task takes it frees the agent once the other queued
@@ -257,32 +279,42 @@ describe("a task that may run on another Linux system", () => {
     }),
   );
 
-  it.live("takes this host's slot after 20 minutes only if it is short", () =>
+  it.live("waits however long for an agent that has no room for it, and says so", () =>
     Effect.gen(function* () {
-      let busy = true;
       let later = 0;
+      const said = new Set<string>();
       const real = Date.now.bind(Date);
       const clock = vi.spyOn(Date, "now").mockImplementation(() => real() + later);
 
+      const look = Rows.loadStep("app-2", "test").pipe(
+        Effect.orDie,
+        Effect.map((row) => said.add(row?.waiting ?? "nothing")),
+      );
+
       const { status, placements } = yield* drive({
-        steps: [task("quick-checks", ["aarch64-linux"]), task("test-sync", ["aarch64-linux"])],
-        // What they took on agents. On srv-2 test-sync ran into its 15-minute limit on 24 Dec.
+        steps: [task("test", ["aarch64-linux"])],
+        // 24 Dec: 6 s on dev-hauke, and three of five such steps ran into their tests' timeouts on srv-2.
         seed: Effect.gen(function* () {
-          yield* insertStep("app-1", "quick-checks", { started: 1000, finished: 34_000 });
-          yield* insertStep("app-1", "test-sync", { started: 1000, finished: 77_000 });
+          const sql = yield* SqlClient.SqlClient;
+          yield* insertStep("app-1", "test", { started: 1000, finished: 7000 });
+          yield* sql`update steps set memory_peak = ${2 ** 30} where run_id = 'app-1'`;
         }),
-        agents: () => [{ ...agent("other", "aarch64-linux", 1), free: busy ? 0 : 1 }],
+        // A slot is free, but its host's memory isn't.
+        agents: () => [
+          { ...agent("other", "aarch64-linux", 1), memory: 8 * 2 ** 30, live: true, room: 0 },
+        ],
         meanwhile: Effect.sleep("200 millis").pipe(
+          Effect.andThen(look),
           Effect.andThen(Effect.sync(() => (later = 21 * 60_000))),
-          Effect.andThen(Effect.sleep("600 millis")),
-          Effect.andThen(Effect.sync(() => (busy = false))),
         ),
       }).pipe(Effect.ensuring(Effect.sync(() => clock.mockRestore())));
 
       expect(status).toBe("passed");
-      expect(placements.get("quick-checks")?.remote).toBe(false);
+      expect([...said]).toEqual([
+        "a task slot: none for it while an agent of aarch64-linux may take it, once it has a free slot and room for its 1.0 GiB",
+      ]);
       // In the agents' own queue, which keeps an agent's room free for its oldest job.
-      expect(placements.get("test-sync")).toMatchObject({ remote: true, offload: false });
+      expect(placements.get("test")).toMatchObject({ remote: true, offload: false });
     }),
   );
 
@@ -290,10 +322,10 @@ describe("a task that may run on another Linux system", () => {
     Effect.gen(function* () {
       const { status, placements } = yield* drive({
         steps: [task("quick-checks", ["aarch64-linux"])],
-        // 24 Dec, 17:54: a restart began the wait of 50 steps anew, and srv-2 stood idle for 26 minutes.
+        // 24 Dec, 17:54: a restart began the wait of 50 steps anew.
         seed: Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
-          yield* insertStep("app-1", "quick-checks", { started: 1000, finished: 34_000 });
+          yield* insertStep("app-1", "quick-checks", { started: 1000, finished: 7000 });
           yield* sql.unsafe(`create trigger queued_before after insert on steps when new.run_id = 'app-2' begin
             update steps set status = 'queued', queued_at = ${Date.now() - 21 * 60_000}
             where run_id = new.run_id and name = new.name; end`);
@@ -302,11 +334,12 @@ describe("a task that may run on another Linux system", () => {
       });
 
       expect(status).toBe("passed");
-      expect(placements.get("quick-checks")?.remote).toBe(false);
+      // In the agents' own queue at once.
+      expect(placements.get("quick-checks")).toMatchObject({ remote: true, offload: false });
     }),
   );
 
-  it.live("that is long and waits in the agents' queue comes back once no agent is left", () =>
+  it.live("that waits in the agents' queue comes back once both agents are gone", () =>
     Effect.gen(function* () {
       const real = Date.now.bind(Date);
       let later = 0;
@@ -317,13 +350,16 @@ describe("a task that may run on another Linux system", () => {
         job.run.mirror.startsWith("http");
 
       const { status, placements, jobs } = yield* drive({
-        steps: [task("test-sync", ["aarch64-linux"])],
-        seed: insertStep("app-1", "test-sync", { started: 1000, finished: 77_000 }),
-        agents: () => (gone ? [] : [{ ...agent("other", "aarch64-linux", 1), free: 0 }]),
+        steps: [task("test", ["aarch64-linux"])],
+        seed: insertStep("app-1", "test", { started: 1000, finished: 7000 }),
+        agents: () =>
+          gone
+            ? []
+            : ["one", "two"].map((name) => ({ ...agent(name, "aarch64-linux", 1), free: 0 })),
         meanwhile: Effect.sleep("200 millis").pipe(
           Effect.andThen(Effect.sync(() => (later = 21 * 60_000))),
         ),
-        // The agent leaves while the job waits in its queue, so nothing takes it (Agents `withdraw`).
+        // They leave while the job waits in their queue, so nothing takes it (Agents `withdraw`).
         placed: (_step, job) => !remote(job),
         result: (_step, job) => {
           if (!remote(job)) return undefined;
@@ -334,8 +370,8 @@ describe("a task that may run on another Linux system", () => {
       }).pipe(Effect.ensuring(Effect.sync(() => clock.mockRestore())));
 
       expect(status).toBe("passed");
-      expect(jobs).toEqual(["test-sync", "test-sync"]);
-      expect(placements.get("test-sync")?.remote).toBe(false);
+      expect(jobs).toEqual(["test", "test"]);
+      expect(placements.get("test")?.remote).toBe(false);
     }),
   );
 

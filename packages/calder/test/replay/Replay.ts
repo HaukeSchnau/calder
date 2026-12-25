@@ -95,8 +95,7 @@ export const replay = (trace: Trace, fleet: Fleet) => {
         now,
       }),
       actions: Slots.make({ capacity: fleet.slots.actions, lane, now }),
-      agents: Slots.make({ capacity: 64, now }),
-      agentBuilds: Slots.make({ capacity: Number.POSITIVE_INFINITY, now }),
+      agents: Slots.make({ capacity: Number.POSITIVE_INFINITY, now }),
       remoteBuilds: new Map<string, Slots.Slots>(),
     };
 
@@ -248,7 +247,7 @@ export const replay = (trace: Trace, fleet: Fleet) => {
         const where = placement.builder(run.pool, step.system);
 
         if (where !== null) {
-          const taken = yield* slots.agentBuilds.with(
+          const taken = yield* slots.agents.with(
             claim,
             remote(run, step, claim, step.system ?? fleet.system, ms, {
               wait: where === "wait",
