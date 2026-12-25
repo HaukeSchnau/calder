@@ -2163,10 +2163,10 @@ describe("an agent below its build disk floor", () => {
       Effect.gen(function* () {
         const h = yield* hosts({ busy: 2 });
         yield* h.ask();
-        yield* later("4 minutes");
+        yield* later("29 minutes");
         expect(h.dev()).toEqual([]);
         expect(h.reasons).toEqual([
-          "an agent of x86_64-linux that builds to take it, for its first 5 minutes tower",
+          "an agent of x86_64-linux that builds to take it, for its first 30 minutes tower",
         ]);
 
         yield* h.agents.exited(auth("tower"), "busy-0", 0);
@@ -2205,9 +2205,9 @@ describe("an agent below its build disk floor", () => {
           yield* Effect.forkChild(h.agents.run({ id, token: "t" }, "x86_64-linux", { build: drv }));
         yield* ticks;
         yield* h.ask();
-        yield* later("5 minutes");
+        yield* later("30 minutes");
         expect(h.reasons).toEqual([
-          "an agent of x86_64-linux that builds to take it, for its first 5 minutes tower",
+          "an agent of x86_64-linux that builds to take it, for its first 30 minutes tower",
           "an agent of x86_64-linux that builds to take it",
         ]);
       }),
@@ -2230,8 +2230,8 @@ describe("an agent below its build disk floor", () => {
             onLog: () => Deferred.await(logged),
           }),
         );
-        yield* later("299 seconds");
-        // Its log line waits while the 5 minutes end.
+        yield* later("1799 seconds");
+        // Its log line waits while the 30 minutes end.
         yield* Effect.forkChild(h.agents.offer(auth("dev-hauke-tasks"), 2, null, null, floor));
         yield* later("1 second");
         yield* Deferred.succeed(logged, undefined);
@@ -2255,7 +2255,7 @@ describe("an agent below its build disk floor", () => {
 
         yield* ticks;
         yield* Fiber.interrupt(fiber);
-        yield* later("5 minutes");
+        yield* later("30 minutes");
         expect(h.dev()).toEqual([]);
         expect(h.agents.usage().find((a) => a.name === "dev-hauke-tasks")).toMatchObject({
           freeBuilds: 2,
@@ -2263,11 +2263,11 @@ describe("an agent below its build disk floor", () => {
       }),
     );
 
-    it.effect("goes to another once those stayed taken for 5 minutes", () =>
+    it.effect("goes to another once those stayed taken for 30 minutes", () =>
       Effect.gen(function* () {
         const h = yield* hosts({ busy: 2 });
         yield* h.ask();
-        yield* later("299 seconds");
+        yield* later("1799 seconds");
         expect(h.dev()).toEqual([]);
         yield* later("1 second");
         expect([h.tower(), h.dev()]).toEqual([["busy-0", "busy-1"], ["system"]]);
@@ -2292,7 +2292,7 @@ describe("an agent below its build disk floor", () => {
         yield* run("system", ["tower"]);
         yield* connect(agents, { ...on, name: "tower", running: ["on-tower"] });
         yield* agents.exited(auth("dev-hauke-tasks"), "on-dev", 0);
-        yield* later("299 seconds");
+        yield* later("1799 seconds");
         const started = () => dev.orders.flatMap((o) => (o._tag === "Start" ? [o.job] : []));
         expect(started()).toEqual(["on-dev"]);
         yield* later("1 second");

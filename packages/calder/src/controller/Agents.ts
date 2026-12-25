@@ -247,9 +247,11 @@ const wakeCheck = "15 seconds";
 /**
  * How long a build waits for a build slot of the agent it prefers before another takes it. On 24 Dec
  * fleet's `tower` step went to dev-hauke 13 times: the tower had a slot free 10 times and within 1.2
- * minutes the other 3, and built the step in 1.7 minutes at the median, dev-hauke in 5.3.
+ * minutes the other 3, and built the step in 1.7 minutes at the median, dev-hauke in 5.3. On 25 Dec, with 5 minutes,
+ * dev-hauke still took 3 of 11, in 6.5 to 8.6: the tower had a slot 1.3, 1.8 and 12.4 minutes later. What
+ * dev-hauke fetched for one of them, 10 GiB, left its disk too full for any build.
  */
-const preferFor = "5 minutes";
+const preferFor = "30 minutes";
 
 /**
  * How long a sleeper's agent must be away before its host is woken. Agents lose the controller for a few
