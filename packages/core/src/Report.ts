@@ -45,6 +45,34 @@ export const unfinished = (results: ReadonlyArray<TestResult>): ReadonlyArray<st
   ...new Set(results.filter((r) => r.status === "unfinished").map((r) => r.file ?? r.suite)),
 ];
 
+/**
+ * A failed result for each file that Vitest's log names for an error outside the tests (`errors`, by the path
+ * the log gives), which its report passes over. A file with a failure of its own needs none.
+ */
+export const strays = (
+  results: ReadonlyArray<TestResult>,
+  errors: ReadonlyMap<string, string>,
+): ReadonlyArray<TestResult> =>
+  [...errors].flatMap(([path, message]) => {
+    // The log's path starts at the project's root, wherever that is.
+    const mine = results.filter((r) => `/${r.file}`.endsWith(`/${path}`));
+
+    const failed = new Set(
+      mine.filter((r) => r.status !== "passed" && r.status !== "skipped").map((r) => r.file),
+    );
+
+    return [...new Set(mine.map((r) => r.file!))]
+      .filter((file) => !failed.has(file))
+      .map((file) => ({
+        suite: file,
+        name: wholeFile,
+        file,
+        status: "failed",
+        durationMs: 0,
+        message,
+      }));
+  });
+
 interface VitestJson {
   readonly testResults?: ReadonlyArray<{
     readonly name?: string;

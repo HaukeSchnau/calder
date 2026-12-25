@@ -1398,6 +1398,9 @@ const wrapperNote = /^ELIFECYCLE\b|^error: Recipe `[^`]+` failed\b|^exit status 
 /** Vitest's heading of one error outside its tests, whose message is the next line. */
 const unhandledBanner = /^⎯+ (?:Unhandled (?:Error|Rejection|Source Error)|Uncaught Exception) ⎯+$/;
 
+/** What Vitest says after an error outside its tests that it can assign to a file. */
+const originated = /^This error originated in "(?:\.\.\/)*(.+?)" test file\./;
+
 /**
  * Keeps the last line of a command's output that says something, which is usually why it ended: not
  * blank, without color codes, and not a wrapper's note that the command failed, such as pnpm's
@@ -1409,6 +1412,8 @@ export const lastWords = (redact: (text: string) => string) => {
   let last: string | undefined;
   let unhandled: string | undefined;
   let next = false;
+  let error = "an error outside its tests";
+  const strays = new Map<string, string>();
 
   return {
     /** Takes a line as it goes to the log. */
@@ -1418,8 +1423,15 @@ export const lastWords = (redact: (text: string) => string) => {
       if (text !== "" && !wrapperNote.test(text)) {
         last = redact(text).slice(0, 500);
 
-        if (next) unhandled ??= last;
+        if (next) {
+          error = last;
+          unhandled ??= last;
+        }
+
         next = unhandledBanner.test(text);
+        const file = originated.exec(text)?.[1];
+
+        if (file !== undefined) strays.set(file, error);
       }
 
       return line;
@@ -1429,6 +1441,8 @@ export const lastWords = (redact: (text: string) => string) => {
 
       return line === undefined ? {} : { lastLine: line };
     },
+    /** The errors outside its tests that Vitest named a file for, by that file. */
+    strays: (): ReadonlyMap<string, string> => strays,
   };
 };
 
@@ -1573,9 +1587,12 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
                 ? file.slice(workspace.length + 1)
                 : file;
 
+          // A config that ignores such errors lets the command exit with 0.
+          const strays = exitCode === 0 ? [] : Report.strays(results, last.strays());
+
           yield* emit({
             _tag: "Tests",
-            results: results.map((r) => ({
+            results: [...results, ...strays].map((r) => ({
               ...r,
               file: relative(r.file),
               message: r.message ?? null,

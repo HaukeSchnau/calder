@@ -55,6 +55,34 @@ describe("Report", () => {
       ["/w/b.test.ts", "(file)", "failed"],
     ]);
   });
+  it("gives a failed result to a file that an error outside its tests came from", () => {
+    const passed = (file: string) => ({
+      name: file,
+      status: "passed",
+      assertionResults: [{ title: "saves", status: "passed" }],
+    });
+
+    const results = Report.parseVitest(
+      JSON.stringify({
+        testResults: [
+          passed("/w/app/reject.test.ts"),
+          passed("/w/app/reject.test.ts"),
+          passed("/w/app/not-reject.test.ts"),
+          { name: "/w/app/red.test.ts", status: "failed", message: "cannot load" },
+        ],
+      }),
+    );
+
+    const errors = new Map([
+      ["reject.test.ts", "Error: lost"],
+      ["red.test.ts", "Error: red"],
+      ["gone.test.ts", "Error: gone"],
+    ]);
+
+    expect(Report.strays(results, errors)).toMatchObject([
+      { file: "/w/app/reject.test.ts", name: "(file)", status: "failed", message: "Error: lost" },
+    ]);
+  });
   it("tells a file the run ended before from one that failed outside its tests", () => {
     // As Vitest 5.1.2 wrote them.
     const file = (name: string, message: string, ...tests: ReadonlyArray<string>) => ({

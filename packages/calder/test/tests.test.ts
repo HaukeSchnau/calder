@@ -400,6 +400,36 @@ describe("a step's test records", () => {
     }),
   );
 
+  /** A report in which `reject.test.ts` passed its test, with the failed result a worker adds for its stray error. */
+  const stray = (files: Readonly<Record<string, string>>) => [
+    ...report({ ...files, "reject.test.ts": "passed" }),
+    { ...result("(file)", "failed"), file: "reject.test.ts" },
+  ];
+
+  it.live("run a file with an error outside its tests again, alone and beside a failed test", () =>
+    Effect.gen(function* () {
+      const alone = yield* browsers(
+        stray({ "ok.test.ts": "passed" }),
+        report({ "reject.test.ts": "passed" }),
+      );
+
+      expect(alone.ran[1]).toEqual(["reject.test.ts"]);
+      expect(alone.test).toMatchObject({ status: "passed", files: { flaky: 1 } });
+      const red = stray({ "red.test.ts": "failed" });
+
+      const again = yield* browsers(red, stray({ "red.test.ts": "passed" }));
+      expect(again.ran[1]?.toSorted()).toEqual(["red.test.ts", "reject.test.ts"]);
+      expect(again.test?.status).toBe("failed");
+
+      const gone = yield* browsers(
+        red,
+        report({ "red.test.ts": "passed", "reject.test.ts": "passed" }),
+      );
+
+      expect(gone.test).toMatchObject({ status: "passed", files: { flaky: 2 } });
+    }),
+  );
+
   /** A run whose only job exits with 1, with what Vitest 5.1.2 wrote for it. */
   const failedCommand = (
     testResults: ReadonlyArray<unknown>,

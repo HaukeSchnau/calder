@@ -55,6 +55,28 @@ describe("why a task failed", () => {
     ).toBe(`1 failing test, 1 test file didn't finish: ${why}`);
   });
 
+  it("knows the file Vitest names for an error outside its tests, and none once Vitest words it anew", () => {
+    const strays = (origin: string) => {
+      const last = lastWords(Redact.make([]));
+
+      for (const line of [
+        "⎯⎯⎯⎯ Unhandled Rejection ⎯⎯⎯⎯⎯",
+        "Error: the save was lost",
+        `\u001b[31m${origin} "\u001b[1m../app/reject.test.ts\u001b[22m" test file. It doesn't mean the error`,
+      ])
+        last.see(line);
+
+      expect(last.said().lastLine).toBe("Error: the save was lost");
+
+      return [...last.strays()];
+    };
+
+    expect(strays("This error originated in")).toEqual([
+      ["app/reject.test.ts", "Error: the save was lost"],
+    ]);
+    expect(strays("The error came from")).toEqual([]);
+  });
+
   it("keeps a tool's own failure that names an exit code, such as Nix's", () => {
     expect(said(["error: builder for '/nix/store/aaaa-site.drv' failed with exit code 2"])).toBe(
       "exited with 1: error: builder for '/nix/store/aaaa-site.drv' failed with exit code 2",
