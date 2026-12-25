@@ -67,6 +67,23 @@ const left = (runId: string) =>
   });
 
 describe("prune", () => {
+  it.effect(
+    "drops what steps were estimated by once it is past the window, such as a step that is gone",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+
+        for (const [name, at] of [
+          ["gone", 69],
+          ["test", 71],
+        ] as const)
+          yield* sql`insert into executions (project, measure, name, id, finished_at, value)
+          values ('p', 'memory', ${name}, 'p-1', ${at * day}, 1)`;
+        yield* pruned;
+        expect(yield* sql`select name from executions`).toEqual([{ name: "test" }]);
+      }).pipe(Effect.provide(layer)),
+  );
+
   it.live(
     "deletes runs past the window with their steps and tests, and keeps the ones inside it",
     () =>
@@ -194,8 +211,8 @@ describe("prune", () => {
       expect(yield* pruned).toEqual({ deleted: 0, trimmed: 5 });
       statements = 0;
       expect(yield* pruned).toEqual({ deleted: 0, trimmed: 0 });
-      // The one that finds what to prune.
-      expect(statements).toBe(1);
+      // The one that finds what to prune, and the one that drops old executions.
+      expect(statements).toBe(2);
     }).pipe(Effect.provide(counting));
   });
 

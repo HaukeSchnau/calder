@@ -1138,6 +1138,7 @@ export const drive = ({
           ),
         // Once its step reattached it and it ended, as Jobs `reattach` forgets it.
         settled: (id) => Deferred.await(settledOf(id)),
+        released: (id) => Deferred.await(settledOf(id)),
         abandon: (id) =>
           Effect.gen(function* () {
             const job = adopted.find((a) => a.id === id);

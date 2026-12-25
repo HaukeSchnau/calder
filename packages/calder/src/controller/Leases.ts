@@ -345,14 +345,15 @@ export const layer = Layer.effect(Leases)(
     };
 
     // A holder whose worker the restart adopted keeps the lease until that worker ends, and its job what it
-    // deploys; the others are gone.
+    // deploys; the others are gone, or have finished and hold nothing (Jobs `settled`).
     const holders = yield* db(
       sql<
         Saved["holders"][number] & { lease: string | null }
       >`select project, job, run, step, fence, lease from lease_holders`,
     );
 
-    const adopted = holders.filter((h) => jobs.get(h.job) !== undefined);
+    const running = new Set(jobs.adopted().flatMap((a) => (a.finished ? [] : [a.id])));
+    const adopted = holders.filter((h) => running.has(h.job));
 
     for (const h of adopted)
       if (h.lease !== null) jobs.get(h.job)!.lease = JSON.parse(h.lease) as Lease;
