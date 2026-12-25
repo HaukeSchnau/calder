@@ -3530,6 +3530,191 @@ describe("an agent with memory", () => {
       }),
   );
 
+  describe("whose run is cancelled or replaced", () => {
+    /** An agent of 16 GiB with a job of 8 GiB, whose worker stops when told to. */
+    const setup = Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      const agent = yield* connect(agents, { name: "tasks", slots: 6, memory: 16 * GiB });
+
+      const job = (id: string, memory: number, options: Parameters<typeof agents.run>[2] = {}) =>
+        Effect.forkChild(
+          agents.run({ id, token: id }, "aarch64-darwin", { memory: memory * GiB, ...options }),
+        ).pipe(Effect.tap(() => ticks));
+
+      /** The agent answers each stop order, also for a job it never heard of. */
+      const answers = Effect.suspend(() =>
+        Effect.forEach(
+          agent.orders.splice(0).flatMap((o) => (o._tag === "Stop" ? [o.job] : [])),
+          (id) => agents.exited(auth("tasks"), id, 143),
+        ),
+      ).pipe(Effect.andThen(ticks));
+
+      const jobs = Effect.map(agents.reservations, (all) =>
+        all.flatMap((r) => [`${r.slots.taken} slots`, ...r.jobs.map((j) => j.job)]),
+      );
+
+      const started = () => agent.orders.flatMap((o) => (o._tag === "Start" ? [o.job] : []));
+
+      yield* job("busy", 8);
+      expect(started()).toEqual(["busy"]);
+      agent.orders.length = 0;
+
+      return { agents, agent, job, jobs, started, answers };
+    });
+
+    // On 25 Dec each cancelled run left two jobs that held 16 GiB of dev-hauke until its agent connected again.
+    it.effect("leaves nothing of its waiting jobs, and the next run's gets the room", () =>
+      Effect.gen(function* () {
+        const { agents, job, jobs, started } = yield* setup;
+
+        // The first keeps the room the others would fit into.
+        const waiting = [
+          ["static", yield* job("static", 12)],
+          ["browser", yield* job("browser", 7)],
+          ["lint", yield* job("lint", 1)],
+        ] as const;
+
+        const next = yield* job("next", 8);
+
+        // As Jobs ends each: first its stop, and then nothing waits for it any more.
+        for (const [id] of waiting) yield* agents.stop(id);
+
+        for (const [, fiber] of waiting) yield* Fiber.interrupt(fiber);
+        yield* ticks;
+        expect(yield* jobs).toEqual(["2 slots", "busy", "next"]);
+        expect(started()).toEqual(["next"]);
+        yield* Fiber.interrupt(next);
+      }),
+    );
+
+    it.effect("stops one that got its place from another that left before it", () =>
+      Effect.gen(function* () {
+        const { agents, job, jobs, answers } = yield* setup;
+        const first = yield* job("static", 12);
+        const second = yield* job("browser", 7);
+
+        for (const [id, fiber] of [
+          ["static", first],
+          ["browser", second],
+        ] as const) {
+          yield* agents.stop(id);
+          yield* Fiber.interrupt(fiber);
+          yield* ticks;
+        }
+
+        yield* answers;
+        expect(yield* jobs).toEqual(["1 slots", "busy"]);
+      }),
+    );
+
+    it.effect("takes back the place of one that hadn't heard of it yet", () =>
+      Effect.gen(function* () {
+        const { agents, job, jobs, started } = yield* setup;
+        // Its wait is still being written down as it gets the place, as on a busy disk.
+        const slow = yield* job("slow", 12, { onWaiting: () => Effect.never });
+        yield* agents.exited(auth("tasks"), "busy", 0);
+        yield* ticks;
+        expect(yield* jobs).toEqual(["1 slots", "slow"]);
+        const next = yield* job("next", 8);
+        yield* Fiber.interrupt(slow);
+        yield* ticks;
+        expect(yield* jobs).toEqual(["1 slots", "next"]);
+        expect(started()).toEqual(["next"]);
+        yield* Fiber.interrupt(next);
+      }),
+    );
+
+    it.effect("starts none whose place was still being journaled", () =>
+      Effect.gen(function* () {
+        const { agents, job, jobs, started, answers } = yield* setup;
+        const journal = yield* Deferred.make<void>();
+        const placing = yield* job("placing", 4, { placing: () => Deferred.await(journal) });
+        yield* agents.stop("placing");
+        const ends = yield* Effect.forkChild(Fiber.interrupt(placing));
+        yield* ticks;
+        yield* Deferred.succeed(journal, undefined);
+        yield* Fiber.join(ends);
+        yield* ticks;
+        expect(started()).toEqual([]);
+        yield* answers;
+        expect(yield* jobs).toEqual(["1 slots", "busy"]);
+      }),
+    );
+
+    it.effect("loses one whose agent left while its place was being journaled", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const agent = yield* connect(agents, { name: "tasks", slots: 1, memory: 16 * GiB });
+        const journal = yield* Deferred.make<void>();
+
+        const placing = yield* Effect.forkChild(
+          agents.run({ id: "placing", token: "t" }, "aarch64-darwin", {
+            memory: 4 * GiB,
+            placing: () => Deferred.await(journal),
+          }),
+        );
+
+        yield* ticks;
+        yield* Fiber.interrupt(agent.fiber);
+        yield* Deferred.succeed(journal, undefined);
+        yield* later("10 seconds");
+        const back = yield* connect(agents, { name: "tasks", slots: 1, memory: 16 * GiB });
+        expect(yield* Fiber.join(placing)).toBe(-1);
+        expect((yield* agents.reservations).map((r) => r.slots.taken)).toEqual([0]);
+
+        const next = yield* Effect.forkChild(
+          agents.run({ id: "next", token: "t" }, "aarch64-darwin", { memory: 16 * GiB }),
+        );
+
+        yield* ticks;
+        expect(back.orders.map((o) => o._tag)).toEqual(["Start"]);
+        yield* Fiber.interrupt(next);
+      }),
+    );
+
+    // Giving a place back hands places out again, here in the middle of handing them out.
+    it.effect("keeps every other job in the queue when one's place can't be journaled", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const codes: Array<string> = [];
+
+        const job = (
+          id: string,
+          platform: string,
+          options: Parameters<typeof agents.run>[2] = {},
+        ) =>
+          Effect.forkChild(
+            agents
+              .run({ id, token: id }, platform, options)
+              .pipe(Effect.tap((code) => Effect.sync(() => codes.push(`${id} ${code}`)))),
+          ).pipe(Effect.tap(() => ticks));
+
+        yield* job("unwritten", "aarch64-darwin", {
+          placing: () => Effect.die(new Error("the disk is full")),
+        });
+        yield* job("second", "aarch64-darwin");
+        yield* job("for another agent", "x86_64-linux");
+        const mac = yield* connect(agents, { slots: 2 });
+        expect(codes).toEqual(["unwritten -1"]);
+        expect(mac.orders.map((o) => (o._tag === "Start" ? o.job : ""))).toEqual(["second"]);
+        const linux = yield* connect(agents, { name: "linux", platform: "x86_64-linux" });
+        expect(linux.orders.map((o) => (o._tag === "Start" ? o.job : ""))).toEqual([
+          "for another agent",
+        ]);
+      }),
+    );
+
+    it.effect("ends the wait of a job stopped by itself", () =>
+      Effect.gen(function* () {
+        const { agents, job, jobs } = yield* setup;
+        const waiting = yield* job("static", 12);
+        yield* agents.stop("static");
+        expect(yield* Fiber.join(waiting)).toBe(-2);
+        expect(yield* jobs).toEqual(["1 slots", "busy"]);
+      }),
+    );
+  });
+
   it.effect("a waiting job keeps room on one agent that holds it, not on every one", () =>
     Effect.gen(function* () {
       const agents = Agents.make("key", 1);
