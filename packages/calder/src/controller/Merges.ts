@@ -303,7 +303,10 @@ export const layer = Layer.effect(Merges)(
 
         if (typeof merged === "object") return yield* fail(merged.refused);
 
-        return merged ? yield* landed(row, repo, pull) : null;
+        if (merged) return yield* landed(row, repo, pull);
+
+        // Not yet: an update keeps its base, or the others would merge first and make it stale.
+        return row.status === "updating" ? { holds, run: run?.id ?? null } : null;
       });
 
     /**
