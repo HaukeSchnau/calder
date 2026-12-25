@@ -1,7 +1,7 @@
 import * as BunChildProcessSpawner from "@effect/platform-bun/BunChildProcessSpawner";
 import * as BunFileSystem from "@effect/platform-bun/BunFileSystem";
 import * as BunPath from "@effect/platform-bun/BunPath";
-import { cmd, Event, Task } from "@calder-ci/core";
+import { cmd, Event, Flake, Task } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -18,9 +18,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { onTestFinished } from "vite-plus/test";
 import type { Job as JobSpec, JobEvent } from "#/Protocol.ts";
 import { Job } from "#/worker/Client.ts";
 import * as Steps from "#/worker/Steps.ts";
+
+const flake = Flake.make({ devShells: ["ci"] });
 
 const processes = BunChildProcessSpawner.layer.pipe(
   Layer.provide([BunFileSystem.layer, BunPath.layer]),
@@ -80,6 +83,8 @@ const job = (
   script: string,
   failingLog = false,
   remote = false,
+  /** The derivation of the dev shell it enters, of the plan's. */
+  shell?: string,
 ) =>
   Effect.gen(function* () {
     const logs: Array<string> = [];
@@ -104,7 +109,9 @@ const job = (
         event: Event.push("main"),
         trust: "trusted",
         flake: "",
+        system: "x86_64-linux",
       },
+      ...(shell === undefined ? {} : { shells: { "devShells.x86_64-linux.ci": shell } }),
       workspace: slot,
       deps: "key",
       secrets: {},
@@ -114,7 +121,10 @@ const job = (
 
     const result = yield* Steps.task(
       spec,
-      Task.make("t", { run: cmd`bash -c ${script}` }),
+      Task.make("t", {
+        run: cmd`bash -c ${script}`,
+        ...(shell === undefined ? {} : { shell: flake.devShells.ci }),
+      }),
       {},
     ).pipe(Effect.provideService(Job, self), Effect.provide(processes));
 
@@ -155,6 +165,33 @@ describe("a slot between jobs", { timeout: 30_000 }, () => {
         const second = yield* job(repo, slot, "test -f deps/installed");
         expect(second.result._tag).toBe("Passed");
       }),
+  );
+
+  it.live("on an agent is set up again once the dev shell the agent enters changed", () =>
+    Effect.gen(function* () {
+      // Enters no shell: runs what follows `--command`.
+      const bin = mkdtempSync(join(tmpdir(), "calder-tidy-bin-"));
+      const enter = `#!/usr/bin/env bash\n[ "$1" = develop ] || exit 1; while [ "$1" != --command ]; do shift; done; shift; exec "$@"\n`;
+      writeFileSync(join(bin, "nix"), enter, { mode: 0o755 });
+      const path = process.env.PATH;
+      process.env.PATH = `${bin}:${path}`;
+      onTestFinished(() => void (process.env.PATH = path));
+
+      const repo = repository();
+      const slot = join(mkdtempSync(join(tmpdir(), "calder-tidy-slot-")), "slot-0");
+
+      // The job's key stays: it names the shell of the controller's system.
+      const setUp = (shell: string) =>
+        Effect.map(job(repo, slot, "test -f deps/installed", false, true, shell), (done) => {
+          expect(done.result._tag).toBe("Passed");
+
+          return done.logs.some((line) => line.startsWith("set up in"));
+        });
+
+      expect(yield* setUp("/nix/store/a-shell.drv")).toBe(true);
+      expect(yield* setUp("/nix/store/a-shell.drv")).toBe(false);
+      expect(yield* setUp("/nix/store/b-shell.drv")).toBe(true);
+    }),
   );
 
   it.live("fetches the next job's revision in a slot where a killed git left its locks", () =>

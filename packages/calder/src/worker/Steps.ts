@@ -42,6 +42,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import * as Exec from "#/Exec.ts";
+import { sha256 } from "#/Keys.ts";
 import * as Publish from "#/Publish.ts";
 import { fetchWithin, only } from "#/StorePaths.ts";
 import { nixSettings, nixVersion } from "#/NixSettings.ts";
@@ -1025,13 +1026,15 @@ export const inShell = (
     if (drv !== undefined && existsSync(drv)) {
       const nixpkgs = yield* lockedNixpkgs(workspace);
 
-      return [
-        "nix",
-        "develop",
-        `${drv}^*`,
-        ...(nixpkgs === undefined ? [] : ["--override-flake", "nixpkgs", nixpkgs]),
-        ...rooted,
-      ];
+      // Nothing roots the derivation on an agent, so a garbage collection may have taken it meanwhile.
+      if (existsSync(drv))
+        return [
+          "nix",
+          "develop",
+          `${drv}^*`,
+          ...(nixpkgs === undefined ? [] : ["--override-flake", "nixpkgs", nixpkgs]),
+          ...rooted,
+        ];
     }
 
     // An agent's workspace is a shallow checkout, which Nix only takes when told so.
@@ -1081,13 +1084,25 @@ const prepare = (
     const { log, redact, remote } = yield* Job;
 
     if (job.workspace === null) return yield* Effect.die(new Error(`${name} needs a workspace`));
+    const shell = setup === undefined ? legacyShell : setup.shell;
+
+    // The derivation of the shell that sets the slot up. A job that may run on another Linux system has a key
+    // that names the controller's system's, and on an agent it enters the agent's.
+    const entered =
+      remote === null || shell === undefined
+        ? undefined
+        : job.shells?.[Flake.attrPath(shell, job.run.system)];
+
+    const deps =
+      job.deps === null || entered === undefined ? job.deps : sha256([job.deps, entered]);
+
     const opened = Date.now();
 
     const slot = yield* Workspace.open(
       isAbsolute(job.workspace) || remote === null
         ? job.workspace
         : join(remote.workspaces, job.workspace),
-      job.deps,
+      deps,
     );
 
     if (slot.restored)
@@ -1138,7 +1153,7 @@ const prepare = (
         yield* inShell(
           job,
           workspace,
-          setup === undefined ? legacyShell : setup.shell,
+          shell,
           ["bash", "-c", script, "calder-setup", ...command],
           profile,
         ),
@@ -1161,7 +1176,7 @@ const prepare = (
       );
     }
 
-    if (slot.fresh && job.deps !== null) yield* remember(slot, job.deps);
+    if (slot.fresh && deps !== null) yield* remember(slot, deps);
 
     return {
       _tag: "Ready",
