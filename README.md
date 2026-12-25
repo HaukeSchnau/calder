@@ -249,6 +249,8 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   looks at the head once more. Publishing signs what this host's store holds, so a path the step reused from
   the binary cache, such as one this store lost to its nightly collection, comes back from there first and
   stays until the run ends; one neither has fails the step, saying so. A promotion's release does the same.
+  When only other hosts read the path, as a task's on an agent or a release this host doesn't run, the
+  controller pins the one the binary cache has and fetches nothing.
   A task on the controller's host that reads artifacts without holding the lease, such as `Alchemy.plan`'s,
   fetches the ones this store lost before its command runs, giving up after 30 minutes. Once the same step of a
   newer run held the lease, an older run's step is skipped instead of running; another step of a newer run,

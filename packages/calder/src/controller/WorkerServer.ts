@@ -372,9 +372,26 @@ export const handlers = WorkerRpcs.toLayer(
               ? Cache.pinName(`${project}-${active.spec.step}-${artifact}`)
               : undefined;
 
-          // What an agent built is in the binary cache and was never here: without a pin to set, there is
-          // nothing to publish, and fetching it into this store first would only copy it back.
-          if (pin === undefined && !existsSync(path) && (yield* cache.has(path))) return;
+          // Whether this host reads the path too: a task here does as its command runs, and so does a promotion's
+          // deploy to this host.
+          const here = task
+            ? !active.remote
+            : (system ?? config.system) === config.system &&
+              lease.targets!.some((target) => Fleet.hostOf(target) === config.host);
+
+          // What another host built is in the binary cache and was never here, or this store collected it. Fetching
+          // it would only copy it back, so the cache keeps it as the release, and nothing more.
+          if ((pin === undefined || !here) && !existsSync(path) && (yield* cache.has(path))) {
+            if (pin !== undefined)
+              yield* cache.pin(pin, path).pipe(
+                Effect.mapError(
+                  (e) => new Error(`keeping ${path} in the binary cache failed: ${e.reason}`),
+                ),
+                Effect.orDie,
+              );
+
+            return;
+          }
 
           // Publishing signs what this store holds. A build reused from the binary cache, such as one this store
           // lost to its nightly collection, comes back from there first and stays until the run ends. The job holds
