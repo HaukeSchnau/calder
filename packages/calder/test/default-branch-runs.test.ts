@@ -220,6 +220,7 @@ const mac: AgentUsage = {
   running: 0,
   connected: true,
   graced: false,
+  switching: false,
   build: "b",
   compatibility,
   current: true,

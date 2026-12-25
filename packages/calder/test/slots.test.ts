@@ -441,7 +441,7 @@ describe("Slots", () => {
     "gives no slot to a claim an agent elsewhere may take, which holds no other work back",
     () =>
       Effect.gen(function* () {
-        const slots = Slots.make({ capacity: 3 });
+        const slots = Slots.make({ capacity: 4 });
         const { order, hold, job } = yield* harness(slots);
         let elsewhere = true;
 
@@ -462,15 +462,17 @@ describe("Slots", () => {
         yield* job("check", { project: "t3code", expected: 0, run: 1, background: true });
         yield* Effect.yieldNow;
         expect(order).toEqual(["check"]);
-        // Critical work takes its slot whatever an agent elsewhere may take.
-        yield* job("smoke", { project: "t3code", expected: 0, run: 2, critical: true, spill });
+        // Critical work that waits for no agent takes its slot, and a long critical task waits like the others.
+        yield* job("e2e", { project: "t3code", expected: 0, run: 3, critical: true, spill });
+        const now = { ...spill, elsewhere: () => false };
+        yield* job("smoke", { project: "t3code", expected: 0, run: 2, critical: true, spill: now });
         yield* Effect.yieldNow;
         expect(order).toEqual(["check", "smoke"]);
         // Once no agent elsewhere may take it, it takes a free slot.
         elsewhere = false;
         slots.poke();
         yield* Effect.yieldNow;
-        expect(order).toEqual(["check", "smoke", "test"]);
+        expect(order).toEqual(["check", "smoke", "e2e", "test"]);
         yield* Deferred.succeed(hold, undefined);
       }),
   );

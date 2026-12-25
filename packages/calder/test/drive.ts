@@ -133,6 +133,8 @@ export interface Drive {
   readonly placed?: (step: string, job: Extract<Job, { _tag: "Step" }>) => boolean;
   /** What a step's job asks for its place in the agents' queue, as it asks. */
   readonly ranked?: (rank: Partial<Slots.Rank>) => void;
+  /** An agents' job that `placed` leaves waits until its placement takes it back, for good if it never does. */
+  readonly queues?: boolean;
   /** What happens as a step's job got its slot, before its worker starts, such as reading the step's row. */
   readonly before?: (step: string) => Effect.Effect<void, unknown, SqlClient.SqlClient>;
   /** Keeps reading the steps after the run ended until this holds, for work the run doesn't wait for. */
@@ -340,6 +342,7 @@ export const drive = ({
   plans = () => Effect.undefined,
   placed = () => true,
   ranked = () => {},
+  queues = false,
   before = () => Effect.void,
   settled = () => true,
   event = { _tag: "Push", branch: "main" },
@@ -467,6 +470,8 @@ export const drive = ({
     const applied: Array<ApplyJob> = [];
     /** The lines the hosts' reconcilers wrote into promotions' steps' logs, as `<run> <step>: <text>`. */
     const logs: Array<string> = [];
+    /** What the steps' own logs say. */
+    const lines: Array<string> = [];
     /** Every command Calder ran, with its arguments. */
     const commands: Array<ReadonlyArray<string>> = [];
 
@@ -729,6 +734,7 @@ export const drive = ({
                   running: 0,
                   connected: true,
                   graced: false,
+                  switching: false,
                   build: "b",
                   compatibility,
                   current: true,
@@ -921,7 +927,7 @@ export const drive = ({
       }),
       Layer.succeed(Telemetry)({
         exportSpan: () => Effect.void,
-        log: () => Effect.void,
+        log: (record) => Effect.sync(() => void lines.push(record.text)),
         gauge: () => Effect.void,
         histogram: () => Effect.void,
         span: (_parent, _name, _attributes, effect) => effect,
@@ -1113,6 +1119,16 @@ export const drive = ({
               if (row !== undefined) yield* tookLease(job.run, Rows.spec(row)).pipe(Effect.orDie);
             }
 
+            if (queues && job._tag === "Step" && options.agent === true && !placed(job.step, job)) {
+              yield* options.withdraw ?? Effect.never;
+
+              return {
+                result: { _tag: "Lost", message: "no agent had a free slot" },
+                usage: { cpuSeconds: null, memoryPeakBytes: null },
+                id: `job-${jobs.length}`,
+              };
+            }
+
             if (job._tag === "Step") yield* work(job.step, options.onEvent, options.gate, job);
 
             return {
@@ -1231,6 +1247,7 @@ export const drive = ({
       jobs,
       applied,
       logs,
+      lines,
       handed,
       statuses,
       history,

@@ -402,10 +402,10 @@ export const make = (options: {
   };
 
   /**
-   * Whether the claim waits for an agent elsewhere, not for a slot here (`Claim.spill.elsewhere`). Critical
-   * work, such as a step a preview waits for, takes its slot or the lane here.
+   * Whether the claim waits for an agent elsewhere, not for a slot here (`Claim.spill.elsewhere`). Runs `place`
+   * has critical work, such as a step a preview waits for, do so only when it takes long.
    */
-  const away = (c: Claim) => c.critical !== true && c.spill?.elsewhere?.() === true;
+  const away = (c: Claim) => c.spill?.elsewhere?.() === true;
 
   /** Whether the claim is background work that nothing else waits for yet. */
   const yields = (c: Claim) =>
