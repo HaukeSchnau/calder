@@ -75,7 +75,7 @@
         // import ./nix/modules/checks.nix {
           inherit pkgs;
           inherit (nixpkgs) lib;
-          inherit (self.nixosModules) controller;
+          inherit (self.nixosModules) agent controller;
         }
       );
     };

@@ -174,10 +174,21 @@ let
     [[ -n $calder && -x $calder/bin/calder ]] || calder=${cfg.package}
     CALDER_PACKAGE=$calder exec "$calder/bin/calder" worker "$1"
   '';
+  projectState =
+    pool:
+    import ./project-state.nix {
+      inherit pkgs pool;
+      projectFile = "${runtimeDir}/jobs/%i.project";
+      projects = "${stateDir}/projects";
+      links = "/run/calder-projects";
+      home = "${stateDir}/home/${pool}";
+      workspaces = "${stateDir}/workspaces/${pool}";
+    };
   # A pool's unit, capped or uncapped. With `headroom` the controller starts the uncapped one (Jobs.ts
   # `templateOf`); an older one, which runs until it restarts onto this build, the capped one.
   workerUnit = pool: uncapped: {
     description = "Calder ${pool} worker %i";
+    inherit ((projectState pool).unit) requires after;
     # A host switch must not stop running jobs; new jobs pick up the new template.
     restartIfChanged = false;
     stopIfChanged = false;
@@ -193,10 +204,9 @@ let
         inherit pkgs pool;
         limits = !uncapped;
         slice = "${jobsSlice}.slice";
-        writable = [
-          "${stateDir}/workspaces/${pool}"
-          "${stateDir}/home/${pool}"
-        ];
+        state = projectState pool;
+        private = "${runtimeDir}/jobs";
+        own = "${runtimeDir}/jobs/%i.token";
       }
       // {
         Type = "exec";
@@ -209,9 +219,6 @@ let
           + lib.optionalString cfg.retention.enable "${pkgs.util-linux}/bin/flock --shared --no-fork /run/lock/calder-workspaces.lock "
           + "${worker} %i";
         WorkingDirectory = "${stateDir}/home/${pool}";
-        # Only the job's own token: its pool's group may read those of the pool's other jobs.
-        TemporaryFileSystem = "${runtimeDir}/jobs:ro";
-        BindReadOnlyPaths = "${runtimeDir}/jobs/%i.token";
       };
   };
 
@@ -749,6 +756,9 @@ in
     }
     // lib.listToAttrs (
       map (pool: lib.nameValuePair "calder-job-${pool}@" (workerUnit pool false)) pools
+    )
+    // lib.listToAttrs (
+      map (pool: lib.nameValuePair "calder-project-${pool}@" (projectState pool).prepare) pools
     )
     # Also without `headroom`: a controller started with it keeps starting these until it restarts.
     // lib.listToAttrs (

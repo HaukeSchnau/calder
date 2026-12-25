@@ -1,9 +1,10 @@
 # Unit tests for the modules' Python helpers, plain Python on any system, a VM that switches
-# through calder-switch (switch.nix) as an agent does, and one whose controller (controller.nix)
-# runs two jobs of a pool.
+# through calder-switch (switch.nix) as an agent does, and two whose controller (controller.nix) and agent
+# (agent.nix) run jobs of two projects in a pool.
 {
   lib,
   pkgs,
+  agent,
   controller,
 }:
 # x86_64-linux only, on a builder with KVM (.calder/ci.ts).
@@ -80,7 +81,8 @@ lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
   };
 
   # A job's unit reads its own token and no other job's of its pool, whose user may read them all,
-  # neither in the jobs' directory nor through the other job's processes. A pull request's unit has a
+  # neither in the jobs' directory nor through the other job's processes. It finds its project's home and
+  # workspaces, where an earlier job of the project left files, and no other project's. A pull request's unit has a
   # link that is up beside loopback, so a browser in it reports online, and still no route out.
   calder-job-sandbox = pkgs.testers.runNixOSTest {
     name = "calder-job-sandbox";
@@ -94,8 +96,23 @@ lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
         # Calder's place, so the test runs again only when the modules change.
         package =
           pkgs.writeShellScriptBin "calder" ''
+            workspaces=/var/lib/calder/workspaces/pr
+            echo "$2" >>"$HOME/jobs"
+            echo "$2" >>"$workspaces/jobs"
+            echo "$2" >/dev/shm/left
+            ${pkgs.util-linux}/bin/ipcmk -M 4096
             [[ $2 == other ]] && exec sleep infinity
             {
+              echo "home $HOME" $(ls "$HOME")
+              echo "workspaces" $(ls "$workspaces")
+              echo "homes" $(ls /var/lib/calder/home) "all" $(ls /var/lib/calder/workspaces)
+              echo "projects" $(ls /var/lib/calder/projects)
+              for root in "" /proc/[0-9]*/root; do
+                ls $root/var/lib/calder/projects/pr/ebb 2>/dev/null && echo "through '$root'"
+              done
+              touch /var/lib/calder/home/x 2>/dev/null && echo "wrote beside the home"
+              echo "links" $(ls /run/calder-projects 2>&1)
+              echo "shared memory" $(ls /dev/shm) $(${pkgs.util-linux}/bin/ipcs -m | grep -c 0x)
               ${pkgs.iproute2}/bin/ip -o link show up | sed 's/^/up /'
               ${pkgs.iproute2}/bin/ip route get 1.1.1.1 || echo "no route to 1.1.1.1"
               ${pkgs.iproute2}/bin/ip route get 2606:4700::1111 || echo "no route to 2606:4700::1111"
@@ -144,14 +161,37 @@ lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
       machine.succeed("install -d -m 0750 -o calder -g calder-workers /run/calder /run/calder/jobs")
       for job in ["own", "other"]:
           machine.succeed(f"echo token-{job} > /run/calder/jobs/{job}.token")
+          machine.succeed(f"echo -n {'ebb' if job == 'other' else 'app'} > /run/calder/jobs/{job}.project")
           machine.succeed(f"chown calder:calder-pr /run/calder/jobs/{job}.token")
           machine.succeed(f"chmod 0640 /run/calder/jobs/{job}.token")
 
       machine.succeed("systemctl start calder-job-pr@other.service")
       # The probe's last read fails, and so does its unit.
       machine.execute("systemctl start --wait calder-job-pr@own.service")
-      probe = machine.succeed("cat /var/lib/calder/home/pr/probe")
+      probe = machine.succeed("cat /var/lib/calder/projects/pr/app/home/probe")
       print(probe)
+      state = "/var/lib/calder/projects/pr"
+      assert "home /var/lib/calder/home/pr jobs probe\n" in probe, "the job's home isn't its project's"
+      assert "workspaces jobs\n" in probe, "the job's workspaces aren't its project's"
+      assert "homes pr all pr\n" in probe, "the job sees other pools' homes or workspaces"
+      assert "projects\n" in probe and "through" not in probe, "the job sees the projects' state"
+      assert "wrote beside" not in probe, "the job may write beside its home"
+      assert "links" in probe and "links other" not in probe, "the job sees which projects' jobs run"
+      assert "shared memory left 1\n" in probe, "the job sees another job's shared memory"
+      for directory in ["home", "workspaces"]:
+          machine.succeed(f"grep -qx own {state}/app/{directory}/jobs", f"grep -qx other {state}/ebb/{directory}/jobs")
+          machine.fail(f"grep -q other {state}/app/{directory}/jobs")
+      machine.succeed("test ! -e /run/calder-projects/own")
+
+      # The project's next job finds what the last one left. One whose controller names no project gets the
+      # pool's, and one with a name that leads elsewhere doesn't start.
+      machine.succeed("echo -n app > /run/calder/jobs/next.project", "touch /run/calder/jobs/{next,old,bad}.token")
+      machine.succeed("echo -n ../ebb > /run/calder/jobs/bad.project")
+      for job in ["next", "old", "bad"]:
+          machine.execute(f"systemctl start --wait calder-job-pr@{job}.service")
+      machine.succeed(f"test $(grep -cxE 'own|next' {state}/app/home/jobs) = 2")
+      machine.succeed("grep -qx old /var/lib/calder/home/pr/jobs")
+      machine.fail("grep -rqx bad /var/lib/calder")
       assert "own token-own" in probe, "the job didn't read its own token"
       assert "listed /run/calder/jobs/own.token\n" in probe, "the job sees other jobs' tokens"
       assert "token-other" not in probe, "the job read another job's token"
@@ -160,6 +200,101 @@ lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
       for address in ["1.1.1.1", "2606:4700::1111"]:
           assert f"no route to {address}" in probe, f"a pull request's job has a route to {address}"
     '';
+  };
+
+  # On an agent's host a job's unit also has its project's home and workspaces alone, and so has the
+  # retention that works through them: a git repository whose hook runs there, or a link in place of a
+  # directory that retention moves, reaches no other project.
+  calder-agent-sandbox = pkgs.testers.runNixOSTest {
+    name = "calder-agent-sandbox";
+    nodes.machine =
+      { config, ... }:
+      {
+        imports = [ agent ];
+        services.calder.agent = {
+          enable = true;
+          package = pkgs.writeShellScriptBin "calder" ''
+            [[ $1 == worker ]] || exec sleep infinity
+            echo "$2" >>"$HOME/jobs"
+            mkdir -p "$CALDER_WORKSPACES/pr"
+            find /var/lib/calder-jobs -mindepth 1 -maxdepth 3 >"$HOME/probe"
+          '';
+          name = "machine";
+          url = "http://localhost:1";
+          agentsUrl = "http://localhost:1/agents.json";
+          tokenFile = "/dev/null";
+          slots = 1;
+        };
+        networking.firewall.enable = true;
+        environment.systemPackages = [ pkgs.git ];
+        virtualisation.diskSize = 2048;
+        systemd.services.${config.services.calder.agent.service}.wantedBy = lib.mkForce [ ];
+        systemd.timers.calder-jobs-retention.wantedBy = lib.mkForce [ ];
+      };
+
+    testScript =
+      { nodes, ... }:
+      let
+        cfg = nodes.machine.services.calder.agent;
+      in
+      ''
+        machine.wait_for_unit("multi-user.target")
+        machine.succeed("install -d /var/lib/${cfg.service} && ln -sfn ${cfg.package} /var/lib/${cfg.service}/calder")
+        for job, project in [("a1", "app"), ("e1", "ebb")]:
+            directory = f"/run/${cfg.service}/jobs/{job}"
+            machine.succeed(
+                f"install -d -m 0750 -g calder-pr {directory}",
+                f"echo token > {directory}/token",
+                f"echo -n {project} > {directory}/project",
+                f"systemctl start --wait calder-job-pr@{job}.service",
+            )
+        state = "/var/lib/calder-jobs/projects/pr"
+        for project, job in [("app", "a1"), ("ebb", "e1")]:
+            machine.succeed(f"grep -qx {job} {state}/{project}/home/jobs")
+        machine.fail(f"grep /projects/ {state}/app/home/probe")
+
+        # What a job of app could leave for its retention, and what ebb must not lose or give away.
+        # Both homes were emptied lately, so this run leaves them.
+        machine.succeed(
+            f"echo secret > {state}/ebb/home/kept",
+            f"touch {state}/ebb/home/.calder-retention {state}/app/home/.calder-retention",
+            f"chown -R calder-pr:calder-pr {state}/ebb/home {state}/app/home",
+        )
+        slot = f"{state}/app/workspaces/pr/app/slot-0"
+        hook = f"{slot}/src/.git/hooks/reference-transaction"
+        git = f"git -c safe.directory=* -c user.name=a -c user.email=a@a -C {slot}/src"
+        machine.succeed(
+            f"mkdir -p {slot}/src {slot}/cache",
+            f"git init -q {slot}/src",
+            f"{git} commit -q --allow-empty -m one && {git} commit -q --allow-empty -m two",
+            f"head -c 540M /dev/urandom > {slot}/src/.git/objects/large",
+            f"printf '#!/bin/sh\\n{{ ls /var/lib/calder-jobs/projects {state}/ebb/home; ls /proc | grep -c \"^[0-9]\"; cat /proc/[0-9]*/root{state}/ebb/home/kept; }} >/var/lib/calder-jobs/home/pr/hook 2>&1\\n' > {hook}",
+            f"chmod +x {hook}",
+            f"ln -s {state}/ebb/home {state}/app/workspaces/.derivations",
+            f"chown -hR calder-pr:calder-pr {state}/app/workspaces",
+        )
+        # A job of ebb runs meanwhile, whose files its pool's user reads through its process.
+        machine.succeed(f"systemd-run --unit busy --uid calder-pr -p BindPaths={state}/ebb/home sleep infinity")
+        # A project's name may begin with a dot.
+        machine.succeed(f"install -d -o calder-pr -g calder-pr {state}/.github/home {state}/.github/workspaces")
+        # A job uses the project busy, which waits without holding up the others.
+        machine.succeed(f"install -d -o calder-pr -g calder-pr {state}/busy/home {state}/busy/workspaces")
+        machine.succeed(f"systemd-run --unit uses flock --shared {state}/busy/workspaces $(command -v sleep) infinity")
+        machine.wait_until_fails(f"flock --nonblock {state}/busy/workspaces true", timeout=10)
+        machine.succeed("systemctl start calder-jobs-retention.service")
+        assert machine.succeed("systemctl show -P ActiveState calder-jobs-retention-pr@busy.service").strip() == "activating"
+        machine.succeed("systemctl stop uses.service")
+        machine.wait_until_succeeds("journalctl -u calder-jobs-retention-pr@busy.service | grep 'since the run started'", timeout=20)
+        for project in ["app", "ebb", ".github"]:
+            machine.succeed(f"journalctl -u calder-jobs-retention-pr@{project}.service | grep 'since the run started'")
+        print(machine.succeed("journalctl -o cat -u 'calder-jobs-retention*'"))
+        machine.succeed("journalctl -u calder-jobs-retention-pr@app.service | grep 'compacted the git of pr/app/slot-0'")
+        found = machine.succeed(f"cat {state}/app/home/hook")
+        print(found)
+        # The hook ran, and found neither the directory nor a process that has it.
+        assert "/projects': No such file" in found and "secret" not in found, "retention of app read ebb's home"
+        machine.succeed(f"grep -qx secret {state}/ebb/home/kept")
+      '';
   };
 }
 // {

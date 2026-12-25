@@ -3,17 +3,17 @@
 Calder's flake exports what runs Calder on a host. Your own settings, such as addresses, secrets'
 files, slot counts and ids, go in the modules' options; nothing in them names a particular fleet.
 
-| Output                       | Option                        | Runs                                                                                                                                                                                                                     |
-| ---------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `nixosModules.controller`    | `services.calder.controller`  | The controller (`calder.service`), its worker template units `calder-job-<pool>@`, their users, polkit rule and state under `/var/lib/calder`; with `retention.enable`, the daily workspace retention                    |
-| `nixosModules.agent`         | `services.calder.agent`       | An agent (`calder agent --units`) that starts each job in this host's `calder-job-<pool>@` unit, sandboxed like the controller's, with a daily retention per pool, and with `deploys` switches this host for Deploy.host |
-| `nixosModules.switch`        | `services.calder.switch`      | `calder-switch <system>`, which a deploying agent passes as `--switch`; the agent module imports it                                                                                                                      |
-| `nixosModules.rollbackDrill` |                               | A unit that fails, for a drill system whose deploy must go back                                                                                                                                                          |
-| `darwinModules.deployAgent`  | `services.calder.deployAgent` | An agent that only deploys this Mac, in the primary user's launchd domain                                                                                                                                                |
-| `darwinModules.switch`       | `services.calder.switch`      | The Mac's `calder-switch`: a root launchd daemon takes the system from a queue only `user` may write                                                                                                                     |
-| `darwinModules.linuxVm`      | `services.calder.linuxVm`     | An aarch64-linux NixOS guest whose agent takes the controller's Linux jobs while the Mac has room (linux-vm-governor.py)                                                                                                 |
-| `lib.agentFollow`            |                               | `calder-agent-follow`, which starts an agent on the controller's Calder (below)                                                                                                                                          |
-| `lib.alerts`                 |                               | vmalert rule groups: `logs` for VictoriaLogs, `metrics` for the controller's gauges                                                                                                                                      |
+| Output                       | Option                        | Runs                                                                                                                                                                                                                          |
+| ---------------------------- | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `nixosModules.controller`    | `services.calder.controller`  | The controller (`calder.service`), its worker template units `calder-job-<pool>@`, their users, polkit rule and state under `/var/lib/calder`; with `retention.enable`, the daily workspace retention                         |
+| `nixosModules.agent`         | `services.calder.agent`       | An agent (`calder agent --units`) that starts each job in this host's `calder-job-<pool>@` unit, sandboxed like the controller's, with an hourly retention per project, and with `deploys` switches this host for Deploy.host |
+| `nixosModules.switch`        | `services.calder.switch`      | `calder-switch <system>`, which a deploying agent passes as `--switch`; the agent module imports it                                                                                                                           |
+| `nixosModules.rollbackDrill` |                               | A unit that fails, for a drill system whose deploy must go back                                                                                                                                                               |
+| `darwinModules.deployAgent`  | `services.calder.deployAgent` | An agent that only deploys this Mac, in the primary user's launchd domain                                                                                                                                                     |
+| `darwinModules.switch`       | `services.calder.switch`      | The Mac's `calder-switch`: a root launchd daemon takes the system from a queue only `user` may write                                                                                                                          |
+| `darwinModules.linuxVm`      | `services.calder.linuxVm`     | An aarch64-linux NixOS guest whose agent takes the controller's Linux jobs while the Mac has room (linux-vm-governor.py)                                                                                                      |
+| `lib.agentFollow`            |                               | `calder-agent-follow`, which starts an agent on the controller's Calder (below)                                                                                                                                               |
+| `lib.alerts`                 |                               | vmalert rule groups: `logs` for VictoriaLogs, `metrics` for the controller's gauges                                                                                                                                           |
 
 ## Controller
 
@@ -37,7 +37,6 @@ reach on any address over HTTPS, through an agent's proxy only (Task `reach`).
     gitea = { url = "https://git.example.org"; tokenFile = "/run/secrets/gitea-token"; webhookSecretFile = "/run/secrets/webhook"; };
     promotionTokenFile = "/run/secrets/promotion-token";
     agentKeyFile = "/run/secrets/agent-key";
-    operator.tokenFile = "/run/secrets/operator-token";
     owners = [ "alice" ];
     cache.url = "https://cache.example.org";
     slots = { plans = 2; builds = 2; tasks = 2; actions = 4; };
@@ -58,6 +57,13 @@ groups' ids, so the state keeps its owners on a new system.
 `audit` carry. Put the same token into `~/.config/calder/token` of the users who run them, readable by
 them alone. `operator.calls = "log"` only writes a line per call without it, which starts with
 `operator call`.
+
+Each pool keeps a home and workspaces for each project, in `projects/<pool>/<project>/` of the state
+directory, on agents of `/var/lib/calder-jobs`. A job's unit has its project's two at the paths of the
+pool's own, `home/<pool>` and `workspaces/<pool>`, and sees no other project's (project-state.nix). Its shared
+memory is its own too. A project's first job on a host starts with empty caches. `home/<pool>` and
+`workspaces/<pool>` themselves serve jobs of a controller or an agent from before this, until it restarts. Nothing
+cleans them up on an agent's host any more, so delete what is in them once every job there started after it.
 
 Workers take a shared lease (`flock --shared /run/lock/calder-workspaces.lock`) while retention is
 on. Retention removes generated slots and dependency snapshots unused for seven days, by their
@@ -91,14 +97,15 @@ it skips new builds while `/nix/store` has fewer free bytes than that, leaving r
 jobs, evaluations and deploys unaffected until space returns. With `reservedBuildMinFree` set lower than
 `buildMinFree`, controller Nix builds that hold a reservation on the host still run down to that floor.
 
-Its retention (`retention`, on by default) runs hourly for each pool as the pool's user, at an instant
-no job of the pool runs: each job holds a shared lock on its pool's workspaces
-(`flock --shared /var/lib/calder-jobs/workspaces/<pool>`) and retention takes it alone, so a job that
-starts meanwhile waits for it, and it skips while a process of the pool runs without the lock. It
+Its retention (`retention`, on by default) runs hourly for each project in each pool, as the pool's user in a unit
+that sees the project's home and workspaces alone (`calder-jobs-retention-<pool>@<project>`), at an instant no job
+of the project runs: each job holds a shared lock on its project's workspaces and retention takes it alone, so a
+job that starts meanwhile waits for it. It takes one project after the other, and those in use wait up to 12 hours
+for such an instant without holding up the rest. It
 removes the slots no job opened for `retention.days` (3), each project's slots past `retention.keep`
 (the agent's `slots`, which the controller numbers each agent's jobs within), the pipelines extracted (`.revs`) longer
 ago, the projects left without a slot, the shell and derivation roots of jobs that died, then the pnpm store's
-files no slot links any more, and every `retention.homeDays` (7) empties the pool's home, which
+files no slot links any more, and every `retention.homeDays` (7) empties the project's home, which
 holds only caches. Slots are most of the space, through the store their `node_modules` link
 into: on 2026-12-04 a slot was either opened again within two days or not for four or more.
 
@@ -113,4 +120,5 @@ job. On a Mac the agent's plist names a fixed start script, so a switch leaves i
 `checks.<system>.calder-agent-retention`, `calder-agent-slots`, `calder-linux-vm` and `calder-workspace-retention` run the
 helpers' unit tests. `checks.x86_64-linux.calder-switch` boots a VM whose agent user switches through
 `calder-switch` and back, and `calder-job-sandbox` one whose job reads its own token and no other job's
-of its pool, and whose pull request's job has a link up beside loopback but no route out; both need KVM.
+of its pool, has its own project's home, workspaces and shared memory and no other's, and whose pull request's job has a link up beside loopback but no route out. `calder-agent-sandbox` boots one of an agent's host, where a job's unit and a project's
+retention see that project's files alone. All three need KVM.

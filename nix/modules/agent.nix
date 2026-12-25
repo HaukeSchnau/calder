@@ -92,10 +92,21 @@ let
     # An evaluation records what Nix read through strace (Resolve.ts `recorder`).
     ++ lib.optional evaluates strace;
   evaluates = cfg.evaluations.store != null;
+  projectState =
+    pool:
+    import ./project-state.nix {
+      inherit pkgs pool;
+      projectFile = "${jobsRuntime}/%i/project";
+      projects = "${jobsState}/projects";
+      links = "/run/calder-jobs-projects";
+      home = "${jobsState}/home/${pool}";
+      workspaces = "${jobsState}/workspaces/${pool}";
+    };
   # A pool's unit, capped or uncapped. An agent with `headroom` starts the uncapped one (Agent.ts
   # `unitOf`); an older Calder, which agent-follow runs while the controller advertises it, the capped one.
   workerUnit = pool: uncapped: {
     description = "Calder ${pool} worker %i";
+    inherit ((projectState pool).unit) requires after;
     # A host switch must not stop running jobs; new jobs pick up the new template.
     restartIfChanged = false;
     stopIfChanged = false;
@@ -126,10 +137,9 @@ let
           if uncapped && cfg.reach != null then lib.min cfg.reach (16 * 1024 * 1024 * 1024) else cfg.memory;
         limits = !uncapped;
         slice = "${jobsSlice}.slice";
-        writable = [
-          "${jobsState}/workspaces/${pool}"
-          "${jobsState}/home/${pool}"
-        ];
+        state = projectState pool;
+        private = jobsRuntime;
+        own = "${jobsRuntime}/%i";
       }
       // {
         Type = "exec";
@@ -142,10 +152,6 @@ let
           + lib.optionalString cfg.retention.enable "${pkgs.util-linux}/bin/flock --shared --no-fork ${poolLock pool} "
           + "${state}/calder/bin/calder worker %i";
         WorkingDirectory = "${jobsState}/home/${pool}";
-        # Only the job's own directory: its pool's group may enter those of the pool's other jobs, and
-        # read their tokens.
-        TemporaryFileSystem = "${jobsRuntime}:ro";
-        BindReadOnlyPaths = "${jobsRuntime}/%i";
       };
   };
   # Kept off the host itself: fixed-output builds run as nixbld in the host's network, and any job,
@@ -169,7 +175,61 @@ let
   agentRetention = pkgs.writers.writePython3 "calder-agent-retention" {
     flakeIgnore = [ "E501" ];
   } (builtins.readFile ./agent-retention.py);
-  # A pool's lock, which its jobs hold shared while they run and its retention alone (agent-retention.py).
+  # The retention of a project (%i) in a pool, as the pool's user, who can't write to the project's directory
+  # itself. It works through what jobs left, their git repositories among it, so it sees no more than a job of
+  # the project: its home and workspaces, and none of the pool's running jobs.
+  retentionUnit = pool: {
+    description = "Retention of the project %i in the Calder ${pool} pool";
+    restartIfChanged = false;
+    path = [
+      pkgs.coreutils
+      pkgs.git
+    ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = lib.escapeShellArgs [
+        agentRetention
+        "--pool"
+        pool
+        "--workspaces"
+        (poolLock pool)
+        "--home"
+        "${jobsState}/home/${pool}"
+        "--days"
+        (toString cfg.retention.days)
+        "--home-days"
+        (toString cfg.retention.homeDays)
+        "--keep"
+        (toString cfg.retention.keep)
+        "--wait"
+        (toString (12 * 3600))
+      ];
+      User = "calder-${pool}";
+      Group = "calder-${pool}";
+      Slice = "${cfg.slice}.slice";
+      Nice = 19;
+      IOWeight = 10;
+      MemoryMax = "1G";
+      NoNewPrivileges = true;
+      PrivateIPC = true;
+      PrivateNetwork = true;
+      PrivatePIDs = true;
+      PrivateTmp = true;
+      ProtectHome = true;
+      ProtectSystem = "strict";
+      TemporaryFileSystem = [
+        "${jobsState}:ro"
+        "${jobsRuntime}:ro"
+        "/dev/shm:mode=1777"
+      ];
+      BindPaths = [
+        "${jobsState}/projects/${pool}/%i/home:${jobsState}/home/${pool}"
+        "${jobsState}/projects/${pool}/%i/workspaces:${jobsState}/workspaces/${pool}"
+      ];
+    };
+  };
+  # The lock a job holds shared while it runs, and its project's retention alone (agent-retention.py): the
+  # project's workspaces, which both have at the pool's path.
   poolLock = pool: "${jobsState}/workspaces/${pool}";
 in
 {
@@ -369,7 +429,7 @@ in
       enable = lib.mkOption {
         type = lib.types.bool;
         default = true;
-        description = "Hourly retention of each pool's job state (agent-retention.py) while no job of the pool runs: slots and extracted pipelines (`.revs`) no job used for `days`, each project's slots past its first `keep`, the pnpm store's files only those slots linked, the git objects only a kept slot's reflog holds, and every `homeDays` the pool's home, which holds caches. A job holds its pool's lock (`flock --shared` on the pool's workspaces) while it runs.";
+        description = "Hourly retention of what each pool keeps for each project (agent-retention.py), while no job of the project runs there: slots and extracted pipelines (`.revs`) no job used for `days`, the slots past the first `keep`, the pnpm store's files only those slots linked, the git objects only a kept slot's reflog holds, and every `homeDays` the home, which holds caches. A job holds a lock (`flock --shared` on its project's workspaces) while it runs.";
       };
       days = lib.mkOption {
         type = lib.types.ints.positive;
@@ -385,7 +445,7 @@ in
       homeDays = lib.mkOption {
         type = lib.types.ints.positive;
         default = 7;
-        description = "How often, in days, each pool's home is emptied.";
+        description = "How often, in days, each project's home in each pool is emptied.";
       };
     };
     idle = lib.mkOption {
@@ -604,6 +664,7 @@ in
           "d ${jobsState} 0755 root root -"
           "d ${jobsState}/home 0755 root root -"
           "d ${jobsState}/workspaces 0755 root root -"
+          "d ${jobsState}/projects 0755 root root -"
         ]
         ++ lib.concatMap (pool: [
           "d ${jobsState}/home/${pool} 0700 calder-${pool} calder-${pool} -"
@@ -658,73 +719,53 @@ in
         systemd.services."calder-job-fork@" = workerUnit "fork" false;
         systemd.services."calder-job-trusted@" = workerUnit "trusted" false;
         systemd.services."calder-job-default-branch@" = workerUnit "default-branch" false;
+        systemd.services."calder-project-pr@" = (projectState "pr").prepare;
+        systemd.services."calder-project-fork@" = (projectState "fork").prepare;
+        systemd.services."calder-project-trusted@" = (projectState "trusted").prepare;
+        systemd.services."calder-project-default-branch@" = (projectState "default-branch").prepare;
         # Also without `headroom`: an agent started with it keeps starting these until it restarts.
         systemd.services."calder-job-pr-uncapped@" = workerUnit "pr" true;
         systemd.services."calder-job-fork-uncapped@" = workerUnit "fork" true;
         systemd.services."calder-job-trusted-uncapped@" = workerUnit "trusted" true;
         systemd.services."calder-job-default-branch-uncapped@" = workerUnit "default-branch" true;
 
-        # One per pool, as the pool's user: it waits for an instant no job of the pool runs, which a
-        # busy pool reaches many times a day, and a job that starts meanwhile waits for it.
-        systemd.services."calder-jobs-retention@" = lib.mkIf cfg.retention.enable {
-          description = "Retention of the Calder %i pool's slots, store and home";
+        # Runs the retention of each project in each pool, hourly, so a burst's slots go once it ends rather than at
+        # night: on 12 Dec dev-hauke's disk ran down to 7 GB at 01:29 with 116 GB in its pools. One after the other,
+        # since a host has over a hundred, but those a job uses now, which are few, wait for their moment apart.
+        systemd.services.calder-jobs-retention = lib.mkIf cfg.retention.enable {
+          description = "Retention of the Calder jobs' slots, stores and homes";
           restartIfChanged = false;
-          path = [
-            pkgs.coreutils
-            pkgs.git
-          ];
-          serviceConfig = {
-            Type = "oneshot";
-            ExecStart = lib.escapeShellArgs [
-              agentRetention
-              "--pool"
-              "%i"
-              "--workspaces"
-              (poolLock "%i")
-              "--home"
-              "${jobsState}/home/%i"
-              "--days"
-              (toString cfg.retention.days)
-              "--home-days"
-              (toString cfg.retention.homeDays)
-              "--keep"
-              (toString cfg.retention.keep)
-              "--wait"
-              (toString (12 * 3600))
-            ];
-            User = "calder-%i";
-            Group = "calder-%i";
-            Slice = "${cfg.slice}.slice";
-            Nice = 19;
-            IOWeight = 10;
-            MemoryMax = "1G";
-            NoNewPrivileges = true;
-            PrivateNetwork = true;
-            PrivateTmp = true;
-            ProtectHome = true;
-            ProtectSystem = "strict";
-            ReadWritePaths = [
-              "${jobsState}/workspaces/%i"
-              "${jobsState}/home/%i"
-            ];
+          serviceConfig.Type = "oneshot";
+          script = ''
+            shopt -s nullglob dotglob
+            failed=0
+            for pool in ${toString pools}; do
+              for project in ${jobsState}/projects/$pool/*/; do
+                later=--no-block
+                ! ${pkgs.util-linux}/bin/flock --nonblock "$project/workspaces" true || later=
+                ${systemctl} start $later "calder-jobs-retention-$pool@$(basename "$project").service" || failed=1
+              done
+            done
+            exit $failed
+          '';
+        };
+        systemd.timers.calder-jobs-retention = lib.mkIf cfg.retention.enable {
+          wantedBy = [ "timers.target" ];
+          timerConfig = {
+            OnCalendar = "hourly";
+            RandomizedDelaySec = "10m";
+            Persistent = true;
           };
         };
-        systemd.timers = lib.mkIf cfg.retention.enable (
-          lib.listToAttrs (
-            map (
-              pool:
-              lib.nameValuePair "calder-jobs-retention@${pool}" {
-                wantedBy = [ "timers.target" ];
-                timerConfig = {
-                  # Hourly, so a burst's slots go once it ends rather than at night: on 12 Dec dev-hauke's
-                  # disk ran down to 7 GB at 01:29 with 116 GB in its pools.
-                  OnCalendar = "hourly";
-                  RandomizedDelaySec = "10m";
-                  Persistent = true;
-                };
-              }
-            ) pools
-          )
+        systemd.services."calder-jobs-retention-pr@" = lib.mkIf cfg.retention.enable (retentionUnit "pr");
+        systemd.services."calder-jobs-retention-fork@" = lib.mkIf cfg.retention.enable (
+          retentionUnit "fork"
+        );
+        systemd.services."calder-jobs-retention-trusted@" = lib.mkIf cfg.retention.enable (
+          retentionUnit "trusted"
+        );
+        systemd.services."calder-jobs-retention-default-branch@" = lib.mkIf cfg.retention.enable (
+          retentionUnit "default-branch"
         );
 
         # `hostless` may not reach the host itself, through loopback or its own addresses, where the

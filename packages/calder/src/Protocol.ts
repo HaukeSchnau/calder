@@ -731,6 +731,8 @@ export const AgentOrder = Schema.Union([
     job: Schema.String,
     token: Schema.String,
     pool: Schema.optional(Pool),
+    /** The project whose home and workspaces the job's unit gets, beside its pool's others'. Older controllers send none. */
+    project: Schema.optional(Schema.String),
     egress: Schema.optional(EgressPolicy),
     /** A host deploy, whose worker the agent runs as its own user, the one its host lets switch. */
     deploy: Schema.optional(Schema.Boolean),
