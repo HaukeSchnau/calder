@@ -37,6 +37,7 @@ import {
   layerCore,
   RefuseAfterStart,
   ReportLimit,
+  RenewEvery,
   RouseAfterStart,
   type RunsCore,
   SpillEvery,
@@ -105,7 +106,8 @@ export interface Drive {
   readonly steps: ReadonlyArray<PlannedStep>;
   /** Steps that passed with the same keys in `app-1`. */
   readonly passed?: ReadonlyArray<string>;
-  readonly cache?: Cache["Service"];
+  /** The binary cache; its `keep` does nothing by default. */
+  readonly cache?: Omit<Cache["Service"], "keep"> & Partial<Pick<Cache["Service"], "keep">>;
   /** The value a step's job passes with. */
   readonly value?: (step: string) => unknown;
   /**
@@ -276,6 +278,8 @@ export interface Drive {
    * starting, as Jobs reports a job no agent had a free slot for. Every one is taken by default.
    */
   readonly takes?: (step: string) => Effect.Effect<boolean>;
+  /** RenewEvery: the controller's own unless a test asks for less. */
+  readonly renewEvery?: Duration.Input;
   /** RouseAfterStart: none, unless a test asks for the controller's hold. */
   readonly rouseAfterStart?: Duration.Input;
   /** RefuseAfterStart: none, unless a test asks for the controller's wait for agents. */
@@ -362,6 +366,7 @@ export const drive = ({
   hold,
   takes = () => Effect.succeed(true),
   rouseAfterStart = "0 millis",
+  renewEvery = "1 hour",
   refuseAfterStart = "0 millis",
   reportLimit,
   adoptedEvaluations = [],
@@ -689,6 +694,7 @@ export const drive = ({
       Layer.succeed(SpillEvery)("10 millis"),
       ...(hostMemory === undefined ? [] : [Layer.succeed(HostLive)(() => hostMemory.live())]),
       Layer.succeed(RouseAfterStart)(rouseAfterStart),
+      Layer.succeed(RenewEvery)(renewEvery),
       Layer.succeed(RefuseAfterStart)(refuseAfterStart),
       ...(reportLimit === undefined ? [] : [Layer.succeed(ReportLimit)(reportLimit)]),
       Layer.succeed(Workflow.GiteaPatience)({ within: "1 second", again: "20 millis" }),
@@ -735,7 +741,7 @@ export const drive = ({
         rouse: (kind) => Effect.sync(() => void roused.push(kind.platform, ...kind.also)),
         ...(hold === undefined ? {} : { hold }),
       }),
-      Layer.succeed(Cache)(cache),
+      Layer.succeed(Cache)({ keep: () => Effect.void, ...cache }),
       Layer.succeed(Comments)({ note: unused, touch: () => Effect.void }),
       // Only the store answers, holding nothing, so a build's output exists only where `cache` has it.
       Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(

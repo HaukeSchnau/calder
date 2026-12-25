@@ -39,6 +39,11 @@ export class Cache extends Context.Service<
     /** Whether the cache serves the path. False when it can't be asked. */
     readonly has: (path: string) => Effect.Effect<boolean>;
     /**
+     * Has the cache keep those of the paths it still has for its retention from now on, as ones just published.
+     * The fleet's drops paths published over 3 hours ago while it is short of room.
+     */
+    readonly keep: (paths: ReadonlyArray<string>) => Effect.Effect<void, Exec.ExecError>;
+    /**
      * Copies the path's closure into the cache, which keeps it for its retention. With `pin`, the cache also keeps
      * it as that name's release until the next pin. One publish runs at a time, except `urgent` ones, such as a
      * deploy's, which don't wait behind builds sharing their output. Without a publish command, nothing happens.
@@ -127,6 +132,10 @@ export const layer = Layer.effect(Cache)(
 
     return {
       has,
+      keep: (paths) =>
+        command === null || paths.length === 0
+          ? Effect.void
+          : send([...command, "--renew", ...paths], true),
       publish: (path, options = {}) =>
         command === null
           ? Effect.void

@@ -246,7 +246,7 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   the binary cache, such as one this store lost to its nightly collection, comes back from there first and
   stays until the run ends; one neither has fails the step, saying so. A promotion's release does the same.
   A task on the controller's host that reads artifacts without holding the lease, such as `Alchemy.plan`'s,
-  fetches the ones this store lost before its command runs, giving up after 5 minutes. Once the same step of a
+  fetches the ones this store lost before its command runs, giving up after 30 minutes. Once the same step of a
   newer run held the lease, an older run's step is skipped instead of running; another step of a newer run,
   or the same step still waiting for its turn, replaces nothing, so a deploy that waits for a slow build
   still happens when its turn comes. Deploys of the same run take the lease in turn. Who holds the lease
@@ -1339,6 +1339,13 @@ its connection to a remote builder runs again at once and not after the run's ot
 it ended, which reopens it. A run that has no failed step, or that was cancelled or never planned, runs again
 as a new run instead, and `--force` always starts a new run that isn't a rerun: deploys run again, and other
 steps are reused by their key as in any new run of its event.
+
+Every 10 minutes the controller has the binary cache keep, for its retention from then on, the builds that unfinished
+steps of its running runs still read, whether the run built or reused them (the publish command's `--renew <path>...`, which
+passes over paths the cache no longer has). On 24 Dec a run reused t3code's release, the cache deleted it 43 minutes later, and the
+promotion died of it. A step whose build is gone all the same, such as because the cache's disk ran full, says so, and
+`calder rerun <run>` builds it again. A build whose output couldn't be published passes, and `calder status` says why
+it isn't in the binary cache.
 
 `calder merge <project> <pr>` queues a pull request. Calder merges it once the newest run of its head passed
 and its head contains its base; a pull request behind its base gets the base merged in first, a merge Calder

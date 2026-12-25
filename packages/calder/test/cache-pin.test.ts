@@ -202,3 +202,16 @@ describe("a pin in the binary cache", () => {
     }).pipe(Effect.provide(cache.layer));
   });
 });
+
+describe("keeping paths in the binary cache", () => {
+  it.live("renews them in one call, and asks nothing about none", () => {
+    const cache = fake([]);
+
+    return Effect.gen(function* () {
+      const { keep } = yield* Cache;
+      yield* keep([]);
+      yield* keep([here!, gone]);
+      expect(cache.asked()).toEqual([`--renew ${here} ${gone}`]);
+    }).pipe(Effect.provide(cache.layer));
+  });
+});
