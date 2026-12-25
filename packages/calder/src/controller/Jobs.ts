@@ -423,25 +423,25 @@ export const layer = Layer.effect(Jobs)(
     const db = <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
       effect.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
 
+    /** Drops a job's row, however often that takes, as on a full disk. */
+    const erased = (row: Effect.Effect<unknown, unknown, SqlClient.SqlClient>) =>
+      db(row).pipe(
+        Effect.tapCause((cause) =>
+          Effect.logWarning("could not drop a job from the journal, so it tries again", cause),
+        ),
+        Effect.exit,
+        Effect.repeat({ until: Exit.isSuccess, schedule: Schedule.spaced("5 seconds") }),
+        Effect.asVoid,
+      );
+
     /**
-     * Drops a job's row. When that fails, as on a full disk, it goes on trying in the background: what the job holds
-     * goes now, and a restart would adopt it from the row, beside whoever holds its deploy lease by then.
+     * Drops a job's row, but waits for the first try alone: what the job holds goes now. It goes on trying, or a restart
+     * would adopt the job from it, beside whoever holds its deploy lease by then.
      */
     const erase = (row: Effect.Effect<unknown, unknown, SqlClient.SqlClient>) =>
-      db(row).pipe(
-        Effect.asVoid,
-        Effect.catchCause((cause) =>
-          Effect.logWarning("could not drop a job from the journal, so it tries again", cause).pipe(
-            Effect.andThen(
-              Effect.forkDetach(
-                Effect.exit(db(row)).pipe(
-                  Effect.repeat({ until: Exit.isSuccess, schedule: Schedule.spaced("5 seconds") }),
-                  Effect.delay("5 seconds"),
-                ),
-              ),
-            ),
-            Effect.asVoid,
-          ),
+      Effect.exit(db(row)).pipe(
+        Effect.flatMap((first) =>
+          Exit.isSuccess(first) ? Effect.void : Effect.asVoid(Effect.forkDetach(erased(row))),
         ),
       );
 
@@ -1010,7 +1010,8 @@ export const layer = Layer.effect(Jobs)(
             if (existsSync(tokenFile)) rmSync(tokenFile);
 
             // One that reported its result keeps its row until its step's outcome commits (Rows `forgetJobs`).
-            if (persisted && withResult) yield* erase(sql`delete from jobs where id = ${id}`);
+            // A supersede goes on only without the row, or a restart would adopt the job and let it pass (Gate `withdraw`).
+            if (persisted && withResult) yield* erased(sql`delete from jobs where id = ${id}`);
             else if (persisted)
               yield* erase(sql`delete from jobs where id = ${id} and result is null`);
           });
