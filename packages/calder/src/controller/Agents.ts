@@ -1267,8 +1267,9 @@ export const make = (
    * an agent that evaluates and has memory, the one with the most room left of those it fits whole first:
    * tasks, which come and go all the time, would otherwise keep a fleet evaluation's 5 GiB from ever coming
    * free, and everything else in its run waits for it. It keeps none where all of the agent's own evaluation slots
-   * are taken: the one that frees its slot frees its room as well. Until 25 Dec it did, so the large job behind it
-   * kept none and waited 90 minutes on dev-hauke while small ones passed it.
+   * are taken, since the one that frees its slot frees its room as well: until 25 Dec it did, and the large job
+   * behind it kept none and waited 90 minutes on dev-hauke while small ones passed it. A background one's slot
+   * counts as free, since that stops once the room kept is enough.
    */
   const drainFor = (
     w: Waiter,
@@ -1292,7 +1293,9 @@ export const make = (
               runsKind(c, w) &&
               c.compatibility === version &&
               c.slots > 0 &&
-              (c.evaluations === 0 || slotsLeft(c, true) > 0) &&
+              (c.evaluations === 0 ||
+                slotted(c.name).filter((p) => p.evaluation && !p.background).length <
+                  c.evaluations) &&
               c.refusing === null &&
               holdsBack(c.name, w.order).length === 0 &&
               free(c),

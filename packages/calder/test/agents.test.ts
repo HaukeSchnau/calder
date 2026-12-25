@@ -3480,6 +3480,56 @@ describe("an agent with memory", () => {
       }),
   );
 
+  it.effect(
+    "an evaluation keeps room while an audit has the only evaluation slot, and stops it",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+
+        const room = (free: number, held: Record<string, number>) => ({
+          free: free * GiB,
+          pressure: 0,
+          held: Object.fromEntries(Object.entries(held).map(([id, n]) => [id, n * GiB])),
+        });
+
+        const agent = yield* connect(agents, {
+          name: "tasks",
+          platform: "x86_64-linux",
+          slots: 3,
+          evaluates: true,
+          evaluations: 1,
+          headroom: GiB,
+          reach: 14 * GiB,
+          room: room(14, {}),
+        });
+
+        const job = (id: string, memory: number, evaluation = false, background = false) =>
+          Effect.forkChild(
+            agents.run({ id, token: id }, "x86_64-linux", {
+              evaluation,
+              background,
+              memory: memory * GiB,
+            }),
+          ).pipe(Effect.andThen(ticks));
+
+        const says = (free: number, held: Record<string, number>) =>
+          agents.offer(auth("tasks"), 3, room(free, held)).pipe(Effect.andThen(ticks));
+
+        const orders = () => agent.orders.map((o) => `${o._tag} ${"job" in o ? o.job : ""}`);
+
+        yield* job("audit", 5, true, true);
+        yield* says(9, { audit: 5 });
+        yield* job("busy", 5);
+        yield* says(4, { audit: 5, busy: 5 });
+        yield* job("evaluation", 5, true);
+        yield* job("small", 2);
+        expect(orders()).toEqual(["Start audit", "Start busy", "Stop audit"]);
+        yield* agents.exited(auth("tasks"), "audit", 143);
+        yield* says(9, { busy: 5 });
+        expect(orders().slice(3)).toEqual(["Start evaluation", "Start small"]);
+      }),
+  );
+
   it.effect("a waiting job keeps room on one agent that holds it, not on every one", () =>
     Effect.gen(function* () {
       const agents = Agents.make("key", 1);
