@@ -609,6 +609,13 @@ export const migrations = {
     yield* sql`alter table runs add column thinned integer`;
     yield* sql`create index runs_unthinned on runs (finished_at) where thinned is null`;
   }),
+  "0056_output_limits": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // How long the store keeps the outputs of a step in ms (Task `keepOutputs`): those of pull request `pr`, or with
+    // 0 the project's others (Outputs `limit`).
+    yield* sql`create table output_limits (project text not null, step text not null, pr integer not null,
+      keep integer not null, primary key (project, step, pr)) without rowid`;
+  }),
 };
 
 /**

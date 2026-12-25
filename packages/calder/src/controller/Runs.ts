@@ -1615,6 +1615,14 @@ export const layerCore = Layer.effectContext(
 
                   if (updated.length === 0) return false;
 
+                  if (Object.keys(s.outputs ?? {}).length > 0)
+                    yield* Outputs.limit(
+                      run,
+                      poolOf(run),
+                      row.name,
+                      Rows.spec(row).task?.keepOutputs,
+                    );
+
                   if (outcome !== null)
                     yield* sql`insert into results (key, run_id, step, trust, value, outputs, created_at, status, provenance)
           values (${outcome.key}, ${run.id}, ${row.name}, ${run.trust}, ${JSON.stringify(s.value ?? null)}, ${JSON.stringify(s.outputs ?? {})}, ${now},
@@ -6345,42 +6353,59 @@ export const layerCore = Layer.effectContext(
           options.only ??
           retryable(ended.map((r) => ({ name: r.name, status: r.status, spec: Rows.spec(r) })));
 
-        // A build that keeps its result has to hold up for the steps that run again and read it. Its output stays rooted
-        // for the reopened run while this store holds it; otherwise the build runs again, which takes what the binary
-        // cache still has as a new run does, or builds. studienbuch-987's bundle had left both by its reruns, and each
-        // rerun's preview failed (F48). Nothing here asks the network: Delivery's round waits for every project's rerun.
-        // As `step` reads them: an action reads the outcomes of its exits, a task's (`afterEnded`) only order it.
-        const read = new Set(
-          ended
-            .filter((r) => again.includes(r.name))
-            .map(Rows.spec)
-            .flatMap((s) => [...s.needs, ...(s.action === null ? [] : s.exits)]),
+        // What a step that runs again reads has to hold up: a build's output and a task's. It stays rooted for the
+        // reopened run while this store holds it. Otherwise the build runs again, which takes what the binary cache
+        // still has as a new run does, or builds, and so does the task, after what it reads itself. studienbuch-987's
+        // bundle had left both by its reruns, and each rerun's preview failed (F48). Nothing here asks the network:
+        // Delivery's round waits for every project's rerun.
+        const kept = new Map(
+          ended.flatMap((r) =>
+            Rows.succeeded(r.status) && !again.includes(r.name) ? [[r.name, r] as const] : [],
+          ),
         );
 
+        const specs = new Map(ended.map((r) => [r.name, Rows.spec(r)]));
         const gone = new Map<string, string>();
+        const readers = [...again];
 
-        for (const r of ended) {
-          const out =
-            r.kind === "build" &&
-            read.has(r.name) &&
-            !again.includes(r.name) &&
-            Rows.succeeded(r.status)
-              ? JSON.parse(r.value ?? "null")
-              : null;
+        for (const reader of readers) {
+          const spec = specs.get(reader);
 
-          if (typeof out !== "string" || hashOf(out) === undefined) continue;
+          if (spec === undefined) continue;
 
-          // Rooting fails, without substituting, for a path the nightly collection deleted after it looked.
-          const rooted = yield* Outputs.rootBuilt(config.stateDir, runId, out).pipe(
-            Effect.provideService(Exec.SpawnerTag, spawner),
-            Effect.catch((e) =>
-              Effect.logWarning(`could not keep ${out} from the garbage collector`, e).pipe(
-                Effect.as(false),
+          // As `step` reads them: an action reads the outcomes of its exits, a task's (`afterEnded`) only order it.
+          for (const name of [...spec.needs, ...(spec.action === null ? [] : spec.exits)]) {
+            const row = kept.get(name);
+
+            if (row === undefined) continue;
+            kept.delete(name);
+
+            const out =
+              row.kind === "build" || row.kind === "output"
+                ? JSON.parse(row.value ?? "null")
+                : null;
+
+            if (typeof out !== "string" || hashOf(out) === undefined) continue;
+
+            // Rooting fails, without substituting, for a path the nightly collection deleted after it looked.
+            const rooted = yield* Outputs.rootBuilt(config.stateDir, runId, out).pipe(
+              Effect.provideService(Exec.SpawnerTag, spawner),
+              Effect.catch((e) =>
+                Effect.logWarning(`could not keep ${out} from the garbage collector`, e).pipe(
+                  Effect.as(false),
+                ),
               ),
-            ),
-          );
+            );
 
-          if (!rooted) gone.set(r.name, `${out} left this store`);
+            if (rooted) continue;
+            gone.set(name, `${out} left this store`);
+            const task = specs.get(name)?.output?.task;
+
+            if (task === undefined || again.includes(task) || gone.has(task)) continue;
+            gone.set(task, `${out} left this store`);
+            kept.delete(task);
+            readers.push(task);
+          }
         }
 
         const names = [...again, ...gone.keys()];

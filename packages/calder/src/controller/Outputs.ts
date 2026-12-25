@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { basename, join } from "node:path";
 import * as Exec from "#/Exec.ts";
+import type { Pool } from "#/Protocol.ts";
 import { only } from "#/StorePaths.ts";
 import { hashOf } from "./Cache.ts";
 import { Projects } from "./Projects.ts";
@@ -195,30 +196,149 @@ export const sweepDeploys = (stateDir: string, days: number) =>
     }
   });
 
-/** The outputs that steps name, and passed results, which later runs may reuse. */
-export const named = Effect.gen(function* () {
-  const sql = yield* SqlClient.SqlClient;
+/**
+ * Notes how long the store keeps the outputs of the run's step (Task `keepOutputs`), with the row that names them. The
+ * default branch says so for its project, a pull request only for its own outputs, and another branch or a check not
+ * at all.
+ */
+export const limit = (run: Rows.RunRow, pool: Pool, step: string, keep: number | undefined) =>
+  Effect.gen(function* () {
+    if (run.pr === null && pool !== "default-branch") return;
+    const sql = yield* SqlClient.SqlClient;
+    const pr = run.pr ?? 0;
 
-  const rows = yield* sql<{ path: string }>`select distinct each.value as path from (
-      select outputs from steps where outputs is not null
-      union all select outputs from results where status = 'passed'
-    ) as named, json_each(named.outputs) as each`;
+    yield* keep === undefined
+      ? sql`delete from output_limits where project = ${run.project} and step = ${step} and pr = ${pr}`
+      : sql`insert into output_limits (project, step, pr, keep) values (${run.project}, ${step}, ${pr}, ${keep})
+          on conflict do update set keep = excluded.keep where keep != excluded.keep`;
+  });
 
-  return new Set(rows.map((r) => r.path));
-});
+/** A step or a result that names outputs a `limit` counts for, and its run. */
+interface Limited {
+  readonly source: "steps" | "results";
+  readonly id: number;
+  readonly project: string;
+  readonly step: string;
+  readonly pr: number;
+  readonly keep: number;
+  readonly run: string;
+  /** The run's branch, or null for a pull request's or a check's, none of whose outputs is the newest of anything. */
+  readonly branch: string | null;
+  readonly passed: number;
+  readonly runPassed: number;
+  readonly created_at: number;
+  readonly finished_at: number | null;
+}
 
 /**
- * Drops the roots of outputs nothing names any more, after the retention prune, and roots the named
- * ones still in the store that have none, such as outputs from before Calder kept roots.
+ * The rows of `steps` and `results` whose outputs the store no longer keeps for them, by `limit`: those of runs that
+ * ended longer ago. A branch's newest that passed stay, and so do those of its newest passed run, which
+ * `<project>-latest` stands for (`latestRun`).
  */
-export const sweep = (stateDir: string) =>
+const expired = (now: number) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    const limits = yield* sql<{
+      project: string;
+      step: string;
+      pr: number;
+    }>`select project, step, pr from output_limits`;
+
+    if (limits.length === 0) return [];
+    const rows: Array<Limited> = [];
+
+    // Ids from the indexes on outputs alone, then the rows in chunks: a cold read of them all took srv-2's disk four
+    // seconds, which every other query would wait for.
+    for (const { source, ids, step, passed } of [
+      {
+        source: "steps",
+        ids: sql`select rowid as id from steps where outputs is not null and outputs != '{}'`,
+        step: sql`named.name`,
+        passed: sql`named.status in ('passed', 'reused')`,
+      },
+      {
+        source: "results",
+        ids: sql`select rowid as id from results where status = 'passed' and outputs != '{}'`,
+        step: sql`named.step`,
+        passed: sql`1`,
+      },
+    ])
+      yield* Rows.inChunks(
+        (yield* ids).map((r) => r["id"]),
+        (chunk) =>
+          sql<Limited>`select ${source} as source, named.rowid as id, limits.project, limits.step, limits.pr, limits.keep, runs.id as run,
+              case when runs.pr is null and json_extract(runs.event, '$._tag') != 'Check' then coalesce(runs.branch, '') end as branch,
+              ${passed} as passed, runs.status = 'passed' as runPassed, runs.created_at, runs.finished_at
+            from ${sql(source)} as named join runs on runs.id = named.run_id join output_limits as limits
+              on limits.project = runs.project and limits.step = ${step} and limits.pr = coalesce(runs.pr, 0)
+            where ${sql.in("named.rowid", chunk)}`.pipe(
+            Effect.tap((found) => Effect.sync(() => rows.push(...found))),
+          ),
+        200,
+      );
+
+    /** Runs whose outputs stay, by project, step and branch: of the newest of `from`. */
+    const newest = (from: ReadonlyArray<Limited>) => {
+      const found = new Map<string, Limited>();
+
+      for (const r of from) {
+        const of = JSON.stringify([r.project, r.step, r.branch]);
+
+        if (r.branch !== null && r.passed === 1 && r.created_at > (found.get(of)?.created_at ?? 0))
+          found.set(of, r);
+      }
+
+      return new Set([...found.values()].map((r) => JSON.stringify([r.run, r.step])));
+    };
+
+    const stays = newest(rows).union(newest(rows.filter((r) => r.runPassed === 1)));
+    const used = new Set(rows.map((r) => JSON.stringify([r.project, r.step, r.pr])));
+
+    // Such as a pull request's, once its runs are pruned.
+    for (const l of limits)
+      if (!used.has(JSON.stringify([l.project, l.step, l.pr])))
+        yield* sql`delete from output_limits where project = ${l.project} and step = ${l.step} and pr = ${l.pr}`;
+
+    return rows.filter(
+      (r) =>
+        r.finished_at !== null &&
+        r.finished_at + r.keep < now &&
+        !stays.has(JSON.stringify([r.run, r.step])),
+    );
+  });
+
+/** The outputs that steps name, and passed results, which later runs may reuse, but for those past their `limit`. */
+export const named = (now = Date.now()) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const gone = yield* expired(now);
+
+    const ids = (source: Limited["source"]) =>
+      JSON.stringify(gone.filter((r) => r.source === source).map((r) => r.id));
+
+    const rows = yield* sql<{ path: string }>`select distinct each.value as path from (
+        select outputs from steps where outputs is not null
+          and rowid not in (select value from json_each(${ids("steps")}))
+        union all select outputs from results where status = 'passed'
+          and rowid not in (select value from json_each(${ids("results")}))
+      ) as named, json_each(named.outputs) as each`;
+
+    return new Set(rows.map((r) => r.path));
+  });
+
+/**
+ * Drops the roots of outputs nothing names any more, after the retention prune, or longer than a `limit` allows, and
+ * roots the named ones still in the store that have none, such as outputs from before Calder kept roots.
+ */
+export const sweep = (stateDir: string, now?: number) =>
   Effect.gen(function* () {
     // A step roots its outputs before its rows name them, holding a permit of `rooting` until they commit
     // (Runs.ts `settle`): with all of them, no root comes between this look and the removal.
     const keep = yield* rooting.withPermits(rootingPermits)(
       Effect.gen(function* () {
         const rooted = existsSync(roots(stateDir)) ? readdirSync(roots(stateDir)) : [];
-        const named_ = yield* named;
+        const named_ = yield* named(now);
 
         for (const name of rooted)
           if (!named_.has(`/nix/store/${name}`))

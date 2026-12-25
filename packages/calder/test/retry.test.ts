@@ -400,6 +400,64 @@ describe("a rerun in place", () => {
   );
 });
 
+describe("a task's keepOutputs", () => {
+  const packaged = (keepOutputs?: number): PlannedStep => {
+    const plain = task("package");
+
+    return {
+      ...plain,
+      task: {
+        ...plain.task!,
+        outputs: ["release"],
+        ...(keepOutputs === undefined ? {} : { keepOutputs }),
+      },
+    };
+  };
+
+  it.live.each([
+    { who: "the default branch's run", event: { _tag: "Push", branch: "main" }, pr: 0 },
+    {
+      who: "a pull request's run",
+      event: { _tag: "PullRequest", number: 7, base: "main", head: "feature" },
+      pr: 7,
+    },
+    { who: "another branch's run", event: { _tag: "Push", branch: "topic" }, pr: null },
+  ] as const)("of $who is noted as it passes, until its pipeline says nothing", ({ event, pr }) =>
+    Effect.gen(function* () {
+      const limits = (keepOutputs?: number) =>
+        Effect.gen(function* () {
+          const { status, read } = yield* drive({
+            event,
+            steps: [packaged(keepOutputs)],
+            result: () => ({
+              _tag: "Passed",
+              value: null,
+              outputs: { release: "/nix/store/0pnbk1rns4wk6azih0kcz7136aid5x6f-release" },
+              key: null,
+            }),
+            // What an earlier run said.
+            seed: Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`insert into output_limits (project, step, pr, keep) values ('app', 'package', ${pr ?? 0}, 5)`;
+            }),
+            read: Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+
+              return yield* sql`select pr, keep from output_limits`;
+            }),
+          });
+
+          expect(status).toBe("passed");
+
+          return read;
+        });
+
+      expect(yield* limits(1000)).toEqual([{ pr: pr ?? 0, keep: pr === null ? 5 : 1000 }]);
+      expect(yield* limits()).toEqual(pr === null ? [{ pr: 0, keep: 5 }] : []);
+    }),
+  );
+});
+
 describe("a rerun in place of a step that reads a build", () => {
   const lost = "/nix/store/0pnbk1rns4wk6azih0kcz7136aid5x6f-studienbuch-bundle";
   // The runtime running this test lives in the store, so this store holds it.
@@ -590,5 +648,46 @@ describe("a rerun in place of a step that reads a build", () => {
         expect(jobs).toEqual(["deploy", "deploy"]);
         expect(history).not.toContain("calder/bundle: pending: runs again");
       }),
+  );
+
+  // Such as a release's last step, run again after its package's `keepOutputs`.
+  it.live.each([
+    { what: "runs a task again whose output left this store", out: lost, again: true },
+    { what: "keeps a task's output that this store still holds", out: held, again: false },
+  ])("$what, before the step that reads it", ({ out, again }) =>
+    Effect.gen(function* () {
+      let publishes = 0;
+      const packaged = task("package");
+
+      const { status, jobs } = yield* drive({
+        steps: [
+          { ...packaged, task: { ...packaged.task!, outputs: ["release"] } },
+          {
+            ...step,
+            name: "package.release",
+            kind: "output",
+            needs: ["package"],
+            detail: "release",
+            output: { task: "package", output: "release" },
+          },
+          task("publish", ["package.release"]),
+        ],
+        valid: (path) => path === out && out === held,
+        result: (s) =>
+          s === "package"
+            ? { _tag: "Passed", value: null, outputs: { release: out }, key: null }
+            : publishes++ === 0
+              ? failed
+              : undefined,
+        meanwhile: Effect.gen(function* () {
+          yield* until(runOf, (r) => r.status === "failed");
+          yield* rerun;
+          yield* until(runOf, (r) => r.status !== "running" && r.retries === 1);
+        }),
+      });
+
+      expect(status).toBe("passed");
+      expect(jobs).toEqual(["package", "publish", ...(again ? ["package"] : []), "publish"]);
+    }),
   );
 });

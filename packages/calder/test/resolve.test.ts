@@ -206,6 +206,23 @@ describe("resolve", () => {
       }),
   );
 
+  it.effect("a task's keepOutputs reaches the controller in ms, without changing its key", () =>
+    Effect.gen(function* () {
+      const app_ = (keepOutputs?: "7 days") =>
+        Task.make("package", {
+          run: cmd`package`,
+          outputs: { release: "release" },
+          ...(keepOutputs === undefined ? {} : { keepOutputs }),
+        });
+
+      const plain = task(yield* plan(app, [app_()]), "package");
+      const limited = task(yield* plan(app, [app_("7 days")]), "package");
+      expect(plain).not.toHaveProperty("keepOutputs");
+      expect(limited.keepOutputs).toBe(7 * 86_400_000);
+      expect(limited.keyBase).toBe(plain.keyBase);
+    }),
+  );
+
   it.effect(
     "a task's gates reach the controller as the part of its after on its critical path",
     () =>

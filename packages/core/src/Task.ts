@@ -1,3 +1,4 @@
+import * as Duration from "effect/Duration";
 import type * as Schema from "effect/Schema";
 import type { Cmd } from "./Cmd.ts";
 import * as Files from "./Files.ts";
@@ -46,6 +47,14 @@ export interface Options<R, O extends { readonly [name: string]: string }, A = v
   readonly shards?: { readonly count: number; readonly split?: Files.Files };
   /** Paths the task writes, added to the Nix store by content. Each becomes a step: `task.outputs.name`. */
   readonly outputs?: O;
+  /**
+   * How long the store keeps the task's outputs after the run that made or reused them, such as `"7 days"` for an
+   * app's package of every release. Each branch's newest that passed stay however old they are. The default branch
+   * says so for all of the project's outputs of the task but pull requests', and a pull request only for its own.
+   * Without it they stay while a run inside retention names them, and those a later run may reuse for good. A task
+   * whose outputs are gone runs again.
+   */
+  readonly keepOutputs?: Duration.Input;
   /**
    * A JSON file the task writes, decoded with `schema` once its command passed: the task's value, which
    * `needs` and `cmd` hand to other steps. Only what the schema decodes reaches the journal, and the file
@@ -152,6 +161,7 @@ const check = strict<Options<any, any, any>>("Task.make", {
   report: true,
   shards: true,
   outputs: true,
+  keepOutputs: true,
   value: true,
   secrets: true,
   env: true,
@@ -200,6 +210,8 @@ export const make = <R = never, const O extends { readonly [name: string]: strin
         ? undefined
         : { count: options.shards.count, split: options.shards.split },
     outputs: options.outputs ?? {},
+    keepOutputs:
+      options.keepOutputs === undefined ? undefined : Duration.toMillis(options.keepOutputs),
     value: options.value,
     secrets: options.secrets ?? {},
     env: options.env ?? {},
