@@ -6402,6 +6402,7 @@ export const layerCore = Layer.effectContext(
           where id = ${runId} and status != 'cancelled' returning id`;
 
               if (reopened.length === 0) return [];
+              yield* Rows.thicken(runId);
               const picked = rows.map((r) => r.name);
               // A build counts its infrastructure attempts on from `attempts` (`step`), so one that runs again gets them all again.
               yield* sql`update steps set status = 'pending', started_at = null, finished_at = null, queued_at = null, waiting = null,

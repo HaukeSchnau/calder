@@ -1339,7 +1339,9 @@ key or a run inside the window reused it, and its run keeps a row without its pl
 and pull request keeps its row too, so the catch-up after a restart doesn't start it again. Each project's newest
 planned run stays whole. Extracted `.calder/` directories go after a day without use. Task outputs have GC roots in
 `gcroots/` under the controller's state directory while a step of a run inside the window or a passed result names
-them, so Nix's garbage collector leaves them alone; reuse skips a result whose outputs left the store anyway.
+them, so Nix's garbage collector leaves them alone; reuse skips a result whose outputs left the store anyway. A day after its end, a run's tasks give up their lists of input and test
+files, most of what a run takes, one run at a time while nothing else uses the database: its plan has the same
+lists, and a rerun in place takes them back from there.
 
 ## When the default branch fails
 
