@@ -1421,42 +1421,47 @@ merged once it lands. Calder also comments when it holds one, such as for a fail
 it out. So whoever asked watches the pull request rather than asking again. While a train's run or an update's run
 is pending, it holds its base, and the base's other requests wait for it. `calder merge` says what holds each
 base, as the queue's last tick found it, with the first step of that run that waits and what for, and each
-request's newest run.
+request's newest run. While Calder makes a train or an update, it says of which pull requests, for how long
+already, and which generated files it builds.
 
-Green pull requests behind their base merge together in a train: the base with each head merged in, in the
-order they were requested, which gets one run. A head that doesn't merge into the heads merged before it stays
-out of that train, and its request says so, naming the files, as does one comment on its pull request; one
-that conflicts with the base itself is dropped. A train
-whose run failed for its hosts rather than its checks, because it couldn't be planned or only steps that died
-failed it, such as an evaluation killed or an agent gone, runs again as it is, up to three tries. A train whose
-checks failed never runs again as it was. Each merge of a train is the train of its members up to there, so
-Calder halves it without merging anything again: the train of the first half of its members runs, and lands
-if it passes; either way the half that holds what breaks it is halved next. Once one member is left, it is
-the pull request that breaks the train on top of those that landed. Calder sets it aside, with one comment
-naming the train runs it failed and the pull requests that landed without it, and trains the others without
-it. A push to it, or `calder merge` again, puts it back in the queue.
+Green pull requests behind their base merge together in a train: the base with each head merged in, in the order
+they were requested, which gets one run. A head that doesn't merge into the heads merged before it stays out of
+that train, and its request says so, naming the files, as does one comment on its pull request; one that
+conflicts with the base itself is dropped. A train whose run failed for its hosts rather than its checks,
+because it couldn't be planned or only steps that died failed it, such as an evaluation killed or an agent gone,
+runs again as it is, up to three tries. A train whose checks failed never runs again as it was. Calder halves
+it: the first half of its members, merged again, runs as a train, and lands if it passes; either way the half
+that holds what breaks it is halved next. Once one member is left, it is the pull request that breaks the train
+on top of those that landed. Calder sets it aside, with one comment naming the train runs it failed and the pull
+requests that landed without it, and trains the others without it. A push to it, or `calder merge` again, puts
+it back in the queue.
 
-A repository that commits files it generates, such as a model's JSON, names in
-`Calder.project({ generated, rules })` the flake outputs that hold them at their paths in the repository
-(`generated: [flake.packages.generated]`). Calder then makes its merges itself, a train's and the base's into
-a branch, which it pushes there only onto the head whose run passed. Each merge builds those outputs in
-order, each for the merge with the files of those before it, and takes their files, so two pull requests
-that each regenerated them merge into files that are neither stale nor conflicting: a conflict in the
-content of those files alone is none. Their flake is the pull request's code, so a pull-request worker
-builds them, in its sandbox, and the controller only reads the store path it reports. Every output has to
-build and may change only its own files, or the merge isn't made: a train leaves that pull request out and
-tries it again in an update of its own, which ends the request with why if it fails too. The base branch's
-pipeline decides, as the newest plan of its pushes, schedules and manual runs says. A push of a branch other
-than the default that no push rule names isn't planned, so merges into such a branch regenerate nothing, and
-neither do merges into a branch none of whose runs a Calder with this has planned yet. A pull request's own run
-still checks its head as pushed, so a pull request that didn't regenerate its own change fails before it
+A repository that commits files it generates, such as a model's JSON, names in `Calder.project({ generated,
+rules })` the flake outputs that hold them at their paths in the repository (`generated:
+[flake.packages.generated]`). Calder then makes its merges itself, a train's and the base's into a branch, which
+it pushes there only onto the head whose run passed. An update, and a train once all its members are merged,
+builds those outputs in order, each for the merge with the files of those before it, and takes their files, so
+two pull requests that each regenerated them merge into files that are neither stale nor conflicting: a conflict
+in the content of those files alone is none. So a train's generated files are right in its last merge only:
+those before it, which the base's history then has too, keep what Git's merge or the merge before made of them.
+A member that conflicts in another file has the train build them once more, to learn whether that file is
+generated too; the first train after the controller starts does so for the first conflict. Their flake is the
+pull request's code, so a pull-request worker builds them, in its sandbox, and the controller only reads the
+store path it reports. Every output has to build and may change only its own files, or the merge isn't made: a
+train that can't be built is merged again with a build per member, which leaves out the pull request that breaks
+it, and tries that one again in an update of its own, which ends the request with why if it fails too. The base
+branch's pipeline decides, as the newest plan of its pushes, schedules and manual runs says. A push of a branch
+other than the default that no push rule names isn't planned, so merges into such a branch regenerate nothing,
+and neither do merges into a branch none of whose runs a Calder with this has planned yet. A pull request's own
+run still checks its head as pushed, so a pull request that didn't regenerate its own change fails before it
 merges.
 
 Files that only a command can regenerate, such as the hash of a lock file's dependencies, which takes a fetch,
-are `regenerated: [{ files, run }]` in `Calder.project`. A merge whose conflicts are all in such files,
-in their content, runs the command of each entry whose files conflict, in a pull-request worker, at the root
-of an export of the merged tree, conflict markers and all, and takes the files it names from what it leaves;
-then the merge's `generated` outputs build. A merge with no conflict in them runs nothing, and a conflict in
+are `regenerated: [{ files, run }]` in `Calder.project`. A merge whose conflicts are all in such files, in their
+content, runs the command of each entry whose files conflict, in a pull-request worker, at the root of an export
+of the merged tree, conflict markers and all, and takes the files it names from what it leaves; then the merge's
+`generated` outputs build. In a train it runs for each member that conflicts in them, on what the members before
+left, while the outputs build once, at the end. A merge with no conflict in them runs nothing, and a conflict in
 any other file still drops the pull request. The command has to exit 0 and leave each file a regular file
 without conflict markers, or the merge isn't made and the request ends with why.
 

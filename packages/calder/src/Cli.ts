@@ -607,20 +607,34 @@ export const wait = <E>(
 export const queueRun = (run: Domain.QueueRun) =>
   `run ${run.id} ${run.status}${run.waiting === null ? "" : `, ${run.waiting.step} waits for ${run.waiting.reason}`}`;
 
+/** What Calder makes for a base, for people: `Calder making a train of #7, #8 for 3m 10s, building a.b`. */
+const making = (h: Extract<Domain.MergeHold, { readonly _tag: "Making" }>, now: number) => {
+  const prs = (h.prs ?? []).map((pr) => `#${pr}`).join(", ");
+
+  const what =
+    prs === ""
+      ? "a train or an update"
+      : h.update === true
+        ? `an update of ${prs}`
+        : `a train of ${prs}`;
+
+  return `Calder making ${what}${h.since === undefined ? "" : ` for ${took(now - h.since)}`}${h.step === undefined ? "" : `, ${h.step}`}`;
+};
+
 /** What keeps a base's other requests waiting, for people. */
-export const hold = (h: Domain.MergeHold) =>
+export const hold = (h: Domain.MergeHold, now: number) =>
   h._tag === "Making"
-    ? "Calder making a train or an update"
+    ? making(h, now)
     : h._tag === "Train"
       ? `the train of ${h.prs.map((pr) => `#${pr}`).join(", ")} (${h.run === null ? "its run is gone" : queueRun(h.run)})`
       : `#${h.pr} (updating: ${h.run === null ? "no run yet" : queueRun(h.run)})`;
 
 /** A project's merge queue as lines: each base, what holds it, and its requests in order. */
-export const mergeQueue = (queue: Domain.MergeQueue) =>
+export const mergeQueue = (queue: Domain.MergeQueue, now: number) =>
   queue.length === 0
     ? ["no pull request waits to merge"]
     : queue.flatMap((b) => [
-        `${b.base}${b.hold === null ? "" : `: waits for ${hold(b.hold)}`}`,
+        `${b.base}${b.hold === null ? "" : `: waits for ${hold(b.hold, now)}`}`,
         ...table(
           b.requests.map((r, i) => [
             `  ${i + 1}`,
@@ -641,7 +655,7 @@ export const mergeQueue = (queue: Domain.MergeQueue) =>
  * (updating: run studienbuch-2028 running, check waits for a task slot); its run studienbuch-2020 passed`.
  * A dropped one says why: `#198 dropped: merging main conflicts in a.ts; …`. Null when it doesn't wait.
  */
-export const position = (queue: Domain.MergeQueue, pr: number) => {
+export const position = (queue: Domain.MergeQueue, pr: number, now: number) => {
   const base = queue.find((b) => b.requests.some((r) => r.pr === pr));
 
   if (base === undefined) return null;
@@ -659,11 +673,13 @@ export const position = (queue: Domain.MergeQueue, pr: number) => {
   const where =
     h === null
       ? null
-      : h._tag === "Train" && h.prs.includes(pr)
-        ? `in ${hold(h)}`
+      : h._tag !== "Update" && h.prs?.includes(pr) === true
+        ? h._tag === "Train"
+          ? `in ${hold(h, now)}`
+          : hold(h, now)
         : holds
           ? `it holds ${base.base} while its update runs`
-          : `behind ${hold(h)}`;
+          : `behind ${hold(h, now)}`;
 
   return [
     `#${pr} ${request.status}, ${line.indexOf(request) + 1} of ${line.length} for ${base.base}${where === null ? "" : `, ${where}`}`,

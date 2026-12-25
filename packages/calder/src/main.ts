@@ -766,7 +766,7 @@ const merge = Command.make(
       const client = yield* Remote.client;
 
       if (Option.isNone(pr)) {
-        for (const line of Cli.mergeQueue(yield* client.mergeQueue({ project })))
+        for (const line of Cli.mergeQueue(yield* client.mergeQueue({ project }), Date.now()))
           yield* Console.log(line);
 
         return;
@@ -776,7 +776,7 @@ const merge = Command.make(
 
       // The request stands even when the controller can't say where it waits, such as one that predates the queue's RPC.
       const position = yield* client.mergeQueue({ project }).pipe(
-        Effect.map((queue) => Cli.position(queue, pr.value)),
+        Effect.map((queue) => Cli.position(queue, pr.value, Date.now())),
         Effect.catchCause(() => Effect.undefined),
       );
 
