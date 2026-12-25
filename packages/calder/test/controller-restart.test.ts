@@ -202,6 +202,8 @@ const controllers = (
 
       const services = yield* Layer.build(
         Leases.layer.pipe(
+          // Other layers start between the two in Main, so what Jobs forked runs before Leases reads.
+          Layer.provideMerge(Layer.effectDiscard(Effect.yieldNow)),
           Layer.provideMerge(jobs),
           Layer.provideMerge(
             Layer.mergeAll(
@@ -997,7 +999,7 @@ describe("a controller restart under an agent's worker", () => {
 
   it.effect("gives back the lease of a worker that finished while the controller stopped", () =>
     Effect.gen(function* () {
-      const { auth, after } = yield* restartOnM1((client, auth) =>
+      const { client, auth, after } = yield* restartOnM1((client, auth) =>
         Effect.andThen(
           Effect.sync(() => process.emit("SIGTERM")),
           client.finish({
@@ -1012,6 +1014,9 @@ describe("a controller restart under an agent's worker", () => {
       ]);
       yield* Effect.yieldNow.pipe(Effect.repeat({ times: 20 }));
       expect(after.leases.holder("app")).toBeUndefined();
+      const path = "/nix/store/0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c-app";
+      const publish = client.cachePublish({ ...auth, path, artifact: "APP" });
+      expect((yield* Effect.exit(publish))._tag).toBe("Failure");
     }).pipe(Effect.provide(sqlite), Effect.scoped),
   );
 
