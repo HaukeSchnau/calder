@@ -544,6 +544,8 @@ export const Overview = Schema.Struct({
     builds: Schema.Number,
     buildsMax: Schema.Number,
   }),
+  /** The controller's Calder build, which its agents switch to. Older controllers send none. */
+  build: Schema.optional(Schema.String),
   /** Agents on other hosts seen since the controller started, and their slot use. */
   agents: Schema.Array(
     Schema.Struct({
@@ -556,6 +558,8 @@ export const Overview = Schema.Struct({
       compatibility: Schema.Number,
       /** Has the controller's compatibility version; other agents get no jobs. */
       current: Schema.Boolean,
+      /** Takes no new jobs until its own have ended and it runs the controller's build. */
+      switching: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
       /** Takes evaluation jobs only, for any platform. */
       evaluator: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
       /** Takes evaluation jobs beside its others (`calder agent --evaluation-store`). */

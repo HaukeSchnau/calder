@@ -77,7 +77,7 @@ export function HostSlots({
           <span
             key={a.name}
             className="hsl"
-            data-tip={`${a.name}, ${a.evaluator ? "evaluator" : a.platform} agent${a.portableOnly ? " for other systems' tasks only" : ""}${a.evaluates ? " that evaluates too" : ""}, compatibility version ${a.compatibility} (Calder build ${a.build})${a.refusingBuilds === null ? "" : `; takes no builds: ${a.refusingBuilds}`}`}
+            data-tip={`${a.name}, ${a.evaluator ? "evaluator" : a.platform} agent${a.portableOnly ? " for other systems' tasks only" : ""}${a.evaluates ? " that evaluates too" : ""}, compatibility version ${a.compatibility} (Calder build ${a.build})${a.switching ? "; takes no new jobs until it runs the controller's build" : ""}${a.refusingBuilds === null ? "" : `; takes no builds: ${a.refusingBuilds}`}`}
           >
             <b>{a.name}</b>
             {compact ? null : <Meter used={a.running} max={a.slots} />}

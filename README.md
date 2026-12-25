@@ -1096,7 +1096,12 @@ controller drops an agent's evaluation that reports one, since those paths go to
 An agent gets jobs only while it has the controller's compatibility version (`compatibility` in
 `packages/calder/src/Protocol.ts`), so deploying the controller stalls agents only when that version
 changed. The UI lists each agent's version and Calder build and marks an agent of another version as
-incompatible. A reconnecting agent reports the workers it still runs, and the controller stops those it
+incompatible. An agent on another build still gets jobs, whose worker then may not know an option their pipeline
+uses, so the controller has such agents switch, one at a time and the one with the most jobs first: it takes no
+new jobs but its host's deploys, and restarts onto the controller's build once its own have ended
+(`calder-agent-follow`, nix/modules/README.md). A job only it has room for waits for it. After an hour, or 10
+minutes without a job, it takes jobs again, and is asked anew two hours later. `calder hosts`
+lists the agents on another build. A reconnecting agent reports the workers it still runs, and the controller stops those it
 doesn't know before it gives that agent new jobs. An agent that restarts stops the workers its earlier run
 left behind before it takes jobs, from the pids it keeps in `<workspaces>/.workers`.
 

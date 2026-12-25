@@ -71,7 +71,8 @@ agent's SDK. The controller writes `agentsDir/agents.json`, the store paths of `
 system, when it starts; serve it at the URL agents' `agentsUrl` names, and publish those paths to a
 binary cache agents substitute from. An agent starts through `calder-agent-follow run`, which
 fetches its platform's path, or starts `package` while it can't. Every 30 seconds
-`calder-agent-follow check` restarts the agent onto a new build once no job runs.
+`calder-agent-follow check` restarts the agent onto a new build once no job runs, which the controller sees to by
+giving it no new ones for a while.
 
 ## Agents and deploys
 

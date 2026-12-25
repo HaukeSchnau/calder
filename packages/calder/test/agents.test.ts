@@ -26,6 +26,7 @@ const connect = (
     name = "mac-a",
     slots = 1,
     platform = "aarch64-darwin",
+    build = "b1",
     evaluator = false,
     evaluates = false,
     portableOnly = false,
@@ -66,6 +67,7 @@ const connect = (
     running?: ReadonlyArray<string>;
     compatibility?: number;
     name?: string;
+    build?: string;
     slots?: number;
     platform?: string;
   } = {},
@@ -80,7 +82,7 @@ const connect = (
           platform,
           slots,
           running,
-          build: "b1",
+          build,
           compatibility,
           evaluator,
           evaluates,
@@ -193,6 +195,7 @@ describe("Agents", () => {
           running: 1,
           connected: true,
           graced: false,
+          switching: false,
           build: "b1",
           compatibility: 1,
           current: true,
@@ -5606,6 +5609,235 @@ describe("an agent's slots", () => {
       yield* ticks;
 
       expect(workspace).toBeNull();
+    }),
+  );
+});
+
+describe("an agent on another build of Calder than the controller's", () => {
+  const GiB = 1024 ** 3;
+  const linux = { platform: "x86_64-linux", slots: 3 };
+
+  const job = (
+    agents: Agents.Agents["Service"],
+    id: string,
+    options: Parameters<typeof agents.run>[2] = {},
+  ) =>
+    Effect.forkChild(agents.run({ id, token: id }, "x86_64-linux", options)).pipe(
+      Effect.tap(() => ticks),
+    );
+
+  const started = (agent: { readonly orders: ReadonlyArray<AgentOrder> }) =>
+    agent.orders.flatMap((o) => (o._tag === "Start" ? [o.job] : []));
+
+  const ends = (agents: Agents.Agents["Service"], agent: string, id: string) =>
+    agents.exited(auth(agent), id, 0).pipe(Effect.andThen(ticks));
+
+  it.effect("takes no new job and goes on once it switched, the busiest first, one at a time", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      const other = yield* connect(agents, { name: "other", ...linux });
+      const busy = yield* connect(agents, { name: "busy", ...linux });
+      yield* job(agents, "z");
+      yield* job(agents, "a", { prefer: ["busy"] });
+      yield* job(agents, "b", { prefer: ["busy"] });
+      yield* agents.turnOver("b2");
+      expect(agents.usage().map((a) => [a.name, a.free, a.switching])).toEqual([
+        ["other", 2, false],
+        ["busy", 0, true],
+      ]);
+      yield* job(agents, "c");
+      expect(started(busy)).toEqual(["a", "b"]);
+      expect(started(other)).toEqual(["z", "c"]);
+
+      // Its jobs end, and it restarts onto the controller's build.
+      yield* ends(agents, "busy", "a");
+      yield* ends(agents, "busy", "b");
+      yield* Fiber.interrupt(busy.fiber);
+      const switched = yield* connect(agents, { name: "busy", build: "b2", ...linux });
+      yield* job(agents, "d");
+      yield* agents.turnOver("b2");
+      yield* job(agents, "e");
+      expect(started(other)).toEqual(["z", "c", "d"]);
+      expect(started(switched)).toEqual(["e"]);
+      expect(agents.usage().map((a) => a.switching)).toEqual([true, false]);
+    }),
+  );
+
+  it.effect(
+    "still counts as the one with room for a large job, which waits for it and says why",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const large = yield* connect(agents, { name: "large", ...linux, memory: 10 * GiB });
+        yield* job(agents, "a", { memory: GiB });
+        const small = yield* connect(agents, { name: "small", ...linux, memory: 4 * GiB });
+        yield* agents.turnOver("b2");
+        const reasons: Array<string> = [];
+
+        yield* job(agents, "big", {
+          memory: 6 * GiB,
+          rank: { project: "app", expected: 0, run: 0, main: true },
+          onWaiting: (reason) => Effect.sync(() => void reasons.push(reason)),
+        });
+
+        expect(started(small)).toEqual([]);
+        expect(reasons).toEqual([
+          "a slot of large with room for its 6.0 GiB; large takes no new jobs until it runs the controller's Calder",
+        ]);
+        // It keeps no room, which its running jobs have to leave first.
+        expect((yield* agents.reservations).map((r) => r.drain)).toEqual([null, null]);
+
+        yield* ends(agents, "large", "a");
+        yield* Fiber.interrupt(large.fiber);
+
+        const switched = yield* connect(agents, {
+          name: "large",
+          build: "b2",
+          ...linux,
+          memory: 10 * GiB,
+        });
+
+        expect(started(switched)).toEqual(["big"]);
+      }),
+  );
+
+  it.effect("takes jobs again after an hour, and is asked again two hours later", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      const agent = yield* connect(agents, { name: "busy", ...linux });
+      yield* job(agents, "long");
+      yield* agents.turnOver("b2");
+      yield* job(agents, "next");
+      yield* later("59 minutes");
+      yield* agents.turnOver("b2");
+      expect(started(agent)).toEqual(["long"]);
+      yield* later("2 minutes");
+      yield* agents.turnOver("b2");
+      yield* ticks;
+      expect(started(agent)).toEqual(["long", "next"]);
+      yield* later("119 minutes");
+      yield* agents.turnOver("b2");
+      expect(agents.usage()[0]?.switching).toBe(false);
+      yield* later("2 minutes");
+      yield* agents.turnOver("b2");
+      expect(agents.usage()[0]?.switching).toBe(true);
+    }),
+  );
+
+  it.effect("gives its turn to the next once it stayed away", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      const gone = yield* connect(agents, { name: "gone", ...linux });
+      yield* job(agents, "a");
+      yield* connect(agents, { name: "next", ...linux });
+      yield* agents.turnOver("b2");
+      yield* Fiber.interrupt(gone.fiber);
+      yield* later("6 minutes");
+      yield* agents.turnOver("b2");
+      expect(agents.usage().map((a) => [a.name, a.switching])).toEqual([
+        ["gone", false],
+        ["next", true],
+      ]);
+    }),
+  );
+
+  it.effect("has a run's evaluation wait for it, and stops a background one", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      const agent = yield* connect(agents, { name: "only", evaluates: true, ...linux });
+      yield* job(agents, "audit", { evaluation: true, background: true });
+      yield* agents.turnOver("b2");
+      yield* ticks;
+      expect(agent.orders.at(-1)).toEqual({ _tag: "Stop", job: "audit" });
+      yield* agents.exited(auth("only"), "audit", 143);
+
+      const evaluation = yield* job(agents, "evaluation", {
+        evaluation: true,
+        within: "2 minutes",
+      });
+
+      yield* later("5 minutes");
+      expect(evaluation.pollUnsafe()).toBeUndefined();
+      yield* Fiber.interrupt(agent.fiber);
+
+      const switched = yield* connect(agents, {
+        name: "only",
+        build: "b2",
+        evaluates: true,
+        ...linux,
+      });
+
+      expect(started(switched)).toEqual(["evaluation"]);
+    }),
+  );
+
+  it.effect(
+    "takes jobs again when it doesn't switch though it runs none, such as one that can't",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const agent = yield* connect(agents, { name: "stuck", ...linux });
+        yield* agents.turnOver("b2");
+        yield* job(agents, "a");
+        yield* later("9 minutes");
+        yield* agents.turnOver("b2");
+        expect(started(agent)).toEqual([]);
+        yield* later("2 minutes");
+        yield* agents.turnOver("b2");
+        yield* ticks;
+        expect(started(agent)).toEqual(["a"]);
+      }),
+  );
+
+  it.effect(
+    "goes on finishing its jobs when it only reconnects, and still takes its host's deploy",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1, [], null, { tower: "tower" });
+        const first = yield* connect(agents, { name: "tower", deploys: "tower", ...linux });
+        yield* job(agents, "a");
+        yield* agents.turnOver("b2");
+        yield* Fiber.interrupt(first.fiber);
+
+        const again = yield* connect(agents, {
+          name: "tower",
+          deploys: "tower",
+          running: ["a"],
+          ...linux,
+        });
+
+        yield* job(agents, "b");
+        yield* job(agents, "deploy", { host: "tower" });
+        expect(started(again)).toEqual(["deploy"]);
+      }),
+  );
+
+  it.effect("isn't waited for by a build that prefers it", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      yield* connect(agents, { name: "busy", ...linux, builds: 1 });
+      yield* job(agents, "a");
+      const other = yield* connect(agents, { name: "other", ...linux, builds: 1 });
+      yield* agents.turnOver("b2");
+      yield* job(agents, "build", {
+        build: `/nix/store/${"a".repeat(32)}-build.drv`,
+        prefer: ["busy"],
+      });
+      expect(started(other)).toEqual(["build"]);
+    }),
+  );
+
+  it.effect("isn't one that runs the same build, or that takes no jobs", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      yield* connect(agents, { name: "same", build: "b2", ...linux });
+      yield* connect(agents, { name: "deploys", platform: "x86_64-linux", slots: 0 });
+      yield* connect(agents, { name: "older", compatibility: 0, ...linux });
+      yield* agents.turnOver("b2");
+      expect(agents.usage().map((a) => a.switching)).toEqual([false, false, false]);
+      yield* connect(agents, { name: "builds", platform: "x86_64-linux", slots: 0, builds: 1 });
+      yield* agents.turnOver("b2");
+      expect(agents.usage().map((a) => a.switching)).toEqual([false, false, false, true]);
     }),
   );
 });

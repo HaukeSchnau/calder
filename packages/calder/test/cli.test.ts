@@ -710,6 +710,40 @@ describe("a run's status for people", () => {
     ).toBe("running: waits for mbp (offline since at least 10 Dec 21:30); nothing else failed");
   });
 
+  it("lists the agents on another build than the controller's", () => {
+    const agent = {
+      platform: "x86_64-linux",
+      slots: 4,
+      running: 1,
+      connected: true,
+      build: "old",
+      compatibility: 1,
+      current: true,
+      switching: false,
+      evaluator: false,
+      evaluates: false,
+      portableOnly: false,
+      refusing: null,
+      refusingBuilds: null,
+      leftAt: null,
+    };
+
+    const agents = [
+      { ...agent, name: "busy", switching: true },
+      { ...agent, name: "next" },
+      { ...agent, name: "same", build: "new" },
+      { ...agent, name: "away", connected: false },
+    ];
+
+    expect(Cli.behindLines({ build: "new", agents })).toEqual([
+      "busy runs Calder build old, the controller new; it takes no new jobs and switches once its own have ended",
+      "next runs Calder build old, the controller new; it switches once it runs no job",
+    ]);
+    // A controller from before it said its build, and one in a checkout.
+    expect(Cli.behindLines({ build: undefined, agents })).toEqual([]);
+    expect(Cli.behindLines({ build: "dev", agents })).toEqual([]);
+  });
+
   it("says what fills an agent, and that its host's stalls keep jobs from starting", () => {
     const line = {
       agent: "dev-hauke-tasks",
