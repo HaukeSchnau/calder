@@ -317,9 +317,13 @@ describe("outputs with a limit", () => {
       // Its sources are those of p-1 again, and its other shard still runs.
       yield* insertRun("p-3", { at: 30 * day, status: "running" });
       yield* insertStep("p-3", "app", { status: "running" });
+      yield* sql`update runs set finished_at = null where id = 'p-3'`;
       yield* sql`insert into shards (run_id, step, shard, key, status, reused_from) values ('p-3', 'app', 1, 'k', 'reused', 'p-1')`;
       expect(yield* kept(["shard"], 100 * day)).toEqual(["shard"]);
-      yield* sql`update runs set status = 'failed', finished_at = ${31 * day} where id = 'p-3'`;
+      // Superseded, but its deploy goes on.
+      yield* sql`update runs set status = 'cancelled' where id = 'p-3'`;
+      expect(yield* kept(["shard"], 100 * day)).toEqual(["shard"]);
+      yield* sql`update runs set finished_at = ${31 * day} where id = 'p-3'`;
       expect(yield* kept(["shard"], 100 * day)).toEqual([]);
     }).pipe(Effect.provide(layer)),
   );

@@ -741,6 +741,33 @@ describe("a rerun in place of a step that reads a build", () => {
       }),
   );
 
+  it.live(
+    "roots again what a shard that passed before left, which the sweep may have let go of",
+    () =>
+      Effect.gen(function* () {
+        const stateDir = mkdtempSync(join(tmpdir(), "calder-shards-"));
+        const packaged = task("package");
+
+        const { jobs, commands } = yield* drive({
+          steps: [{ ...packaged, task: { ...packaged.task!, shards: 2, outputs: ["release"] } }],
+          stateDir,
+          result: (_, job) =>
+            job.shard?.index === 1
+              ? { _tag: "Passed", value: null, outputs: { release: held }, key: null }
+              : failed,
+          meanwhile: Effect.gen(function* () {
+            yield* until(runOf, (r) => r.status === "failed");
+            yield* rerun;
+            yield* until(runOf, (r) => r.status === "failed" && r.retries === 1);
+          }),
+        });
+
+        // The first shard ran once, and the second failed both times.
+        expect(jobs).toHaveLength(3);
+        expect(realises(commands, held)).toHaveLength(2);
+      }),
+  );
+
   it.live("takes all outputs of a task that runs again from the same run of it", () =>
     Effect.gen(function* () {
       let packages = 0;

@@ -619,6 +619,13 @@ export const migrations = {
     // their result is of another run, such as a merge train's.
     yield* sql`create table newest_outputs (project text not null, step text not null, branch text not null,
       outputs text not null, run integer not null, primary key (project, step, branch)) without rowid`;
+    // Those of the runs so far, the newest last, by the index on outputs. Outputs `kept` notes them from now on.
+    yield* sql`insert or replace into newest_outputs (project, step, branch, outputs, run)
+      select runs.project, steps.name, coalesce(runs.branch, ''), steps.outputs, runs.number
+      from steps indexed by steps_outputs join runs on runs.id = steps.run_id
+      where steps.outputs is not null and steps.outputs != '{}' and steps.status in ('passed', 'reused')
+        and runs.pr is null and json_extract(runs.event, '$._tag') != 'Check'
+      order by runs.number`;
   }),
   "0057_run_siblings": Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;

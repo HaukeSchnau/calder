@@ -5062,9 +5062,15 @@ export const layerCore = Layer.effectContext(
             ? yield* Effect.forEach(shardKeys, lookup)
             : shardKeys.map(() => undefined);
 
+        // Rooted first, as in `recordShard`: the sweep may have let go of outputs that are still in the store.
         const reusedShard = (i: number) =>
-          db(sql`insert or replace into shards (run_id, step, shard, key, status, reused_from)
-          values (${runId}, ${name}, ${i + 1}, ${shardKeys[i]!}, 'reused', ${shardHits[i]!.run_id})`);
+          Outputs.rooting.withPermits(1)(
+            Effect.andThen(
+              keep(reused(shardHits[i]!).outputs),
+              db(sql`insert or replace into shards (run_id, step, shard, key, status, reused_from)
+              values (${runId}, ${name}, ${i + 1}, ${shardKeys[i]!}, 'reused', ${shardHits[i]!.run_id})`),
+            ),
+          );
 
         for (const [i, hit] of shardHits.entries()) if (hit !== undefined) yield* reusedShard(i);
 

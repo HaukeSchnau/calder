@@ -356,7 +356,7 @@ const expired = (now: number, branches: Branches) =>
       (yield* sql<{
         run: string;
       }>`select distinct shards.reused_from as run from runs join shards on shards.run_id = runs.id
-        where runs.status = 'running' and shards.reused_from is not null`).map((r) => r.run),
+        where runs.finished_at is null and shards.reused_from is not null`).map((r) => r.run),
     );
 
     return rows.filter(
