@@ -419,7 +419,8 @@ large evaluations never share the jobs' memory. A push to the default branch goe
 isn't one, so it waits for at most the plan that runs. A push to another branch that no push rule names,
 such as a pull request's branch, whose pull request has a run of its own, ends without waiting for a plan
 slot: the controller keeps which branches the push rules of each `.calder/` tree name from its trusted
-runs, and for a tree it hasn't seen, a job that only loads ci.ts tells it. A plan that takes longer than 30 minutes is stopped
+runs, and for a tree it hasn't seen, a job that only loads ci.ts tells it. So does the run of a closed pull
+request when the tree has no `On.pullRequestClosed` rule. A plan that takes longer than 30 minutes is stopped
 and ends its run. A job whose systemd unit timed out starting, such as when a loaded host keeps the unit's
 start step past systemd's timeout, never ran its code, so it starts again after 15 s, 30 s and 60 s, saying
 so in its log, before its step dies with the unit's result. A unit that failed to start otherwise doesn't
@@ -427,9 +428,11 @@ start again. A step that deploys (a task with `lease`, an action with a deploy g
 task or action) and every step whose value it reads, such as the build it deploys, is on the critical
 path; the controller marks it, and a fork's run has none. Among the projects under their share of slots,
 critical steps go first, and they may take one slot beyond the number, so a preview never queues behind a
-long check. The steps of the run a project's merge queue waits for, a train's or an update's, count as having
-waited an hour longer, as does its plan, since every other merge of the project waits for that run, and they join critical work
-in the agents' queue; work that waited still longer keeps its turn. A step that runs again, such as for its
+long check. The steps of the run a project's merge queue waits for count as having waited an hour longer, as
+does its plan, since every other merge of the project waits for that run, and they join critical work in the
+agents' queue; work that waited still longer keeps its turn. That is a train's or an update's run, or while
+none runs, the first request's own that hasn't ended. A step that queued before its run became that one counts
+so from then on. A step that runs again, such as for its
 failed files or after an agent lost it, keeps the place its first job had. Among the jobs that wait for an
 agent, those of a push to a default branch go first, however long the others waited, and among them the ones
 on the critical path: what the branch last merged ships only once its run is through. They take no slot a

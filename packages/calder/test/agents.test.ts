@@ -2779,27 +2779,67 @@ describe("an agent with memory", () => {
         }),
     );
 
-    it.effect("isn't held back by a newer push's build, which takes no slot", () =>
-      Effect.gen(function* () {
-        const { agent, agents, job, started, ends } = yield* oneSlot;
-        yield* connect(agents, { name: "mac", builds: 1 });
-        yield* job("pr");
-        yield* later("1 hour");
-        yield* job("checks", { main: true });
-        yield* later("3 hours");
+    it.effect.each(["build", "host"])(
+      "isn't held back by a newer push's %s job, which takes no slot",
+      (kind) =>
+        Effect.gen(function* () {
+          const { agent, agents, job, started, ends } = yield* oneSlot;
+          yield* connect(agents, { name: "mac", builds: 1 });
+          yield* job("pr");
+          yield* later("1 hour");
+          yield* job("checks", { main: true });
+          yield* later("3 hours");
 
-        for (const id of ["build-1", "build-2"])
-          yield* Effect.forkChild(
+          for (const id of ["build-1", "build-2"])
+            yield* Effect.forkChild(
+              agents.run({ id, token: id }, "aarch64-darwin", {
+                ...(kind === "host"
+                  ? { host: "away" }
+                  : { build: `/nix/store/${"a".repeat(32)}-${id}.drv` }),
+                rank: { project: "app", expected: 1, run: 0, main: true, critical: true },
+              }),
+            );
+
+          yield* ticks;
+          yield* ends("running");
+          expect(started()).toEqual(["running", "checks"]);
+          expect(agent.orders).toHaveLength(2);
+        }),
+    );
+
+    it.effect("has builds that a newer push's waiting deploy doesn't hold back", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const mac = yield* connect(agents, { name: "mac", builds: 1 });
+
+        const build = (id: string, main: boolean) =>
+          Effect.forkChild(
             agents.run({ id, token: id }, "aarch64-darwin", {
               build: `/nix/store/${"a".repeat(32)}-${id}.drv`,
-              rank: { project: "app", expected: 1, run: 0, main: true, critical: true },
+              rank: { project: "app", expected: 1, run: 0, main },
             }),
-          );
+          ).pipe(Effect.andThen(ticks));
+
+        yield* build("running", false);
+        yield* build("pr", false);
+        yield* later("1 hour");
+        yield* build("push", true);
+        yield* later("3 hours");
+
+        yield* Effect.forkChild(
+          agents.run({ id: "deploy", token: "deploy" }, "aarch64-darwin", {
+            host: "away",
+            rank: { project: "app", expected: 1, run: 0, main: true, critical: true },
+          }),
+        );
 
         yield* ticks;
-        yield* ends("running");
-        expect(started()).toEqual(["running", "checks"]);
-        expect(agent.orders).toHaveLength(2);
+        yield* agents.exited(auth("mac"), "running", 0);
+        yield* ticks;
+        expect(mac.orders.flatMap((o) => (o._tag === "Start" ? [o.job] : []))).toEqual([
+          "running",
+          "push",
+        ]);
       }),
     );
 
@@ -3372,6 +3412,23 @@ describe("an agent with memory", () => {
         "busy-2",
         "older",
       ]);
+    }),
+  );
+
+  it.effect("a waiting job no longer names an agent that offers no slots now", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+
+      for (const name of ["one", "two"]) {
+        yield* connect(agents, { name, slots: 1 });
+        yield* Effect.forkChild(agents.run({ id: name, token: name }, "aarch64-darwin"));
+        yield* ticks;
+      }
+
+      const { reasons } = yield* waitFor(agents, "waits", "aarch64-darwin");
+      yield* agents.offer(auth("two"), 0, null);
+      yield* ticks;
+      expect(reasons).toEqual(["a slot of one or two", "a slot of one"]);
     }),
   );
 
