@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import { vi } from "vite-plus/test";
 import * as Leases from "#/controller/Leases.ts";
-import { leaseOf, pullRequestStale } from "#/controller/WorkerServer.ts";
+import * as WorkerServer from "#/controller/WorkerServer.ts";
 import { branchOf } from "#/controller/Workflow.ts";
 import type { RunInfo } from "#/Protocol.ts";
 
@@ -11,6 +11,9 @@ vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
 const run = (event: RunInfo["event"], branch: string | null) =>
   ({ project: "app", event, branch }) as RunInfo;
+
+const leaseOf = (info: RunInfo, lease: boolean | string | undefined) =>
+  WorkerServer.leaseOf(info, lease, "main");
 
 describe("the lease a deploy takes", () => {
   it("is the project's, checked against the run's branch: the default branch's for a schedule, the triggered one for a manual run", () => {
@@ -20,7 +23,9 @@ describe("the lease a deploy takes", () => {
     expect(
       branchOf({ _tag: "Manual", inputs: { release: "prod" }, branch: "feature" }, "main"),
     ).toBe("feature");
-    expect(leaseOf(run({ _tag: "Manual", inputs: { release: "prod" } }, "main"), true)).toEqual({
+    expect(
+      leaseOf(run({ _tag: "Manual", inputs: { release: "prod" }, branch: "main" }, "main"), true),
+    ).toEqual({
       key: "app",
       current: { branch: "main" },
     });
@@ -57,9 +62,40 @@ describe("the lease a deploy takes", () => {
       key: "app#testflight",
       current: { branch: "main" },
     });
-    expect(leaseOf(run({ _tag: "Manual", inputs: { release: "native" } }, "main"), "play")).toEqual(
-      { key: "app#play", current: { branch: "main" } },
-    );
+    expect(
+      leaseOf(
+        run({ _tag: "Manual", inputs: { release: "native" }, branch: "main" }, "main"),
+        "play",
+      ),
+    ).toEqual({ key: "app#play", current: { branch: "main" } });
+  });
+
+  it("is the branch's own for another branch's deploys, with a name or without, so main's never wait or give way", () => {
+    const push = run({ _tag: "Push", branch: "staging" }, "staging");
+    const current = { branch: "staging" };
+    expect(leaseOf(push, true)).toEqual({ key: "app@staging", current });
+    expect(leaseOf(push, "testflight")).toEqual({
+      key: "app@staging:testflight",
+      current,
+    });
+    expect(
+      leaseOf(run({ _tag: "Manual", inputs: {}, branch: "staging" }, "staging"), true),
+    ).toEqual({ key: "app@staging", current });
+  });
+
+  it("is never another branch's, whatever the branches and leases are called", () => {
+    const push = (branch: string) => run({ _tag: "Push", branch }, branch);
+
+    const keys = [
+      leaseOf(push("main"), "branch-foo"),
+      leaseOf(push("main"), "foo:testflight"),
+      leaseOf(push("foo"), true),
+      leaseOf(push("foo"), "testflight"),
+      leaseOf(push("foo#testflight"), true),
+      leaseOf(push("branch-foo"), true),
+    ].map(({ key }) => key);
+
+    expect(new Set(keys).size).toBe(keys.length);
   });
 
   it.effect(
@@ -116,10 +152,14 @@ describe("the lease a deploy takes", () => {
 
   it("lets a preview through only while its pull request is open at the run's revision, so none follows its removal", () => {
     const sha = "a".repeat(40);
-    expect(pullRequestStale(5, { state: "open", sha }, sha)).toBeUndefined();
-    expect(pullRequestStale(5, { state: "closed", sha }, sha)).toBe("pull request #5 is closed");
-    expect(pullRequestStale(5, { state: "merged", sha }, sha)).toBe("pull request #5 is merged");
-    expect(pullRequestStale(5, { state: "open", sha: "b".repeat(40) }, sha)).toBe(
+    expect(WorkerServer.pullRequestStale(5, { state: "open", sha }, sha)).toBeUndefined();
+    expect(WorkerServer.pullRequestStale(5, { state: "closed", sha }, sha)).toBe(
+      "pull request #5 is closed",
+    );
+    expect(WorkerServer.pullRequestStale(5, { state: "merged", sha }, sha)).toBe(
+      "pull request #5 is merged",
+    );
+    expect(WorkerServer.pullRequestStale(5, { state: "open", sha: "b".repeat(40) }, sha)).toBe(
       "pull request #5 moved on to bbbbbbbbbbbb",
     );
   });

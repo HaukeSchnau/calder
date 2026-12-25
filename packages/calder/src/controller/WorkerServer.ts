@@ -40,9 +40,11 @@ import { named, tracked } from "./Stopping.ts";
 /**
  * Which lease a deploy takes, and what its run must still be current against when its turn comes. A
  * task deploys its branch's head, so a run of another revision gives way, a rerun of an older one
- * included; a manual or scheduled run's branch is the default branch, so `calder trigger` of another
- * branch's head deploys nothing. A task with a named lease (`lease: "testflight"`) takes the project's
- * lease of that name, so it neither waits for the project's other deploys nor holds them up. A pull
+ * included. A manual run is of the branch it was triggered on, a scheduled one of the default branch. A
+ * task with a named lease (`lease: "testflight"`) takes the project's lease of that name, so it neither
+ * waits for the project's other deploys nor holds them up. What another branch than the default one deploys
+ * takes a lease of the branch's own, `<project>@<branch>`, or `<project>@<branch>:<name>`, so it never
+ * replaces a deploy of the default branch or holds one up. No branch's name has a `:`. A pull
  * request's previews and their removal take the pull request's own lease, so they take turns without
  * waiting for the project's deploys; a preview deploys only while the pull request is open and its head
  * is the run's revision, so none follows the stage's removal, and removing it checks nothing. Actions
@@ -51,6 +53,7 @@ import { named, tracked } from "./Stopping.ts";
 export const leaseOf = (
   run: Pick<RunInfo, "project" | "branch" | "event">,
   lease: boolean | string | undefined,
+  defaultBranch: string | undefined,
 ) => {
   const event = run.event;
 
@@ -61,7 +64,12 @@ export const leaseOf = (
 
   if (event._tag === "PullRequestClosed")
     return { key: `${run.project}#pr-${event.number}`, current: null };
-  const key = lease === true ? run.project : `${run.project}#${lease}`;
+
+  const [own, separator] = Rows.ofDefaultBranch(event, defaultBranch)
+    ? [run.project, "#"]
+    : [`${run.project}@${run.branch}`, ":"];
+
+  const key = lease === true ? own : `${own}${separator}${lease}`;
 
   return { key, current: run.branch === null ? null : { branch: run.branch } };
 };
@@ -455,7 +463,6 @@ export const handlers = WorkerRpcs.toLayer(
           const row = yield* db(Rows.loadStep(run.id, step));
           const lease = row === undefined ? undefined : Rows.spec(row).task?.lease;
           const task = Rows.leased(row === undefined ? undefined : Rows.spec(row).task);
-          const { key, current } = leaseOf(run, lease);
           const { repo, defaultBranch } = projects.get(project)!;
 
           // The lease of a promotion, which has target hosts. A task's has none, such as a preview's.
@@ -464,6 +471,8 @@ export const handlers = WorkerRpcs.toLayer(
               `${project} releases only from ${defaultBranch} (its pushes, schedules and manual runs), not from this ${Event.describe(run.event)}`,
             );
           }
+
+          const { key, current } = leaseOf(run, lease, defaultBranch);
 
           // Why the run no longer deploys what it was for; Leases treats a slow or failing Gitea as current.
           const stale =

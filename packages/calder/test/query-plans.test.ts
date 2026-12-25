@@ -113,6 +113,25 @@ describe("query plans", () => {
       }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("a step's earlier result is found by its key, and its run by its id", () =>
+    Effect.gen(function* () {
+      const lookup = yield* plan(`select run_id, value, outputs from results
+        where key = 'k' and status = 'passed' and provenance in ('pr', 'default-branch')
+          and exists (select 1 from runs where runs.id = results.run_id and runs.project = 'p')
+        order by created_at desc limit 1`);
+
+      expect(lookup.join("\n")).toContain("INDEX results_key (key=?)");
+      expect(fullScan(lookup, "runs")).toEqual([]);
+      expect(fullScan(lookup, "results")).toEqual([]);
+
+      const files = yield* plan(`select key, run_id from file_results
+        where key in ('a', 'b') and status in ('passed', 'flaky') and provenance in ('pr', 'default-branch')
+          and +project = 'p'`);
+
+      expect(files.join("\n")).toContain("INDEX file_results_key (key=?)");
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("retention finds what to prune, and what is newer than it, through indexes", () =>
     Effect.gen(function* () {
       const old = yield* plan(`select id, event from runs where settled is not 1 and finished_at < 5
@@ -137,7 +156,8 @@ describe("query plans", () => {
 
       const newer = yield* plan(`delete from file_results where rowid in (1, 2) and exists (
         select 1 from file_results as newer join runs on runs.id = newer.run_id
-        where newer.key = file_results.key and newer.created_at > file_results.created_at)`);
+        where newer.key = file_results.key and runs.fork = 0 and runs.project = 'p'
+          and newer.created_at > file_results.created_at)`);
 
       expect(newer.join("\n")).toContain("SEARCH file_results USING INTEGER PRIMARY KEY");
       expect(newer.join("\n")).toContain("INDEX file_results_key (key=? AND created_at>?)");

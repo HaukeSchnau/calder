@@ -504,8 +504,20 @@ export const layerCore = Layer.effectContext(
       return pool;
     };
 
-    /** Result keys a task's job runs for right now, in any run. */
-    const flights = InFlight.make();
+    /** Result keys a task's job runs for right now, in any run of a project. */
+    const flights = new Map<string, ReturnType<typeof InFlight.make>>();
+
+    const flightsOf = (project: string) => {
+      const known = flights.get(project) ?? InFlight.make();
+      flights.set(project, known);
+
+      return known;
+    };
+
+    /** The rows of `results` that a project's own runs made. */
+    const ofProject = (project: string) =>
+      sql`exists (select 1 from runs where runs.id = results.run_id and runs.project = ${project})`;
+
     /** What adopted workers hold until their steps take them over (`claimFor`), by `<run>\0<step>`. */
     const adoptedClaims = new Map<string, InFlight.Claim>();
     /** Derivations a build job builds right now, in any run: a build of the same one waits for it without a slot. */
@@ -590,7 +602,7 @@ export const layerCore = Layer.effectContext(
         row?.key !== null &&
         row?.key !== undefined
       )
-        adoptedClaims.set(at, yield* flights.hold([row.key]));
+        adoptedClaims.set(at, yield* flightsOf(spec.run.project).hold([row.key]));
 
       // A build's reserve too, so its agent takes no job into the memory the build still holds.
       const reserve =
@@ -717,9 +729,18 @@ export const layerCore = Layer.effectContext(
     const repoOf = (project: string) => projects.get(project)!.repo;
     const link = (runId: string) => `${config.publicUrl.replace(/\/$/, "")}/#/run/${runId}`;
 
+    const defaultBranchOf = (project: string) => projects.get(project)?.defaultBranch;
+
     /** Who a run's jobs run as. A run of the default branch is one of a commit on it (Workflow `create`). */
-    const poolOf = (run: Rows.RunRow): Pool =>
-      Rows.provenanceOf(run, projects.get(run.project)?.defaultBranch);
+    const poolOf = (run: Rows.RunRow): Pool => Rows.provenanceOf(run, defaultBranchOf(run.project));
+
+    /** The deploy lease a step of the run holds with `lease` (WorkerServer.ts `leaseOf`). */
+    const leaseKeyOf = (run: Rows.RunRow, lease: boolean | string | undefined) =>
+      leaseOf(
+        { project: run.project, branch: run.branch, event: JSON.parse(run.event) as Domain.Event },
+        lease,
+        defaultBranchOf(run.project),
+      ).key;
 
     /** A background check's run: its jobs take only slots nothing else wants (Slots `background`). */
     const backgroundOf = (run: Rows.RunRow) => {
@@ -1424,25 +1445,20 @@ export const layerCore = Layer.effectContext(
     /**
      * A deploy that didn't deploy keeps the builds it reads for a later run (Outputs `holdDeploy`), and one that deployed
      * drops what its step kept from this run or older ones. Once the same step of a newer run held the lease, nothing
-     * deploys this run's builds. Pull requests' previews and their removal keep nothing.
+     * deploys this run's builds. Another branch's deploys and pull requests' previews keep nothing.
      */
     const keepForDeploy = (run: Rows.RunRow, row: Rows.StepRow, status: Domain.StepStatus) =>
       Effect.gen(function* () {
         const spec = Rows.spec(row);
-        const event = JSON.parse(run.event) as Domain.Event;
 
-        if (!Rows.deploys(spec) || run.trust !== "trusted" || event._tag === "PullRequestClosed")
-          return;
+        if (!Rows.deploys(spec) || poolOf(run) !== "default-branch") return;
 
         const pinnedByCache = (spec.deploy ?? null) !== null;
 
         if (Rows.succeeded(status) || pinnedByCache)
           return yield* Outputs.releaseDeploy(config.stateDir, run.project, row.name, run.number);
 
-        const lease = leaseOf(
-          { project: run.project, branch: run.branch, event },
-          Rows.leased(spec.task) ? spec.task!.lease : undefined,
-        ).key;
+        const lease = leaseKeyOf(run, Rows.leased(spec.task) ? spec.task!.lease : undefined);
 
         const [newest] = yield* db(
           sql<{
@@ -1521,7 +1537,8 @@ export const layerCore = Layer.effectContext(
           outcome === null || Rows.spec(row).neverReuse
             ? []
             : yield* db(sql<{ run_id: string }>`select run_id from results
-        where key = ${outcome.key} and status != ${outcome.status} and run_id != ${run.id} order by created_at desc limit 1`);
+        where key = ${outcome.key} and status != ${outcome.status} and run_id != ${run.id} and ${ofProject(run.project)}
+        order by created_at desc limit 1`);
 
         // Outputs are rooted before rows name them, under `rooting`, which the output sweep waits for.
         const applied = yield* Outputs.rooting.withPermits(1)(
@@ -3810,7 +3827,9 @@ export const layerCore = Layer.effectContext(
      */
     const landed = (run: Rows.RunRow, keys: ReadonlyArray<string>) =>
       Effect.raceFirst(
-        flights.landing(keys, { raise: !backgroundOf(run) }).pipe(Effect.as(true)),
+        flightsOf(run.project)
+          .landing(keys, { raise: !backgroundOf(run) })
+          .pipe(Effect.as(true)),
         stopping(run).pipe(Effect.as(false)),
       );
 
@@ -3824,6 +3843,7 @@ export const layerCore = Layer.effectContext(
     const claimFor = (run: Rows.RunRow, name: string, keys: ReadonlyArray<string>, wait: boolean) =>
       Effect.gen(function* () {
         const at = `${run.id}\0${name}`;
+        const flights = flightsOf(run.project);
 
         while (true) {
           // Looks and takes in one synchronous step: a key another job took since the wait sends it back to
@@ -4518,7 +4538,8 @@ export const layerCore = Layer.effectContext(
 
           if ("refused" in granted) return yield* settle(run, row, granted.refused);
           const { secrets } = granted;
-          const lease = spec.action.deploy ? leaseOf(info, undefined).key : undefined;
+
+          const lease = spec.action.deploy ? leaseKeyOf(run, undefined) : undefined;
           const again = yield* fromRerun(run, name, { inputs }, { secrets, lease });
 
           if (again !== undefined) return yield* settle(run, row, again);
@@ -4807,7 +4828,7 @@ export const layerCore = Layer.effectContext(
         if ("refused" in reaching) return yield* settle(run, row, reaching.refused);
         const { reach } = reaching;
 
-        const lease = Rows.leased(task) ? leaseOf(info, task.lease).key : undefined;
+        const lease = Rows.leased(task) ? leaseKeyOf(run, task.lease) : undefined;
         const again = yield* fromRerun(run, name, { key }, { secrets, lease });
 
         if (again !== undefined) return yield* settle(run, row, again);
@@ -4832,7 +4853,7 @@ export const layerCore = Layer.effectContext(
             value: string | null;
             outputs: string | null;
           }>`select run_id, value, outputs from results
-          where key = ${k} and status = 'passed' and ${sql.in("provenance", takes)} ${current}
+          where key = ${k} and status = 'passed' and ${sql.in("provenance", takes)} and ${ofProject(run.project)} ${current}
           order by created_at desc limit 1`).pipe(
             // A result whose outputs left the store, such as one from before Calder kept them, is no use.
             Effect.map((rows) =>
@@ -4857,6 +4878,7 @@ export const layerCore = Layer.effectContext(
         });
 
         if (reusable) {
+          const flights = flightsOf(run.project);
           const producing = shardKeys.some((k) => flights.has(k));
           let hit = yield* lookup(key);
 
@@ -5221,7 +5243,8 @@ export const layerCore = Layer.effectContext(
 
         if ("refused" in granted) return yield* settle(run, row, granted.refused);
         const { secrets } = granted;
-        const lease = Rows.leased(task) ? leaseOf(context.info, task.lease).key : undefined;
+
+        const lease = Rows.leased(task) ? leaseKeyOf(run, task.lease) : undefined;
         const again = yield* fromRerun(run, row.name, { key }, { secrets, lease });
 
         if (again !== undefined) return yield* settle(run, row, again);
@@ -5248,18 +5271,21 @@ export const layerCore = Layer.effectContext(
             const names = [...recorded.keys()];
 
             for (let i = 0; i < names.length; i += 400) {
+              // The `+` keeps SQLite on the keys' index: with several keys it would walk all of the project's
+              // files (`file_results_file`).
               const hits = yield* db(sql<{
                 key: string;
                 run_id: string;
               }>`select key, run_id from file_results
               where ${sql.in("key", names.slice(i, i + 400))} and status in ('passed', 'flaky')
-                and ${sql.in("provenance", takes)}`);
+                and ${sql.in("provenance", takes)} and +project = ${run.project}`);
 
               for (const hit of hits) passed.set(recorded.get(hit.key)!, hit.run_id);
             }
           });
 
         if (reusable) {
+          const flights = flightsOf(run.project);
           const producing = new Set([...keys.values()].filter((k) => flights.has(k)));
           yield* look([...keys.values()]);
 

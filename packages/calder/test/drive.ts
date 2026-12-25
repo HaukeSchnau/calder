@@ -405,7 +405,7 @@ export const drive = ({
     ) =>
       Rows.leased(task)
         ? sql`insert into lease_steps (project, step, run)
-            values (${leaseOf(run, task!.lease).key}, ${name}, ${run.number})
+            values (${leaseOf(run, task!.lease, "main").key}, ${name}, ${run.number})
             on conflict (project, step) do update set run = max(run, excluded.run)`
         : Effect.void;
 
