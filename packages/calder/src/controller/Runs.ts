@@ -4297,6 +4297,7 @@ export const layerCore = Layer.effectContext(
                 platform: system ?? config.system,
                 build: derivation,
                 offload,
+                ...(build.prefer === undefined ? {} : { prefer: [build.prefer] }),
                 since: since(),
                 flies: derivation,
                 // Only a build its agent can take: one of the same pool.

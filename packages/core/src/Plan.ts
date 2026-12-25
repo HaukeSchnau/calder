@@ -124,6 +124,7 @@ const sameBuild = (a: Step.Any, b: Step.Any) =>
   a.def.ref.name === b.def.ref.name &&
   a.def.reserve?.agent === b.def.reserve?.agent &&
   a.def.reserve?.memory === b.def.reserve?.memory &&
+  a.def.prefer === b.def.prefer &&
   a.policies.length === 0 &&
   b.policies.length === 0;
 

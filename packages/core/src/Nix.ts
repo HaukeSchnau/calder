@@ -6,9 +6,10 @@ import { make, type Reserve, type Step } from "./Step.ts";
 export interface BuildOptions {
   readonly name?: string;
   readonly reserve?: Reserve;
+  readonly prefer?: string;
 }
 
-const check = strict<BuildOptions>("Nix.build", { name: true, reserve: true });
+const check = strict<BuildOptions>("Nix.build", { name: true, reserve: true, prefer: true });
 const checkReserve = strict<Reserve>("Nix.build reserve", { agent: true, memory: true });
 
 /**
@@ -20,6 +21,10 @@ const checkReserve = strict<Reserve>("Nix.build reserve", { agent: true, memory:
  * fit beside the agent's jobs and other reserves, and while it runs the agent takes only jobs that fit
  * beside it and the evaluator agents on its host evaluate nothing. Nix picks the builder, so the build
  * must be one that only the agent's host takes.
+ *
+ * `prefer` names the agent that should build it, such as the one whose host runs the result and keeps it:
+ * while that agent is connected and takes builds, the build waits up to 5 minutes for one of its build
+ * slots before it goes to another. It means nothing beside `reserve`, whose builder Nix picks.
  */
 export const build = (
   ref: FlakeRef<"packages" | "checks" | "attr">,
@@ -34,5 +39,6 @@ export const build = (
     _tag: "Build",
     ref,
     ...(options.reserve === undefined ? {} : { reserve: options.reserve }),
+    ...(options.prefer === undefined ? {} : { prefer: options.prefer }),
   }) as Step<StorePath, BuildFailed | Infrastructure>;
 };
