@@ -3435,6 +3435,101 @@ describe("an agent with memory", () => {
     }),
   );
 
+  it.effect(
+    "a large job keeps room, not the evaluation before it that waits for an evaluation slot",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+
+        const agent = yield* connect(agents, {
+          name: "tasks",
+          platform: "x86_64-linux",
+          slots: 6,
+          evaluates: true,
+          evaluations: 2,
+          memory: 24 * GiB,
+        });
+
+        const job = (id: string, memory: number, evaluation = false) =>
+          Effect.forkChild(
+            agents.run({ id, token: id }, "x86_64-linux", { evaluation, memory: memory * GiB }),
+          ).pipe(Effect.andThen(ticks));
+
+        const ends = (id: string) =>
+          agents.exited(auth("tasks"), id, 0).pipe(Effect.andThen(ticks));
+
+        const started = () => agent.orders.flatMap((o) => (o._tag === "Start" ? [o.job] : []));
+        const kept = Effect.map(agents.reservations, (all) => all.map((r) => r.drain?.job));
+
+        yield* job("evaluation-1", 5, true);
+        yield* job("evaluation-2", 5, true);
+        yield* job("busy-1", 4);
+        yield* job("busy-2", 4);
+        yield* job("evaluation-3", 0.6, true);
+        yield* job("static", 11);
+        yield* job("knip", 2);
+        expect(started()).toEqual(["evaluation-1", "evaluation-2", "busy-1", "busy-2"]);
+        expect(yield* kept).toEqual(["static"]);
+
+        // It goes first all the same once a slot is free, and the large job keeps what is left.
+        yield* ends("evaluation-1");
+        expect(started().slice(4)).toEqual(["evaluation-3"]);
+        expect(yield* kept).toEqual(["static"]);
+        yield* ends("busy-1");
+        expect(started().slice(5)).toEqual(["static", "knip"]);
+      }),
+  );
+
+  it.effect(
+    "an evaluation keeps room while an audit has the only evaluation slot, and stops it",
+    () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+
+        const room = (free: number, held: Record<string, number>) => ({
+          free: free * GiB,
+          pressure: 0,
+          held: Object.fromEntries(Object.entries(held).map(([id, n]) => [id, n * GiB])),
+        });
+
+        const agent = yield* connect(agents, {
+          name: "tasks",
+          platform: "x86_64-linux",
+          slots: 3,
+          evaluates: true,
+          evaluations: 1,
+          headroom: GiB,
+          reach: 14 * GiB,
+          room: room(14, {}),
+        });
+
+        const job = (id: string, memory: number, evaluation = false, background = false) =>
+          Effect.forkChild(
+            agents.run({ id, token: id }, "x86_64-linux", {
+              evaluation,
+              background,
+              memory: memory * GiB,
+            }),
+          ).pipe(Effect.andThen(ticks));
+
+        const says = (free: number, held: Record<string, number>) =>
+          agents.offer(auth("tasks"), 3, room(free, held)).pipe(Effect.andThen(ticks));
+
+        const orders = () => agent.orders.map((o) => `${o._tag} ${"job" in o ? o.job : ""}`);
+
+        yield* job("audit", 5, true, true);
+        yield* says(9, { audit: 5 });
+        yield* job("busy", 5);
+        yield* says(4, { audit: 5, busy: 5 });
+        yield* job("evaluation", 5, true);
+        yield* job("small", 2);
+        expect(orders()).toEqual(["Start audit", "Start busy", "Stop audit"]);
+        yield* agents.exited(auth("tasks"), "audit", 143);
+        yield* says(9, { busy: 5 });
+        expect(orders().slice(3)).toEqual(["Start evaluation", "Start small"]);
+      }),
+  );
+
   it.effect("a waiting job keeps room on one agent that holds it, not on every one", () =>
     Effect.gen(function* () {
       const agents = Agents.make("key", 1);
