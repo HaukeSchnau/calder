@@ -6,8 +6,7 @@ import type { Published } from "./Publish.ts";
 /**
  * The controller's routes a worker on an agent uses: its RPC, the mirrors, the store and outputs, each
  * behind the job's token, and its health, which tells a failed transfer whether the controller is away. The
- * UI's RPC (`/rpc`), which needs no sign-in on the Tailnet and can start trusted runs, and the agents' own
- * (`/agent`) stay out of a sandboxed worker's reach.
+ * UI's RPC (`/rpc`) and the agents' own (`/agent`) stay out of a sandboxed worker's reach.
  */
 export const forwarded = (pathname: string) =>
   pathname === "/worker" ||

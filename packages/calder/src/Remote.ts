@@ -5,6 +5,7 @@ import * as Layer from "effect/Layer";
 import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as Cli from "./Cli.ts";
+import * as Operator from "./Operator.ts";
 
 /** A client of a controller's UI RPC, for `calder trigger` and friends. */
 export const client = RpcClient.make(UiRpcs);
@@ -12,7 +13,8 @@ export const client = RpcClient.make(UiRpcs);
 export const layer = (url: string) => {
   let opened = 0;
 
-  return Layer.merge(
+  return Layer.mergeAll(
+    Operator.layer,
     RpcClient.layerProtocolSocket().pipe(
       Layer.provide(
         BunSocket.layerWebSocket(url.replace(/^http/, "ws").replace(/\/$/, "") + "/rpc"),

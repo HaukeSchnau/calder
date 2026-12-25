@@ -530,6 +530,8 @@ export const Overview = Schema.Struct({
   seq: Schema.Number,
   /** The controller's host, as its deployments name it. */
   host: Schema.String,
+  /** Where people sign in to the app, such as `https://calder.example/app`; null without the web app. */
+  app: Schema.NullOr(Schema.String).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
   projects: Schema.Array(Project),
   /** Runs that are queued, planning or running. */
   active: Schema.Array(Run),

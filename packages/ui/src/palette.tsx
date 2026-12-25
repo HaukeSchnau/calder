@@ -6,7 +6,7 @@ import { useAtomValue } from "@effect/atom-react";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import { hasFailed, useRunCommands } from "./commands.ts";
+import { hasFailed, useAppLink, useRunCommands } from "./commands.ts";
 import { isActive, overviewAtom, runAtom } from "./data.ts";
 import { refOf, titleOf } from "./format.ts";
 import { go, type Route } from "./route.ts";
@@ -36,6 +36,7 @@ export function Palette({
   );
 
   const { cancel, rerun, trigger } = useRunCommands();
+  const there = useAppLink() === null ? "" : ", in the app";
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
   const list = useRef<HTMLUListElement>(null);
@@ -57,21 +58,26 @@ export function Palette({
           add(
             "This run",
             `Rerun the failed steps of ${r.project} ${label}`,
-            "while it runs",
+            `while it runs${there}`,
             () => void rerun(r),
           );
-        add("This run", `Cancel ${r.project} ${label}`, r.status, () => void cancel(r));
+        add(
+          "This run",
+          `Cancel ${r.project} ${label}`,
+          `${r.status}${there}`,
+          () => void cancel(r),
+        );
       } else {
         add(
           "This run",
           `Rerun ${r.project} ${label}`,
-          `what didn't pass, ${refOf(r)}`,
+          `what didn't pass, ${refOf(r)}${there}`,
           () => void rerun(r),
         );
         add(
           "This run",
           `Rerun every step of ${r.project} ${label}`,
-          "deploys included",
+          `deploys included${there}`,
           () => void rerun(r, true),
         );
       }
@@ -121,13 +127,13 @@ export function Palette({
         add(
           "Start a run",
           `Run ${p.name} ${p.defaultBranch}`,
-          "head of the default branch",
+          `head of the default branch${there}`,
           () => void trigger(p.name),
         );
     }
 
     return out;
-  }, [ov, current]);
+  }, [ov, current, there]);
 
   const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
 

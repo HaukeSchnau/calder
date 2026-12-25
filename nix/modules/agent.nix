@@ -2,8 +2,8 @@
 # controller's jobs and starts each in this host's unit of the job's pool, sandboxed like the
 # controller's (worker-sandbox.nix). Pull requests' jobs run as calder-pr or calder-fork without a
 # network, reaching the controller and the egress allowlist only through sockets the agent serves in
-# the job's directory; trusted jobs run as calder-trusted. Trusted jobs include manual triggers (whose
-# RPC needs no sign-in), so neither trusted workers nor the agent may reach the host's LAN.
+# the job's directory; trusted jobs run as calder-trusted. Neither trusted workers nor the agent may
+# reach the host's LAN.
 #
 # With `evaluations.store`, it also takes the controller's build evaluations while they fit its memory,
 # each in its run's pool's unit like any job, and pushes their derivations to the controller's store

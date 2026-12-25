@@ -106,6 +106,11 @@ describe("calder check", () => {
         // would, once the check deleted it, take the unbookmarked commit with it (F44).
         yield* jj("git", "fetch");
         expect(yield* log).toBe(before);
+        // A check whose commit a newer one replaced leaves the newer one's ref.
+        yield* drop({ ...copy, sha: "f".repeat(40) }, remote, gitRef("calder/check/x"));
+        expect(
+          yield* Exec.run(["git", "--git-dir", remote, "rev-parse", "refs/calder/check/x"]),
+        ).toContain(copy.sha);
         yield* drop(copy, "https://forge.invalid/app.git", gitRef("calder/check/x"));
         expect(
           (yield* Exec.exec([
