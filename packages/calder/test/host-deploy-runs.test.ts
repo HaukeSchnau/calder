@@ -1,15 +1,19 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Deploy } from "@calder-ci/core";
 import { vi } from "vite-plus/test";
 import type { Trial } from "#/controller/Hosts.ts";
 import { notStarted } from "#/controller/Jobs.ts";
+import * as Landing from "#/controller/Landing.ts";
 import { RunsCore } from "#/controller/Runs.ts";
+import { Runs } from "#/controller/Workflow.ts";
 import type { JobResult, PlannedStep } from "#/Protocol.ts";
 import * as Values from "#/Values.ts";
-import { drive, step, unused } from "./drive.ts";
+import { drive, sha, step, unused } from "./drive.ts";
+import { insertRun } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -42,6 +46,26 @@ const deploy: PlannedStep = {
     probes: { units: ["sshd.service"], urls: [], withinMs: 180_000 },
   },
 };
+
+const test = {
+  ...step,
+  name: "test",
+  kind: "task",
+  needs: [],
+  detail: "test",
+  task: {
+    shell: null,
+    keyBase: "test",
+    inputs: [],
+    interpolates: [],
+    shards: null,
+    each: null,
+    deps: "deps",
+    outputs: [],
+    secrets: [],
+    platform: null,
+  },
+} as unknown as PlannedStep;
 
 const deploys = { tower: { agent: "tower", projects: ["app"] } };
 
@@ -311,7 +335,7 @@ describe("a host deploy in a run", () => {
 
   it.live("is skipped once a newer run promoted the same step of the host", () =>
     Effect.gen(function* () {
-      const { applied, steps } = yield* drive({
+      const { applied, steps, read } = yield* drive({
         steps: [build, deploy],
         value: (name) => (name === "tower" ? system : null),
         deploys,
@@ -322,15 +346,148 @@ describe("a host deploy in a run", () => {
             step, revision, created_at) values ('tower', 5, '/nix/store/newer', ${JSON.stringify(deploy.deploy!.probes)},
             'app', 'app-3', 3, 'deploy-tower', 'r', 1)`;
         }),
+        read: Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) => sql`select gave_way from runs where id = 'app-2'`,
+        ),
       });
 
       expect(applied.every((a) => a.system === "/nix/store/newer")).toBe(true);
+      expect(read).toEqual([{ gave_way: 1 }]);
       expect(steps.get("deploy-tower")).toMatchObject({
         status: "skipped",
         error: {
           message: "#3 promoted deploy-tower of tower since, so this older run doesn't deploy",
         },
       });
+    }),
+  );
+
+  it.live.each([
+    ["still builds", "running", "passed", { began: "deploy-tower", gave_way: null }],
+    ["has only the same deploy left", "passed", "skipped", { began: null, gave_way: 1 }],
+  ] as const)("of an older run whose newer one %s (%s) ends %s", ([, built, ends, facts]) =>
+    Effect.gen(function* () {
+      const newer = "6".repeat(40);
+      let sql: SqlClient.SqlClient | undefined;
+
+      // Comes once the older run is under way, so that the controller doesn't drive it too.
+      const comes = Effect.gen(function* () {
+        const db = sql!;
+
+        if ((yield* db`select 1 from runs where id = 'app-3'`).length > 0) return;
+        yield* insertRun("app-3", { at: 3, status: "running", branch: "main", sha: newer });
+        yield* db`update runs set head = 1 where id = 'app-3'`;
+
+        for (const [position, spec] of [build, deploy].entries())
+          yield* db`insert into steps (run_id, name, kind, status, spec, position, span_id)
+            values ('app-3', ${spec.name}, ${spec.kind}, ${spec === build ? built : "pending"},
+              ${JSON.stringify(spec)}, ${position}, 's')`;
+      });
+
+      const { steps, read } = yield* drive({
+        steps: [build, deploy],
+        value: (name) => (name === "tower" ? system : null),
+        deploys,
+        cache: {
+          has: () =>
+            Effect.suspend(() => Effect.provideService(comes, SqlClient.SqlClient, sql!)).pipe(
+              Effect.orDie,
+              Effect.as(true),
+            ),
+          publish: unused,
+          pin: () => Effect.succeed(true),
+        },
+        defaultBranch: { head: newer, ancestors: [sha] },
+        seed: Effect.map(SqlClient.SqlClient, (client) => {
+          sql = client;
+        }),
+        read: Effect.flatMap(
+          SqlClient.SqlClient,
+          (client) =>
+            client`select began, gave_way from runs where id in ('app-2', 'app-3') order by id`,
+        ),
+      });
+
+      expect(read).toEqual([facts, { began: null, gave_way: null }]);
+      expect(steps.get("deploy-tower")?.status).toBe(ends);
+    }),
+  );
+
+  it.live("of the head's failed run goes ahead when that runs again days after an update", () =>
+    Effect.gen(function* () {
+      let tests = 0;
+      let known: unknown;
+
+      const status = Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) => sql<{ status: string }>`select status from runs where id = 'app-2'`,
+      ).pipe(Effect.map((rows) => rows[0]!.status));
+
+      const until = (ended: string) =>
+        Effect.repeat(status, {
+          until: (now) => now === ended,
+          schedule: Schedule.spaced("10 millis"),
+        });
+
+      const { steps } = yield* drive({
+        steps: [test, build, { ...deploy, after: ["test"] }],
+        value: (name) => (name === "tower" ? system : null),
+        result: (name) =>
+          name === "test" && tests++ === 0
+            ? ({ _tag: "Failed", error: null, outputs: {}, key: null } as unknown as JobResult)
+            : undefined,
+        deploys,
+        defaultBranch: { head: sha, ancestors: ["app-1"] },
+        meanwhile: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* until("failed");
+          // As a controller from before left them: app-1 deployed, and app-2 is the head's.
+          const then = Date.now() - 9 * 86_400_000;
+          yield* sql`update runs set branch = 'main', head = null, created_at = ${then} + number`;
+          yield* sql`insert into host_generations (host, generation, system, probes, project, run_id, run, step,
+            revision, created_at) values ('tower', 1, '/nix/store/old', '{}', 'app', 'app-1', 1, 'deploy-tower', 'r', ${then})`;
+          yield* Landing.catchUp;
+          yield* (yield* Runs).rerun("app-2");
+          known = yield* sql`select number, head, began from runs order by number`;
+          yield* until("passed");
+        }).pipe(Effect.orDie),
+      });
+
+      expect(known).toEqual([
+        { number: 1, head: 1, began: "deploy-tower" },
+        { number: 2, head: 1, began: null },
+      ]);
+      expect(steps.get("deploy-tower")?.status).toBe("passed");
+    }),
+  );
+
+  it.live("gives way once a newer generation went to the host instead of its own", () =>
+    Effect.gen(function* () {
+      const { steps, read } = yield* drive({
+        steps: [build, deploy],
+        value: (name) => (name === "tower" ? system : null),
+        deploys,
+        cache: { has: () => Effect.succeed(true), publish: unused, pin: unused },
+        seed: Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+
+          for (const run of [2, 3])
+            yield* sql`insert into host_generations (host, generation, system, probes, project, run_id, run,
+              step, revision, created_at) values ('tower', ${run}, ${system}, ${JSON.stringify(deploy.deploy!.probes)},
+              'app', ${`app-${run}`}, ${run}, 'deploy-tower', 'r', 1)`;
+        }),
+        read: Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) => sql`select gave_way from runs where id = 'app-2'`,
+        ),
+      });
+
+      expect(steps.get("deploy-tower")).toMatchObject({
+        status: "skipped",
+        error: { message: "#3 promoted a newer generation of tower" },
+      });
+      expect(read).toEqual([{ gave_way: 1 }]);
     }),
   );
 

@@ -2,13 +2,15 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Reactivity from "effect/reactivity/Reactivity";
+import * as TestClock from "effect/testing/TestClock";
 import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import { fillFileProvenance, migrations } from "#/controller/Db.ts";
 import * as Hosts from "#/controller/Hosts.ts";
+import * as Landing from "#/controller/Landing.ts";
 import * as Rows from "#/controller/Rows.ts";
-import { client } from "./sqlite.ts";
+import { client, insertRun } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -274,5 +276,83 @@ describe("migrations", () => {
           Layer.effect(SqlClient.SqlClient)(client).pipe(Layer.provide(Reactivity.layer)),
         ),
       ),
+  );
+
+  it.effect("0054 and each start after it fill in what a controller from before it left out", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* migrate("0053_pipeline_closes");
+
+      for (const number of [1, 2, 3, 4])
+        yield* insertRun(`app-${number}`, { at: number, branch: "main" });
+      yield* insertRun("app-5", { at: 5, branch: "main", sha: "app-1" });
+      yield* insertRun("app-6", {
+        at: 6,
+        branch: "main",
+        event: '{"_tag":"Manual","branch":"main"}',
+      });
+      // A store upload has a lease of its own, whose run began no deploy of the project.
+      yield* sql`insert into lease_steps (project, step, run) values
+        ('app', 'migrate', 2), ('app', 'deploy', 2), ('app#store', 'upload', 3), ('other', 'deploy', 4)`;
+
+      for (const generation of [1, 2])
+        yield* sql`insert into host_generations (host, generation, system, probes, project, run_id, run, step,
+          revision, created_at) values ('server', ${generation}, 's', '{}', 'app', 'app-1', 1, 'deploy-server', 'r', 1)`;
+      yield* migrate("0054_landing_runs");
+      yield* Landing.catchUp;
+      const rows = sql`select number, began, head from runs order by number`;
+
+      expect(yield* rows).toEqual([
+        { number: 1, began: "deploy-server", head: 1 },
+        { number: 2, began: expect.stringMatching(/^(migrate|deploy)$/), head: 1 },
+        { number: 3, began: null, head: 1 },
+        { number: 4, began: null, head: 1 },
+        // A rerun of the first revision, and a manual run, which may be of any.
+        { number: 5, began: null, head: null },
+        { number: 6, began: null, head: null },
+      ]);
+
+      // Days later, one that deployed long ago still counts, and so does one that still runs.
+      yield* TestClock.setTime(9 * 86_400_000);
+      yield* sql`update runs set head = null, began = null`;
+      yield* sql`update runs set status = 'running' where id = 'app-4'`;
+      yield* Landing.catchUp;
+      expect((yield* rows).map((row) => row.head)).toEqual([1, 1, null, 1, null, null]);
+
+      // Neither a rerun, whose promotion may have had the lease for an old revision, nor what is known. A forced
+      // one names no run it repeats.
+      yield* sql`update runs set head = null, began = null`;
+      yield* sql`update runs set rerun_of = 'app-9' where id = 'app-1'`;
+      yield* sql`update runs set head = 0 where id = 'app-2'`;
+      yield* sql`insert into lease_steps (project, step, run) values ('app', 'promote', 5)`;
+      yield* Landing.catchUp;
+      expect((yield* rows)[4]).toEqual({ number: 5, began: "promote", head: null });
+      expect((yield* rows).slice(0, 2)).toEqual([
+        { number: 1, began: "deploy-server", head: null },
+        { number: 2, began: expect.any(String), head: 0 },
+      ]);
+
+      // A push counts though a manual run of its revision came first, which says nothing.
+      yield* sql`update runs set head = null, rerun_of = null`;
+      yield* insertRun("app-8", { at: 9 * 86_400_000, branch: "main", sha: "app-6" });
+      yield* Landing.catchUp;
+      expect(yield* sql`select number, head from runs where sha = 'app-6' order by number`).toEqual(
+        [
+          { number: 6, head: null },
+          { number: 8, head: 1 },
+        ],
+      );
+      yield* sql`delete from runs where id = 'app-8'`;
+
+      // The controller from before ran once more and deployed.
+      yield* insertRun("app-7", { at: 7, branch: "main" });
+      yield* sql`update lease_steps set run = 7 where project = 'app' and step = 'deploy'`;
+      yield* Landing.catchUp;
+      expect((yield* rows).at(-1)).toEqual({ number: 7, began: "deploy", head: 1 });
+    }).pipe(
+      Effect.provide(
+        Layer.effect(SqlClient.SqlClient)(client).pipe(Layer.provide(Reactivity.layer)),
+      ),
+    ),
   );
 });

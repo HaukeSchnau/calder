@@ -235,7 +235,14 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   it runs, like `Release.promote`: one deploy at a time, and latest wins per step. The controller grants it
   only while the run's revision is its branch's head (a scheduled run's branch is the default branch, a
   manual run's the branch it was triggered on); a run of another revision, a rerun of an older one included, is skipped without counting as the
-  step's newest. A check Gitea can't answer within 10 s counts as current. The task gets the lease's
+  step's newest. A push's run of the default branch also gets the project's lease once the branch moved on, as long
+  as the branch still has its revision, but never after a newer revision's run began a deploy of the project,
+  however that ended: it may have migrated a database before it failed. It gives way to one that has only the
+  same deploy left. A rerun, a run whose failed steps ran again, and one whose push the forge told only after a
+  newer one don't deploy once the branch moved on, and a run that gave one deploy up deploys nothing more: when
+  that leaves the branch's head undeployed, `calder rerun --force <run>` deploys it (see "A newer revision supersedes" below).
+  While Gitea doesn't answer within 4 s, the newest revision Calder knows
+  counts as the branch's head; for any other branch, a run counts as current after 10 s without an answer. The task gets the lease's
   fencing token as `FLEET_FENCE` for whatever it deploys to. In a pull request's run and when it closes,
   the lease is the pull request's own, so its previews and their removal take turns beside the project's
   deploys, and a preview deploys only while the pull request is open at the run's revision. `lease: "<name>"`
@@ -286,7 +293,7 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   newest generation in `host_generations`, drawn from the counter the host's fences come from, so the
   host's record of the newest fence it deployed with refuses every older worker. A newer run's promotion
   of the same step replaces an older one's, which is skipped (`#12 promoted deploy-tower of tower since`),
-  and so is a run whose branch moved on; a check Gitea can't answer within 10 s counts as current. The
+  and so is a run whose branch moved on, by the rules of the deploy lease (`lease: true`). The
   same step asking again, as after a restart, gets the generation it has, without pinning again, until a
   retry of the step promotes anew. A host keeps its newest 50 generations.
   One reconciler per host, in the controller, applies the host's newest generation whenever the agent
@@ -453,7 +460,28 @@ dependencies, an agent or the deploy lease.
 
 A newer revision supersedes the runs of older ones. A pull request's new revision supersedes the pull
 request's older runs. A push supersedes the older pushes and scheduled runs of its branch, and a check the
-older checks. Manual runs are never superseded. A superseded run's waiting steps never start, and its
+older checks. Manual runs are never superseded. A push to the default branch keeps the oldest push run that still
+deploys, beside its own: superseding that too left a project undeployed for as long as something merged more often
+than a run takes. That run goes on until the deploys under the project's lease and to its hosts ended, unless one
+they wait for failed or they only wait for a host that is away; what comes after them, and steps with a named
+lease such as store uploads, protects no run. So at most two runs of a default branch's pushes go on, and what
+merged is deployed after two runs' length at the latest, by the rules of the deploy lease (`lease: true`).
+
+Three cases leave a revision of the default branch undeployed or are not covered by those rules:
+
+- After a force-push back to a revision that ran before, Calder starts no new run of it. The old run doesn't deploy
+  any more once a run of a newer revision began to, nor ever if its revision wasn't the branch's head as the run
+  came. A retry of its failed steps skips them with the reason. `calder rerun --force <run>` starts a new run of the
+  revision, which deploys, as it is the branch's head again.
+- When two runs give way or are superseded within the same few milliseconds, or the older one gives way to a run
+  whose revision a force-push takes off the branch just then, neither may deploy. The run of the
+  newest push does, and if that fails too, `calder rerun --force <run>` of the branch's head.
+- A deploy with `shards` or `each` that takes all its results from earlier runs doesn't count as begun, so an
+  older run may still deploy after it. So give a deploy neither. When it happened with `shards`,
+  `calder rerun --force <run>` of the newer run deploys again; with `each`, that takes the files' results once
+  more, and only a push that changes the files deploys them.
+
+A superseded run's waiting steps never start, and its
 running jobs stop at once, plans, evaluations, tasks and setups alike, so their slots go to the runs that go
 on, and their logs say `stopped: superseded by #<n>`. infra-891's builds, superseded, once held both of the
 Macs' build slots for 25 minutes while the rerun of another pull request waited. Deploys finish, as actions
@@ -1418,7 +1446,8 @@ any other file still drops the pull request. The command has to exit 0 and leave
 without conflict markers, or the merge isn't made and the request ends with why.
 
 A project whose pushes deploy converges on its default branch's head. Its deployed revision is that of the newest
-passed push, or of a passed schedule or manual run that deploys (a nightly that only checks doesn't count).
+passed push, or of a passed schedule or manual run that deploys (a nightly that only checks doesn't count), whose deploy
+didn't give way to a newer run's.
 `calder projects`, the overview and the project's page say how many first-parent commits and how long the head is
 ahead of it. When the head's push run failed at a step on a deploy's critical path, such as the deploy or the build
 it ships, the controller reruns that run, which repeats only what didn't pass: 10 minutes after the first failure,

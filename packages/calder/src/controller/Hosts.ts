@@ -489,6 +489,9 @@ export interface Promotion {
    * that fails or takes longer than `staleAfter` counts as current, as a lease's does.
    */
   readonly stale: Effect.Effect<string | undefined>;
+  /** As a lease's (Leases `Holder`). */
+  readonly unsure?: Effect.Effect<string | undefined>;
+  readonly begin?: Effect.Effect<string | undefined>;
   /**
    * Keeps a system in the binary cache as the host's, or says why the host couldn't fetch it, which
    * promotes nothing: the step's, and the host's newest again when the branch moved on meanwhile. Runs only
@@ -1403,7 +1406,7 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
 
             const staleness = promotion.stale.pipe(
               Effect.timeout(staleAfter),
-              Effect.catchCause(() => Effect.undefined),
+              Effect.catchCause(() => promotion.unsure ?? Effect.undefined),
             );
 
             const stale = yield* staleness;
@@ -1459,6 +1462,9 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
                   }>`select id from runs where id = ${run.id} and status = 'cancelled'`;
 
                   if (cancelled !== undefined) return undefined;
+                  const by = promotion.begin === undefined ? undefined : yield* promotion.begin;
+
+                  if (by !== undefined) return { by };
                   const agent = world.agentOf(host);
                   const generation = yield* Counters.nextAtLeast(fenceOf(host), now);
                   const recent = yield* switches(host);
@@ -1507,6 +1513,11 @@ export const make = (world: World, wait: (died: number) => number = backoff) =>
 
             if (generation === undefined)
               return yield* putBack.pipe(Effect.as({ _tag: "Stopped" } as const));
+
+            if (typeof generation === "object")
+              return yield* putBack.pipe(
+                Effect.as({ _tag: "Skipped", reason: generation.by } as const),
+              );
             yield* reconciling(host);
             yield* changed(host);
 

@@ -822,6 +822,23 @@ describe("host promotions", () => {
       }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
   );
 
+  it.live("promote nothing when a newer deploy began just before the promotion is recorded", () =>
+    Effect.gen(function* () {
+      const { sql, promote, generation } = yield* reconcilers();
+      yield* generation(1);
+      const pinned: Array<string> = [];
+
+      expect(
+        yield* promote(2, {
+          pin: (system) => Effect.sync(() => void pinned.push(system)),
+          begin: Effect.succeed("#3 began to deploy"),
+        }),
+      ).toEqual({ _tag: "Skipped", reason: "#3 began to deploy" });
+      expect(pinned).toEqual([sys(2), sys(1)]);
+      expect(yield* sql`select run_id from host_generations`).toEqual([{ run_id: "fleet-1" }]);
+    }).pipe(Effect.scoped, Effect.provide(Reactivity.layer)),
+  );
+
   it.live(
     "promote nothing for a run cancelled while its branch is checked again, and pin the host's newest again",
     () =>

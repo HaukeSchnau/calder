@@ -1,6 +1,8 @@
 import { describe, expect, it } from "@effect/vitest";
 import { cmd, Flake, Nix, Task } from "@calder-ci/core";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 import type { Job as JobSpec } from "#/Protocol.ts";
 import type { Job } from "#/worker/Client.ts";
 import { deploying } from "#/worker/Steps.ts";
@@ -117,6 +119,19 @@ describe("a task that holds the deploy lease", () => {
           reason: "main moved on to cccccccccccc, so this run doesn't deploy",
         },
       });
+    }),
+  );
+
+  it.effect("waits for the controller, which answers for a Gitea that doesn't", () =>
+    Effect.gen(function* () {
+      const { run } = harness({
+        head: Effect.as(Effect.sleep("11 seconds"), "c".repeat(40)),
+        lease: { _tag: "Held", fence: 7 },
+      });
+
+      const ended = yield* Effect.forkChild(run);
+      yield* TestClock.adjust("11 seconds");
+      expect(yield* Fiber.join(ended)).toMatchObject({ _tag: "Ended" });
     }),
   );
 

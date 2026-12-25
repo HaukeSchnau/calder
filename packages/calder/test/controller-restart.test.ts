@@ -44,7 +44,7 @@ import {
 import { reconnecting } from "#/worker/Client.ts";
 import { config } from "./config.ts";
 import * as forge from "./forge.ts";
-import { noEstimates, noHosts, noReports, step } from "./drive.ts";
+import { noEstimates, noHosts, noMirror, noReports, step } from "./drive.ts";
 import { layer as sqlite } from "./sqlite.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
@@ -239,6 +239,7 @@ const controllers = (
                 Layer.succeed(Cache)(cache as unknown as Cache["Service"]),
                 Layer.succeed(Comments)({} as unknown as Comments["Service"]),
                 noHosts,
+                noMirror,
                 noEstimates,
                 noReports,
               ),

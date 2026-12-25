@@ -57,6 +57,7 @@ import { Hosting, isTangled } from "./Forge.ts";
 import type { StatusState } from "./Gitea.ts";
 import * as Hosts from "./Hosts.ts";
 import { type Pool, Jobs, notStarted, type Usage } from "./Jobs.ts";
+import * as Landing from "./Landing.ts";
 import { Live } from "./Live.ts";
 import { Mirror } from "./Mirror.ts";
 import * as Outputs from "./Outputs.ts";
@@ -4738,20 +4739,20 @@ export const layerCore = Layer.effectContext(
               return undefined;
             });
 
+          // Only a default branch's run deploys a host (`deployRefusal`).
           const branch = run.branch;
 
-          const stale =
+          const { stale, unsure, begin } =
             branch === null
-              ? Effect.undefined
-              : hosting
-                  .head(repoOf(run.project), branch)
-                  .pipe(
-                    Effect.map((head) =>
-                      head === run.sha
-                        ? undefined
-                        : `${branch} moved on to ${head.slice(0, 12)}, so this run doesn't deploy`,
-                    ),
-                  );
+              ? { stale: Effect.undefined, unsure: Effect.undefined, begin: Effect.undefined }
+              : Landing.current(
+                  { ...run, branch, event: JSON.parse(run.event) as Domain.Event, step: name },
+                  { hosting, mirror, repo: repoOf(run.project) },
+                );
+
+          const said = Effect.map((why: string | undefined) =>
+            why === undefined ? undefined : `${why}, so this run doesn't deploy`,
+          );
 
           const promoted = yield* hosts.promote({
             host: deploy.host,
@@ -4760,7 +4761,9 @@ export const layerCore = Layer.effectContext(
             project: run.project,
             run: { id: run.id, number: run.number, revision: run.sha },
             step: name,
-            stale,
+            stale: said(stale).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+            unsure: said(unsure).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+            begin: said(begin).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
             pin: pinned,
             stop: stopping(run),
           });
@@ -4775,6 +4778,7 @@ export const layerCore = Layer.effectContext(
               });
             case "Skipped":
               yield* say(promoted.reason);
+              yield* db(Landing.giveWay(run.id));
 
               return yield* settle(run, row, fromResult(promoted, noUsage));
             case "Promoted":
@@ -4812,6 +4816,9 @@ export const layerCore = Layer.effectContext(
             onWaiting: (reason) => waiting(run.id, name, reason),
             stop: stopping(run),
           });
+
+          // A newer run's generation went to the host instead.
+          if (result?._tag === "Skipped") yield* db(Landing.giveWay(run.id));
 
           return yield* settle(
             run,
@@ -4903,6 +4910,29 @@ export const layerCore = Layer.effectContext(
             ),
           );
 
+        const target = lease === run.project ? defaultBranchOf(run.project) : undefined;
+
+        /**
+         * The result the step takes instead of running. A default branch's deploy begins with that as with a
+         * lease (Landing `begin`): its target is at this revision now, so no older run deploys after it.
+         */
+        const take =
+          target !== undefined
+            ? db(
+                sql.withTransaction(
+                  Effect.gen(function* () {
+                    const hit = yield* lookup(key);
+
+                    if (hit === undefined) return undefined;
+                    const asking = { ...run, branch: target, event, step: name };
+                    const why = yield* Landing.begin(asking);
+
+                    return why === undefined ? hit : undefined;
+                  }),
+                ),
+              )
+            : lookup(key);
+
         const reused = (hit: {
           run_id: string;
           value: string | null;
@@ -4918,7 +4948,7 @@ export const layerCore = Layer.effectContext(
         if (reusable) {
           const flights = flightsOf(run.project);
           const producing = shardKeys.some((k) => flights.has(k));
-          let hit = yield* lookup(key);
+          let hit = yield* take;
 
           // Another run's job makes it right now, or made it while this one looked: wait for it before
           // refusing a platform or preparing setups for nothing. Not for a worker this step adopted, whose
@@ -4930,7 +4960,7 @@ export const layerCore = Layer.effectContext(
           ) {
             if (!(yield* landed(run, shardKeys)))
               return yield* settle(run, row, { status: "cancelled" });
-            hit = yield* lookup(key);
+            hit = yield* take;
           }
 
           if (hit !== undefined) return yield* settle(run, row, reused(hit));
@@ -5011,7 +5041,7 @@ export const layerCore = Layer.effectContext(
 
         if (reusable && claimed !== undefined) {
           if (!sharded) {
-            const hit = yield* lookup(key);
+            const hit = yield* take;
 
             if (hit !== undefined) {
               yield* claimed.release();

@@ -10,9 +10,11 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
+import { Agents } from "./Agents.ts";
 import { Config } from "./Config.ts";
 import * as Counters from "./Counters.ts";
 import { Hosting, Pulls } from "./Forge.ts";
+import * as Landing from "./Landing.ts";
 import { Live } from "./Live.ts";
 import { Mirror } from "./Mirror.ts";
 import { type Project, Projects } from "./Projects.ts";
@@ -100,6 +102,7 @@ export const layer = Layer.effect(Runs)(
     const sql = yield* SqlClient.SqlClient;
     const core = yield* RunsCore;
     const mirror = yield* Mirror;
+    const agents = yield* Agents;
     const hosting = yield* Hosting;
     const pulls = yield* Pulls;
     const live = yield* Live;
@@ -373,7 +376,8 @@ export const layer = Layer.effect(Runs)(
       });
 
     /**
-     * Why a run of the default branch at `sha` isn't one, null when it is or when `event` isn't of that branch.
+     * Why a run of the default branch at `sha` isn't one, null when it is or when `event` isn't of that branch,
+     * and whether `sha` is the branch's `head`.
      * A run of the default branch may get its secrets and runs in its pool, so its commit must be the branch's
      * head at Gitea or one it descends from, not only where a webhook says: one signed with a leaked secret
      * could name any commit. Fails with why Calder can't tell, such as a Gitea that doesn't answer within
@@ -381,22 +385,18 @@ export const layer = Layer.effect(Runs)(
      */
     const offDefaultBranch = (project: Project, event: Domain.Event, sha: string) =>
       Effect.gen(function* () {
-        if (!Rows.ofDefaultBranch(event, project.defaultBranch)) return null;
+        if (!Rows.ofDefaultBranch(event, project.defaultBranch)) return { why: null, head: null };
 
         // A ref, or in a SHA-1 repository a longer name of hex digits, could name another commit by the time
         // the run plans than the one checked here; git reads 40 hex digits as a commit, never as a ref.
-        if (!/^[0-9a-f]{40}$/.test(sha)) return `${sha} is no full commit id`;
+        if (!/^[0-9a-f]{40}$/.test(sha)) return { why: `${sha} is no full commit id`, head: null };
         const head = yield* hosting.head(project.repo, project.defaultBranch);
-        const contains = mirror.contains(project.name, head, sha);
 
-        const on =
-          head === sha ||
-          (yield* contains) ||
-          (yield* mirror.fetch(project.name).pipe(Effect.andThen(contains)));
-
-        return on
+        const why = (yield* Landing.onBranch(mirror, project.name, head, sha))
           ? null
           : `${Event.describe(event)} of ${project.name} names ${sha.slice(0, 12)}, which isn't on ${project.defaultBranch} at Gitea (its head is ${head.slice(0, 12)})`;
+
+        return { why, head: head === sha ? 1 : 0 };
       }).pipe(
         // git's fetch has no timeout of its own.
         Effect.timeout(patience.within),
@@ -409,7 +409,9 @@ export const layer = Layer.effect(Runs)(
 
     /** `offDefaultBranch`, where not knowing is reason enough, as for a new run. */
     const notOnDefaultBranch = (project: Project, event: Domain.Event, sha: string) =>
-      offDefaultBranch(project, event, sha).pipe(Effect.catch((why) => Effect.succeed(why)));
+      offDefaultBranch(project, event, sha).pipe(
+        Effect.catch((why) => Effect.succeed({ why, head: null })),
+      );
 
     /**
      * Why Calder wouldn't trust a run it trusted when it started (`create`), such as a run of renovate's
@@ -451,7 +453,10 @@ export const layer = Layer.effect(Runs)(
           r.trust !== "trusted" ||
           project === undefined
             ? Effect.succeed(untrusted)
-            : offDefaultBranch(project, event, r.sha);
+            : offDefaultBranch(project, event, r.sha).pipe(
+                Effect.tap(({ head }) => (head === 1 ? db(Landing.isHead(r.id)) : Effect.void)),
+                Effect.map(({ why }) => why),
+              );
 
         const first = yield* Effect.result(ask);
         let why = first._tag === "Success" ? first.success : null;
@@ -477,6 +482,8 @@ export const layer = Layer.effect(Runs)(
         if (why !== null) yield* distrust(r.id, why);
         yield* start(r.id);
       }).pipe(Effect.catchCause((cause) => Effect.logError(`resuming ${r.id} failed`, cause)));
+
+    yield* db(Landing.catchUp);
 
     // Each run on its own and beside the controller's start: Gitea, which the check asks, may take minutes,
     // and neither the agents connecting nor other runs' adopted workers wait for it.
@@ -508,7 +515,9 @@ export const layer = Layer.effect(Runs)(
         const event = input.event;
         const branch = branchOf(event, project.defaultBranch);
 
-        const off = yield* notOnDefaultBranch(project, event, input.sha);
+        // Before the forge is asked: of two pushes told at once, the later number is of the later head (Landing).
+        const number = yield* db(Counters.next(`run:${input.project}`));
+        const { why: off, head } = yield* notOnDefaultBranch(project, event, input.sha);
 
         if (off !== null) return yield* RunError.make({ message: off });
 
@@ -536,7 +545,6 @@ export const layer = Layer.effect(Runs)(
                 Effect.catchDefect(() => Effect.succeed(null)),
               );
 
-        const number = yield* db(Counters.next(`run:${input.project}`));
         const id = `${input.project}-${number}`;
         const now = Date.now();
         // From the run's row to its driver as one: a run without a driver would wait for good, also when the
@@ -544,18 +552,38 @@ export const layer = Layer.effect(Runs)(
         yield* Effect.uninterruptible(
           Effect.gen(function* () {
             yield* db(sql`insert into runs (id, project, number, event, sha, branch, pr, title, commit_title, author, change_id, commit_time,
-              trust, status, created_at, trace_id, span_id, fork, tree, rerun_of)
+              trust, status, created_at, trace_id, span_id, fork, tree, rerun_of, head)
             values (${id}, ${input.project}, ${number}, ${JSON.stringify(event)}, ${input.sha}, ${branch}, ${pr}, ${title}, ${commit.title},
               ${commit.author}, ${commit.changeId}, ${commit.timestamp}, ${trust}, 'queued', ${now}, ${Telemetry.traceId()}, ${Telemetry.spanId()},
-              ${fork ? 1 : 0}, ${commit.tree === "" ? null : commit.tree}, ${input.rerunOf ?? null})`);
+              ${fork ? 1 : 0}, ${commit.tree === "" ? null : commit.tree}, ${input.rerunOf ?? null}, ${head})`);
 
             const older = yield* db(
-              Rows.replaced({ project: input.project, event, branch, pr, sha: input.sha }),
+              Rows.replaced({
+                project: input.project,
+                event,
+                branch,
+                pr,
+                sha: input.sha,
+                ...(head === null ? {} : { landing: { number, head: head === 1 } }),
+              }),
             );
 
-            yield* Effect.forEach(older, (id) => core.supersede(id, `superseded by #${number}`), {
-              discard: true,
-            });
+            // The default branch's oldest run that still deploys goes on beside this one, or nothing would
+            // reach the deployment while something merges more often than a run takes.
+            const landing =
+              event._tag === "Push" && event.branch === project.defaultBranch
+                ? yield* db(
+                    Landing.oldest(older, agents.awaySince, (sha) =>
+                      mirror.contains(project.name, input.sha, sha),
+                    ),
+                  )
+                : undefined;
+
+            yield* Effect.forEach(
+              older.filter((one) => one !== landing),
+              (one) => core.supersede(one, `superseded by #${number}`),
+              { discard: true },
+            );
 
             yield* start(id);
           }),
@@ -615,13 +643,15 @@ export const layer = Layer.effect(Runs)(
             return yield* RunError.make({ message: `${row.project} is no longer a project` });
 
           if (row.trust === "trusted") {
-            const off = yield* notOnDefaultBranch(
+            const { why: off, head } = yield* notOnDefaultBranch(
               project,
               JSON.parse(row.event) as Domain.Event,
               row.sha,
             );
 
             if (off !== null) return yield* RunError.make({ message: off });
+
+            if (head === 1) yield* db(Landing.isHead(runId));
           }
 
           // A run whose code Calder no longer trusts doesn't run again as it was: a new run of it does.

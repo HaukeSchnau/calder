@@ -31,7 +31,7 @@ import { type JobResult, WorkerRpcs } from "#/Protocol.ts";
 import { config } from "./config.ts";
 import * as forge from "./forge.ts";
 import { layer as sqlite } from "./sqlite.ts";
-import { noEstimates, noHosts, noReports } from "./drive.ts";
+import { noEstimates, noHosts, noMirror, noReports } from "./drive.ts";
 
 vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
@@ -176,6 +176,7 @@ const publish = (fetch: "substitutes" | "fails" | "stalls", run = pull) =>
       noHosts,
       noEstimates,
       noReports,
+      noMirror,
       Layer.succeed(ChildProcessSpawner.ChildProcessSpawner)(nix),
     );
 

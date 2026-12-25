@@ -88,7 +88,8 @@ export interface Options<R, O extends { readonly [name: string]: string }, A = v
    * in another branch's run the branch's own, or in a pull request's the pull request's, so its previews
    * and their removal take turns.
    * One deploy at a time, and once the same task of a newer run held the lease, this one is skipped
-   * instead of running. Trusted runs only.
+   * instead of running, as is one whose branch moved on, except that a push's run of the default branch
+   * may still deploy with the project's lease while no newer revision's run began to. Trusted runs only.
    *
    * A name holds a lease of that name instead, with the same rules, for deploys that neither wait for
    * the project's others nor hold them up, such as an app store build. In a pull request's run it holds

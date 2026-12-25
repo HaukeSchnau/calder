@@ -783,11 +783,13 @@ export const builtInstead = (run: RunRow, name: string, key: string) =>
   }).pipe(Effect.orDie);
 
 /**
- * The active runs a new run of `sha` replaces, since a newer revision makes them pointless: runs of older
+ * The active runs a new run of `sha` replaces, oldest first, since a newer revision makes them pointless: runs of older
  * revisions of the same pull request, or of the same branch for a push or a check. A push also replaces
  * scheduled runs of older revisions of its branch. Their deploys would skip anyway once the branch moved on,
  * and infra-589's hourly run built srv-1's old closure for hours next to the push that replaced it. A
- * revision is as old as its first run there, so a rerun or a trigger of an older one replaces nothing.
+ * revision is as old as its first run there, so a rerun or a trigger of an older one replaces nothing. On the
+ * default branch, a run of its head (`landing`) replaces those of other revisions with a lower number, and one
+ * of an older revision, such as of a push the forge told late, none.
  */
 export const replaced = (run: {
   readonly project: string;
@@ -795,10 +797,11 @@ export const replaced = (run: {
   readonly branch: string | null;
   readonly pr: number | null;
   readonly sha: string;
+  readonly landing?: { readonly number: number; readonly head: boolean };
 }) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const { project, event, branch, pr, sha } = run;
+    const { project, event, branch, pr, sha, landing } = run;
     const tag = (name: string) => sql`event like ${`{"_tag":"${name}"%`}`;
 
     const same =
@@ -810,12 +813,17 @@ export const replaced = (run: {
             ? sql`branch = ${branch} and pr is null and ${tag("Check")}`
             : null;
 
-    if (same === null) return [];
+    if (same === null || landing?.head === false) return [];
+
+    const before =
+      landing === undefined
+        ? sql`sha in (select sha from runs where project = ${project} and ${same} and created_at < (
+            select min(created_at) from runs where project = ${project} and ${same} and sha = ${sha}))`
+        : sql`sha != ${sha} and number < ${landing.number}`;
 
     const older = yield* sql<{ readonly id: string }>`select id from runs
-      where project = ${project} and ${same} and status in ('queued', 'planning', 'running') and sha in (
-        select sha from runs where project = ${project} and ${same} and created_at < (
-          select min(created_at) from runs where project = ${project} and ${same} and sha = ${sha}))`;
+      where project = ${project} and ${same} and status in ('queued', 'planning', 'running') and ${before}
+      order by +number`;
 
     return older.map((r) => r.id);
   }).pipe(Effect.orDie);
