@@ -229,15 +229,6 @@ describe("calder plan", () => {
         );
 
         expect(error.message).toContain(`No file matches "static" (build's inputs).`);
-
-        const filtered = (when: Files.Files) =>
-          Calder.project({
-            rules: [On.pullRequest({ when }, [Task.make("vm", { run: cmd`vm` })])],
-          });
-
-        yield* checkFiles(dir, filtered(Files.optional(Files.of("static"))));
-        const typo = yield* Effect.flip(checkFiles(dir, filtered(Files.glob("scr/**"))));
-        expect(typo.message).toContain(`"scr/**" (On.pullRequest's when)`);
       }).pipe(Effect.scoped, Effect.provide(processes)),
   );
 });

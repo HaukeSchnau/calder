@@ -2081,6 +2081,233 @@ describe("an agent below its build disk floor", () => {
       }),
   );
 
+  describe("that prefers an agent", () => {
+    /** Both hosts' agents as fleet has them, with the builds that hold their slots. */
+    const hosts = (
+      tower: {
+        busy?: number;
+        refusingBuilds?: string;
+        refusing?: string;
+        compatibility?: number;
+      } | null,
+    ) =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const on = { platform: "x86_64-linux", slots: 2, builds: 2 };
+        const { busy = 0, ...rest } = tower ?? {};
+
+        const preferred =
+          tower === null ? null : yield* connect(agents, { ...on, name: "tower", ...rest });
+
+        for (let i = 0; i < busy; i++)
+          yield* Effect.forkChild(
+            agents.run({ id: `busy-${i}`, token: "t" }, "x86_64-linux", { build: drv }),
+          );
+
+        yield* ticks;
+        const dev = yield* connect(agents, { ...on, name: "dev-hauke-tasks", portableOnly: true });
+        const reasons: Array<string> = [];
+
+        const ask = (wait = true) =>
+          Effect.forkChild(
+            agents.run({ id: "system", token: "t" }, "x86_64-linux", {
+              build: drv,
+              prefer: ["tower"],
+              wait,
+              onWaiting: (reason) => Effect.sync(() => void reasons.push(reason)),
+            }),
+          ).pipe(Effect.andThen(ticks));
+
+        const started = (a: { readonly orders: ReadonlyArray<AgentOrder> } | null) =>
+          (a?.orders ?? []).flatMap((o) => (o._tag === "Start" ? [o.job] : []));
+
+        return {
+          agents,
+          ask,
+          leaves: Effect.suspend(() => Fiber.interrupt(preferred!.fiber)).pipe(
+            Effect.andThen(ticks),
+          ),
+          reasons,
+          tower: () => started(preferred),
+          dev: () => started(dev),
+        };
+      });
+
+    it.effect("goes there while it has a free build slot", () =>
+      Effect.gen(function* () {
+        const h = yield* hosts({});
+        yield* h.ask();
+        expect([h.tower(), h.dev()]).toEqual([["system"], []]);
+      }),
+    );
+
+    it.effect(
+      "goes to another at once while it is away, refuses builds or has another version",
+      () =>
+        Effect.gen(function* () {
+          for (const tower of [
+            null,
+            { refusingBuilds: floor },
+            { refusing: floor },
+            { compatibility: 2 },
+          ]) {
+            const h = yield* hosts(tower);
+            yield* h.ask();
+            expect([h.tower(), h.dev()]).toEqual([[], ["system"]]);
+          }
+        }),
+    );
+
+    it.effect("waits for one of its slots, and says so", () =>
+      Effect.gen(function* () {
+        const h = yield* hosts({ busy: 2 });
+        yield* h.ask();
+        yield* later("4 minutes");
+        expect(h.dev()).toEqual([]);
+        expect(h.reasons).toEqual([
+          "an agent of x86_64-linux that builds to take it, for its first 5 minutes tower",
+        ]);
+
+        yield* h.agents.exited(auth("tower"), "busy-0", 0);
+        yield* ticks;
+        expect([h.tower(), h.dev()]).toEqual([["busy-0", "busy-1", "system"], []]);
+      }),
+    );
+
+    it.effect("goes to another at once when that agent leaves meanwhile", () =>
+      Effect.gen(function* () {
+        const h = yield* hosts({ busy: 2 });
+        yield* h.ask();
+        expect(h.dev()).toEqual([]);
+        yield* h.leaves;
+        expect(h.dev()).toEqual(["system"]);
+      }),
+    );
+
+    it.effect("leaves the others' build slots to other builds while it waits", () =>
+      Effect.gen(function* () {
+        const h = yield* hosts({ busy: 2 });
+        yield* h.ask();
+        yield* Effect.forkChild(
+          h.agents.run({ id: "later", token: "t" }, "x86_64-linux", { build: drv }),
+        );
+        yield* ticks;
+        expect(h.dev()).toEqual(["later"]);
+      }),
+    );
+
+    it.effect("says what it waits for once any may take it and none has a slot", () =>
+      Effect.gen(function* () {
+        const h = yield* hosts({ busy: 2 });
+
+        for (const id of ["a", "b"])
+          yield* Effect.forkChild(h.agents.run({ id, token: "t" }, "x86_64-linux", { build: drv }));
+        yield* ticks;
+        yield* h.ask();
+        yield* later("5 minutes");
+        expect(h.reasons).toEqual([
+          "an agent of x86_64-linux that builds to take it, for its first 5 minutes tower",
+          "an agent of x86_64-linux that builds to take it",
+        ]);
+      }),
+    );
+
+    it.effect("keeps the newer reason when an older one was still being logged", () =>
+      Effect.gen(function* () {
+        const h = yield* hosts({ busy: 2 });
+        const logged = yield* Deferred.make<void>();
+        const reasons: Array<string> = [];
+
+        for (const id of ["a", "b"])
+          yield* Effect.forkChild(h.agents.run({ id, token: "t" }, "x86_64-linux", { build: drv }));
+        yield* ticks;
+        yield* Effect.forkChild(
+          h.agents.run({ id: "system", token: "t" }, "x86_64-linux", {
+            build: drv,
+            prefer: ["tower"],
+            onWaiting: (reason) => Effect.sync(() => void reasons.push(reason)),
+            onLog: () => Deferred.await(logged),
+          }),
+        );
+        yield* later("299 seconds");
+        // Its log line waits while the 5 minutes end.
+        yield* Effect.forkChild(h.agents.offer(auth("dev-hauke-tasks"), 2, null, null, floor));
+        yield* later("1 second");
+        yield* Deferred.succeed(logged, undefined);
+        yield* ticks;
+        expect(reasons.at(-1)).toBe(
+          `an agent of x86_64-linux that builds to take it; dev-hauke-tasks takes no builds: ${floor}`,
+        );
+      }),
+    );
+
+    it.effect("cancelled while its time runs out, holds no build slot", () =>
+      Effect.gen(function* () {
+        const h = yield* hosts({ busy: 2 });
+
+        const fiber = yield* Effect.forkChild(
+          h.agents.run({ id: "gone", token: "t" }, "x86_64-linux", {
+            build: drv,
+            prefer: ["tower"],
+          }),
+        );
+
+        yield* ticks;
+        yield* Fiber.interrupt(fiber);
+        yield* later("5 minutes");
+        expect(h.dev()).toEqual([]);
+        expect(h.agents.usage().find((a) => a.name === "dev-hauke-tasks")).toMatchObject({
+          freeBuilds: 2,
+        });
+      }),
+    );
+
+    it.effect("goes to another once those stayed taken for 5 minutes", () =>
+      Effect.gen(function* () {
+        const h = yield* hosts({ busy: 2 });
+        yield* h.ask();
+        yield* later("299 seconds");
+        expect(h.dev()).toEqual([]);
+        yield* later("1 second");
+        expect([h.tower(), h.dev()]).toEqual([["busy-0", "busy-1"], ["system"]]);
+      }),
+    );
+
+    it.effect("waits no longer for one that comes back with its slots taken meanwhile", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const on = { platform: "x86_64-linux", builds: 1 };
+
+        const run = (id: string, prefer: ReadonlyArray<string> = []) =>
+          Effect.forkChild(
+            agents.run({ id, token: "t" }, "x86_64-linux", { build: drv, prefer }),
+          ).pipe(Effect.andThen(ticks));
+
+        const tower = yield* connect(agents, { ...on, name: "tower" });
+        yield* run("on-tower");
+        const dev = yield* connect(agents, { ...on, name: "dev-hauke-tasks" });
+        yield* run("on-dev");
+        yield* Fiber.interrupt(tower.fiber);
+        yield* run("system", ["tower"]);
+        yield* connect(agents, { ...on, name: "tower", running: ["on-tower"] });
+        yield* agents.exited(auth("dev-hauke-tasks"), "on-dev", 0);
+        yield* later("299 seconds");
+        const started = () => dev.orders.flatMap((o) => (o._tag === "Start" ? [o.job] : []));
+        expect(started()).toEqual(["on-dev"]);
+        yield* later("1 second");
+        expect(started()).toEqual(["on-dev", "system"]);
+      }),
+    );
+
+    it.effect("goes to another at once when it wouldn't wait for an agent at all", () =>
+      Effect.gen(function* () {
+        const h = yield* hosts({ busy: 2 });
+        yield* h.ask(false);
+        expect(h.dev()).toEqual(["system"]);
+      }),
+    );
+  });
+
   it.effect("wakes an eligible sleeper builder to take the build", () =>
     Effect.gen(function* () {
       const { agents, woken } = sleeping(Effect.void);
@@ -2390,6 +2617,42 @@ describe("an agent with memory", () => {
         expect(small.orders).toEqual([]);
         expect(large.orders.map((o) => o._tag)).toEqual(["Start"]);
       }),
+  );
+
+  it.effect("a task of several systems says whose agents it waits for, and the room it needs", () =>
+    Effect.gen(function* () {
+      const agents = Agents.make("key", 1);
+      yield* connect(agents, {
+        name: "dev-hauke-tasks",
+        platform: "x86_64-linux",
+        portableOnly: true,
+        slots: 4,
+        memory: 32 * GiB,
+        headroom: 8 * GiB,
+        room: { free: 1 * GiB, pressure: 0 },
+      });
+      yield* Effect.forkChild(
+        agents.run({ id: "busy", token: "busy" }, "aarch64-linux", {
+          also: ["x86_64-linux"],
+          memory: 1 * GiB,
+        }),
+      );
+      yield* ticks;
+      const reasons: Array<string> = [];
+
+      yield* Effect.forkChild(
+        agents.run({ id: "test", token: "test" }, "aarch64-linux", {
+          also: ["x86_64-linux"],
+          memory: 4 * GiB,
+          onWaiting: (reason) => Effect.sync(() => void reasons.push(reason)),
+        }),
+      );
+
+      yield* ticks;
+      expect(reasons).toEqual([
+        "an agent of aarch64-linux or x86_64-linux with room for its 4.0 GiB to take it",
+      ]);
+    }),
   );
 
   it.effect(

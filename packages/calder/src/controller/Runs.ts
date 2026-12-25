@@ -382,7 +382,7 @@ export const layerCore = Layer.effectContext(
       // builds to them and holds at most 0.3 GiB, while one on srv-2 took up to 113 minutes, and infra's pull
       // requests' plans waited up to three hours behind them in one slot.
       evaluations: Slots.make({
-        capacity: config.jobs.slots.plans,
+        capacity: config.jobs.slots.evaluations ?? config.jobs.slots.plans,
         waits: waitsIn("evaluations"),
         maxPerProject: 1,
         memory: hostMemory,
@@ -409,11 +409,9 @@ export const layerCore = Layer.effectContext(
         memory: hostMemory,
         waits: waitsIn("actions"),
       }),
-      // Agents limit themselves; this only orders their jobs.
-      agents: Slots.make({ capacity: 64, waits: waitsIn("agents") }),
-      // Builds wait for agents' build slots in Agents itself, apart from other agent jobs: a fleet run's 80
-      // builds would fill `agents` and keep tasks off idle agents.
-      agentBuilds: Slots.make({ capacity: Number.POSITIVE_INFINITY }),
+      // Agents limit themselves and order the jobs that wait for them. A limit here, 64 until 24 Dec, kept
+      // up to 33 jobs from asking for an agent while others waited for a busy one.
+      agents: Slots.make({ capacity: Number.POSITIVE_INFINITY }),
       // Jobs here that take no slot, such as a push's branch rules and the audit's: only this host's memory
       // holds them back.
       unslotted: Slots.make({
@@ -432,7 +430,6 @@ export const layerCore = Layer.effectContext(
       slots.tasks,
       slots.actions,
       slots.agents,
-      slots.agentBuilds,
       slots.unslotted,
     ];
 
@@ -554,7 +551,7 @@ export const layerCore = Layer.effectContext(
       }
 
       // A build's job holds a build slot, also before its derivation is known, and evaluating builds an
-      // evaluation slot; an agent's job the slot that orders its agents' jobs, or their builds.
+      // evaluation slot.
       const row = yield* Rows.loadStep(spec.run.id, spec.step).pipe(
         Effect.provideService(SqlClient.SqlClient, sql),
       );
@@ -564,9 +561,7 @@ export const layerCore = Layer.effectContext(
 
       const held =
         placement !== null
-          ? placement.build
-            ? slots.agentBuilds
-            : slots.agents
+          ? slots.agents
           : (planned?.action ?? null) !== null
             ? slots.actions
             : spec.evaluate !== undefined
@@ -1083,6 +1078,7 @@ export const layerCore = Layer.effectContext(
           // plan that runs, which the timeout bounds.
           critical:
             event._tag === "Push" && event.branch === projects.get(run.project)?.defaultBranch,
+          head: (yield* db(Rows.mergeHead(run.project))) === run.id,
           label: `${run.id}'s plan`,
           owner: run.id,
         };
@@ -1853,15 +1849,8 @@ export const layerCore = Layer.effectContext(
         }
       });
 
-    /** How long a portable task waits for agents before it may take this host's slot (`place`). */
+    /** How long a portable task waits here for an agent before it joins the agents' own queue (`place`). */
     const agentsFirst: Duration.Input = "20 minutes";
-
-    /**
-     * The longest a portable task may be expected to take and still run here while an agent may take it
-     * (`place`). From 20 to 24 Dec tasks took six times as long on srv-2 as on dev-hauke, 4.4 times while it
-     * was quietest: studienbuch's test-sync, 76 s there, ran into its 15-minute limit here.
-     */
-    const longestHere: Duration.Input = "1 minute";
 
     /**
      * Where a job runs: here, or on an agent, whose workers fetch what local ones read from disk. A job
@@ -1873,15 +1862,14 @@ export const layerCore = Layer.effectContext(
      * the whole of it: then it waits for such an agent.
      *
      * One that may run on other systems gets no slot here while an agent of them on another host holds the
-     * whole of it (`elsewhere`), for `agentsFirst` at most: it waits for that agent's slot, and takes one
-     * here only once no such agent is left or it waited that long, as one too large for the room the agents'
-     * smaller jobs leave may. This host's own slots are for what only it runs, such as previews and deploys:
-     * on 9 and 10 Dec, 450 portable tasks that waited here ran on srv-2, which shares its CPU with T3's
-     * agents, while the agents' hosts had idle cores. One `long` (`longestHere`) doesn't come here then, where it
-     * would take longer still: it joins the agents' own queue, whose oldest job an agent keeps room for, until
-     * none of them is left (`gone`). It waits until `until`, which a job's placements after
-     * its first keep (`placed`): 0 for a job an agent lost, which a broken agent may lose again, so it takes
-     * a slot here as before. A setup another run's critical step waits for (`once`, `urgent`) waits no longer.
+     * whole of it (`elsewhere`): it waits for that agent, and takes one here only once no such agent is left.
+     * This host's own slots are for what only it runs, such as previews and deploys, and it is slow: from 20
+     * to 24 Dec tasks took six times as long on srv-2 as on dev-hauke, and on 24 Dec three of five tests that
+     * take seconds there ran into their timeouts here. From `until` on, which a job's placements after its
+     * first keep (`placed`), it waits in the agents' own queue, whose oldest job an agent keeps room for,
+     * until none of them is left (`gone`). `until` is null for a job that may run here at once: a critical
+     * one, and one an agent lost, which a broken agent may lose again. A setup another run's critical step
+     * waits for (`once`, `urgent`) waits no longer.
      * One that runs on agents only (`agentsOnly`), such as a task that reaches hosts this host's egress proxy
      * doesn't admit (Task `reach`) or needs a toolchain only their hosts have (Task `offload: "always"`),
      * waits for one of them however long.
@@ -1894,10 +1882,9 @@ export const layerCore = Layer.effectContext(
       systems: ReadonlyArray<string> = [],
       offloads = true,
       memory: number | null = null,
-      until = Date.now() + Duration.toMillis(agentsFirst),
+      until: number | null = null,
       urgent?: Deferred.Deferred<void>,
       agentsOnly = false,
-      long = false,
     ) => {
       const foreign = platform !== null && platform !== config.system;
       const spills = !foreign && !here && !agentsOnly;
@@ -1914,13 +1901,14 @@ export const layerCore = Layer.effectContext(
 
       /** Whether it may wait for an agent on another host, connected or not yet past its grace. */
       const elsewhere = () =>
+        until !== null &&
         systems.length > 0 &&
         (urgent === undefined || !Deferred.isDoneUnsafe(urgent)) &&
         holders(memory, pool, to).some(
           (a) => a.platform !== config.system && a.host !== hostname(),
         );
 
-      const joins = () => long && Date.now() >= until && elsewhere();
+      const joins = () => until !== null && Date.now() >= until && elsewhere();
       const joined = spills && !offload && joins();
       const away = joined || (spills && !offload && held && !fitsHere(memory));
       const remote = foreign || offload || away || agentsOnly;
@@ -1962,7 +1950,7 @@ export const layerCore = Layer.effectContext(
                 memory,
                 // An agent on this host would take no load off it. An older agent, which doesn't say its
                 // host, counts as one elsewhere.
-                elsewhere: () => (long || Date.now() < until) && elsewhere(),
+                elsewhere,
                 joins,
               }
             : undefined,
@@ -2005,10 +1993,6 @@ export const layerCore = Layer.effectContext(
       options: {
         /** When the job this one retries first asked for a slot; now by default. */
         readonly since?: number;
-        /** Until when it waits for agents first (`place`); `agentsFirst` from `since` by default. */
-        readonly until?: number;
-        /** How long the job is expected to take, in ms (`longestHere`). */
-        readonly expected?: number;
         readonly setup?: boolean;
         readonly here?: boolean;
         readonly systems?: ReadonlyArray<string>;
@@ -2024,12 +2008,10 @@ export const layerCore = Layer.effectContext(
         // After a restart too, by the step's own stamp.
         const since = options.since ?? row.queued_at ?? Date.now();
 
-        // Critical work takes this host's slot at once (Slots `away`).
-        const long =
-          Rows.spec(row).critical !== true &&
-          (options.expected ?? 0) > Duration.toMillis(longestHere);
+        const until =
+          Rows.spec(row).critical === true ? null : since + Duration.toMillis(agentsFirst);
 
-        const runs = (first: Placement, joins = long) =>
+        const runs = (first: Placement) =>
           Effect.gen(function* () {
             let placement = first;
             let r = yield* attempt(placement, since);
@@ -2050,7 +2032,6 @@ export const layerCore = Layer.effectContext(
                 placement.until,
                 options.urgent,
                 options.agents,
-                joins,
               );
               r = yield* attempt(placement, since);
             }
@@ -2088,11 +2069,9 @@ export const layerCore = Layer.effectContext(
             options.systems,
             true,
             memory,
-            // From when it queued, so a restart doesn't start the wait anew.
-            options.until ?? since + Duration.toMillis(agentsFirst),
+            until,
             options.urgent,
             options.agents,
-            long,
           ),
         );
 
@@ -2136,12 +2115,11 @@ export const layerCore = Layer.effectContext(
                 options.systems,
                 false,
                 memory,
-                0,
+                // It may run here at once, so an agent that keeps losing it can't end it.
+                null,
                 undefined,
                 options.agents,
               ),
-              // It may run here at once, so an agent that keeps losing it can't end it.
-              false,
             ));
             continue;
           }
@@ -2180,7 +2158,6 @@ export const layerCore = Layer.effectContext(
                 placement.until,
                 options.urgent,
                 false,
-                long,
               ),
             ));
           } else {
@@ -4312,7 +4289,7 @@ export const layerCore = Layer.effectContext(
               row,
               () => stepJob({ run: remote, derivation }),
               {
-                slots: slots.agentBuilds,
+                slots: slots.agents,
                 what: "an agent's build slot",
                 expected,
                 action: false,
@@ -4321,6 +4298,7 @@ export const layerCore = Layer.effectContext(
                 platform: system ?? config.system,
                 build: derivation,
                 offload,
+                ...(build.prefer === undefined ? {} : { prefer: [build.prefer] }),
                 since: since(),
                 flies: derivation,
                 // Only a build its agent can take: one of the same pool.
@@ -4504,7 +4482,7 @@ export const layerCore = Layer.effectContext(
                     },
                     collect,
                   ),
-                { setup: true, systems, urgent, expected },
+                { setup: true, systems, urgent },
               ),
           ).pipe(Effect.map(({ executed, reused }) => ({ ...executed, reused })));
 
@@ -4824,27 +4802,24 @@ export const layerCore = Layer.effectContext(
         if ("refused" in reaching) return yield* settle(run, row, reaching.refused);
         const { reach } = reaching;
 
-        const again = yield* fromRerun(
-          run,
-          name,
-          { key },
-          { secrets, lease: Rows.leased(task) ? leaseOf(info, task.lease).key : undefined },
-        );
+        const lease = Rows.leased(task) ? leaseOf(info, task.lease).key : undefined;
+        const again = yield* fromRerun(run, name, { key }, { secrets, lease });
 
         if (again !== undefined) return yield* settle(run, row, again);
 
         const reusable = Rows.reusable(spec, reuse);
         const takes = Trust.reusable(poolOf(run), "result", reuse);
 
-        // A deploy takes only its step's latest result, and none while a build of another key runs or records
-        // its outcome: after A, B and back to A, A's earlier result isn't what its target has, or will have.
-        const latest = (k: string) =>
-          Rows.leased(task) && count === 1
-            ? sql`and created_at = (select max(l.created_at) from results l join runs on runs.id = l.run_id
-              where runs.project = ${run.project} and l.step = ${name} and l.status = 'passed')
+        // A deploy takes a result only of the run that last held its step's lease, however that run ended, and
+        // none while a build of another key runs or records its outcome: after A, a B that failed or was
+        // cancelled halfway, and back to A, A's earlier result isn't what its target has, or will have.
+        const current =
+          lease === undefined
+            ? sql``
+            : sql`and run_id = (select r.id from lease_steps l join runs r on r.project = ${run.project} and r.number = l.run
+              where l.project = ${lease} and l.step = ${name})
               and not exists (select 1 from steps o join runs on runs.id = o.run_id
-              where runs.project = ${run.project} and o.name = ${name} and o.status in ('queued', 'running') and o.started_at is not null and o.key != ${k})`
-            : sql``;
+              where runs.project = ${run.project} and o.name = ${name} and o.status in ('queued', 'running') and o.started_at is not null and o.key != ${key})`;
 
         const lookup = (k: string) =>
           db(sql<{
@@ -4852,7 +4827,7 @@ export const layerCore = Layer.effectContext(
             value: string | null;
             outputs: string | null;
           }>`select run_id, value, outputs from results
-          where key = ${k} and status = 'passed' and ${sql.in("provenance", takes)} ${latest(k)}
+          where key = ${k} and status = 'passed' and ${sql.in("provenance", takes)} ${current}
           order by created_at desc limit 1`).pipe(
             // A result whose outputs left the store, such as one from before Calder kept them, is no use.
             Effect.map((rows) =>
@@ -5043,7 +5018,6 @@ export const layerCore = Layer.effectContext(
                     collect,
                   ),
                 {
-                  expected: perShard,
                   here: task.offload === false || preview,
                   systems: task.systems ?? [],
                   agents: reach.length > 0 || task.agentsOnly === true,
@@ -5397,13 +5371,7 @@ export const layerCore = Layer.effectContext(
         // Failed files run again in a job that keeps the place their first ones had in the queues.
         const since = row.queued_at ?? Date.now();
 
-        const job = (
-          files: ReadonlyArray<string>,
-          index: number,
-          total: number,
-          ms: number,
-          until?: number,
-        ) =>
+        const job = (files: ReadonlyArray<string>, index: number, total: number, ms: number) =>
           Effect.gen(function* () {
             const mine = { tests: [] as Array<TestRow>, attempts: 0 };
 
@@ -5450,8 +5418,6 @@ export const layerCore = Layer.effectContext(
                 ),
               {
                 since,
-                ...(until === undefined ? {} : { until }),
-                expected: ms,
                 here: task.offload === false,
                 systems: task.systems ?? [],
                 agents: task.agentsOnly === true,
@@ -5495,8 +5461,6 @@ export const layerCore = Layer.effectContext(
             count + 1,
             count,
             failing.reduce((sum, f) => sum + duration(f), 0),
-            // Agents get their time again: files that failed here, such as on a slow host, may pass there.
-            Date.now() + Duration.toMillis(agentsFirst),
           );
 
           for (const [file, o] of stopped(retry.r) ? [] : outcomes(retry)) {
@@ -5816,7 +5780,15 @@ export const layerCore = Layer.effectContext(
       const own = (map: { readonly [name: string]: string } | undefined, name: string) =>
         map !== undefined && Object.hasOwn(map, name) ? map[name] : undefined;
 
-      const only = names.filter((name) => own(project?.defaultBranchSecrets, name) !== undefined);
+      /** Calder's own placement token, which a project that configures the secret itself doesn't get. */
+      const derived = (name: string) =>
+        name === "placement-token" &&
+        config.placementKey !== null &&
+        own(project?.secrets, name) === undefined;
+
+      const only = names.filter(
+        (name) => own(project?.defaultBranchSecrets, name) !== undefined || derived(name),
+      );
 
       if (
         project !== undefined &&
@@ -5841,7 +5813,7 @@ export const layerCore = Layer.effectContext(
 
             if (file !== undefined) return [[name, readFileSync(file, "utf8")]];
 
-            if (name === "placement-token" && config.placementKey !== null)
+            if (project !== undefined && name === "placement-token" && config.placementKey !== null)
               return [[name, placementToken(config.placementKey, run.project)]];
 
             return [];

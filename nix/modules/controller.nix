@@ -122,7 +122,7 @@ let
       inherit (cfg) host egress telemetry;
       jobs = {
         mode = "systemd";
-        inherit (cfg) slots;
+        slots = lib.filterAttrs (_: v: v != null) cfg.slots;
       }
       // lib.optionalAttrs (cfg.jobMemory != null) { memory = cfg.jobMemory; }
       // lib.optionalAttrs (cfg.headroom != null) { inherit (cfg) headroom; };
@@ -229,9 +229,8 @@ let
         description = "Gitea repository as owner/name, or the DID of a repository on `tangled.knot`.";
       };
       defaultBranch = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        description = "Branch whose head schedules and manual runs use, instead of the repository's default.";
+        type = lib.types.str;
+        description = "Branch whose head schedules and manual runs use, and whose runs alone release and get defaultBranchSecrets and the derived placement token.";
       };
       targets = lib.mkOption {
         type = lib.types.nullOr (lib.types.listOf lib.types.str);
@@ -246,7 +245,7 @@ let
       defaultBranchSecrets = lib.mkOption {
         type = lib.types.attrsOf lib.types.str;
         default = { };
-        description = "Secrets only runs of the default branch (its pushes, schedules and manual runs) get, like secrets otherwise. A name in both counts as this one's. Needs defaultBranch.";
+        description = "Secrets only runs of the default branch (its pushes, schedules and manual runs) get, like secrets otherwise. A name in both counts as this one's.";
       };
       largeEvaluations = lib.mkOption {
         type = lib.types.bool;
@@ -477,13 +476,21 @@ in
 
     slots = lib.mkOption {
       type = lib.types.submodule {
-        options = lib.genAttrs [ "plans" "builds" "tasks" "actions" ] (
-          kind:
-          lib.mkOption {
-            type = lib.types.ints.positive;
-            description = "How many ${kind} run at once on this host.";
-          }
-        );
+        options =
+          lib.genAttrs [ "plans" "builds" "tasks" "actions" ] (
+            kind:
+            lib.mkOption {
+              type = lib.types.ints.positive;
+              description = "How many ${kind} run at once on this host.";
+            }
+          )
+          // {
+            evaluations = lib.mkOption {
+              type = lib.types.nullOr lib.types.ints.positive;
+              default = null;
+              description = "How many builds' evaluations run at once on this host, which takes those no agent does. Null allows as many as plans.";
+            };
+          };
       };
       description = "How many workers of each kind run at once on this host. Agents take what else they can.";
     };
@@ -643,11 +650,7 @@ in
   config = lib.mkIf cfg.enable {
     # Calder refuses to start otherwise; this fails the build instead of the deploy.
     assertions =
-      lib.mapAttrsToList (name: p: {
-        assertion = p.defaultBranchSecrets == { } || p.defaultBranch != null;
-        message = "services.calder.controller.projects.${name} has defaultBranchSecrets, so it needs defaultBranch";
-      }) cfg.projects
-      ++ map (secret: {
+      map (secret: {
         assertion = cfg.secretFiles ? ${secret};
         message = "services.calder.controller.secretFiles has no file for the secret ${secret}, which projects name";
       }) projectSecrets

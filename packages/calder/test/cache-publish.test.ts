@@ -1,3 +1,4 @@
+import type { Domain } from "@calder-ci/api";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
@@ -37,8 +38,20 @@ vi.mock("@effect/sql-sqlite-bun", () => ({}));
 const unused = () => Effect.die(new Error("not used by this test"));
 const bundle = "/nix/store/0pnbk1rns4wk6azih0kcz7136aid5x6f-studienbuch-bundle";
 
-/** Pull request #104's preview task of run studienbuch-987, holding the pull request's lease. */
-const preview = Effect.gen(function* () {
+/** Pull request #104's preview, which holds the pull request's lease. */
+const pull: { readonly event: Domain.Event; readonly lease: string } = {
+  event: {
+    _tag: "PullRequest",
+    number: 104,
+    base: "main",
+    head: "m1/sync-dataloss",
+    fork: false,
+  },
+  lease: "studienbuch#pr-104",
+};
+
+/** The task `preview` of run studienbuch-987 of `event`, holding `lease`. */
+const deploy = Effect.fnUntraced(function* ({ event, lease }: typeof pull) {
   const active: ActiveJob = {
     id: "preview@987",
     tokenHash: "",
@@ -52,13 +65,7 @@ const preview = Effect.gen(function* () {
         revision: "rev",
         branch: "m1/sync-dataloss",
         trust: "trusted",
-        event: {
-          _tag: "PullRequest",
-          number: 104,
-          base: "main",
-          head: "m1/sync-dataloss",
-          fork: false,
-        },
+        event,
         flake: "",
         mirror: "",
         mirrors: {},
@@ -84,23 +91,24 @@ const preview = Effect.gen(function* () {
     result: yield* Deferred.make<JobResult>(),
     samples: [],
     scope: yield* Scope.make(),
-    lease: { project: "studienbuch#pr-104", app: "studienbuch", targets: null },
+    lease: { project: lease, app: "studienbuch", targets: null },
   };
 
   return active;
 });
 
 /**
- * Publishes the preview's bundle, which this store lost, through the worker server. `fetch` is what
+ * Publishes the task's bundle, which this store lost, through the worker server. `fetch` is what
  * `nix-store --realise` does with it: get it back from the binary cache, fail as Nix does when no substituter
  * has it, or never end, as against a substituter that stalls. Returns the commands Calder ran, what it
- * published and how the call ended.
+ * published, the names it pinned and how the call ended.
  */
-const publish = (fetch: "substitutes" | "fails" | "stalls") =>
+const publish = (fetch: "substitutes" | "fails" | "stalls", run = pull) =>
   Effect.gen(function* () {
     const stateDir = mkdtempSync(join(tmpdir(), "calder-publish-"));
     const ran: Array<ReadonlyArray<string>> = [];
     const published: Array<string> = [];
+    const pinned: Array<string> = [];
 
     const nix = ChildProcessSpawner.make((command) => {
       const args = ChildProcess.isStandardCommand(command)
@@ -135,7 +143,7 @@ const publish = (fetch: "substitutes" | "fails" | "stalls") =>
       );
     });
 
-    const job = yield* preview;
+    const job = yield* deploy(run);
 
     const services = Layer.mergeAll(
       config({ stateDir }),
@@ -144,10 +152,23 @@ const publish = (fetch: "substitutes" | "fails" | "stalls") =>
       Layer.succeed(Fleet.Fleet)({ deployTargets: unused } as unknown as Fleet.Fleet["Service"]),
       Layer.succeed(Live)({ publish: () => Effect.void } as unknown as Live["Service"]),
       forge.gitea({} as unknown as Gitea["Service"]),
-      Layer.succeed(Projects)({} as unknown as Projects["Service"]),
+      Layer.succeed(Projects)({
+        get: () => ({
+          name: "studienbuch",
+          repo: "schnau/studienbuch",
+          defaultBranch: "main",
+          targets: null,
+          secrets: {},
+        }),
+      } as unknown as Projects["Service"]),
       Layer.succeed(Cache)({
         has: (path) => Effect.succeed(published.includes(path)),
-        publish: (path) => Effect.sync(() => void published.push(path)),
+        publish: (path, options) =>
+          Effect.sync(() => {
+            published.push(path);
+
+            if (options?.pin !== undefined) pinned.push(options.pin);
+          }),
         pin: unused,
       }),
       Layer.succeed(Comments)({} as unknown as Comments["Service"]),
@@ -174,6 +195,7 @@ const publish = (fetch: "substitutes" | "fails" | "stalls") =>
     return {
       ran,
       published,
+      pinned,
       exit,
       why,
       root: join(stateDir, "derivations", "studienbuch-987", basename(bundle)),
@@ -181,6 +203,28 @@ const publish = (fetch: "substitutes" | "fails" | "stalls") =>
   }).pipe(Effect.provide(sqlite), Effect.scoped);
 
 describe("publishing an artifact", () => {
+  const push = (branch: string) =>
+    ({ event: { _tag: "Push", branch }, lease: "studienbuch" }) as const;
+
+  const runs: ReadonlyArray<[string, typeof pull, ReadonlyArray<string>]> = [
+    [
+      "keeps it as the default branch's release",
+      push("main"),
+      ["studienbuch-preview-calder_bundle"],
+    ],
+    ["keeps none of another branch's", push("feature"), []],
+    ["keeps none of a pull request's preview", pull, []],
+  ];
+
+  it.effect.each(runs)("%s, and publishes it either way", ([, run, pins]) =>
+    Effect.gen(function* () {
+      const { exit, published, pinned } = yield* publish("substitutes", run);
+      expect(Exit.isSuccess(exit)).toBe(true);
+      expect(published).toEqual([bundle]);
+      expect(pinned).toEqual(pins);
+    }),
+  );
+
   it.effect(
     "gets a path this store lost back from the binary cache and keeps it for the run, before it signs it",
     () =>

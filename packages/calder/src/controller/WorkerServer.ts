@@ -1,5 +1,6 @@
 import { BunSocketServer } from "@effect/platform-bun";
 import type { Domain } from "@calder-ci/api";
+import { Event } from "@calder-ci/core";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -207,10 +208,6 @@ export const handlers = WorkerRpcs.toLayer(
     const targetUrl = (targets: ReadonlyArray<string>, host: string) =>
       targets.find((t) => Fleet.hostOf(t) === host);
 
-    /** The app a run's release deploys as: what its flake declares, else the project's name. */
-    const appOf = (runId: string, project: string) =>
-      Effect.map(db(Rows.loadRun(runId)), (row) => row?.app ?? project);
-
     return {
       job: ({ job, token }) =>
         Effect.gen(function* () {
@@ -343,8 +340,9 @@ export const handlers = WorkerRpcs.toLayer(
             );
 
           // A task's stack decides where it deploys, so the artifacts it declares always go to the cache,
-          // each kept as that artifact's release of the step; a pull request's previews keep none. A
-          // promotion's targets say whether a host other than this one substitutes the release.
+          // each kept as that artifact's release of the step in a run of the default branch; another branch's
+          // and a pull request's keep none. A promotion's targets say whether a host other than this one
+          // substitutes the release.
           const task = lease.targets === null;
 
           if (system !== undefined && (task || !(lease.systems ?? []).includes(system))) {
@@ -359,7 +357,9 @@ export const handlers = WorkerRpcs.toLayer(
             ? system === undefined || system === config.system
               ? project
               : Cache.pinName(`${project}-${system}`)
-            : lease.project === project && artifact !== undefined
+            : lease.project === project &&
+                artifact !== undefined &&
+                Rows.ofDefaultBranch(active.spec.run.event, projects.get(project)!.defaultBranch)
               ? Cache.pinName(`${project}-${active.spec.step}-${artifact}`)
               : undefined;
 
@@ -455,7 +455,14 @@ export const handlers = WorkerRpcs.toLayer(
           const lease = row === undefined ? undefined : Rows.spec(row).task?.lease;
           const task = Rows.leased(row === undefined ? undefined : Rows.spec(row).task);
           const { key, current } = leaseOf(run, lease);
-          const repo = projects.get(project)!.repo;
+          const { repo, defaultBranch } = projects.get(project)!;
+
+          // The lease of a promotion, which has target hosts. A task's has none, such as a preview's.
+          if (!task && !Rows.ofDefaultBranch(run.event, defaultBranch)) {
+            return yield* refuse(
+              `${project} releases only from ${defaultBranch} (its pushes, schedules and manual runs), not from this ${Event.describe(run.event)}`,
+            );
+          }
 
           // Why the run no longer deploys what it was for; Leases treats a slow or failing Gitea as current.
           const stale =
@@ -534,11 +541,11 @@ export const handlers = WorkerRpcs.toLayer(
             return { _tag: "Held" as const, fence: grant.fence, targets: [], unreachable: [] };
           }
 
-          const app = yield* appOf(run.id, project);
-          const { targets, unreachable } = yield* fleet.deployTargets(projects.get(project)!, app);
+          const { targets, unreachable } = yield* fleet.deployTargets(projects.get(project)!);
+
           active.lease = {
             project,
-            app,
+            app: project,
             targets: targets.map((t) => t.url),
             systems: [...new Set(targets.map((t) => t.system))],
           };

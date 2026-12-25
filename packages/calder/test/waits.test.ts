@@ -3,7 +3,6 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
@@ -13,12 +12,7 @@ import * as Slots from "#/controller/Slots.ts";
 import * as Telemetry from "#/controller/Telemetry.ts";
 import * as Waits from "#/controller/Waits.ts";
 import { agentToken } from "#/Keys.ts";
-import type { PlannedStep } from "#/Protocol.ts";
-import { vi } from "vite-plus/test";
 import { config } from "./config.ts";
-import { drive, step } from "./drive.ts";
-
-vi.mock("@effect/sql-sqlite-bun", () => ({}));
 
 const GiB = 1024 ** 3;
 
@@ -62,30 +56,6 @@ const name = (a: Record<string, string>) =>
   `${a.pool}${a.platform === undefined ? "" : `/${a.platform}`} ${a.reason}`;
 
 const claim = (memory: number | null = null) => ({ project: "p", expected: 0, run: 0, memory });
-
-/** A task that only an aarch64-darwin agent runs. */
-const agentTask = (name: string): PlannedStep => ({
-  ...step,
-  name,
-  kind: "task",
-  needs: [],
-  detail: name,
-  task: {
-    shell: null,
-    keyBase: name,
-    inputs: [],
-    interpolates: [],
-    shards: null,
-    each: null,
-    deps: "deps",
-    outputs: [],
-    secrets: [],
-    platform: "aarch64-darwin",
-    offload: true,
-    preview: false,
-    lease: false,
-  },
-});
 
 describe("Waits", () => {
   it.effect("splits a job's wait between a slot and the host's memory", () =>
@@ -291,38 +261,6 @@ describe("Waits", () => {
         expect(waited()).toEqual({ "tasks slot": [1, 15], "tasks memory": [1, 30] });
         expect(exports).toBe(1);
       }),
-  );
-
-  it.live("counts agents' jobs beyond the 64 the controller hands on at once", () =>
-    Effect.gen(function* () {
-      const waits = Waits.make();
-      const full = yield* Deferred.make<void>();
-      let running = 0;
-      let length: ReadonlyArray<Telemetry.Point> = [];
-
-      const { status } = yield* drive({
-        steps: Array.from({ length: 65 }, (_, i) => agentTask(`t${i}`)),
-        work: () =>
-          Effect.gen(function* () {
-            if (++running === 64) {
-              // The 65th asks for its slot a moment after the 64th started.
-              yield* Effect.sync(() => (length = waits.look().lengths)).pipe(
-                Effect.repeat({
-                  until: (all) => all.some((p) => p.attributes.pool === "agents" && p.value === 1),
-                  schedule: Schedule.spaced("10 millis"),
-                }),
-                Effect.timeoutOption("3 seconds"),
-              );
-              yield* Deferred.succeed(full, undefined);
-            }
-
-            yield* Deferred.await(full);
-          }),
-      }).pipe(Effect.provideService(Waits.Waits, waits));
-
-      expect(status).toBe("passed");
-      expect(length).toContainEqual({ attributes: { pool: "agents", reason: "slot" }, value: 1 });
-    }),
   );
 
   it.live(

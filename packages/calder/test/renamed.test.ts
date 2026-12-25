@@ -39,7 +39,10 @@ const world = Effect.gen(function* () {
     Layer.provideMerge(
       Layer.mergeAll(
         Layer.succeed(SqlClient.SqlClient)(sql),
-        config({ owners: ["schnau"], projects: { declared: { repo: "schnau/declared" } } }),
+        config({
+          owners: ["schnau"],
+          projects: { declared: { repo: "schnau/declared", defaultBranch: "main" } },
+        }),
         forge.gitea(
           {
             repo: (repo) =>

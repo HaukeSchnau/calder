@@ -67,7 +67,6 @@ describe("Environments.project", () => {
             "deploy-install",
             "e2e-web",
             "lint",
-            "plan-beta",
             "preview",
             "preview-url",
             "serverSmoke",
@@ -106,22 +105,34 @@ describe("Environments.project", () => {
       }),
   );
 
-  it.effect("a same-repo pull request plans the stages pushes to the default branch deploy", () =>
-    Effect.gen(function* () {
-      const planning = Environments.project({
-        stack,
-        checks,
-        artifacts: { CALDER_BUNDLE: bundle },
-        environments: { beta: { on: { push: "main" } }, prod: { on: { manual: {} } } },
-      });
+  it.effect(
+    "planDeploys plans the stages pushes to the default branch deploy, off by default",
+    () =>
+      Effect.gen(function* () {
+        const options = {
+          stack,
+          checks,
+          artifacts: { CALDER_BUNDLE: bundle },
+          environments: { beta: { on: { push: "main" } }, prod: { on: { manual: {} } } },
+        } satisfies Environments.Options<unknown>;
 
-      const plan = yield* Calder.plan(planning, Event.pullRequest({ number: 5 }));
-      expect(plan.steps.map((s) => s.name).filter((name) => name.startsWith("plan-"))).toEqual([
-        "plan-beta",
-      ]);
-      // The stack may read what it deploys while it plans.
-      expect(plan.get("plan-beta")?.needs).toEqual(["deploy-install", "bundle"]);
-    }),
+        const quiet = yield* Calder.plan(
+          Environments.project(options),
+          Event.pullRequest({ number: 5 }),
+        );
+
+        expect(quiet.steps.map((s) => s.name).filter((name) => name.startsWith("plan-"))).toEqual(
+          [],
+        );
+
+        const planning = Environments.project({ ...options, planDeploys: true });
+        const plan = yield* Calder.plan(planning, Event.pullRequest({ number: 5 }));
+        expect(plan.steps.map((s) => s.name).filter((name) => name.startsWith("plan-"))).toEqual([
+          "plan-beta",
+        ]);
+        // The stack may read what it deploys while it plans.
+        expect(plan.get("plan-beta")?.needs).toEqual(["deploy-install", "bundle"]);
+      }),
   );
 
   it.effect(
@@ -133,6 +144,7 @@ describe("Environments.project", () => {
         const matched = Environments.project({
           stack,
           checks,
+          planDeploys: true,
           artifacts: { CALDER_BUNDLE: bundle },
           environments,
         });
@@ -146,6 +158,7 @@ describe("Environments.project", () => {
         const custom = Environments.project({
           stack,
           checks,
+          planDeploys: true,
           artifacts: { CALDER_BUNDLE: bundle },
           environments,
           rules: [On.preview([own])],
@@ -236,7 +249,6 @@ describe("Environments.project", () => {
         ]);
         const pr = yield* Calder.plan(signed, Event.pullRequest({ number: 5 }));
         expect(pr.steps.map((s) => s.name)).not.toContain("sign-updates");
-        expect(pr.get("plan-beta")?.needs).toEqual(["deploy-install", "bundle"]);
         expect(pr.get("preview")?.needs).toEqual(["deploy-install", "bundle"]);
         const prod = yield* Calder.plan(signed, Event.manual({}));
         expect(prod.get("deploy-prod")?.needs).toEqual(["deploy-install", "bundle"]);

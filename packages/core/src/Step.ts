@@ -133,7 +133,13 @@ export interface Reserve {
 }
 
 export type Def =
-  | { readonly _tag: "Build"; readonly ref: FlakeRef; readonly reserve?: Reserve }
+  | {
+      readonly _tag: "Build";
+      readonly ref: FlakeRef;
+      readonly reserve?: Reserve;
+      /** The agent that should build it. */
+      readonly prefer?: string;
+    }
   | {
       readonly _tag: "Setup";
       readonly shell: FlakeRef | undefined;

@@ -40,7 +40,7 @@ reach on any address over HTTPS, through an agent's proxy only (Task `reach`).
     owners = [ "alice" ];
     cache.url = "https://cache.example.org";
     slots = { plans = 2; builds = 2; tasks = 2; actions = 4; };
-    projects.app = { repo = "alice/app"; secrets.cloudflare = "cloudflare-env"; };
+    projects.app = { repo = "alice/app"; defaultBranch = "main"; secrets.cloudflare = "cloudflare-env"; };
     secretFiles.cloudflare-env = "/run/secrets/cloudflare-env";
   };
 }

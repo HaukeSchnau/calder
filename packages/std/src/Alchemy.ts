@@ -200,7 +200,7 @@ export interface DeployOptions {
   readonly after?: ReadonlyArray<Step.Any>;
   readonly artifacts?: Artifacts;
   /**
-   * Files the stack reads. Set this to reuse the step's latest successful deploy when its task key
+   * Files the stack reads. Set this to reuse the step's last deploy when it passed and its task key
    * still matches. Include every file that can affect the stack. The key also covers the setup,
    * toolchain, command, artifacts and secret names. Rotating a secret alone leaves the key unchanged.
    * Use a schedule with `reuse: "none"` to reconcile drift even when the key matches.

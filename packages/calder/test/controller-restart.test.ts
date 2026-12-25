@@ -226,7 +226,7 @@ const controllers = (
                   head: () => Effect.succeed("rev-10"),
                 } as unknown as Gitea["Service"]),
                 Layer.succeed(Projects)({
-                  get: () => ({ name: "app", repo: "schnau/app" }),
+                  get: () => ({ name: "app", repo: "schnau/app", defaultBranch: "main" }),
                 } as unknown as Projects["Service"]),
                 Layer.succeed(Cache)(cache as unknown as Cache["Service"]),
                 Layer.succeed(Comments)({} as unknown as Comments["Service"]),

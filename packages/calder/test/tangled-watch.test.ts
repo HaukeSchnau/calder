@@ -547,7 +547,7 @@ describe("a repository named like a project of Gitea's", () => {
   it.effect("takes nothing over: neither the project nor its secrets", () =>
     Effect.gen(function* () {
       const watch = yield* follow(served(), {
-        projects: { satori: { repo: "o/satori", secrets: { a: "a" } } },
+        projects: { satori: { repo: "o/satori", defaultBranch: "main", secrets: { a: "a" } } },
       });
 
       expect(yield* watch.poll).toEqual([]);
