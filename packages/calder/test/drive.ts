@@ -211,6 +211,8 @@ export interface Drive {
   readonly stateDir?: string;
   /** How many plan slots the controller has, one by default. */
   readonly planSlots?: number;
+  /** How many evaluation slots the controller has, as many as plan slots by default. */
+  readonly evaluationSlots?: number;
   /** How many build slots the controller has, one by default. */
   readonly buildSlots?: number;
   /** Bytes one of the controller's jobs may hold (Config `jobs.memory`), unlimited by default. */
@@ -347,6 +349,7 @@ export const drive = ({
   placementKey,
   stateDir: suppliedStateDir,
   planSlots,
+  evaluationSlots,
   buildSlots,
   jobMemory,
   hostMemory,
@@ -644,6 +647,7 @@ export const drive = ({
           : {}),
         stateDir,
         ...(planSlots === undefined &&
+        evaluationSlots === undefined &&
         buildSlots === undefined &&
         jobMemory === undefined &&
         hostMemory === undefined
@@ -651,7 +655,13 @@ export const drive = ({
           : {
               jobs: {
                 mode: "process",
-                slots: { plans: planSlots ?? 1, builds: buildSlots ?? 1, tasks: 1, actions: 1 },
+                slots: {
+                  plans: planSlots ?? 1,
+                  builds: buildSlots ?? 1,
+                  tasks: 1,
+                  actions: 1,
+                  ...(evaluationSlots === undefined ? {} : { evaluations: evaluationSlots }),
+                },
                 ...(jobMemory === undefined ? {} : { memory: jobMemory }),
                 ...(hostMemory === undefined ? {} : { headroom: 1 }),
               },

@@ -288,6 +288,41 @@ describe("builds", () => {
     }),
   );
 
+  it.live("evaluates its builds in the evaluation slots, not the plans'", () =>
+    Effect.gen(function* () {
+      const { status, jobs } = yield* drive({
+        steps: [
+          {
+            ...build("a", "x86_64-linux"),
+            build: { attr: "a", drv: null, out: null, system: null },
+          },
+        ],
+        // No plan slot at all: an evaluation that waited for one would never end.
+        planSlots: 0,
+        evaluationSlots: 1,
+        result: (_step, job) =>
+          job.evaluate === undefined
+            ? undefined
+            : {
+                _tag: "Evaluated",
+                derivations: {
+                  a: {
+                    drv: "/nix/store/00000000000000000000000000000000-a.drv",
+                    out: "/nix/store/00000000000000000000000000000000-a",
+                    system: "x86_64-linux",
+                  },
+                },
+                tooLarge: {},
+                uses: {},
+                errors: {},
+              },
+      });
+
+      expect(status).toBe("passed");
+      expect(jobs).toEqual(["a evaluates", "a"]);
+    }),
+  );
+
   it.live(
     "tries evaluating the builds together once more, then evaluates each build's attribute alone, in evaluation slots",
     () =>

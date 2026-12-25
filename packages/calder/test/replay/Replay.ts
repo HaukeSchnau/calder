@@ -86,7 +86,11 @@ export const replay = (trace: Trace, fleet: Fleet) => {
 
     // Runs.ts layerCore's pools.
     const slots = {
-      evaluations: Slots.make({ capacity: fleet.slots.plans, maxPerProject: 1, now }),
+      evaluations: Slots.make({
+        capacity: fleet.slots.evaluations ?? fleet.slots.plans,
+        maxPerProject: 1,
+        now,
+      }),
       builds: Slots.make({ capacity: fleet.slots.builds, lane, now }),
       tasks: Slots.make({
         capacity: fleet.slots.tasks,

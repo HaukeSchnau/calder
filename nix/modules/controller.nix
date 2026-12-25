@@ -114,7 +114,7 @@ let
       inherit (cfg) host egress telemetry;
       jobs = {
         mode = "systemd";
-        inherit (cfg) slots;
+        slots = lib.filterAttrs (_: v: v != null) cfg.slots;
       }
       // lib.optionalAttrs (cfg.jobMemory != null) { memory = cfg.jobMemory; }
       // lib.optionalAttrs (cfg.headroom != null) { inherit (cfg) headroom; };
@@ -446,13 +446,21 @@ in
 
     slots = lib.mkOption {
       type = lib.types.submodule {
-        options = lib.genAttrs [ "plans" "builds" "tasks" "actions" ] (
-          kind:
-          lib.mkOption {
-            type = lib.types.ints.positive;
-            description = "How many ${kind} run at once on this host.";
-          }
-        );
+        options =
+          lib.genAttrs [ "plans" "builds" "tasks" "actions" ] (
+            kind:
+            lib.mkOption {
+              type = lib.types.ints.positive;
+              description = "How many ${kind} run at once on this host.";
+            }
+          )
+          // {
+            evaluations = lib.mkOption {
+              type = lib.types.nullOr lib.types.ints.positive;
+              default = null;
+              description = "How many builds' evaluations run at once on this host, which takes those no agent does. Null allows as many as plans.";
+            };
+          };
       };
       description = "How many workers of each kind run at once on this host. Agents take what else they can.";
     };
