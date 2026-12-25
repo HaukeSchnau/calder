@@ -23,7 +23,7 @@ const checkReserve = strict<Reserve>("Nix.build reserve", { agent: true, memory:
  * must be one that only the agent's host takes.
  *
  * `prefer` names the agent that should build it, such as the one whose host runs the result and keeps it:
- * while that agent is connected and takes builds, the build waits up to 5 minutes for one of its build
+ * while that agent is connected and takes builds, the build waits up to 30 minutes for one of its build
  * slots before it goes to another. It means nothing beside `reserve`, whose builder Nix picks.
  */
 export const build = (
