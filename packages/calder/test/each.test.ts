@@ -54,10 +54,10 @@ describe("Each", () => {
 
   it("reads a file whose test failed and then passed when the job ran again as flaky, not failed", () => {
     const tests: ReadonlyArray<Each.TestOutcome> = [
-      { file: "retried.test.ts", suite: "", name: "a", status: "failed", durationMs: 5 },
-      { file: "broken.test.ts", suite: "", name: "a", status: "failed", durationMs: 5 },
-      { file: "retried.test.ts", suite: "", name: "a", status: "passed", durationMs: 5 },
-      { file: "broken.test.ts", suite: "", name: "a", status: "failed", durationMs: 5 },
+      { file: "retried.test.ts", suite: "", name: "a", status: "failed", durationMs: 5, report: 1 },
+      { file: "broken.test.ts", suite: "", name: "a", status: "failed", durationMs: 5, report: 1 },
+      { file: "retried.test.ts", suite: "", name: "a", status: "passed", durationMs: 5, report: 2 },
+      { file: "broken.test.ts", suite: "", name: "a", status: "failed", durationMs: 5, report: 2 },
     ];
 
     const outcomes = Each.outcomes(["retried.test.ts", "broken.test.ts"], tests, false);
@@ -65,16 +65,23 @@ describe("Each", () => {
     expect(outcomes.get("broken.test.ts")?.status).toBe("failed");
   });
 
-  it("forgets that a file didn't load or finish once the job ran it again and exited cleanly", () => {
+  it("forgets that a file didn't load or finish once a later report has its tests", () => {
     const tests = (["failed", "unfinished"] as const).flatMap((status, i) => [
-      { file: `${i}.test.ts`, suite: "", name: "(file)", status, durationMs: 0 },
-      { file: `${i}.test.ts`, suite: "", name: "a", status: "passed" as const, durationMs: 5 },
+      { file: `${i}.test.ts`, suite: "", name: "(file)", status, durationMs: 0, report: 1 },
+      {
+        file: `${i}.test.ts`,
+        suite: "",
+        name: "a",
+        status: "passed" as const,
+        durationMs: 5,
+        report: 2,
+      },
     ]);
 
-    const statuses = (clean: boolean) =>
-      [...Each.outcomes(["0.test.ts", "1.test.ts"], tests, clean).values()].map((o) => o.status);
-
-    expect(statuses(false)).toEqual(["failed", "unfinished"]);
-    expect(statuses(true)).toEqual(["passed", "passed"]);
+    const files = ["0.test.ts", "1.test.ts"];
+    expect([...Each.outcomes(files, tests, true).values()].map((o) => o.status)).toEqual([
+      "passed",
+      "passed",
+    ]);
   });
 });

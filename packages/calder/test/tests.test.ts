@@ -13,18 +13,19 @@ vi.mock("@effect/sql-sqlite-bun", () => ({}));
 const record = (
   name: string,
   status: Tests.TestRecord["status"],
+  report: number,
   file = "a.test.ts",
-): Tests.TestRecord => ({ suite: "", name, file, status });
+): Tests.TestRecord => ({ suite: "", name, file, status, report });
 
 describe("Tests", () => {
   it("counts a test that ran again once, with its last outcome", () => {
     const records = [
-      record("passes on retry", "failed"),
-      record("fails twice", "failed"),
-      record("steady", "passed"),
-      record("steady", "passed", "b.test.ts"),
-      record("passes on retry", "passed"),
-      record("fails twice", "timeout"),
+      record("passes on retry", "failed", 1),
+      record("fails twice", "failed", 1),
+      record("steady", "passed", 1),
+      record("steady", "passed", 1, "b.test.ts"),
+      record("passes on retry", "passed", 2),
+      record("fails twice", "timeout", 2),
     ];
 
     expect(Tests.count(records)).toEqual({ passed: 3, failed: 1, skipped: 0, flaky: 1 });
@@ -36,6 +37,37 @@ describe("Tests", () => {
       false,
       false,
     ]);
+  });
+});
+
+describe("results of one name", () => {
+  const said = (records: ReadonlyArray<Tests.TestRecord>) =>
+    Tests.outcomes(records).map((t) =>
+      t.superseded ? "superseded" : t.flaky ? "flaky" : t.status,
+    );
+
+  it("are different tests in one report, and a later report replaces all of them", () => {
+    const first = [record("a", "passed", 1), record("a", "failed", 1)];
+    expect(said(first)).toEqual(["passed", "failed"]);
+    expect(said([...first, record("a", "passed", 2), record("a", "passed", 2)])).toEqual([
+      "superseded",
+      "superseded",
+      "flaky",
+      "passed",
+    ]);
+    // Two tests of one title failed, and the second report has only one.
+    expect(said([...first, record("a", "passed", 2)])).toEqual([
+      "superseded",
+      "superseded",
+      "flaky",
+    ]);
+  });
+
+  it("stand for a whole file until a later report has the file", () => {
+    const file = record("(file)", "unfinished", 1);
+    expect(said([file, record("a", "passed", 1)])).toEqual(["unfinished", "passed"]);
+    expect(said([file, record("a", "passed", 2, "b.test.ts")])).toEqual(["unfinished", "passed"]);
+    expect(said([file, record("a", "passed", 2)])).toEqual(["superseded", "passed"]);
   });
 });
 
@@ -84,17 +116,19 @@ describe("a step's test records", () => {
                 ('other-1', 'other', 'test', 's', 'other', 'a.test.ts', 'failed', 1, 'no', 1)`;
           }),
           work: (_, emit) =>
-            emit({
-              _tag: "Tests",
-              results: [
-                result("steady", "passed"),
-                result("flaky", "passed"),
-                result("other", "passed"),
-                result("retried", "failed"),
-                result("retried", "passed"),
-                result("todo", "skipped"),
+            Effect.forEach(
+              [
+                [
+                  result("steady", "passed"),
+                  result("flaky", "passed"),
+                  result("other", "passed"),
+                  result("retried", "failed"),
+                ],
+                [result("retried", "passed"), result("todo", "skipped")],
               ],
-            } satisfies JobEvent),
+              (results) => emit({ _tag: "Tests", results } satisfies JobEvent),
+              { discard: true },
+            ),
           read: SqlClient.SqlClient.pipe(
             Effect.flatMap(
               (sql) =>
@@ -237,7 +271,11 @@ describe("a step's test records", () => {
     ).map((r) => ({ ...r, file: r.file ?? null, message: r.message ?? null }));
 
   /** A run whose first job reports `first`, and whose job for the files that failed reports `second`. */
-  const browsers = (first: ReturnType<typeof report>, second: ReturnType<typeof report>) => {
+  const browsers = (
+    first: ReturnType<typeof report>,
+    second: ReturnType<typeof report>,
+    failsWith?: string,
+  ) => {
     const files = [...new Set(first.map((r) => r.file!))];
     const ran: Array<ReadonlyArray<string> | null> = [];
 
@@ -257,8 +295,15 @@ describe("a step's test records", () => {
         } satisfies JobEvent);
       },
       result: () =>
+        (ran.length > 1 && failsWith !== undefined) ||
         (ran.length === 1 ? first : second).some((r) => r.status === "failed")
-          ? { _tag: "Failed", error: null, tag: "TaskFailed", message: "failing tests", key: null }
+          ? {
+              _tag: "Failed",
+              error: null,
+              tag: "TaskFailed",
+              message: ran.length > 1 && failsWith !== undefined ? failsWith : "failing tests",
+              key: null,
+            }
           : undefined,
       read: SqlClient.SqlClient.pipe(
         Effect.flatMap(
@@ -306,23 +351,21 @@ describe("a step's test records", () => {
       const rows = read as ReadonlyArray<{ file: string; status: string }>;
       const history = (file: string) => rows.filter((t) => t.file === file).map((t) => t.status);
       expect(history("card.test.ts")).toEqual(["failed", "failed"]);
-      expect(history("account.test.ts")).toEqual(["failed", "passed", "passed", "passed"]);
+      expect(history("account.test.ts")).toEqual(["passed", "failed", "passed", "passed"]);
     }),
   );
 
-  it.live("say when a file ran again in fewer browsers, whose pass proves nothing", () =>
+  it.live("fail when the second job fails with only the other browser's passes", () =>
     Effect.gen(function* () {
       const { test } = yield* browsers(
         mixed,
-        report(
-          { "card.test.ts": "passed", "account.test.ts": "passed" },
-          { "account.test.ts": "passed" },
-        ),
+        report({ "card.test.ts": "passed", "account.test.ts": "passed" }),
+        "the browser didn't start",
       );
 
       expect(test).toMatchObject({
         status: "failed",
-        error: { message: "failing tests; card.test.ts ran again in only 1 of 2 browsers" },
+        error: { message: "the browser didn't start" },
       });
     }),
   );

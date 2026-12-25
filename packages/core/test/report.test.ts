@@ -55,16 +55,6 @@ describe("Report", () => {
       ["/w/b.test.ts", "(file)", "failed"],
     ]);
   });
-  it("keeps apart results of one name in one report, those that failed first", () => {
-    const testcase = (body: string) =>
-      `<testcase classname="a.test.ts" name="saves">${body}</testcase>`;
-
-    const xml = `<testsuite>${testcase("")}${testcase('<failure message="no"/>')}</testsuite>`;
-    expect(Report.parse(Report.junit("r"), xml).map((r) => [r.status, r.copy])).toEqual([
-      ["failed", undefined],
-      ["passed", 1],
-    ]);
-  });
   it("tells a file the run ended before from one that failed outside its tests", () => {
     // As Vitest 5.1.2 wrote them.
     const file = (name: string, message: string, ...tests: ReadonlyArray<string>) => ({

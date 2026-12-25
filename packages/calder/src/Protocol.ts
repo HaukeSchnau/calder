@@ -462,8 +462,6 @@ export const TestResult = Schema.Struct({
   status: Schema.Literals(["passed", "failed", "skipped", "timeout", "unfinished"]),
   durationMs: Schema.Number,
   message: Schema.NullOr(Schema.String),
-  /** Which of its report's results with this name it is, such as another browser's (core Report `copy`). */
-  copy: Schema.optional(Schema.Number),
 });
 
 export const JobEvent = Schema.Union([

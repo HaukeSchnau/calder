@@ -1,4 +1,3 @@
-import { Report } from "@calder-ci/core";
 import * as Tests from "./Tests.ts";
 
 /** How a task with `each` splits its files into jobs and reads what happened to each file. */
@@ -47,10 +46,6 @@ export const split = (
   return bins;
 };
 
-/** In how many projects, such as browsers, a job ran `file`: its report lists a test once for each. */
-export const projects = (file: string, tests: ReadonlyArray<TestOutcome>) =>
-  Math.max(0, ...tests.filter((t) => t.file === file).map((t) => (t.copy ?? 0) + 1));
-
 /**
  * What a job's report says about each of its files, by each test's last outcome when the job ran it
  * more than once: a failed test fails the file; one the test run ended before is unfinished, whatever
@@ -63,10 +58,7 @@ export const outcomes = (
   tests: ReadonlyArray<TestOutcome>,
   exitedCleanly: boolean,
 ) => {
-  // What a report says about a whole file has no later record when the job ran the file again and it passed.
-  const latest = Tests.outcomes(tests).filter(
-    (t) => !t.superseded && !(exitedCleanly && t.name === Report.wholeFile),
-  );
+  const latest = Tests.outcomes(tests).filter((t) => !t.superseded);
 
   const said = new Map(
     files.map((file) => {
