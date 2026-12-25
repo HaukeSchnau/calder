@@ -458,6 +458,10 @@ describe("Slots", () => {
         expect(slots.waitsFor({ project: "t3code", expected: 0, run: 0, spill })).toBe(
           "none for it while an agent of x86_64-linux may take it, once it has a free slot",
         );
+        const alone = { ...spill, to: ["aarch64-linux"] };
+        expect(slots.waitsFor({ project: "t3code", expected: 0, run: 0, spill: alone })).toContain(
+          "an agent of aarch64-linux may",
+        );
         // Background work starts beside it, and a later claim sees nothing ahead of it.
         yield* job("check", { project: "t3code", expected: 0, run: 1, background: true });
         yield* Effect.yieldNow;
