@@ -7,12 +7,12 @@ import * as HostMemory from "#/HostMemory.ts";
 const GiB = 1024 ** 3;
 
 /** A /proc with `available` GiB in MemAvailable and memory pressure `some` at avg10 and avg60. */
-const proc = (available: number, avg10: number, avg60: number) => {
+const proc = (available: number, avg10: number, avg60: number, free = 1) => {
   const root = mkdtempSync(join(tmpdir(), "calder-host-memory-"));
   mkdirSync(join(root, "pressure"));
   writeFileSync(
     join(root, "meminfo"),
-    `MemTotal:       57511684 kB\nMemFree:         1000000 kB\nMemAvailable:   ${Math.round((available * GiB) / 1024)} kB\n`,
+    `MemTotal:       57511684 kB\nMemFree:        ${Math.round((free * GiB) / 1024)} kB\nMemAvailable:   ${Math.round((available * GiB) / 1024)} kB\n`,
   );
   writeFileSync(
     join(root, "pressure", "memory"),
@@ -28,6 +28,14 @@ describe("a host's memory", () => {
       free: 24 * GiB,
       pressure: 2.25,
     });
+  });
+
+  it("counts stalls as its own only while little memory is unused, whatever is available", () => {
+    // 25 Dec: dev-hauke with 21 GiB unused, whose stalls came from a limit within it, then srv-2 with 12 GiB
+    // available and 39 MB unused, which killed a job.
+    expect(HostMemory.now(8 * GiB, proc(33, 41, 20, 21))?.pressure).toBe(0);
+    expect(HostMemory.now(4 * GiB, proc(12, 41, 20, 0.04))?.pressure).toBe(41);
+    expect(HostMemory.now(8 * GiB, proc(33, 41, 20, 7.9))?.pressure).toBe(41);
   });
 
   it("is unknown where /proc doesn't say", () => {

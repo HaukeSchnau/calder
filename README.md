@@ -987,7 +987,7 @@ An agent with `--headroom` (or `CALDER_HEADROOM`) takes jobs by its host's memor
 `--memory`, since other work on the host, such as interactive agents, takes from the same memory: every 5
 seconds it tells the controller what MemAvailable holds beyond the headroom and the host's memory pressure
 (PSI's `some`, the larger of avg10 and avg60). The controller then gives it a job beside its running work only
-while the pressure is under 10 % and what is free has room for the job, for what each running job may still
+while the pressure is under 10 %, or 8 GiB lie unused (MemFree, since stalls then come from some limit within the host), and what is free has room for the job, for what each running job may still
 take of its reservation, and for all of what granted holds reserved. The agent says with the free memory what
 each job holds that MemAvailable no longer counts; a job past its reservation keeps no more room, though it
 can still grow, and one the agent couldn't read, or any job of an older agent, counts in full, since

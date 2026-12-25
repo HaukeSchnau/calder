@@ -9,7 +9,10 @@ import { join } from "node:path";
 export interface Live {
   /** Bytes MemAvailable holds beyond the headroom; negative once the host is below the headroom. */
   readonly free: number;
-  /** The share of the last 10 and 60 seconds some task stalled on memory, the larger of the two, in percent. */
+  /**
+   * The share of the last 10 and 60 seconds some task stalled on memory, the larger of the two, in percent; 0
+   * while the host has `plenty` free.
+   */
   readonly pressure: number;
   /**
    * What each running job held, by its id, that `free` counts none of (MemoryNeed `taken`), read around it.
@@ -25,6 +28,14 @@ export interface Live {
  * host: on 7 Dec srv-2 read 67 while its agents swapped at their ceiling.
  */
 export const pressureLimit = 10;
+
+/**
+ * Bytes no one uses (MemFree) at and above which stalls aren't the host's: some of its processes ran into a limit
+ * of their own, which jobs beside them don't tighten. On 25 Dec dev-hauke read 41 with over 20 GiB unused, and
+ * started nothing for 60 waiting jobs. MemAvailable doesn't tell: that night srv-2 had 12 GiB of it and 39 MB
+ * free, and killed a job.
+ */
+const plenty = 8 * 1024 ** 3;
 
 /**
  * How long a host's memory as an agent last said it counts. Agents say it every 5 seconds; one that
@@ -48,9 +59,9 @@ const read = (file: string) => {
 export const headroomOf = (value: number | null | undefined): number | null =>
   typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
 
-/** MemAvailable from /proc/meminfo's text, in bytes. */
-export const parseAvailable = (meminfo: string): number | undefined => {
-  const kb = /^MemAvailable:\s+(\d+) kB$/m.exec(meminfo)?.[1];
+/** A line of /proc/meminfo's text, in bytes. */
+const parseMeminfo = (meminfo: string, name: "MemAvailable" | "MemFree"): number | undefined => {
+  const kb = new RegExp(`^${name}:\\s+(\\d+) kB$`, "m").exec(meminfo)?.[1];
 
   return kb === undefined ? undefined : Number(kb) * 1024;
 };
@@ -64,12 +75,16 @@ export const parsePressure = (text: string): number | undefined => {
 
 /** The host's memory now, keeping `headroom` bytes free. Null where /proc doesn't say, as on macOS. */
 export const now = (headroom: number, proc = "/proc"): Live | null => {
-  const available = parseAvailable(read(join(proc, "meminfo")) ?? "");
+  const meminfo = read(join(proc, "meminfo")) ?? "";
+  const available = parseMeminfo(meminfo, "MemAvailable");
   const pressure = parsePressure(read(join(proc, "pressure/memory")) ?? "");
 
   return available === undefined || pressure === undefined
     ? null
-    : { free: available - headroom, pressure };
+    : {
+        free: available - headroom,
+        pressure: (parseMeminfo(meminfo, "MemFree") ?? 0) >= plenty ? 0 : pressure,
+      };
 };
 
 /**
