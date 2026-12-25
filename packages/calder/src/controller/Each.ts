@@ -1,3 +1,4 @@
+import { Report } from "@calder-ci/core";
 import * as Tests from "./Tests.ts";
 
 /** How a task with `each` splits its files into jobs and reads what happened to each file. */
@@ -58,7 +59,9 @@ export const outcomes = (
   tests: ReadonlyArray<TestOutcome>,
   exitedCleanly: boolean,
 ) => {
-  const latest = Tests.outcomes(tests).filter((t) => !t.superseded);
+  const all = Tests.outcomes(tests);
+  const latest = all.filter((t) => !t.superseded);
+  const failed = (t: TestOutcome) => t.file !== null && Tests.failing(t);
 
   const said = new Map(
     files.map((file) => {
@@ -68,7 +71,8 @@ export const outcomes = (
         ? "failed"
         : mine.some((t) => t.status === "unfinished")
           ? "unfinished"
-          : mine.some((t) => t.flaky)
+          : mine.some((t) => t.flaky) ||
+              all.some((t) => t.file === file && t.name === Report.wholeFile && failed(t))
             ? "flaky"
             : mine.length > 0 || exitedCleanly
               ? "passed"
@@ -78,7 +82,9 @@ export const outcomes = (
     }),
   );
 
-  const explained = [...said.values()].some((o) => o.status !== "passed" && o.status !== "flaky");
+  // Vitest takes a file's path for a pattern, so it may also run a file that is another job's.
+  const explained =
+    latest.some(failed) || [...said.values()].some((o) => !["passed", "flaky"].includes(o.status));
 
   return exitedCleanly || explained
     ? said

@@ -80,8 +80,20 @@ describe("Each", () => {
 
     const files = ["0.test.ts", "1.test.ts"];
     expect([...Each.outcomes(files, tests, true).values()].map((o) => o.status)).toEqual([
-      "passed",
+      "flaky",
       "passed",
     ]);
+  });
+
+  it("takes a failure of another job's file for why the command failed", () => {
+    const passed = { suite: "", name: "a", status: "passed" as const, durationMs: 5 };
+    const mine = { ...passed, file: "pair.test.ts" };
+
+    const status = (...tests: ReadonlyArray<Each.TestOutcome>) =>
+      Each.outcomes(["pair.test.ts"], tests, false).get("pair.test.ts")?.status;
+
+    expect(status(mine, { ...passed, file: "pair.test.tsx", status: "failed" })).toBe("passed");
+    expect(status(mine, { ...passed, file: "pair.test.tsx" })).toBe("unknown");
+    expect(status(mine, { ...passed, file: null, status: "failed" })).toBe("unknown");
   });
 });
