@@ -674,13 +674,22 @@ export const thin = (runId: string, finishedAt: number) =>
     const sql = yield* SqlClient.SqlClient;
 
     // Read before the transaction, so other queries get in between the reads and the writes.
-    const planned = yield* loadPlan(runId).pipe(
-      Effect.map((plan) => new Map(plan?.steps.map((s) => [s.name, JSON.stringify(s)]))),
-      Effect.catchCause((cause) =>
-        Effect.logWarning(
-          `could not read ${runId}'s plan, so its steps keep their files`,
-          cause,
-        ).pipe(Effect.as(new Map<string, string>())),
+    const rows = yield* sql<{ plan: string }>`select plan from run_plans where run_id = ${runId}`;
+
+    // Only a plan that is broken counts as unreadable. A database that didn't answer ends this instead, so the
+    // run gets another turn.
+    const planned = yield* Effect.try(
+      () =>
+        new Map(
+          rows.flatMap((r) =>
+            (JSON.parse(r.plan) as PlanSpec).steps.map((s) => [s.name, JSON.stringify(s)] as const),
+          ),
+        ),
+    ).pipe(
+      Effect.catch((e) =>
+        Effect.logWarning(`could not read ${runId}'s plan, so its steps keep their files`, e).pipe(
+          Effect.as(new Map<string, string>()),
+        ),
       ),
     );
 

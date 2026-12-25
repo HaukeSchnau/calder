@@ -861,7 +861,7 @@ export const layer = Layer.unwrap(
 
         // At most a hundredth of the time, since a large run or a slow disk holds up every other query.
         return (yield* thinNext())
-          ? Math.max(5000, 100 * (performance.now() - started))
+          ? Math.min(3_600_000, Math.max(5000, 100 * (performance.now() - started)))
           : 3_600_000;
       }).pipe(
         Effect.catchCause((cause) =>

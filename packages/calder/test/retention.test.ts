@@ -401,6 +401,18 @@ describe("the lists of files in a run's steps", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("go later when the database didn't answer", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* ended("p-1", 10, [spec("a")]);
+      yield* sql`alter table run_plans rename to away`;
+      expect(yield* Effect.exit(thinNext(30 * day))).toMatchObject({ _tag: "Failure" });
+      yield* sql`alter table away rename to run_plans`;
+      expect(yield* thinNext(30 * day)).toBe(true);
+      expect(yield* kept("p-1")).not.toEqual([spec("a")]);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("stay in a run that ran again and ended since it was picked", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
