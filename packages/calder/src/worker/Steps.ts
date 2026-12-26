@@ -1127,7 +1127,8 @@ const prepare = (
     const keep = yield* kept;
 
     yield* Effect.addFinalizer(() => tidy(workspace, keep, tmp, log));
-    const profile = join(yield* shellRoots(slot.root), "shell");
+    const roots = yield* jobRoots(slot.root);
+    const profile = join(roots, "shell");
 
     const script = stepScript(setup === undefined);
 
@@ -1191,18 +1192,20 @@ const prepare = (
       workspace,
       script,
       extraEnv,
+      roots,
       profile,
       fresh: slot.fresh && command !== null,
     } as const;
   });
 
 /**
- * A directory of the job's own for its shell's profile (`inShell`), removed when the job ends. It sits
- * beside the slot, where the host's Nix daemon finds it: a unit's TMPDIR is in its private /tmp, which the
- * daemon doesn't see, so it would drop the root as stale. One a job of this slot left when its worker died
- * goes when the next one opens the slot, which no other job holds meanwhile.
+ * A directory of the job's own for garbage collector roots, of its shell's profile (`inShell`) and of the store
+ * paths it reads (`rooted`), removed when the job ends. It sits beside the slot, where the host's Nix daemon
+ * finds it: a unit's TMPDIR is in its private /tmp, which the daemon doesn't see, so it would drop the roots as
+ * stale. One a job of this slot left when its worker died goes when the next one opens the slot, which no other
+ * job holds meanwhile.
  */
-export const shellRoots = (slot: string) =>
+export const jobRoots = (slot: string) =>
   Effect.gen(function* () {
     const shells = join(dirname(slot), ".shells");
     const prefix = `${basename(slot)}-`;
@@ -1459,9 +1462,9 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
     const prepared = yield* prepare(job, step.name, setup, def.shell);
 
     if (prepared._tag === "Failed") return prepared.result;
-    const { workspace, script, extraEnv, profile } = prepared;
+    const { workspace, script, extraEnv, roots, profile } = prepared;
 
-    if (remote !== null) yield* fetchInputs(self, values);
+    if (remote !== null) yield* fetchInputs(self, values, roots);
 
     const shard = job.shard ?? { index: 1, count: 1 };
     let files: ReadonlyArray<string> = job.files ?? [];
@@ -1503,6 +1506,7 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
       yield* fetchArtifacts(
         self,
         artifactPaths(def, values).map(([, path]) => path),
+        roots,
       );
 
     const full = yield* inShell(
@@ -1657,20 +1661,35 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
 const storePath = /^\/nix\/store\/[a-z0-9]{32}-([^/]+)$/;
 
 /**
- * Makes the store paths a task interpolates valid on an agent's host: builds substitute from the
- * binary cache, outputs of tasks that ran on the controller's host come from there.
+ * The command that makes `path` valid in this host's store, from the binary cache where it lacks it, and keeps it
+ * there while the link `root` exists. Also for a path that is there already: on 26 Dec tower's collection deleted
+ * the bundle a browser test had been serving for five minutes, and the test failed as if the app were broken. The
+ * collector doesn't see that a process reads a path it was given as an argument.
  */
-const fetchInputs = (self: Job["Service"], values: Record<string, unknown>) =>
+const rooted = (path: string, root: string) => [
+  "nix-store",
+  "--add-root",
+  root,
+  "--realise",
+  ...only([path]),
+];
+
+/**
+ * Makes the store paths a task interpolates valid on an agent's host until the job ends (`jobRoots`): builds
+ * substitute from the binary cache, outputs of tasks that ran on the controller's host come from there.
+ */
+const fetchInputs = (self: Job["Service"], values: Record<string, unknown>, roots: string) =>
   Effect.forEach(
     Object.values(values),
-    (value) =>
+    (value, i) =>
       Effect.gen(function* () {
         const match = typeof value === "string" ? storePath.exec(value) : null;
 
-        if (match === null || existsSync(value as string)) return;
+        if (match === null) return;
         const path = value as string;
+        const root = join(roots, `input-${i}`);
 
-        if ((yield* Exec.exec(["nix-store", "--realise", ...only([path])])).exitCode === 0) return;
+        if ((yield* Exec.exec(rooted(path, root))).exitCode === 0) return;
         const dir = mkdtempSync(join(tmpdir(), "calder-input-"));
         yield* download(self, path, join(dir, "input.tar"));
         yield* Exec.run(["tar", "-x", "-C", dir, "-f", join(dir, "input.tar")]);
@@ -1687,6 +1706,7 @@ const fetchInputs = (self: Job["Service"], values: Record<string, unknown>) =>
         rmSync(dir, { recursive: true, force: true });
 
         if (added !== path) return yield* Effect.die(new Error(`${path} arrived as ${added}`));
+        yield* Exec.run(rooted(path, root));
       }),
     { discard: true },
   );
@@ -1715,30 +1735,35 @@ export const download = (self: Job["Service"], path: string, file: string) =>
   ).pipe(Effect.orDie);
 
 /**
- * Makes a task's artifacts valid on the controller's host before its command reads them: a build reused from
- * the binary cache may be all that's left of one this host's nightly collection deleted (F48). A leased task's
+ * Makes a task's artifacts valid on the controller's host until the job ends (`jobRoots`), before its command
+ * reads them: a build reused from the binary cache may be all that's left of one this host's nightly collection deleted (F48). A leased task's
  * publish fetched them already. Other interpolated paths stay as they are, since infra's deploys name host
  * closures they never read. A path that can't be fetched leaves the command to fail on its own, saying why.
  */
-export const fetchArtifacts = (self: Job["Service"], paths: ReadonlyArray<string>) =>
+export const fetchArtifacts = (self: Job["Service"], paths: ReadonlyArray<string>, roots: string) =>
   Effect.forEach(
-    paths.filter((path) => storePath.test(path) && !existsSync(path)),
-    (path) =>
-      Exec.exec(["nix-store", "--realise", ...only([path])]).pipe(
+    paths.filter((path) => storePath.test(path)),
+    (path, i) => {
+      const here = existsSync(path);
+
+      return Exec.exec(rooted(path, join(roots, `artifact-${i}`))).pipe(
         Effect.timeoutOrElse({
           duration: fetchWithin,
           orElse: () =>
             Effect.succeed({ stdout: "", stderr: `timed out after ${fetchWithin}`, exitCode: -1 }),
         }),
         Effect.flatMap((r) =>
-          self.log(
-            "calder",
-            r.exitCode === 0
-              ? `fetched ${path} from the binary cache`
-              : `${path} isn't in this store, and fetching it from the binary cache failed; a rerun of the run builds it again: ${r.stderr.trim().split("\n").at(-1) || `exit code ${r.exitCode}`}`,
-          ),
+          here && r.exitCode === 0
+            ? Effect.void
+            : self.log(
+                "calder",
+                r.exitCode === 0
+                  ? `fetched ${path} from the binary cache`
+                  : `${path} isn't in this store, and fetching it from the binary cache failed; a rerun of the run builds it again: ${r.stderr.trim().split("\n").at(-1) || `exit code ${r.exitCode}`}`,
+              ),
         ),
-      ),
+      );
+    },
     { discard: true },
   );
 

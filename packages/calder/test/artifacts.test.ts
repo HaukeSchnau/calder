@@ -60,7 +60,7 @@ const fetched = (paths: ReadonlyArray<string>, fetch: "substitutes" | "fails" | 
     } as unknown as Job["Service"];
 
     const fiber = yield* Effect.forkChild(
-      Steps.fetchArtifacts(self, paths).pipe(
+      Steps.fetchArtifacts(self, paths, "/roots").pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, nix),
       ),
     );
@@ -81,8 +81,11 @@ describe("a task's artifacts on the controller's host", () => {
     () =>
       Effect.gen(function* () {
         const { ran, logged } = yield* fetched([bundle, held], "substitutes");
-        // Only the path this store lacks is fetched.
-        expect(ran).toEqual([["nix-store", "--realise", bundle]]);
+        // One this store has is kept too, or a collection could take it from under the command.
+        expect(ran).toEqual([
+          ["nix-store", "--add-root", "/roots/artifact-0", "--realise", bundle],
+          ["nix-store", "--add-root", "/roots/artifact-1", "--realise", held],
+        ]);
         expect(logged).toEqual([`fetched ${bundle} from the binary cache`]);
       }),
   );

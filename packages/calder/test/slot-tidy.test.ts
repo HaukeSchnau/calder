@@ -14,11 +14,12 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { onTestFinished } from "vite-plus/test";
+import { onTestFinished, vi } from "vite-plus/test";
 import type { Job as JobSpec, JobEvent } from "#/Protocol.ts";
 import { Job } from "#/worker/Client.ts";
 import * as Steps from "#/worker/Steps.ts";
@@ -85,6 +86,8 @@ const job = (
   remote = false,
   /** The derivation of the dev shell it enters, of the plan's. */
   shell?: string,
+  /** What it interpolates, such as an earlier step's output. */
+  values: Readonly<Record<string, unknown>> = {},
 ) =>
   Effect.gen(function* () {
     const logs: Array<string> = [];
@@ -125,7 +128,7 @@ const job = (
         run: cmd`bash -c ${script}`,
         ...(shell === undefined ? {} : { shell: flake.devShells.ci }),
       }),
-      {},
+      values,
     ).pipe(Effect.provideService(Job, self), Effect.provide(processes));
 
     return { result, logs, events };
@@ -164,6 +167,63 @@ describe("a slot between jobs", { timeout: 30_000 }, () => {
         // The second finds the slot set up for its key, skips the setup, and still has what it installed.
         const second = yield* job(repo, slot, "test -f deps/installed");
         expect(second.result._tag).toBe("Passed");
+      }),
+  );
+
+  it.live.each([
+    ["had already", true],
+    ["got from the controller", false],
+  ] as const)(
+    "on an agent keeps an input it %s from Nix's garbage collector until the job ends",
+    ([, here]) =>
+      Effect.gen(function* () {
+        // The runtime of this test lives in the store, so this host has it already, as tower had the bundle that a
+        // collection deleted on 26 Dec while a browser test served it.
+        const input = realpathSync(process.execPath).split("/").slice(0, 4).join("/");
+        const bin = mkdtempSync(join(tmpdir(), "calder-tidy-bin-"));
+        const added = join(bin, "added");
+
+        if (here) writeFileSync(added, "");
+
+        const program = (name: string, script: string) =>
+          writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${script}\n`, { mode: 0o755 });
+
+        // Roots as Nix does, by a link from the root's place, once the store has the path.
+        program(
+          "nix-store",
+          `[ "$1 $3" = "--add-root --realise" ] && [ -e ${added} ] && ln -s "$4" "$2"`,
+        );
+        // Adds what the controller sent, here an empty archive.
+        program("nix", `[ "$1 $2" = "store add" ] && touch ${added} && echo ${input}`);
+        const path = process.env.PATH;
+        process.env.PATH = `${bin}:${path}`;
+        vi.stubGlobal("fetch", () => Promise.resolve(new Response(new Uint8Array(10_240))));
+        vi.stubGlobal("Bun", {
+          write: async (file: string, body: Response) =>
+            writeFileSync(file, new Uint8Array(await body.arrayBuffer())),
+        });
+        onTestFinished(() => {
+          process.env.PATH = path;
+          vi.unstubAllGlobals();
+        });
+
+        const slots = mkdtempSync(join(tmpdir(), "calder-tidy-slot-"));
+        const shells = join(slots, ".shells");
+        // One left by a job of the slot that was killed goes as the next one starts.
+        mkdirSync(join(shells, "slot-0-killed"), { recursive: true });
+
+        const { result, logs } = yield* job(
+          repository(),
+          join(slots, "slot-0"),
+          `[ $(find ${shells} -lname ${input} | wc -l) = 1 ] && ! [ -e ${shells}/slot-0-killed ]`,
+          false,
+          true,
+          undefined,
+          { "build.app": input, other: "text" },
+        );
+
+        expect(result._tag, logs.join("\n")).toBe("Passed");
+        expect(readdirSync(shells)).toEqual([]);
       }),
   );
 
