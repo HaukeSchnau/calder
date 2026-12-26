@@ -1,3 +1,4 @@
+import { Report } from "@calder-ci/core";
 import * as Tests from "./Tests.ts";
 
 /** How a task with `each` splits its files into jobs and reads what happened to each file. */
@@ -6,7 +7,7 @@ export interface TestOutcome extends Tests.TestRecord {
   readonly durationMs: number;
 }
 
-export type FileStatus = "passed" | "flaky" | "failed" | "unknown";
+export type FileStatus = "passed" | "flaky" | "failed" | "unfinished" | "unknown";
 
 const median = (xs: ReadonlyArray<number>) =>
   [...xs].toSorted((a, b) => a - b)[Math.floor(xs.length / 2)]!;
@@ -48,30 +49,44 @@ export const split = (
 
 /**
  * What a job's report says about each of its files, by each test's last outcome when the job ran it
- * more than once: a failed test fails the file, and one that failed before it passed makes it flaky;
- * any result, or a job that exited cleanly, passes it; a file the report doesn't mention after a
- * failed job is unknown.
+ * more than once: a failed test fails the file; one the test run ended before is unfinished, whatever
+ * tests of it passed, such as in another browser; one that failed before it passed makes it flaky; any
+ * result, or a job that exited cleanly, passes it; a file the report doesn't mention after a failed job
+ * is unknown. When the job failed and no file says why, such as for an error outside every test, all are.
  */
 export const outcomes = (
   files: ReadonlyArray<string>,
   tests: ReadonlyArray<TestOutcome>,
   exitedCleanly: boolean,
 ) => {
-  const latest = Tests.outcomes(tests).filter((t) => !t.superseded);
+  const all = Tests.outcomes(tests);
+  const latest = all.filter((t) => !t.superseded);
+  const failed = (t: TestOutcome) => t.file !== null && Tests.failing(t);
 
-  return new Map(
+  const said = new Map(
     files.map((file) => {
       const mine = latest.filter((t) => t.file === file);
 
       const status: FileStatus = mine.some(Tests.failing)
         ? "failed"
-        : mine.some((t) => t.flaky)
-          ? "flaky"
-          : mine.length > 0 || exitedCleanly
-            ? "passed"
-            : "unknown";
+        : mine.some((t) => t.status === "unfinished")
+          ? "unfinished"
+          : mine.some((t) => t.flaky) ||
+              all.some((t) => t.file === file && t.name === Report.wholeFile && failed(t))
+            ? "flaky"
+            : mine.length > 0 || exitedCleanly
+              ? "passed"
+              : "unknown";
 
       return [file, { status, ms: mine.reduce((sum, t) => sum + t.durationMs, 0) }] as const;
     }),
   );
+
+  // Vitest takes a file's path for a pattern, so it may also run a file that is another job's.
+  const explained =
+    latest.some(failed) || [...said.values()].some((o) => !["passed", "flaky"].includes(o.status));
+
+  return exitedCleanly || explained
+    ? said
+    : new Map([...said].map(([file, o]) => [file, { ...o, status: "unknown" as const }]));
 };

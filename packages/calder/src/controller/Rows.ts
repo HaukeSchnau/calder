@@ -928,6 +928,13 @@ export const counts = (runIds: ReadonlyArray<string>) =>
     return out;
   }).pipe(Effect.orDie);
 
+/**
+ * The error tag of a step whose task said with its `skipCode` that not doing its work is no failure, or that
+ * depends only on such skipped steps. Any other skip, such as a stale deploy's, has the tag `Skipped` and says
+ * nothing about the step.
+ */
+export const skippedByTask = "SkippedByTask";
+
 export const runsWithCounts = (rows: ReadonlyArray<RunRow>) =>
   Effect.map(counts(rows.map((r) => r.id)), (c) => rows.map((r) => run(r, c.get(r.id) ?? {})));
 

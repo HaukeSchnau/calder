@@ -279,7 +279,7 @@ export const StepRun = Schema.Struct({
   attempts: Schema.Number,
   shards: Schema.NullOr(Schema.Number),
   value: Schema.NullOr(Value),
-  /** Why the step failed, died or, with the tag `Skipped`, was skipped. */
+  /** Why the step failed, died or, with the tag `Skipped` or `SkippedByTask`, was skipped. */
   error: Schema.NullOr(StepError),
   /**
    * Why a build's output could not go to the binary cache. The run goes on without it, and hosts that

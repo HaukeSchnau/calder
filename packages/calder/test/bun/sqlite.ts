@@ -2,6 +2,8 @@
 // controller's SQLite client (Sqlite.ts) and prints what happened.
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as SqlClient from "effect/sql/SqlClient";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,6 +11,9 @@ import { join } from "node:path";
 import * as Sqlite from "#/controller/Sqlite.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "calder-sqlite-"));
+
+const logged: Array<string> = [];
+const logger = Logger.layer([Logger.make(({ message }) => void logged.push(String(message)))]);
 
 const program = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -80,9 +85,15 @@ const program = Effect.gen(function* () {
 });
 
 const result = await Effect.runPromise(
-  Effect.scoped(program.pipe(Effect.provide(Sqlite.layer({ filename: join(dir, "calder.db") })))),
+  Effect.scoped(
+    program.pipe(
+      Effect.provide(
+        Layer.merge(Sqlite.layer({ filename: join(dir, "calder.db"), slowAfter: 20 }), logger),
+      ),
+    ),
+  ),
 );
 
 rmSync(dir, { recursive: true, force: true });
 
-console.log(JSON.stringify(result));
+console.log(JSON.stringify({ ...result, logged }));
