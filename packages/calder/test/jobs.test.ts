@@ -696,6 +696,7 @@ const shown = {
   running: { exitCode: 0, stdout: "ActiveState=active\nResult=success\n", stderr: "" },
   stopping: { exitCode: 0, stdout: "ActiveState=deactivating\nResult=success\n", stderr: "" },
   exited: { exitCode: 0, stdout: "ActiveState=failed\nResult=exit-code\n", stderr: "" },
+  killed: { exitCode: 0, stdout: "ActiveState=failed\nResult=oom-kill\n", stderr: "" },
   // systemd reports a unit it doesn't know as one that stopped.
   missing: { exitCode: 0, stdout: "ActiveState=inactive\nResult=success\n", stderr: "" },
   // A bus that took the connection and never answered.
@@ -793,6 +794,26 @@ describe("a local job whose unit systemd reports", () => {
       }).pipe(Effect.scoped),
   );
 
+  it.effect("ends as killed once the kernel killed it for memory and all of its unit ended", () =>
+    Effect.gen(function* () {
+      const systemd = scriptedSystemd((elapsed) =>
+        elapsed < 10_000 ? shown.running : elapsed < 40_000 ? shown.stopping : shown.killed,
+      );
+
+      const job = yield* running(systemd);
+      // Its other processes get up to 30 s to stop, and until then nothing may take its place.
+      yield* later("35 seconds");
+      expect(job.pollUnsafe()).toBeUndefined();
+      yield* later("10 seconds");
+
+      expect((yield* Fiber.join(job)).result).toEqual({
+        _tag: "Died",
+        message: "the worker ran out of memory and was killed",
+        killed: true,
+      });
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("ends once systemd no longer knows its unit", () =>
     Effect.gen(function* () {
       const systemd = scriptedSystemd((elapsed) =>
@@ -827,6 +848,45 @@ describe("a local job whose unit systemd reports", () => {
         expect((yield* Fiber.join(job)).result).toMatchObject({ _tag: "Died", exited: true });
         expect(systemd.stops).toEqual([]);
       }).pipe(Effect.scoped),
+  );
+});
+
+describe("a plan's worker that ended while no controller ran", () => {
+  /** What the next controller makes of its journal row, once systemd says `unit` of its unit. */
+  const adopted = (unit: Output) =>
+    Effect.gen(function* () {
+      const plan = { _tag: "Plan", run: { id: "app-2", project: "app" }, earlier: null };
+
+      const { jobs } = yield* controller(
+        scriptedSystemd(() => unit).spawner,
+        "systemd",
+        (sql) => sql`insert into jobs (id, token_hash, pool, spec, created_at)
+          values ('plan', 'hash', 'pr', ${JSON.stringify(plan)}, 1)`,
+      );
+
+      return jobs;
+    });
+
+  it.effect.each([
+    [shown.killed, { message: "the worker ran out of memory and was killed", killed: true }],
+    [shown.exited, { message: "the worker exited without a result (exit-code)", exited: true }],
+  ] as const)("hands its run how it died: %j", ([unit, died]) =>
+    Effect.gen(function* () {
+      const jobs = yield* adopted(unit);
+      expect(jobs.adopted()).toMatchObject([{ id: "plan", finished: true }]);
+
+      const reattached = yield* Effect.forkChild(jobs.reattach("plan", () => Effect.void));
+      yield* later("15 seconds");
+
+      expect((yield* Fiber.join(reattached)).result).toEqual({ _tag: "Died", ...died });
+      expect(jobs.adopted()).toEqual([]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("starts over when its unit ended well or is unknown, as after a reboot", () =>
+    Effect.gen(function* () {
+      expect((yield* adopted(shown.missing)).adopted()).toEqual([]);
+    }).pipe(Effect.scoped),
   );
 });
 

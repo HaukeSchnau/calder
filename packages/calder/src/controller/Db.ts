@@ -633,6 +633,11 @@ export const migrations = {
     yield* sql`create index runs_pr on runs (project, pr, created_at desc) where pr is not null`;
     yield* sql`create index runs_change on runs (project, change_id, created_at desc) where change_id is not null`;
   }),
+  "0058_plan_died": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Why the worker of the run's first plan job ended without a result, so the run planned again (Runs.ts `plan`).
+    yield* sql`alter table runs add column plan_died text`;
+  }),
 };
 
 /**

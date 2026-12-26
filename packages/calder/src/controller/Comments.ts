@@ -74,10 +74,12 @@ export const render = (input: {
 
   const end = run.finishedAt;
 
-  const planned =
+  const planned = [
     run.plannedAt === null || run.plannedAt === undefined
       ? "planning"
-      : `planned in ${took(run.plannedAt - run.createdAt)}`;
+      : `planned in ${took(run.plannedAt - run.createdAt)}`,
+    ...(typeof run.planDied === "string" ? [`twice because ${run.planDied}`] : []),
+  ].join(", ");
 
   const header = `**Run ${run.number}** ${run.status} in ${took(end - run.createdAt)} · ${sha} · ${planned} · [steps](${input.link})`;
   const ran = steps.filter((s) => s.status !== "reused" || Domain.noFiles(s));

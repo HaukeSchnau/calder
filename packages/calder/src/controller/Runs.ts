@@ -876,14 +876,16 @@ export const layerCore = Layer.effectContext(
 
     /**
      * Ends a run that could not be planned, unless a cancel came in first: `Died` when planning ended without
-     * an answer, such as its worker killed, `PlanFailed` when the revision's pipeline didn't plan.
+     * an answer, such as its worker killed, `PlanFailed` when the revision's pipeline didn't plan. One that
+     * died on its second try says why the first did too.
      */
-    const unplanned = (
-      run: Rows.RunRow,
-      message: string,
-      tag: "PlanFailed" | "Died" = "PlanFailed",
-    ) =>
+    const unplanned = (run: Rows.RunRow, why: string, tag: "PlanFailed" | "Died" = "PlanFailed") =>
       Effect.gen(function* () {
+        const message =
+          tag === "Died" && typeof run.plan_died === "string"
+            ? `${why} (attempt 2 of 2; the first ended because ${run.plan_died})`
+            : why;
+
         const ended =
           yield* db(sql`update runs set status = 'errored', error = ${message}, error_tag = ${tag}, finished_at = ${Date.now()}
         where id = ${run.id} and status in ('queued', 'planning') returning id`);
@@ -944,7 +946,20 @@ export const layerCore = Layer.effectContext(
       values (${run.project}, ${tree}, ${JSON.stringify(pushes)}, ${closes === undefined ? null : Number(closes)})
       on conflict do update set branches = excluded.branches, closes = coalesce(excluded.closes, closes)`);
 
-    const plan = (runId: string) =>
+    /**
+     * Notes that the run's plan job's worker ended without a result, so the run plans again: noted before the
+     * second job starts, a restart in between gives it no third. False for a run that did so already, or was
+     * cancelled meanwhile.
+     */
+    const plansAgain = (runId: string, why: string) =>
+      Effect.map(
+        db(sql`update runs set plan_died = ${why}
+        where id = ${runId} and status = 'planning' and plan_died is null returning id`),
+        (noted) => noted.length > 0,
+      );
+
+    /** The run's plan, null where it ended without one, or `again` where its worker died and it may plan once more. */
+    const planOnce = (runId: string) =>
       Effect.gen(function* () {
         const run = yield* db(Rows.loadRun(runId));
 
@@ -997,13 +1012,14 @@ export const layerCore = Layer.effectContext(
         ).pipe(Effect.as(Option.none()));
 
         // Its plan job's worker, which ran on while the controller restarted and holds its plan slot. It goes
-        // on only with the earlier plan this controller would hand a new job, and counts only if it started.
+        // on only with the earlier plan this controller would hand a new job, and counts only if it started. One
+        // that died meanwhile has no plan to take, and counts as a try.
         const found = jobs.adopted().find((a) => a.spec._tag === "Plan" && a.spec.run.id === runId);
 
         const adopted =
           found?.spec._tag === "Plan" &&
-          found.pool === pool &&
-          Equal.equals(found.spec.earlier ?? null, handed)
+          (found.finished ||
+            (found.pool === pool && Equal.equals(found.spec.earlier ?? null, handed)))
             ? found
             : undefined;
 
@@ -1133,17 +1149,9 @@ export const layerCore = Layer.effectContext(
               stopped,
             ));
 
-          if (matches === "stopped") {
-            live.finish(runId, "plan");
+          if (matches === "stopped") return null;
 
-            return null;
-          }
-
-          if (matches === false) {
-            live.finish(runId, "plan");
-
-            return yield* matchesNoRule(run, event);
-          }
+          if (matches === false) return yield* matchesNoRule(run, event);
         }
 
         const job: Job = {
@@ -1207,10 +1215,25 @@ export const layerCore = Layer.effectContext(
             stoppedRun,
           ));
 
-        live.finish(runId, "plan");
+        const result = Option.getOrUndefined(planned)?.result;
 
-        if (Option.isNone(planned)) return null;
-        const { result } = planned.value;
+        // Its worker and all it started are gone (Jobs `follow`), so a second one never runs beside it.
+        if (
+          result?._tag === "Died" &&
+          (result.killed === true || result.exited === true) &&
+          (yield* plansAgain(runId, result.message))
+        ) {
+          yield* log({
+            _tag: "Log",
+            stream: "calder",
+            text: `${result.message}, so the run plans again (attempt 2 of 2)`,
+            timestamp: Date.now(),
+          });
+
+          return "again" as const;
+        }
+
+        if (result === undefined) return null;
 
         if (result._tag !== "Planned") {
           return yield* unplanned(
@@ -1403,6 +1426,20 @@ export const layerCore = Layer.effectContext(
         ),
         Effect.catchCause((cause) => Effect.logError("plan failed", cause).pipe(Effect.as(null))),
       );
+
+    /**
+     * The run's plan. A worker that was killed or exited without a result says nothing of the revision, so
+     * the run plans once more, from the start: it reads the run anew and waits for a plan slot like any other.
+     */
+    const plan = (runId: string) =>
+      Effect.gen(function* () {
+        let planned = yield* planOnce(runId);
+
+        while (planned === "again") planned = yield* planOnce(runId);
+        live.finish(runId, "plan");
+
+        return planned;
+      });
 
     // ------------------------------------------------------------------------------------------- step
 

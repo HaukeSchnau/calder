@@ -17,6 +17,7 @@ import * as Exec from "#/Exec.ts";
 import {
   type EvaluatedBuilds,
   FleetRejected,
+  type JobResult,
   type Pool,
   type RunInfo,
   Unauthorized,
@@ -307,9 +308,14 @@ export const handlers = WorkerRpcs.toLayer(
             ),
           );
         }),
-      finish: ({ job, token, result, memoryPeakBytes }) =>
+      finish: ({ job, token, result: reported, memoryPeakBytes }) =>
         Effect.gen(function* () {
           const active = yield* jobs.authorize(job, token);
+
+          // That a worker is gone only the controller says (Jobs `diedWith`): the job may run again for it, so
+          // one that claimed it would run beside its next.
+          const result: JobResult =
+            reported._tag === "Died" ? { _tag: "Died", message: reported.message } : reported;
 
           // A job's own code shares its worker's unit, so it may send anything; only a size counts.
           if (

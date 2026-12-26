@@ -324,6 +324,7 @@ function RunHeader({ detail }: { readonly detail: Domain.RunDetail }) {
             </span>
           ) : null}
           <span>created {ago(run.createdAt, now)} ago</span>
+          {run.planDied ? <span title={run.planDied}>planned twice</span> : null}
         </p>
       </div>
       <div className="chg-r">

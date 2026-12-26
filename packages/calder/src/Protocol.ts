@@ -538,6 +538,8 @@ export const JobResult = Schema.Union([
      * only once its process or unit is known to have ended, since its retry takes its slot.
      */
     exited: Schema.optional(Schema.Boolean),
+    /** The kernel killed the worker for memory, set only once its unit is known to have ended (Jobs). */
+    killed: Schema.optional(Schema.Boolean),
   }),
   /** A task that didn't do its work: a newer run's same step took the deploy lease, or it exited with its `skipCode`. */
   Schema.TaggedStruct("Skipped", {

@@ -186,6 +186,11 @@ export const Run = Schema.Struct({
   startedAt: Schema.NullOr(Schema.Number),
   /** When its plan was ready and its steps could start. Absent from controllers before it was added. */
   plannedAt: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+  /**
+   * Why its first plan job's worker ended without a result, such as killed for memory, so the run planned a
+   * second time. Null for a run that planned once, absent from controllers before it was added.
+   */
+  planDied: Schema.optionalKey(Schema.NullOr(Schema.String)),
   finishedAt: Schema.NullOr(Schema.Number),
   /** Why the run errored before its steps could run, such as a plan error. */
   error: Schema.NullOr(Schema.String),
