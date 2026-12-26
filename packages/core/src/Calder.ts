@@ -97,19 +97,27 @@ export const TestFailure = Schema.Struct({
 
 export type TestFailure = typeof TestFailure.Type;
 
+const counted = (count: number, what: string) => `${count} ${what}${count === 1 ? "" : "s"}`;
+
 export class TaskFailed extends Failure<TaskFailed>("@calder-ci/core")("TaskFailed", {
   exitCode: Schema.Number,
   failures: Schema.Array(TestFailure),
+  /** Test files the run ended before, such as with a browser that crashed. */
+  unfinished: Schema.optional(Schema.Array(Schema.String)),
   /** The last line the command printed that says something, which usually says why it failed. */
   lastLine: Schema.optional(Schema.String),
 }) {
   override get message() {
-    if (this.failures.length > 0)
-      return `${this.failures.length} failing test${this.failures.length === 1 ? "" : "s"}`;
+    const failing = counted(this.failures.length, "failing test");
+    const why = this.lastLine === undefined ? "" : `: ${this.lastLine}`;
 
-    return this.lastLine === undefined
-      ? `exited with ${this.exitCode}`
-      : `exited with ${this.exitCode}: ${this.lastLine}`;
+    if (this.unfinished !== undefined) {
+      const files = `${counted(this.unfinished.length, "test file")} didn't finish${why}`;
+
+      return this.failures.length > 0 ? `${failing}, ${files}` : files;
+    }
+
+    return this.failures.length > 0 ? failing : `exited with ${this.exitCode}${why}`;
   }
 }
 

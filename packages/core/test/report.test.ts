@@ -55,4 +55,74 @@ describe("Report", () => {
       ["/w/b.test.ts", "(file)", "failed"],
     ]);
   });
+  it("gives a failed result to a file that an error outside its tests came from", () => {
+    const passed = (file: string) => ({
+      name: file,
+      status: "passed",
+      assertionResults: [{ title: "saves", status: "passed" }],
+    });
+
+    const results = Report.parseVitest(
+      JSON.stringify({
+        testResults: [
+          passed("/w/app/reject.test.ts"),
+          passed("/w/app/reject.test.ts"),
+          passed("/w/app/not-reject.test.ts"),
+          { name: "/w/app/red.test.ts", status: "failed", message: "cannot load" },
+        ],
+      }),
+    );
+
+    const errors = new Map([
+      ["reject.test.ts", "Error: lost"],
+      ["red.test.ts", "Error: red"],
+      ["gone.test.ts", "Error: gone"],
+    ]);
+
+    expect(Report.strays(results, errors)).toMatchObject([
+      { file: "/w/app/reject.test.ts", name: "(file)", status: "failed", message: "Error: lost" },
+    ]);
+  });
+  it("tells a file the run ended before from one that failed outside its tests", () => {
+    // As Vitest 5.1.2 wrote them.
+    const file = (name: string, message: string, ...tests: ReadonlyArray<string>) => ({
+      name: `/w/${name}.test.ts`,
+      status: "failed",
+      message,
+      assertionResults: tests.map((status, i) => ({
+        ancestorTitles: [],
+        title: `${i}`,
+        status,
+        failureMessages: [],
+      })),
+    });
+
+    const results = Report.parseVitest(
+      JSON.stringify({
+        testResults: [
+          file("never-started", ""),
+          file("killed", "", "pending", "pending"),
+          file("before-all", "", "skipped", "passed"),
+          file("after-all", "", "passed"),
+          file("load", "cannot load"),
+          file("test", "", "failed", "passed"),
+        ],
+      }),
+    );
+
+    expect(results.filter((r) => r.name === "(file)").map((r) => [r.file, r.status])).toEqual([
+      ["/w/never-started.test.ts", "unfinished"],
+      ["/w/killed.test.ts", "unfinished"],
+      ["/w/before-all.test.ts", "failed"],
+      ["/w/after-all.test.ts", "failed"],
+      ["/w/load.test.ts", "failed"],
+    ]);
+    expect(Report.unfinished(results)).toEqual(["/w/never-started.test.ts", "/w/killed.test.ts"]);
+    expect(Report.failures(results).map((f) => f.file)).toEqual([
+      "/w/before-all.test.ts",
+      "/w/after-all.test.ts",
+      "/w/load.test.ts",
+      "/w/test.test.ts",
+    ]);
+  });
 });

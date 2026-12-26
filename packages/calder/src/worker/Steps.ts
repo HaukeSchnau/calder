@@ -1395,25 +1395,54 @@ const ansi = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 /** What a wrapper prints after the command it ran failed: pnpm, just, and Go's `exit status 1`. */
 const wrapperNote = /^ELIFECYCLE\b|^error: Recipe `[^`]+` failed\b|^exit status \d+$/i;
 
+/** Vitest's heading of one error outside its tests, whose message is the next line. */
+const unhandledBanner = /^⎯+ (?:Unhandled (?:Error|Rejection|Source Error)|Uncaught Exception) ⎯+$/;
+
+/** What Vitest says after an error outside its tests that it can assign to a file. */
+const originated = /^This error originated in "(?:\.\.\/)*(.+?)" test file\./;
+
 /**
  * Keeps the last line of a command's output that says something, which is usually why it ended: not
  * blank, without color codes, and not a wrapper's note that the command failed, such as pnpm's
  * `ELIFECYCLE Command failed with exit code 1`. It keeps the line redacted, then cut to 500 characters,
- * so a cut can't leave the head of a secret.
+ * so a cut can't leave the head of a secret. Vitest prints an error outside its tests, such as a browser
+ * that crashed, before its summary, so the first of those stands for the last line.
  */
 export const lastWords = (redact: (text: string) => string) => {
   let last: string | undefined;
+  let unhandled: string | undefined;
+  let next = false;
+  let error = "an error outside its tests";
+  const strays = new Map<string, string>();
 
   return {
     /** Takes a line as it goes to the log. */
     see: (line: string) => {
       const text = line.replace(ansi, "").trim();
 
-      if (text !== "" && !wrapperNote.test(text)) last = redact(text).slice(0, 500);
+      if (text !== "" && !wrapperNote.test(text)) {
+        last = redact(text).slice(0, 500);
+
+        if (next) {
+          error = last;
+          unhandled ??= last;
+        }
+
+        next = unhandledBanner.test(text);
+        const file = originated.exec(text)?.[1];
+
+        if (file !== undefined) strays.set(file, error);
+      }
 
       return line;
     },
-    said: (): { readonly lastLine?: string } => (last === undefined ? {} : { lastLine: last }),
+    said: (): { readonly lastLine?: string } => {
+      const line = unhandled ?? last;
+
+      return line === undefined ? {} : { lastLine: line };
+    },
+    /** The errors outside its tests that Vitest named a file for, by that file. */
+    strays: (): ReadonlyMap<string, string> => strays,
   };
 };
 
@@ -1535,6 +1564,7 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
       }
 
       let failures: ReadonlyArray<Calder.TestFailure> = [];
+      let unfinished: ReadonlyArray<string> = [];
 
       if (def.report !== undefined) {
         const path = join(workspace, def.report.path);
@@ -1557,22 +1587,31 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
                 ? file.slice(workspace.length + 1)
                 : file;
 
+          // A config that ignores such errors lets the command exit with 0.
+          const strays = exitCode === 0 ? [] : Report.strays(results, last.strays());
+
           yield* emit({
             _tag: "Tests",
-            results: results.map((r) => ({
+            results: [...results, ...strays].map((r) => ({
               ...r,
               file: relative(r.file),
               message: r.message ?? null,
             })),
           });
           failures = Report.failures(results);
+          unfinished = Report.unfinished(results).map((file) => relative(file) ?? file);
         } else {
           yield* log("calder", `no report at ${def.report.path}`);
         }
       }
 
       if (exitCode !== 0)
-        return yield* Calder.TaskFailed.make({ exitCode, failures, ...last.said() });
+        return yield* Calder.TaskFailed.make({
+          exitCode,
+          failures,
+          ...(unfinished.length === 0 ? {} : { unfinished }),
+          ...last.said(),
+        });
 
       return def.value === undefined ? undefined : yield* readValue(workspace, def.value);
     });
@@ -1580,7 +1619,7 @@ export const task = (job: StepJob, step: Step.Any, values: Record<string, unknow
     const exit = yield* Effect.exit(Policies.apply(once, step.policies));
 
     if (skipped !== undefined && Exit.isSuccess(exit))
-      return { _tag: "Skipped", reason: skipped } satisfies JobResult;
+      return { _tag: "Skipped", reason: skipped, byTask: true } satisfies JobResult;
     const passed = Exit.isSuccess(exit);
 
     const outputs: Record<string, string> = {};

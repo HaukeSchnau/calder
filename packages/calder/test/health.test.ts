@@ -67,6 +67,86 @@ describe("streaks", () => {
       }).pipe(Effect.provide(layer)),
   );
 
+  /** Runs of `p` on main at 1, 2, 3, ... with one step each, and the reason a run was stopped for. */
+  const publishing = (
+    ...list: ReadonlyArray<{
+      readonly status: string;
+      readonly errorTag?: string;
+      readonly stopped?: string;
+    }>
+  ) =>
+    Effect.gen(function* () {
+      for (const [i, { status, errorTag, stopped }] of list.entries()) {
+        const ended = status === "failed" || status === "died" ? "failed" : "cancelled";
+        yield* insertRun(`p-${i + 1}`, {
+          at: i + 1,
+          branch: "main",
+          planned: true,
+          ...(stopped === undefined ? {} : { status: ended, error: stopped }),
+        });
+        yield* insertStep(`p-${i + 1}`, "publish", {
+          status,
+          finished: i + 1,
+          ...(errorTag === undefined ? {} : { errorTag }),
+        });
+      }
+
+      return streaks(yield* load("p", "main", 0));
+    }).pipe(Effect.provide(layer));
+
+  const publish = { step: "publish", runs: 1, endedAt: null, settled: false };
+
+  it.effect(
+    "starts no streak, nor goes on with one, when a step died in a run that was stopped",
+    () =>
+      Effect.gen(function* () {
+        const died = { status: "died", stopped: "superseded by #2" };
+        expect(yield* publishing(died, { status: "skipped", errorTag: "Skipped" })).toEqual([]);
+        expect(yield* publishing({ status: "died" }, died, died)).toEqual([
+          { ...publish, since: 1, firstRun: "p-1" },
+        ]);
+      }),
+  );
+
+  it.effect("starts a streak at a step that failed, also in a run that was stopped", () =>
+    Effect.gen(function* () {
+      expect(yield* publishing({ status: "died" })).toEqual([
+        { ...publish, since: 1, firstRun: "p-1" },
+      ]);
+      expect(yield* publishing({ status: "failed", stopped: "superseded by #2" })).toEqual([
+        { ...publish, since: 1, firstRun: "p-1" },
+      ]);
+    }),
+  );
+
+  it.effect(
+    "ends a streak when the task says skipping is no failure, but not at a stale deploy's skip",
+    () =>
+      Effect.gen(function* () {
+        const failed = { status: "failed" };
+        expect(yield* publishing(failed, { status: "skipped", errorTag: "Skipped" })).toEqual([
+          { ...publish, since: 1, firstRun: "p-1" },
+        ]);
+        expect(yield* publishing(failed, { status: "skipped", errorTag: "SkippedByTask" })).toEqual(
+          [{ ...publish, since: 1, firstRun: "p-1", endedAt: 2 }],
+        );
+      }),
+  );
+
+  it.effect("ends a streak a dead step started once its run is stopped", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const streak = { ...publish, since: 1, firstRun: "p-1" };
+      yield* insertRun("p-1", { at: 1, branch: "main", planned: true, status: "running" });
+      yield* insertStep("p-1", "publish", { status: "died", finished: 1 });
+      expect(yield* failing("p", "main", 0, 50)).toEqual([streak]);
+      yield* sql`update runs set status = 'failed', error = 'superseded by #2' where id = 'p-1'`;
+      expect(yield* failing("p", "main", 0, 100)).toEqual([
+        { ...streak, runs: 0, endedAt: 100, settled: true },
+      ]);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("ends a streak when the step passes, and starts a new one when it fails again", () =>
     Effect.gen(function* () {
       const result = yield* runs(

@@ -1352,10 +1352,11 @@ lists, and a rerun in place takes them back from there.
 
 The controller exports the OTLP gauge `calder_failing_runs` every minute, one series per step that failed in the
 trusted runs of a default branch (pushes, schedules, manual runs, and the runs after a pull request closes):
-in how many of those runs in a row it failed, and 0 once it passed again. A blocked or skipped step neither fails
-nor passes, so a deploy blocked by a failed build counts the build. A run that fails before it plans counts as the
-step `(plan)`. A step stops counting once a newer run of the same event plans without it. The series' labels
-`since`, `first_run` and `url` say where the streak started and hold still while it lasts, also once retention
+in how many of those runs in a row it failed, and 0 once it passed again, was reused, or exited with its `skipCode`.
+A blocked step and a stale deploy's skip neither fail nor pass, so a deploy blocked by a failed build counts the
+build. A step that died in a run that was cancelled or replaced doesn't count. A run that fails before it plans
+counts as the step `(plan)`. A step stops counting once a newer run of the same event plans without it. The series'
+labels `since`, `first_run` and `url` say where the streak started and hold still while it lasts, also once retention
 prunes that run, so an alert on the gauge fires once per streak; in the fleet, infra's `CalderStepFailing` sends it to Telegram.
 
 It also exports `calder_step_last_passed`, one series per step of the newest planned run of each event on a

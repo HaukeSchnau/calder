@@ -48,6 +48,12 @@ export type Reply =
       readonly inTransaction: boolean;
     };
 
+export interface Options {
+  readonly filename: string;
+  /** How many ms a statement may take before the log names it, since every other one waits for it. */
+  readonly slowAfter?: number;
+}
+
 /**
  * `@effect/sql-sqlite-bun`'s client with its one connection on a thread of its own (SqliteWorker.ts), so no
  * statement stops the event loop: on srv-2's busy disk, reads of cold pages stopped it for seconds, and a
@@ -58,8 +64,9 @@ export type Reply =
  * runs inside another fiber's transaction. What a fiber reads, decides and writes across statements
  * needs a transaction now, or a claim taken before it reads (InFlight `claim`).
  */
-export const make = (options: { readonly filename: string }) =>
+export const make = (options: Options) =>
   Effect.gen(function* () {
+    const slowAfter = options.slowAfter ?? 2_000;
     const worker = new Worker(new URL("./SqliteWorker.ts", import.meta.url).href);
     const pending = new Map<number, (reply: Reply) => void>();
     let next = 0;
@@ -150,8 +157,10 @@ export const make = (options: { readonly filename: string }) =>
     // Once posted, a statement runs whatever its fiber does meanwhile, so the fiber waits for its answer:
     // one interrupted in between would skip what follows a write that happened.
     const run = <A = Row>(sql: string, params: ReadonlyArray<unknown> = [], values = false) =>
-      Effect.withFiber<ReadonlyArray<A>, SqlError.SqlError>(
-        (fiber) =>
+      Effect.withFiber<ReadonlyArray<A>, SqlError.SqlError>((fiber) => {
+        const asked = Date.now();
+
+        return (
           send(
             {
               _tag: "Run",
@@ -162,8 +171,20 @@ export const make = (options: { readonly filename: string }) =>
               safeIntegers: Context.get(fiber.context, Client.SafeIntegers),
             },
             values ? "executeValues" : "execute",
-          ) as Effect.Effect<ReadonlyArray<A>, SqlError.SqlError>,
-      ).pipe(Effect.uninterruptible);
+          ) as Effect.Effect<ReadonlyArray<A>, SqlError.SqlError>
+        ).pipe(
+          Effect.tap(() => {
+            const took = Date.now() - asked;
+
+            // Its text has placeholders for its values, so none of them reaches the log.
+            return took < slowAfter
+              ? Effect.void
+              : Effect.logWarning(
+                  `a statement held the database for ${took} ms: ${sql.replace(/\s+/g, " ").trim().slice(0, 300)}`,
+                );
+          }),
+        );
+      }).pipe(Effect.uninterruptible);
 
     const connection: SqlConnection.Connection = {
       execute: (sql, params, transformRows) =>
@@ -199,5 +220,5 @@ export const make = (options: { readonly filename: string }) =>
     });
   });
 
-export const layer = (options: { readonly filename: string }): Layer.Layer<Client.SqlClient> =>
+export const layer = (options: Options): Layer.Layer<Client.SqlClient> =>
   Layer.effect(Client.SqlClient)(make(options)).pipe(Layer.provide(Reactivity.layer));

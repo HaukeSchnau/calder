@@ -459,7 +459,7 @@ export const TestResult = Schema.Struct({
   suite: Schema.String,
   name: Schema.String,
   file: Schema.NullOr(Schema.String),
-  status: Schema.Literals(["passed", "failed", "skipped", "timeout"]),
+  status: Schema.Literals(["passed", "failed", "skipped", "timeout", "unfinished"]),
   durationMs: Schema.Number,
   message: Schema.NullOr(Schema.String),
 });
@@ -540,7 +540,11 @@ export const JobResult = Schema.Union([
     exited: Schema.optional(Schema.Boolean),
   }),
   /** A task that didn't do its work: a newer run's same step took the deploy lease, or it exited with its `skipCode`. */
-  Schema.TaggedStruct("Skipped", { reason: Schema.String }),
+  Schema.TaggedStruct("Skipped", {
+    reason: Schema.String,
+    /** It exited with its `skipCode`, so it looked and says that's no failure. A stale deploy never looked. */
+    byTask: Schema.optional(Schema.Boolean),
+  }),
   /** The controller's own: an agent lost the job or none took it, so it may run again elsewhere. */
   Schema.TaggedStruct("Lost", { message: Schema.String }),
 ]);
@@ -698,7 +702,7 @@ export class WorkerRpcs extends RpcGroup.make(
  * controller computes every key. Changes an older worker only fails on, such as a ci.ts that needs a
  * newer SDK, need no bump: failed steps are not reused.
  */
-export const compatibility = 12;
+export const compatibility = 13;
 
 /**
  * Who a job runs as. Forks' pull requests get a pool of their own, so nothing a fork's job leaves in its

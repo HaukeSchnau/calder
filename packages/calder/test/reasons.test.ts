@@ -29,6 +29,54 @@ describe("why a task failed", () => {
     expect(said([])).toBe("exited with 1");
   });
 
+  it("is what Vitest says went wrong outside its tests, before the files that didn't finish", () => {
+    const last = lastWords(Redact.make([]));
+
+    for (const line of [
+      "⎯⎯⎯⎯⎯⎯ Unhandled Errors ⎯⎯⎯⎯⎯⎯",
+      "",
+      "Vitest caught 1 unhandled error during the test run.",
+      "⎯⎯⎯⎯⎯⎯ Unhandled Error ⎯⎯⎯⎯⎯⎯⎯",
+      "\u001b[31mError: The firefox page crashed while running tests.\u001b[39m",
+      "      Tests  135 passed (135)",
+      "JSON report written to /w/.vitest-report.json",
+    ])
+      last.see(line);
+
+    const why = "Error: The firefox page crashed while running tests.";
+    const failed = { exitCode: 1, failures: [], ...last.said() };
+    const failure = { _tag: "TestFailed" as const, suite: "", name: "a", message: "" };
+    expect(Calder.TaskFailed.make(failed).message).toBe(`exited with 1: ${why}`);
+    expect(Calder.TaskFailed.make({ ...failed, unfinished: ["a", "b"] }).message).toBe(
+      `2 test files didn't finish: ${why}`,
+    );
+    expect(
+      Calder.TaskFailed.make({ ...failed, failures: [failure], unfinished: ["b"] }).message,
+    ).toBe(`1 failing test, 1 test file didn't finish: ${why}`);
+  });
+
+  it("knows the file Vitest names for an error outside its tests, and none once Vitest words it anew", () => {
+    const strays = (origin: string) => {
+      const last = lastWords(Redact.make([]));
+
+      for (const line of [
+        "⎯⎯⎯⎯ Unhandled Rejection ⎯⎯⎯⎯⎯",
+        "Error: the save was lost",
+        `\u001b[31m${origin} "\u001b[1m../app/reject.test.ts\u001b[22m" test file. It doesn't mean the error`,
+      ])
+        last.see(line);
+
+      expect(last.said().lastLine).toBe("Error: the save was lost");
+
+      return [...last.strays()];
+    };
+
+    expect(strays("This error originated in")).toEqual([
+      ["app/reject.test.ts", "Error: the save was lost"],
+    ]);
+    expect(strays("The error came from")).toEqual([]);
+  });
+
   it("keeps a tool's own failure that names an exit code, such as Nix's", () => {
     expect(said(["error: builder for '/nix/store/aaaa-site.drv' failed with exit code 2"])).toBe(
       "exited with 1: error: builder for '/nix/store/aaaa-site.drv' failed with exit code 2",

@@ -96,6 +96,11 @@ export const CacheLooks = Context.Reference<ReadonlyArray<Duration.Input>>(
   { defaultValue: () => ["0 seconds", "5 seconds", "15 seconds", "40 seconds"] },
 );
 
+/** A test's outcome as a worker reported it, with the number of that report (Tests `outcomes`). */
+type HeardTest = Extract<JobEvent, { _tag: "Tests" }>["results"][number] & {
+  readonly report: number;
+};
+
 /** How often a superseded run's running build asks again whether it should stop. */
 const neededEvery = "30 seconds";
 
@@ -1435,7 +1440,7 @@ export const layerCore = Layer.effectContext(
         readonly json: unknown;
       } | null;
       readonly usage?: Usage;
-      readonly tests?: ReadonlyArray<Extract<JobEvent, { _tag: "Tests" }>["results"][number]>;
+      readonly tests?: ReadonlyArray<HeardTest>;
       readonly attempts?: number;
       readonly files?: { readonly total: number; readonly ran: number; readonly flaky: number };
       /** A setup no task asked for. */
@@ -1776,7 +1781,11 @@ export const layerCore = Layer.effectContext(
         case "Skipped":
           return {
             status: "skipped",
-            error: { tag: "Skipped", message: result.reason, json: null },
+            error: {
+              tag: result.byTask === true ? Rows.skippedByTask : "Skipped",
+              message: result.reason,
+              json: null,
+            },
             usage,
             ...extra,
           };
@@ -2408,6 +2417,9 @@ export const layerCore = Layer.effectContext(
         ([row]) => row !== undefined && !Rows.terminal(row.status),
       );
 
+    /** How many test reports this controller has heard: each event is one, whatever build its worker is. */
+    let reports = 0;
+
     /** What a step's job reports: its log, and the test results and attempts its outcome reads. */
     const heard =
       (
@@ -2415,7 +2427,7 @@ export const layerCore = Layer.effectContext(
         row: Rows.StepRow,
         shard: number | null,
         collect: {
-          tests: Array<Extract<JobEvent, { _tag: "Tests" }>["results"][number]>;
+          tests: Array<HeardTest>;
           attempts: number;
         },
         runs?: Effect.Effect<boolean>,
@@ -2424,7 +2436,10 @@ export const layerCore = Layer.effectContext(
         Effect.gen(function* () {
           yield* logTo(run, row.name, row.span_id, shard, runs)(event);
 
-          if (event._tag === "Tests") collect.tests.push(...event.results);
+          if (event._tag === "Tests") {
+            const report = ++reports;
+            collect.tests.push(...event.results.map((t) => ({ ...t, report })));
+          }
 
           if (event._tag === "Attempt")
             collect.attempts = Math.max(collect.attempts, event.attempt);
@@ -2520,7 +2535,7 @@ export const layerCore = Layer.effectContext(
         readonly reserve?: { readonly agent: string; readonly memory: number };
       },
       collect: {
-        tests: Array<Extract<JobEvent, { _tag: "Tests" }>["results"][number]>;
+        tests: Array<HeardTest>;
         attempts: number;
       },
     ) =>
@@ -4102,14 +4117,22 @@ export const layerCore = Layer.effectContext(
         if (deps.some((status) => !Rows.succeeded(status) && status !== "skipped"))
           return yield* settle(run, row, { status: "blocked" });
 
-        const skippedDep = [...spec.needs, ...spec.after].find(
-          (n) => byName.get(n)?.status === "skipped",
-        );
+        const skippedDeps = [...spec.needs, ...spec.after].flatMap((n) => {
+          const dep = byName.get(n);
 
-        if (skippedDep !== undefined) {
+          return dep?.status === "skipped" ? [dep] : [];
+        });
+
+        if (skippedDeps[0] !== undefined) {
           return yield* settle(run, row, {
             status: "skipped",
-            error: { tag: "Skipped", message: `${skippedDep} was skipped`, json: null },
+            error: {
+              tag: skippedDeps.every((dep) => dep.error_tag === Rows.skippedByTask)
+                ? Rows.skippedByTask
+                : "Skipped",
+              message: `${skippedDeps[0].name} was skipped`,
+              json: null,
+            },
           });
         }
 
@@ -4150,7 +4173,7 @@ export const layerCore = Layer.effectContext(
         const info = runInfo(run, pipelineDir);
 
         const collect = {
-          tests: [] as Array<Extract<JobEvent, { _tag: "Tests" }>["results"][number]>,
+          tests: [] as Array<HeardTest>,
           attempts: 0,
         };
 
@@ -5323,8 +5346,6 @@ export const layerCore = Layer.effectContext(
 
     type TaskSpec = NonNullable<PlannedStep["task"]>;
 
-    type TestRow = Extract<JobEvent, { _tag: "Tests" }>["results"][number];
-
     /**
      * The Nix versions of the hosts that may run the task now: this one's, and what the last task on each
      * connected agent said. While no such agent is connected, as after a restart or while the tower sleeps,
@@ -5377,7 +5398,7 @@ export const layerCore = Layer.effectContext(
         readonly reuse: PlanSpec["reuse"];
         readonly info: RunInfo;
         readonly stepJob: (extra: Partial<Extract<Job, { _tag: "Step" }>>) => Job;
-        readonly collect: { tests: Array<TestRow>; attempts: number };
+        readonly collect: { tests: Array<HeardTest>; attempts: number };
         /** Waits for the task's setups; how the task settles instead, if it can't run. */
         readonly prepared: Effect.Effect<Settled | null>;
       },
@@ -5434,12 +5455,13 @@ export const layerCore = Layer.effectContext(
 
             for (let i = 0; i < names.length; i += 400) {
               // The `+` keeps SQLite on the keys' index: with several keys it would walk all of the project's
-              // files (`file_results_file`).
+              // files (`file_results_file`). A file that passed only on its second try proves nothing for a
+              // later run, which runs it again.
               const hits = yield* db(sql<{
                 key: string;
                 run_id: string;
               }>`select key, run_id from file_results
-              where ${sql.in("key", names.slice(i, i + 400))} and status in ('passed', 'flaky')
+              where ${sql.in("key", names.slice(i, i + 400))} and status = 'passed'
                 and ${sql.in("provenance", takes)} and +project = ${run.project}`);
 
               for (const hit of hits) passed.set(recorded.get(hit.key)!, hit.run_id);
@@ -5566,7 +5588,7 @@ export const layerCore = Layer.effectContext(
 
         const job = (files: ReadonlyArray<string>, index: number, total: number, ms: number) =>
           Effect.gen(function* () {
-            const mine = { tests: [] as Array<TestRow>, attempts: 0 };
+            const mine = { tests: [] as Array<HeardTest>, attempts: 0 };
 
             const r = yield* placed(
               run,
@@ -5625,7 +5647,7 @@ export const layerCore = Layer.effectContext(
 
         const outcomes = (done: {
           readonly r: { readonly result: JobResult };
-          readonly tests: ReadonlyArray<TestRow>;
+          readonly tests: ReadonlyArray<HeardTest>;
           readonly files: ReadonlyArray<string>;
         }) => Each.outcomes(done.files, done.tests, done.r.result._tag === "Passed");
 
@@ -5644,8 +5666,13 @@ export const layerCore = Layer.effectContext(
 
         const ranWith = new Map(first.flatMap((d) => d.files.map((f) => [f, d.r.nix] as const)));
 
-        const failing = [...results].filter(([, o]) => o.status === "failed").map(([file]) => file);
+        const failing = [...results]
+          .filter(([, o]) => o.status === "failed" || o.status === "unfinished")
+          .map(([file]) => file);
+
         let retry: (typeof first)[number] | undefined;
+        /** The second job failed where the first didn't finish, or for another reason: its failure is the step's then. */
+        let failedAgain = false;
         const interrupted = first.some((d) => stopped(d.r));
 
         if (!interrupted && failing.length > 0 && failing.length <= 10) {
@@ -5658,8 +5685,18 @@ export const layerCore = Layer.effectContext(
 
           for (const [file, o] of stopped(retry.r) ? [] : outcomes(retry)) {
             if (o.status === "passed" || o.status === "flaky") {
-              results.set(file, { ...o, status: "flaky" });
+              results.set(file, {
+                ...o,
+                status: results.get(file)?.status === "unfinished" ? o.status : "flaky",
+              });
               ranWith.set(file, retry.r.nix);
+            } else if (
+              (o.status === "failed" && results.get(file)?.status === "unfinished") ||
+              (o.status === "unknown" && retry.r.result._tag === "Failed")
+            ) {
+              results.set(file, o);
+              ranWith.set(file, retry.r.nix);
+              failedAgain = true;
             }
           }
         }
@@ -5667,7 +5704,10 @@ export const layerCore = Layer.effectContext(
         const flaky = [...results].filter(([, o]) => o.status === "flaky").map(([file]) => file);
 
         const now = Date.now();
-        const known = [...results].filter(([, o]) => o.status !== "unknown");
+
+        const known = [...results].filter(
+          ([, o]) => o.status !== "unknown" && o.status !== "unfinished",
+        );
 
         // A worker from before the upgrade to this Calder says no version: no lookup takes its result.
         const recordedAs = (file: string) => {
@@ -5703,18 +5743,20 @@ export const layerCore = Layer.effectContext(
           memoryPeakBytes: Math.max(0, ...done.map((d) => d.r.usage.memoryPeakBytes ?? 0)),
         };
 
+        const unfinished = [...results].filter(([, o]) => o.status === "unfinished").length;
+
         const extra = {
           attempts: context.collect.attempts,
           tests: context.collect.tests,
-          files: { total: each.length, ran: misses.length, flaky: flaky.length },
+          files: { total: each.length, ran: misses.length - unfinished, flaky: flaky.length },
         };
 
         const bad = [...results]
-          .filter(([, o]) => o.status === "failed" || o.status === "unknown")
+          .filter(([, o]) => !["passed", "flaky"].includes(o.status))
           .map(([file]) => file);
 
         if (bad.length > 0) {
-          const failed = done.find(
+          const failed = (failedAgain ? done.toReversed() : done).find(
             (d) => d.r.result._tag !== "Passed" && d.files.some((f) => bad.includes(f)),
           );
 
@@ -6099,7 +6141,7 @@ export const layerCore = Layer.effectContext(
             : undefined;
 
         const collect = {
-          tests: [] as Array<Extract<JobEvent, { _tag: "Tests" }>["results"][number]>,
+          tests: [] as Array<HeardTest>,
           attempts: 0,
         };
 

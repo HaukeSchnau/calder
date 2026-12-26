@@ -20,6 +20,12 @@ describe("the controller's SQLite client", () => {
     expect(result.n).toBe(3000000);
     // A client on the event loop's thread runs no timer while a statement does.
     expect(result.ticks).toBeGreaterThan(0);
+    // The log names what the others waited for.
+    expect(result.logged).toContainEqual(
+      expect.stringMatching(
+        /^a statement held the database for \d+ ms: with recursive .* as n from c$/,
+      ),
+    );
     expect(result.reason).toBe("UniqueViolation");
     // The insert outside the rolled-back transaction stays.
     expect(result.rows).toEqual(["c"]);
