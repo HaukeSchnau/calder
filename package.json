@@ -20,7 +20,7 @@
     "test": "vp test run && bun --bun node_modules/.bin/vp test run"
   },
   "devDependencies": {
-    "@effect/tsgo": "0.79.0",
+    "@effect/tsgo": "0.80.0",
     "@effect/vitest": "4.0.0",
     "@schnau/oxlint": "catalog:",
     "@schnau/tsconfig": "catalog:",
