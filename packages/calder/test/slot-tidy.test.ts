@@ -230,6 +230,31 @@ describe("a slot between jobs", { timeout: 30_000 }, () => {
       }),
   );
 
+  it.live("on an agent runs with an input it has though Nix can't keep it, and says so", () =>
+    Effect.gen(function* () {
+      const input = realpathSync(process.execPath).split("/").slice(0, 4).join("/");
+      const bin = mkdtempSync(join(tmpdir(), "calder-tidy-bin-"));
+      writeFileSync(
+        join(bin, "nix-store"),
+        `#!/usr/bin/env bash\n[ "$1" = --check-validity ] || { echo "error: No space left on device" >&2; exit 1; }\n`,
+        { mode: 0o755 },
+      );
+      const path = process.env.PATH;
+      process.env.PATH = `${bin}:${path}`;
+      onTestFinished(() => void (process.env.PATH = path));
+      const slot = join(mkdtempSync(join(tmpdir(), "calder-tidy-slot-")), "slot-0");
+
+      const { result, logs } = yield* job(repository(), slot, "true", false, true, undefined, {
+        "build.app": input,
+      });
+
+      expect(result._tag).toBe("Passed");
+      expect(logs).toContain(
+        `could not keep ${input} from the garbage collector while the step runs: error: No space left on device`,
+      );
+    }),
+  );
+
   it.live("on an agent is set up again once the dev shell the agent enters changed", () =>
     Effect.gen(function* () {
       // Enters no shell: runs what follows `--command`.

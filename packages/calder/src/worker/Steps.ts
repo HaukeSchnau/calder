@@ -1674,6 +1674,13 @@ const rooted = (path: string, root: string) => [
   ...only([path]),
 ];
 
+/** What the log says of a path that is here but has no root. */
+const unkept = (path: string, r: { readonly stderr: string; readonly exitCode: number }) =>
+  `could not keep ${path} from the garbage collector while the step runs: ${reasonOf(r)}`;
+
+const reasonOf = (r: { readonly stderr: string; readonly exitCode: number }) =>
+  r.stderr.trim().split("\n").at(-1) || `exit code ${r.exitCode}`;
+
 /**
  * Makes the store paths a task interpolates valid on an agent's host until the job ends (`jobRoots`): builds
  * substitute from the binary cache, outputs of tasks that ran on the controller's host come from there.
@@ -1687,9 +1694,17 @@ const fetchInputs = (self: Job["Service"], values: Record<string, unknown>, root
 
         if (match === null) return;
         const path = value as string;
-        const root = join(roots, `input-${i}`);
 
-        if ((yield* Exec.exec(rooted(path, root))).exitCode === 0) return;
+        // Realising a derivation would build it.
+        if (path.endsWith(".drv") && existsSync(path)) return;
+        const root = join(roots, `input-${i}`);
+        const kept = yield* Exec.exec(rooted(path, root));
+
+        if (kept.exitCode === 0) return;
+
+        // It is here, and only the root failed, as on a full disk.
+        if ((yield* Exec.exec(["nix-store", "--check-validity", ...only([path])])).exitCode === 0)
+          return yield* self.log("calder", unkept(path, kept));
         const dir = mkdtempSync(join(tmpdir(), "calder-input-"));
         yield* download(self, path, join(dir, "input.tar"));
         yield* Exec.run(["tar", "-x", "-C", dir, "-f", join(dir, "input.tar")]);
@@ -1752,16 +1767,16 @@ export const fetchArtifacts = (self: Job["Service"], paths: ReadonlyArray<string
           orElse: () =>
             Effect.succeed({ stdout: "", stderr: `timed out after ${fetchWithin}`, exitCode: -1 }),
         }),
-        Effect.flatMap((r) =>
-          here && r.exitCode === 0
-            ? Effect.void
-            : self.log(
-                "calder",
-                r.exitCode === 0
-                  ? `fetched ${path} from the binary cache`
-                  : `${path} isn't in this store, and fetching it from the binary cache failed; a rerun of the run builds it again: ${r.stderr.trim().split("\n").at(-1) || `exit code ${r.exitCode}`}`,
-              ),
-        ),
+        Effect.flatMap((r) => {
+          if (here) return r.exitCode === 0 ? Effect.void : self.log("calder", unkept(path, r));
+
+          return self.log(
+            "calder",
+            r.exitCode === 0
+              ? `fetched ${path} from the binary cache`
+              : `${path} isn't in this store, and fetching it from the binary cache failed; a rerun of the run builds it again: ${reasonOf(r)}`,
+          );
+        }),
       );
     },
     { discard: true },
