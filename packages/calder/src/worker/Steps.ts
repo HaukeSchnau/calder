@@ -1029,7 +1029,12 @@ export const inShell = (
       // Nothing roots the derivation on an agent, so a garbage collection may have taken it meanwhile. Its file
       // alone says too little: on 26 Dec a stopped job had left it on the tower without Nix knowing it, and nine
       // steps failed there. The flake's evaluation registers it again.
-      if ((yield* Exec.exec(["nix-store", "--check-validity", ...only([drv])])).exitCode === 0)
+      const valid = yield* Exec.exec(["nix-store", "--check-validity", ...only([drv])]).pipe(
+        Effect.map((r) => r.exitCode === 0),
+        Effect.orElseSucceed(() => false),
+      );
+
+      if (valid)
         return [
           "nix",
           "develop",

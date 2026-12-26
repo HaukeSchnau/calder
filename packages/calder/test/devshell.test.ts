@@ -148,7 +148,10 @@ describe("a task's dev shell", () => {
       );
 
       // Collected, its file is gone too. One that a stopped job left behind stays.
-      programs(workspace, { nix: collected ? `rm ${drv}` : "", "nix-store": "exit 1" });
+      programs(workspace, {
+        nix: collected ? `rm ${drv}` : "",
+        "nix-store": collected ? `[ -e ${drv} ]` : "exit 1",
+      });
 
       const job = {
         run: { flake: "git+file:///mirror?rev=abc", revision: "abc", system: "aarch64-darwin" },
