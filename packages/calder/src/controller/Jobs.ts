@@ -120,7 +120,10 @@ export interface Adopted {
   readonly startedAt: number;
   /** Where it runs on an agent, or null on this host. */
   readonly placement: Placement | null;
-  /** Its worker reported its result before the restart (WorkerServer `finish`), which reattaching returns. */
+  /**
+   * Its worker reported its result before the restart (WorkerServer `finish`), or a plan's died meanwhile,
+   * which reattaching returns.
+   */
   readonly finished: boolean;
   /** Its worker's result is journaled before the controller answers it (`run`'s `keepsResult`). */
   readonly keepsResult: boolean;
@@ -144,6 +147,16 @@ const journaled = (spec: Job) =>
           }
         : spec,
   );
+
+/** The outcome of a job whose worker's unit stopped with systemd's `Result`, and gave none itself. */
+const diedWith = (result: string): JobResult =>
+  result === "oom-kill"
+    ? { _tag: "Died", message: "the worker ran out of memory and was killed", killed: true }
+    : {
+        _tag: "Died",
+        message: `the worker exited without a result (${result || "unknown"})`,
+        exited: true,
+      };
 
 /**
  * The outcome of an adopted job whose worker asked for it only after the restart (WorkerServer `job`): the
@@ -595,20 +608,7 @@ export const layer = Layer.effect(Jobs)(
             const done = yield* Deferred.poll(job.result);
 
             if (Option.isNone(done)) {
-              yield* Deferred.succeed(
-                job.result,
-                state.result === "oom-kill"
-                  ? {
-                      _tag: "Died",
-                      message: "the worker ran out of memory and was killed",
-                      killed: true,
-                    }
-                  : {
-                      _tag: "Died",
-                      message: `the worker exited without a result (${state.result || "unknown"})`,
-                      exited: true,
-                    },
-              );
+              yield* Deferred.succeed(job.result, diedWith(state.result));
             }
           }
         }).pipe(Effect.repeat(Schedule.spaced("2 seconds")), Effect.forkScoped);
@@ -767,7 +767,23 @@ export const layer = Layer.effect(Jobs)(
           ? placed
           : { ...placed, workspace: spec.workspace };
 
-      const finished = row.result === null ? null : (JSON.parse(row.result) as JobResult);
+      const reported = row.result === null ? null : (JSON.parse(row.result) as JobResult);
+
+      const state =
+        reported === null && row.remote !== 1 && config.jobs.mode === "systemd"
+          ? yield* unitState(template, row.id)
+          : undefined;
+
+      // A plan's worker that died while no controller ran is one of its run's tries (Runs.ts `plan`). One
+      // whose unit ended well had reported its plan, which the journal doesn't keep, so it starts over, as
+      // one of a unit systemd no longer knows does.
+      const finished =
+        reported ??
+        (spec._tag === "Plan" &&
+        state?._tag === "Stopped" &&
+        !["", "success"].includes(state.result)
+          ? diedWith(state.result)
+          : null);
 
       // An agent's job no agent took has no worker; a local one's unit may have ended since. One whose worker
       // reported its result goes on to its step however its worker ended.
@@ -777,9 +793,8 @@ export const layer = Layer.effect(Jobs)(
         (finished !== null ||
           (row.remote === 1
             ? placement !== null
-            : config.jobs.mode === "systemd" &&
-              // One systemd can't tell about is adopted, and its step watches it like any other.
-              (yield* unitState(template, row.id))._tag !== "Stopped"));
+            : // One systemd can't tell about is adopted, and its step watches it like any other.
+              state !== undefined && state._tag !== "Stopped"));
 
       if (!running) {
         yield* db(sql`delete from jobs where id = ${row.id}`);

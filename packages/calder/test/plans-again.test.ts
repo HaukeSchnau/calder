@@ -2,8 +2,10 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
+import { Live } from "#/controller/Live.ts";
 import * as Rows from "#/controller/Rows.ts";
 import { RunsCore } from "#/controller/Runs.ts";
 import type { JobResult, PlannedStep } from "#/Protocol.ts";
@@ -115,6 +117,19 @@ describe("a run whose plan job's worker ended without a result", () => {
     }),
   );
 
+  // Its worker died while no controller ran, whichever plan this controller would hand a new job.
+  it.live("plans again when it died during a restart", () =>
+    Effect.gen(function* () {
+      const { status, jobs, run } = yield* drive([killed], {
+        adoptedPlan: { finished: true, earlier: { revision: "a".repeat(40), derivations: {} } },
+      });
+
+      expect(status).toBe("passed");
+      expect(jobs).toEqual(["plan (adopted)", "plan", "lint"]);
+      expect(run.planDied).toBe(killed.message);
+    }),
+  );
+
   it.live("doesn't plan a third time across a restart", () =>
     Effect.gen(function* () {
       const { status, jobs, run } = yield* drive([killed], {
@@ -163,6 +178,28 @@ describe("a run that plans once", () => {
 });
 
 describe("a cancelled run", () => {
+  it.live("ends its plan's log when it is cancelled between its plans", () =>
+    Effect.gen(function* () {
+      const { status, jobs } = yield* drive([killed], {
+        resume: SqlClient.SqlClient.use(
+          (sql) => sql`create trigger cancels after update of plan_died on runs begin
+            update runs set status = 'cancelled', error = 'cancelled' where id = new.id; end`,
+        ),
+        meanwhile: Effect.gen(function* () {
+          const live = yield* Live;
+          // True once lines came and ended: those of its first plan did both.
+          yield* Effect.repeat(
+            Effect.sync(() => live.finished("app-2", "plan")),
+            { schedule: Schedule.spaced("5 millis"), until: (finished) => finished },
+          );
+        }).pipe(Effect.timeout("2 seconds"), Effect.orDie),
+      });
+
+      expect(status).toBe("cancelled");
+      expect(jobs).toEqual(["plan"]);
+    }),
+  );
+
   it.live("doesn't plan again when its worker was killed as the cancel came in", () =>
     Effect.gen(function* () {
       const planning = yield* Deferred.make<void>();

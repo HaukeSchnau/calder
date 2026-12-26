@@ -89,22 +89,18 @@ describe("Calder's comment on a pull request", () => {
     );
   });
 
-  it("says that the run planned twice, and why", () => {
+  it.each([
+    ["planned in 3 s", { status: "passed", plannedAt: at + 3_000 }],
+    ["planning", { status: "errored", plannedAt: null }],
+  ] as const)("says that the run planned twice, and why: %s", (planned, fields) => {
     const body = render({
-      run: {
-        ...run,
-        status: "passed",
-        finishedAt: at + 100_000,
-        planDied: "the worker ran out of memory and was killed",
-      },
+      run: { ...run, ...fields, finishedAt: at + 100_000, planDied: "the worker was killed" },
       link: "l",
       notes: [],
       steps: [],
     });
 
-    expect(body).toContain(
-      "planned in 3 s, twice because the worker ran out of memory and was killed · [steps](l)",
-    );
+    expect(body).toContain(`${planned}, twice because the worker was killed · [steps](l)`);
   });
 
   it("shows a run that hasn't ended only by its link, so its steps' progress edits nothing", () => {

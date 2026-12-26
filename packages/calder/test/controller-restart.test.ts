@@ -494,6 +494,22 @@ describe("a controller restart", () => {
       }).pipe(Effect.provide(sqlite), Effect.scoped),
   );
 
+  // Its job may run again for it, beside a worker whose own code claimed it and runs on.
+  it.effect("takes a worker's own word that it died, but not that it is gone", () =>
+    Effect.gen(function* () {
+      const { client, auth, srv2, after } = yield* restarted;
+      yield* client.finish({
+        ...auth(srv2),
+        result: { _tag: "Died", message: "a defect", killed: true, exited: true },
+      });
+
+      expect((yield* after.jobs.reattach(srv2, () => Effect.void)).result).toEqual({
+        _tag: "Died",
+        message: "a defect",
+      });
+    }).pipe(Effect.provide(sqlite), Effect.scoped),
+  );
+
   it.effect("keeps the lease of a worker its step timed out until the worker stopped", () =>
     Effect.gen(function* () {
       const stop = yield* Deferred.make<void>();

@@ -947,18 +947,10 @@ export const layerCore = Layer.effectContext(
      * cancelled meanwhile.
      */
     const plansAgain = (runId: string, why: string) =>
-      db(
-        sql.withTransaction(
-          Effect.gen(function* () {
-            const noted = yield* sql`update runs set plan_died = ${why}
-            where id = ${runId} and status = 'planning' and plan_died is null returning id`;
-
-            // Its journaled result, which a restart would otherwise take for the second job's.
-            yield* Rows.forgetJobs(runId, "plan");
-
-            return noted.length > 0;
-          }),
-        ),
+      Effect.map(
+        db(sql`update runs set plan_died = ${why}
+        where id = ${runId} and status = 'planning' and plan_died is null returning id`),
+        (noted) => noted.length > 0,
       );
 
     /** The run's plan, null where it ended without one, or `again` where its worker died and it may plan once more. */
@@ -1015,13 +1007,14 @@ export const layerCore = Layer.effectContext(
         ).pipe(Effect.as(Option.none()));
 
         // Its plan job's worker, which ran on while the controller restarted and holds its plan slot. It goes
-        // on only with the earlier plan this controller would hand a new job, and counts only if it started.
+        // on only with the earlier plan this controller would hand a new job, and counts only if it started. One
+        // that died meanwhile has no plan to take, and counts as a try.
         const found = jobs.adopted().find((a) => a.spec._tag === "Plan" && a.spec.run.id === runId);
 
         const adopted =
           found?.spec._tag === "Plan" &&
-          found.pool === pool &&
-          Equal.equals(found.spec.earlier ?? null, handed)
+          (found.finished ||
+            (found.pool === pool && Equal.equals(found.spec.earlier ?? null, handed)))
             ? found
             : undefined;
 
@@ -1151,17 +1144,9 @@ export const layerCore = Layer.effectContext(
               stopped,
             ));
 
-          if (matches === "stopped") {
-            live.finish(runId, "plan");
+          if (matches === "stopped") return null;
 
-            return null;
-          }
-
-          if (matches === false) {
-            live.finish(runId, "plan");
-
-            return yield* matchesNoRule(run, event);
-          }
+          if (matches === false) return yield* matchesNoRule(run, event);
         }
 
         const job: Job = {
@@ -1242,8 +1227,6 @@ export const layerCore = Layer.effectContext(
 
           return "again" as const;
         }
-
-        live.finish(runId, "plan");
 
         if (result === undefined) return null;
 
@@ -1445,11 +1428,12 @@ export const layerCore = Layer.effectContext(
      */
     const plan = (runId: string) =>
       Effect.gen(function* () {
-        while (true) {
-          const planned = yield* planOnce(runId);
+        let planned = yield* planOnce(runId);
 
-          if (planned !== "again") return planned;
-        }
+        while (planned === "again") planned = yield* planOnce(runId);
+        live.finish(runId, "plan");
+
+        return planned;
       });
 
     // ------------------------------------------------------------------------------------------- step
