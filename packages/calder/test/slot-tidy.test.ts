@@ -198,10 +198,13 @@ describe("a slot between jobs", { timeout: 30_000 }, () => {
         const path = process.env.PATH;
         process.env.PATH = `${bin}:${path}`;
         vi.stubGlobal("fetch", () => Promise.resolve(new Response(new Uint8Array(10_240))));
-        vi.stubGlobal("Bun", {
-          write: async (file: string, body: Response) =>
-            writeFileSync(file, new Uint8Array(await body.arrayBuffer())),
-        });
+
+        // Which writes what it fetched, and which Node lacks.
+        if (!("Bun" in globalThis))
+          vi.stubGlobal("Bun", {
+            write: async (file: string, body: Response) =>
+              writeFileSync(file, new Uint8Array(await body.arrayBuffer())),
+          });
         onTestFinished(() => {
           process.env.PATH = path;
           vi.unstubAllGlobals();
