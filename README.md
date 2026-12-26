@@ -1178,7 +1178,13 @@ A job whose worker ended without a result runs again, three times in all: an age
 away for 5 minutes, or its worker exited on the agent before it sent one. It waits for the controller's slot
 again, where an agent that frees up may take it, or for an agent of its platform. The third such end fails
 the step with the reason and `(attempt 3 of 3)`. A worker that died on an agent runs once more on the
-controller's host, or on an agent of its platform where it needs one. A step shows running only while one of its jobs runs, and queued otherwise until it ends.
+controller's host, or on an agent of its platform where it needs one. A step shows running
+only while one of its jobs runs, and queued otherwise until it ends.
+
+A plan whose worker the kernel killed for memory, or that exited without a result, runs once more, once that
+worker's unit has ended. It waits for a plan slot again, and the run says why it planned twice in `calder
+status`, on its page and in its pull request's comment. A second such end fails the run with both reasons and
+`(attempt 2 of 2)`. A plan that failed with an error of its own or timed out doesn't run again.
 
 `GET /idle` on `listen` says whether a restart of the controller would cut anything off: `200 idle` while
 the next controller would adopt every job's worker and none holds a deploy lease, or 503 with a line for

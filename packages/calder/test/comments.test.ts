@@ -89,6 +89,24 @@ describe("Calder's comment on a pull request", () => {
     );
   });
 
+  it("says that the run planned twice, and why", () => {
+    const body = render({
+      run: {
+        ...run,
+        status: "passed",
+        finishedAt: at + 100_000,
+        planDied: "the worker ran out of memory and was killed",
+      },
+      link: "l",
+      notes: [],
+      steps: [],
+    });
+
+    expect(body).toContain(
+      "planned in 3 s, twice because the worker ran out of memory and was killed · [steps](l)",
+    );
+  });
+
   it("shows a run that hasn't ended only by its link, so its steps' progress edits nothing", () => {
     const body = render({
       run,

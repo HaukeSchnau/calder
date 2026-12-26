@@ -51,6 +51,8 @@ export interface RunRow {
   readonly fork: number;
   /** Absent in rows read before migration 0016. */
   readonly planned_at?: number | null;
+  /** Why the run planned a second time, if it did; absent in rows read before migration 0058. */
+  readonly plan_died?: string | null;
   readonly tree?: string | null;
   /** The run this one reruns, unless forced; absent in rows read before migration 0019. */
   readonly rerun_of?: string | null;
@@ -180,6 +182,7 @@ export const run = (row: RunRow, counts: Record<string, number> = {}): Domain.Ru
   createdAt: row.created_at,
   startedAt: row.started_at,
   plannedAt: row.planned_at ?? null,
+  planDied: row.plan_died ?? null,
   finishedAt: row.finished_at,
   error: row.error,
   traceId: row.trace_id,

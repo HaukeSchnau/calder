@@ -829,6 +829,7 @@ const status = Command.make("status", { run: runId, url }, ({ run, url }) =>
         r.plannedAt === null || r.plannedAt === undefined
           ? null
           : `planned in ${Cli.took(r.plannedAt - r.createdAt)}`,
+        typeof r.planDied === "string" ? `planned twice because ${r.planDied}` : null,
         critical.length === 0
           ? null
           : `the critical path (·) waited ${Cli.took(critical.reduce((sum, s) => sum + s.startedAt! - s.queuedAt!, 0))} for slots`,

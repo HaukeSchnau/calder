@@ -268,13 +268,15 @@ export interface Drive {
   }>;
   /**
    * `app-2`'s plan job's worker, which this controller adopted, with the earlier plan it was handed (none by
-   * default) and the pool it ran in (the run's by default); reattaching ends with what `plans` answers.
+   * default), the pool it ran in (the run's by default) and when it started (now by default); reattaching
+   * ends with what `plans` answers.
    */
   readonly adoptedPlan?:
     | boolean
     | {
         readonly earlier?: Extract<Job, { _tag: "Plan" }>["earlier"];
         readonly pool?: Pool;
+        readonly startedAt?: number;
       };
   /** An evaluator agent (`calder agent --evaluator`) is connected. */
   readonly evaluator?: boolean;
@@ -578,7 +580,7 @@ export const drive = ({
         ? [
             {
               id: "adopted-plan",
-              startedAt: Date.now(),
+              startedAt: (adoptedPlan !== true && adoptedPlan.startedAt) || Date.now(),
               pool: (adoptedPlan !== true && adoptedPlan.pool) || adoptedPool,
               reserved: null,
               finished: false,

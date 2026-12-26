@@ -598,7 +598,11 @@ export const layer = Layer.effect(Jobs)(
               yield* Deferred.succeed(
                 job.result,
                 state.result === "oom-kill"
-                  ? { _tag: "Died", message: "the worker ran out of memory and was killed" }
+                  ? {
+                      _tag: "Died",
+                      message: "the worker ran out of memory and was killed",
+                      killed: true,
+                    }
                   : {
                       _tag: "Died",
                       message: `the worker exited without a result (${state.result || "unknown"})`,

@@ -696,6 +696,7 @@ const shown = {
   running: { exitCode: 0, stdout: "ActiveState=active\nResult=success\n", stderr: "" },
   stopping: { exitCode: 0, stdout: "ActiveState=deactivating\nResult=success\n", stderr: "" },
   exited: { exitCode: 0, stdout: "ActiveState=failed\nResult=exit-code\n", stderr: "" },
+  killed: { exitCode: 0, stdout: "ActiveState=failed\nResult=oom-kill\n", stderr: "" },
   // systemd reports a unit it doesn't know as one that stopped.
   missing: { exitCode: 0, stdout: "ActiveState=inactive\nResult=success\n", stderr: "" },
   // A bus that took the connection and never answered.
@@ -791,6 +792,26 @@ describe("a local job whose unit systemd reports", () => {
         });
         expect(systemd.stops).toEqual([]);
       }).pipe(Effect.scoped),
+  );
+
+  it.effect("ends as killed once the kernel killed it for memory and all of its unit ended", () =>
+    Effect.gen(function* () {
+      const systemd = scriptedSystemd((elapsed) =>
+        elapsed < 10_000 ? shown.running : elapsed < 40_000 ? shown.stopping : shown.killed,
+      );
+
+      const job = yield* running(systemd);
+      // Its other processes get up to 30 s to stop, and until then nothing may take its place.
+      yield* later("35 seconds");
+      expect(job.pollUnsafe()).toBeUndefined();
+      yield* later("10 seconds");
+
+      expect((yield* Fiber.join(job)).result).toEqual({
+        _tag: "Died",
+        message: "the worker ran out of memory and was killed",
+        killed: true,
+      });
+    }).pipe(Effect.scoped),
   );
 
   it.effect("ends once systemd no longer knows its unit", () =>
