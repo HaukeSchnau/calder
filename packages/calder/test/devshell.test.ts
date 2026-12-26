@@ -33,6 +33,18 @@ const [a, b] = [
   "c59305bab2065cfecc4944690d9eedbb56f3a9fa",
 ];
 
+/** Puts shell scripts before the programs of their names until the test ends. */
+const programs = (dir: string, scripts: Readonly<Record<string, string>>) => {
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+
+  for (const [name, script] of Object.entries(scripts))
+    writeFileSync(join(bin, name), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  onTestFinished(() => void (process.env.PATH = path));
+};
+
 describe("a task's dev shell", () => {
   it.live.skipIf(spawnSync("nix", ["--version"]).status !== 0)(
     "is the plan's derivation with bash from the flake's own nixpkgs, or the flake where the store lacks it, rooted by a profile",
@@ -67,6 +79,7 @@ describe("a task's dev shell", () => {
         // Stands in for the derivation in the store.
         const drv = join(workspace, "0000-nix-shell.drv");
         writeFileSync(drv, "");
+        programs(workspace, { "nix-store": `[ "$1 $2" = "--check-validity ${drv}" ]` });
 
         const job = {
           run: { flake: "git+file:///mirror?rev=abc", revision: "abc", system: "x86_64-linux" },
@@ -117,36 +130,36 @@ describe("a task's dev shell", () => {
       }).pipe(Effect.provide(processes)),
   );
 
-  it.live(
-    "is the flake's once Nix collected the derivation while the shell's bash was looked up",
-    () =>
-      Effect.gen(function* () {
-        const workspace = mkdtempSync(join(tmpdir(), "calder-devshell-"));
-        const drv = join(workspace, "0000-nix-shell.drv");
-        writeFileSync(drv, "");
-        writeFileSync(
-          join(workspace, "flake.lock"),
-          JSON.stringify({
-            version: 7,
-            root: "root",
-            nodes: { root: { inputs: { nixpkgs: "nixpkgs" } }, nixpkgs: { locked: github(a) } },
-          }),
-        );
+  it.live.each([
+    ["Nix collected the derivation while the shell's bash was looked up", true],
+    ["the store holds the derivation's file without knowing it", false],
+  ] as const)("is the flake's once %s", ([, collected]) =>
+    Effect.gen(function* () {
+      const workspace = mkdtempSync(join(tmpdir(), "calder-devshell-"));
+      const drv = join(workspace, "0000-nix-shell.drv");
+      writeFileSync(drv, "");
+      writeFileSync(
+        join(workspace, "flake.lock"),
+        JSON.stringify({
+          version: 7,
+          root: "root",
+          nodes: { root: { inputs: { nixpkgs: "nixpkgs" } }, nixpkgs: { locked: github(a) } },
+        }),
+      );
 
-        const bin = join(workspace, "bin");
-        mkdirSync(bin);
-        writeFileSync(join(bin, "nix"), `#!/bin/sh\nrm ${drv}\n`, { mode: 0o755 });
-        const path = process.env.PATH;
-        process.env.PATH = `${bin}:${path}`;
-        onTestFinished(() => void (process.env.PATH = path));
+      // Collected, its file is gone too. One that a stopped job left behind stays.
+      programs(workspace, {
+        nix: collected ? `rm ${drv}` : "",
+        "nix-store": collected ? `[ -e ${drv} ]` : "exit 1",
+      });
 
-        const job = {
-          run: { flake: "git+file:///mirror?rev=abc", revision: "abc", system: "aarch64-darwin" },
-          shells: { "devShells.aarch64-darwin.ci": drv },
-        } as unknown as Extract<JobSpec, { _tag: "Step" }>;
+      const job = {
+        run: { flake: "git+file:///mirror?rev=abc", revision: "abc", system: "aarch64-darwin" },
+        shells: { "devShells.aarch64-darwin.ci": drv },
+      } as unknown as Extract<JobSpec, { _tag: "Step" }>;
 
-        const command = yield* inShell(job, workspace, shell, ["true"], join(workspace, "profile"));
-        expect(command[2]).toBe("git+file:///mirror?rev=abc#devShells.aarch64-darwin.ci");
-      }).pipe(Effect.provide(processes)),
+      const command = yield* inShell(job, workspace, shell, ["true"], join(workspace, "profile"));
+      expect(command[2]).toBe("git+file:///mirror?rev=abc#devShells.aarch64-darwin.ci");
+    }).pipe(Effect.provide(processes)),
   );
 });
