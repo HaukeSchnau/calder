@@ -59,7 +59,7 @@ export const held = (dir: string) =>
 /**
  * Keeps derivations from Nix's garbage collector while `dir` holds their indirect roots. `nix build
  * --out-link` of a bare `.drv` path registers one to the derivation itself without building it. The host's
- * Nix daemon must see `dir` at the same path, or it drops the roots as stale (Steps `shellRoots`).
+ * Nix daemon must see `dir` at the same path, or it drops the roots as stale (Steps `jobRoots`).
  *
  * Nix fetches a derivation that is gone from the binary caches, where an agent's build publishes its own
  * (WorkerServer `cacheDerivation`). `substitute: false` skips them, for derivations an evaluation has just

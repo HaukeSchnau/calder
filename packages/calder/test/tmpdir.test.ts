@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { freshTmp, shellRoots } from "#/worker/Steps.ts";
+import { freshTmp, jobRoots } from "#/worker/Steps.ts";
 
 describe("freshTmp", () => {
   const root = mkdtempSync(join(tmpdir(), "calder-tmp-"));
@@ -44,7 +44,7 @@ describe("a job's shell roots", () => {
 
         const dir = yield* Effect.scoped(
           Effect.gen(function* () {
-            const dir = yield* shellRoots(join(project, "slot-1"));
+            const dir = yield* jobRoots(join(project, "slot-1"));
             expect(dirname(dir)).toBe(shells);
             expect(readdirSync(shells).toSorted()).toEqual([basename(dir), "slot-10-busy"]);
 
