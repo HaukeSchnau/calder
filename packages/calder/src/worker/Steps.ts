@@ -1674,6 +1674,9 @@ const rooted = (path: string, root: string) => [
   ...only([path]),
 ];
 
+/** Whether `path` is a derivation this host has, which realising it (`rooted`) would build. */
+const wouldBuild = (path: string) => path.endsWith(".drv") && existsSync(path);
+
 /** What the log says of a path that is here but has no root. */
 const unkept = (path: string, r: { readonly stderr: string; readonly exitCode: number }) =>
   `could not keep ${path} from the garbage collector while the step runs: ${reasonOf(r)}`;
@@ -1692,11 +1695,8 @@ const fetchInputs = (self: Job["Service"], values: Record<string, unknown>, root
       Effect.gen(function* () {
         const match = typeof value === "string" ? storePath.exec(value) : null;
 
-        if (match === null) return;
+        if (match === null || wouldBuild(value as string)) return;
         const path = value as string;
-
-        // Realising a derivation would build it.
-        if (path.endsWith(".drv") && existsSync(path)) return;
         const root = join(roots, `input-${i}`);
         const kept = yield* Exec.exec(rooted(path, root));
 
@@ -1721,7 +1721,9 @@ const fetchInputs = (self: Job["Service"], values: Record<string, unknown>, root
         rmSync(dir, { recursive: true, force: true });
 
         if (added !== path) return yield* Effect.die(new Error(`${path} arrived as ${added}`));
-        yield* Exec.run(rooted(path, root));
+        const now = yield* Exec.exec(rooted(path, root));
+
+        if (now.exitCode !== 0) yield* self.log("calder", unkept(path, now));
       }),
     { discard: true },
   );
@@ -1757,7 +1759,7 @@ export const download = (self: Job["Service"], path: string, file: string) =>
  */
 export const fetchArtifacts = (self: Job["Service"], paths: ReadonlyArray<string>, roots: string) =>
   Effect.forEach(
-    paths.filter((path) => storePath.test(path)),
+    paths.filter((path) => storePath.test(path) && !wouldBuild(path)),
     (path, i) => {
       const here = existsSync(path);
 

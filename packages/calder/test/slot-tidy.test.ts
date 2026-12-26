@@ -134,6 +134,35 @@ const job = (
     return { result, logs, events };
   });
 
+// The runtime of this test lives in the store, so this host has it already, as tower had the bundle that a collection
+// deleted on 26 Dec while a browser test served it.
+const input = realpathSync(process.execPath).split("/").slice(0, 4).join("/");
+
+/** Shell scripts in place of Nix's programs, and a controller that sends an empty archive, until the test ends. */
+const programs = () => {
+  const bin = mkdtempSync(join(tmpdir(), "calder-tidy-bin-"));
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  vi.stubGlobal("fetch", () => Promise.resolve(new Response(new Uint8Array(10_240))));
+
+  // Which writes what it fetched, and which Node lacks.
+  if (!("Bun" in globalThis))
+    vi.stubGlobal("Bun", {
+      write: async (file: string, body: Response) =>
+        writeFileSync(file, new Uint8Array(await body.arrayBuffer())),
+    });
+  onTestFinished(() => {
+    process.env.PATH = path;
+    vi.unstubAllGlobals();
+  });
+
+  return {
+    bin,
+    program: (name: string, script: string) =>
+      writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${script}\n`, { mode: 0o755 }),
+  };
+};
+
 // Git and the jobs' processes take seconds on a loaded runner.
 describe("a slot between jobs", { timeout: 30_000 }, () => {
   it.live(
@@ -177,38 +206,17 @@ describe("a slot between jobs", { timeout: 30_000 }, () => {
     "on an agent keeps an input it %s from Nix's garbage collector until the job ends",
     ([, here]) =>
       Effect.gen(function* () {
-        // The runtime of this test lives in the store, so this host has it already, as tower had the bundle that a
-        // collection deleted on 26 Dec while a browser test served it.
-        const input = realpathSync(process.execPath).split("/").slice(0, 4).join("/");
-        const bin = mkdtempSync(join(tmpdir(), "calder-tidy-bin-"));
+        const { bin, program } = programs();
         const added = join(bin, "added");
 
         if (here) writeFileSync(added, "");
-
-        const program = (name: string, script: string) =>
-          writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${script}\n`, { mode: 0o755 });
-
         // Roots as Nix does, by a link from the root's place, once the store has the path.
         program(
           "nix-store",
           `[ "$1 $3" = "--add-root --realise" ] && [ -e ${added} ] && ln -s "$4" "$2"`,
         );
-        // Adds what the controller sent, here an empty archive.
+        // Adds what the controller sent.
         program("nix", `[ "$1 $2" = "store add" ] && touch ${added} && echo ${input}`);
-        const path = process.env.PATH;
-        process.env.PATH = `${bin}:${path}`;
-        vi.stubGlobal("fetch", () => Promise.resolve(new Response(new Uint8Array(10_240))));
-
-        // Which writes what it fetched, and which Node lacks.
-        if (!("Bun" in globalThis))
-          vi.stubGlobal("Bun", {
-            write: async (file: string, body: Response) =>
-              writeFileSync(file, new Uint8Array(await body.arrayBuffer())),
-          });
-        onTestFinished(() => {
-          process.env.PATH = path;
-          vi.unstubAllGlobals();
-        });
 
         const slots = mkdtempSync(join(tmpdir(), "calder-tidy-slot-"));
         const shells = join(slots, ".shells");
@@ -230,29 +238,30 @@ describe("a slot between jobs", { timeout: 30_000 }, () => {
       }),
   );
 
-  it.live("on an agent runs with an input it has though Nix can't keep it, and says so", () =>
-    Effect.gen(function* () {
-      const input = realpathSync(process.execPath).split("/").slice(0, 4).join("/");
-      const bin = mkdtempSync(join(tmpdir(), "calder-tidy-bin-"));
-      writeFileSync(
-        join(bin, "nix-store"),
-        `#!/usr/bin/env bash\n[ "$1" = --check-validity ] || { echo "error: No space left on device" >&2; exit 1; }\n`,
-        { mode: 0o755 },
-      );
-      const path = process.env.PATH;
-      process.env.PATH = `${bin}:${path}`;
-      onTestFinished(() => void (process.env.PATH = path));
-      const slot = join(mkdtempSync(join(tmpdir(), "calder-tidy-slot-")), "slot-0");
+  it.live.each([
+    ["had already", 0],
+    ["got from the controller", 1],
+  ] as const)(
+    "on an agent runs with an input it %s though Nix can't keep it, and says so",
+    ([, valid]) =>
+      Effect.gen(function* () {
+        const { program } = programs();
+        program(
+          "nix-store",
+          `[ "$1" = --check-validity ] && exit ${valid}; echo "error: No space left on device" >&2; exit 1`,
+        );
+        program("nix", `[ "$1 $2" = "store add" ] && echo ${input}`);
+        const slot = join(mkdtempSync(join(tmpdir(), "calder-tidy-slot-")), "slot-0");
 
-      const { result, logs } = yield* job(repository(), slot, "true", false, true, undefined, {
-        "build.app": input,
-      });
+        const { result, logs } = yield* job(repository(), slot, "true", false, true, undefined, {
+          "build.app": input,
+        });
 
-      expect(result._tag).toBe("Passed");
-      expect(logs).toContain(
-        `could not keep ${input} from the garbage collector while the step runs: error: No space left on device`,
-      );
-    }),
+        expect(result._tag, logs.join("\n")).toBe("Passed");
+        expect(logs).toContain(
+          `could not keep ${input} from the garbage collector while the step runs: error: No space left on device`,
+        );
+      }),
   );
 
   it.live("on an agent is set up again once the dev shell the agent enters changed", () =>
