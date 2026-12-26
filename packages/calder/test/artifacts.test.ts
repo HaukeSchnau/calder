@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Sink from "effect/Sink";
@@ -20,7 +21,13 @@ const held = realpathSync(process.execPath).split("/").slice(0, 4).join("/");
  * CALDER_BUNDLE, where `nix-store --realise` gets a path back from the binary cache, fails as Nix does when
  * no substituter has it, or never ends. Returns the commands it ran and what its log said.
  */
-const fetched = (paths: ReadonlyArray<string>, fetch: "substitutes" | "fails" | "stalls") =>
+const fetched = (
+  paths: ReadonlyArray<string>,
+  fetch: "substitutes" | "fails" | "stalls",
+  // A slow one goes on past the 5 minutes that ended t3code's release on 25 Dec.
+  waits: Duration.Input = "29 minutes",
+  ends: Duration.Input = "1 minute",
+) =>
   Effect.gen(function* () {
     const ran: Array<ReadonlyArray<string>> = [];
     const logged: Array<string> = [];
@@ -65,11 +72,10 @@ const fetched = (paths: ReadonlyArray<string>, fetch: "substitutes" | "fails" | 
       ),
     );
 
-    // A slow one goes on past the 5 minutes that ended t3code's release on 25 Dec.
-    yield* TestClock.adjust("29 minutes");
+    yield* TestClock.adjust(waits);
 
     if (fetch === "stalls") expect(fiber.pollUnsafe()).toBeUndefined();
-    yield* TestClock.adjust("1 minute");
+    yield* TestClock.adjust(ends);
     yield* Fiber.join(fiber);
 
     return { ran, logged };
@@ -95,6 +101,15 @@ describe("a task's artifacts on the controller's host", () => {
       const { logged } = yield* fetched([bundle], "fails");
       expect(logged).toEqual([
         `${bundle} isn't in this store, and fetching it from the binary cache failed; a rerun of the run builds it again: error: path '${bundle}' is required, but there is no substituter that can build it`,
+      ]);
+    }),
+  );
+
+  it.effect("wait only a minute for the root of one that is here", () =>
+    Effect.gen(function* () {
+      const { logged } = yield* fetched([held], "stalls", "59 seconds", "1 second");
+      expect(logged).toEqual([
+        `could not keep ${held} from the garbage collector while the step runs: timed out after 1 minute`,
       ]);
     }),
   );

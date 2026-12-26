@@ -1762,12 +1762,14 @@ export const fetchArtifacts = (self: Job["Service"], paths: ReadonlyArray<string
     paths.filter((path) => storePath.test(path) && !wouldBuild(path)),
     (path, i) => {
       const here = existsSync(path);
+      // One that is here needs only its root, which a deploy that holds its lease doesn't wait long for.
+      const within = here ? "1 minute" : fetchWithin;
 
       return Exec.exec(rooted(path, join(roots, `artifact-${i}`))).pipe(
         Effect.timeoutOrElse({
-          duration: fetchWithin,
+          duration: within,
           orElse: () =>
-            Effect.succeed({ stdout: "", stderr: `timed out after ${fetchWithin}`, exitCode: -1 }),
+            Effect.succeed({ stdout: "", stderr: `timed out after ${within}`, exitCode: -1 }),
         }),
         Effect.flatMap((r) => {
           if (here) return r.exitCode === 0 ? Effect.void : self.log("calder", unkept(path, r));

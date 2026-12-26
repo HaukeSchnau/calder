@@ -14,7 +14,6 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -134,9 +133,8 @@ const job = (
     return { result, logs, events };
   });
 
-// The runtime of this test lives in the store, so this host has it already, as tower had the bundle that a collection
-// deleted on 26 Dec while a browser test served it.
-const input = realpathSync(process.execPath).split("/").slice(0, 4).join("/");
+// As tower had the bundle that a collection deleted on 26 Dec while a browser test served it.
+const input = "/nix/store/0pnbk1rns4wk6azih0kcz7136aid5x6f-bundle";
 
 /** Shell scripts in place of Nix's programs, and a controller that sends an empty archive, until the test ends. */
 const programs = () => {
