@@ -96,7 +96,7 @@ const controller = (port: number) =>
               : Effect.die("unauthorized"),
         } as unknown as Jobs["Service"]),
         Layer.succeed(Mirror)({
-          byUrl: () => ({}),
+          inputs: () => Effect.succeed({}),
           path: () => join(root, "app.git"),
         } as unknown as Mirror["Service"]),
         Layer.succeed(Config)({ stateDir: root } as unknown as Config["Service"]),

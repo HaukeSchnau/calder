@@ -103,17 +103,28 @@ describe("evaluating a run's builds with an evaluator agent connected", () => {
 
   it.live("goes to an agent's forks' sandbox for a fork's pull request", () =>
     Effect.gen(function* () {
+      let sent: Extract<Job, { _tag: "Step" }> | undefined;
+
       const { evaluations, jobs, pools } = yield* drive({
         steps: [deferred("srv-1")],
         event: { ...pullRequest, fork: true },
         evaluator: true,
         valid: () => true,
-        result: (_step, job) => (job.evaluate === undefined ? undefined : evaluated),
+        result: (_step, job) => {
+          if (job.evaluate === undefined) return undefined;
+          sent = job;
+
+          return evaluated;
+        },
       });
 
       expect(evaluations).toEqual(["srv-1 evaluates"]);
       expect(jobs).toEqual(["srv-1 evaluates", "srv-1"]);
       expect(pools.get("srv-1")).toBe("fork");
+      // The default branch's flake.lock says which other repositories it reads, not the fork's.
+      expect(Object.values(sent?.run.mirrors ?? {})).toEqual([
+        "http://calder.test/git/trusted.git",
+      ]);
     }),
   );
 

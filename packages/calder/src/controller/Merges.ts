@@ -346,37 +346,46 @@ export const layer = Layer.effect(Merges)(
         | { readonly _tag: "Generate"; readonly attr: string }
         | { readonly _tag: "Regenerate"; readonly regenerated: Regenerated },
     ) =>
-      Effect.map(
-        runs.local(
-          {
-            project,
-            expected: 0,
-            run: 0,
-            label: `${project}'s merge of ${base}`,
-          },
-          jobs.run(
-            {
-              ...job,
-              run: {
-                id: `${project}-merge`,
-                project,
-                number: 0,
-                revision: sha,
-                branch: base,
-                trust: "pr",
-                event: { _tag: "Check", ref: `calder/merge/${base}`, base },
-                flake: mirror.flake(project, sha),
-                mirror: mirror.path(project),
-                mirrors: mirror.byUrl(),
-                pipelineDir: "",
-                system: config.system,
-              },
-            },
-            // A job that hangs, such as on a download, ends rather than holding its base's merges.
-            { pool: "pr", onEvent: () => Effect.void, timeout: 20 * 60_000 },
-          ),
+      Effect.flatMap(
+        // Of both sides it merges, since its own flake.lock may be the file whose conflict the job settles.
+        Effect.zipWith(
+          mirror.inputs(project, `${sha}^1`),
+          mirror.inputs(project, `${sha}^2`),
+          (ours, theirs) => ({ ...ours, ...theirs }),
         ),
-        ({ result }) => result,
+        (mirrors) =>
+          Effect.map(
+            runs.local(
+              {
+                project,
+                expected: 0,
+                run: 0,
+                label: `${project}'s merge of ${base}`,
+              },
+              jobs.run(
+                {
+                  ...job,
+                  run: {
+                    id: `${project}-merge`,
+                    project,
+                    number: 0,
+                    revision: sha,
+                    branch: base,
+                    trust: "pr",
+                    event: { _tag: "Check", ref: `calder/merge/${base}`, base },
+                    flake: mirror.flake(project, sha),
+                    mirror: mirror.path(project),
+                    mirrors,
+                    pipelineDir: "",
+                    system: config.system,
+                  },
+                },
+                // A job that hangs, such as on a download, ends rather than holding its base's merges.
+                { pool: "pr", onEvent: () => Effect.void, timeout: 20 * 60_000 },
+              ),
+            ),
+            ({ result }) => result,
+          ),
       );
 
     /** Builds a `generated` output of a merge and roots the store path it reports, which evaluates nothing. */

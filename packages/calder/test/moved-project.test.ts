@@ -235,7 +235,7 @@ describe("a project whose repository changes", () => {
 
           return {
             main: git("--git-dir", mirror.path("app"), "rev-parse", "refs/heads/main"),
-            urls: Object.entries(mirror.byUrl())
+            urls: Object.entries(yield* mirror.inputs("app", "HEAD"))
               .filter(([, path]) => path === mirror.path("app"))
               .map(([url]) => url),
           };

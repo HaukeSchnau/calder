@@ -100,7 +100,7 @@ memoryLimits
     "/dev/shm:mode=1777"
   ]
   ++ state.service.TemporaryFileSystem;
-  BindReadOnlyPaths = own;
+  BindReadOnlyPaths = [ own ] ++ state.service.BindReadOnlyPaths;
   inherit (state.service) BindPaths;
 }
 // pkgs.lib.optionalAttrs sandboxed {

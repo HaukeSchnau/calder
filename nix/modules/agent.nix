@@ -97,7 +97,7 @@ let
     import ./project-state.nix {
       inherit pkgs pool;
       projectFile = "${jobsRuntime}/%i/project";
-      projects = "${jobsState}/projects";
+      state = jobsState;
       links = "/run/calder-jobs-projects";
       home = "${jobsState}/home/${pool}";
       workspaces = "${jobsState}/workspaces/${pool}";

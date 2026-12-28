@@ -113,6 +113,10 @@ lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
               touch /var/lib/calder/home/x 2>/dev/null && echo "wrote beside the home"
               echo "links" $(ls /run/calder-projects 2>&1)
               echo "shared memory" $(ls /dev/shm) $(${pkgs.util-linux}/bin/ipcs -m | grep -c 0x)
+              echo "state" $(ls /var/lib/calder)
+              echo "mirrors" $(ls /var/lib/calder/mirrors) "revs" $(ls /var/lib/calder/revs)
+              cat /var/lib/calder/{mirrors/{app,lib,ebb}.git,revs/{app,ebb}}/content
+              touch /var/lib/calder/mirrors/app.git/x 2>/dev/null && echo "wrote into the mirror"
               ${pkgs.iproute2}/bin/ip -o link show up | sed 's/^/up /'
               ${pkgs.iproute2}/bin/ip route get 1.1.1.1 || echo "no route to 1.1.1.1"
               ${pkgs.iproute2}/bin/ip route get 2606:4700::1111 || echo "no route to 2606:4700::1111"
@@ -159,6 +163,12 @@ lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
       machine.wait_for_unit("multi-user.target")
       # What the controller writes before it starts a job's unit (Jobs.ts).
       machine.succeed("install -d -m 0750 -o calder -g calder-workers /run/calder /run/calder/jobs")
+      for source in ["mirrors/app.git", "mirrors/lib.git", "mirrors/ebb.git", "revs/app", "revs/ebb"]:
+          machine.succeed(f"install -d -m 2750 -o calder -g calder-workers /var/lib/calder/{source}")
+          machine.succeed(f"echo {source} is here > /var/lib/calder/{source}/content")
+      # The project app, whose flake names lib, which was never mirrored under the name gone, and ebb.
+      machine.succeed("printf 'app.git\nlib.git\ngone.git\n' > /run/calder/jobs/own.mirrors")
+      machine.succeed("echo ebb.git > /run/calder/jobs/other.mirrors")
       for job in ["own", "other"]:
           machine.succeed(f"echo token-{job} > /run/calder/jobs/{job}.token")
           machine.succeed(f"echo -n {'ebb' if job == 'other' else 'app'} > /run/calder/jobs/{job}.project")
@@ -175,20 +185,42 @@ lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
       assert "workspaces jobs\n" in probe, "the job's workspaces aren't its project's"
       assert "homes pr all pr\n" in probe, "the job sees other pools' homes or workspaces"
       assert "projects\n" in probe and "through" not in probe, "the job sees the projects' state"
-      assert "wrote beside" not in probe, "the job may write beside its home"
+      assert "wrote" not in probe, "the job may write beside its home or into a mirror"
+      assert "state home mirrors revs workspaces\n" in probe, "the job sees more of the controller's state"
+      assert "mirrors app.git lib.git revs app\n" in probe, "the job doesn't see its flake's mirrors alone"
+      for source in ["mirrors/app.git", "mirrors/lib.git", "revs/app"]:
+          assert f"{source} is here" in probe, f"the job doesn't read {source}"
+      assert "ebb.git is here" not in probe and "revs/ebb is here" not in probe, "the job reads another project's code"
       assert "links" in probe and "links other" not in probe, "the job sees which projects' jobs run"
       assert "shared memory left 1\n" in probe, "the job sees another job's shared memory"
+      # The other job still runs: its mounts stay, and what the ended one showed is where it was.
+      machine.succeed("mountpoint /run/calder-projects/other/mirrors/ebb.git")
+      # Systemd stops a job's state a moment after the job.
+      machine.wait_until_succeeds("test ! -e /run/calder-projects/own", timeout=10)
+      machine.succeed("systemctl stop calder-job-pr@other.service")
+      machine.wait_until_succeeds("test ! -e /run/calder-projects/other", timeout=10)
+      machine.fail("grep -q calder-projects /proc/self/mounts")
+      for source in ["mirrors/app.git", "mirrors/lib.git", "mirrors/ebb.git", "revs/app", "revs/ebb"]:
+          machine.succeed(f"grep -q 'is here' /var/lib/calder/{source}/content")
       for directory in ["home", "workspaces"]:
           machine.succeed(f"grep -qx own {state}/app/{directory}/jobs", f"grep -qx other {state}/ebb/{directory}/jobs")
           machine.fail(f"grep -q other {state}/app/{directory}/jobs")
-      machine.succeed("test ! -e /run/calder-projects/own")
 
       # The project's next job finds what the last one left. One whose controller names no project gets the
       # pool's, and one with a name that leads elsewhere doesn't start.
       machine.succeed("echo -n app > /run/calder/jobs/next.project", "touch /run/calder/jobs/{next,old,bad}.token")
       machine.succeed("echo -n ../ebb > /run/calder/jobs/bad.project")
-      for job in ["next", "old", "bad"]:
+      # One whose list names something else than a mirror doesn't start either, and leaves nothing mounted.
+      machine.succeed("echo -n app > /run/calder/jobs/lists.project", "touch /run/calder/jobs/lists.token")
+      machine.succeed("printf 'app.git\n../revs\n' > /run/calder/jobs/lists.mirrors")
+      # A project's name may begin with a dot.
+      machine.succeed("install -d /var/lib/calder/mirrors/.github.git", "touch /run/calder/jobs/dot.token")
+      machine.succeed("echo -n .github > /run/calder/jobs/dot.project", "echo .github.git > /run/calder/jobs/dot.mirrors")
+      for job in ["next", "old", "bad", "lists", "dot"]:
           machine.execute(f"systemctl start --wait calder-job-pr@{job}.service")
+      machine.wait_until_succeeds("test -z \"$(ls /run/calder-projects)\"", timeout=10)
+      machine.fail("grep -q calder-projects /proc/self/mounts")
+      machine.fail("grep -qx lists /var/lib/calder/projects/pr/app/home/jobs")
       machine.succeed(f"test $(grep -cxE 'own|next' {state}/app/home/jobs) = 2")
       machine.succeed("grep -qx old /var/lib/calder/home/pr/jobs")
       machine.fail("grep -rqx bad /var/lib/calder")

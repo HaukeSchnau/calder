@@ -1215,7 +1215,7 @@ export const simulate = (scenario: Scenario) =>
           contains: () => Effect.succeed(true),
           pipelineDir: () => Effect.succeed("/calder"),
           flake: () => "git+file:///mirror",
-          byUrl: () => ({}),
+          inputs: () => Effect.succeed({}),
           train: unused,
           merge: unused,
           conflicts: unused,
