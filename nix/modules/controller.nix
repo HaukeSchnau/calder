@@ -77,11 +77,15 @@ let
       ui = cfg.package.ui;
       workerCommand = [ (lib.getExe cfg.package) ];
       system = pkgs.stdenv.hostPlatform.system;
-      gitea = {
-        inherit (cfg.gitea) url;
-        tokenFile = "${credentials}/gitea-token";
-        webhookSecretFile = "${credentials}/webhook-secret";
-      };
+      gitea =
+        if cfg.gitea == null then
+          null
+        else
+          {
+            inherit (cfg.gitea) url;
+            tokenFile = "${credentials}/gitea-token";
+            webhookSecretFile = "${credentials}/webhook-secret";
+          };
       tangled =
         if cfg.tangled == null then
           null
@@ -342,19 +346,27 @@ in
       };
     };
 
-    gitea = {
-      url = lib.mkOption {
-        type = lib.types.str;
-        description = "The Gitea instance whose repositories Calder runs.";
-      };
-      tokenFile = lib.mkOption {
-        type = lib.types.str;
-        description = "File with the token of Calder's Gitea user.";
-      };
-      webhookSecretFile = lib.mkOption {
-        type = lib.types.str;
-        description = "File with the HMAC secret of Gitea's system webhook.";
-      };
+    gitea = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.submodule {
+          options = {
+            url = lib.mkOption {
+              type = lib.types.str;
+              description = "The Gitea instance whose repositories Calder runs.";
+            };
+            tokenFile = lib.mkOption {
+              type = lib.types.str;
+              description = "File with the token of Calder's Gitea user.";
+            };
+            webhookSecretFile = lib.mkOption {
+              type = lib.types.str;
+              description = "File with the HMAC secret of Gitea's system webhook.";
+            };
+          };
+        }
+      );
+      default = null;
+      description = "The Gitea that Calder serves. Null for none; Calder then needs `tangled`.";
     };
 
     tangled = lib.mkOption {
@@ -649,6 +661,10 @@ in
       }) projectSecrets
       ++ [
         {
+          assertion = cfg.gitea != null || cfg.tangled != null;
+          message = "services.calder.controller needs a forge: gitea, tangled or both";
+        }
+        {
           # Otherwise a task without a recorded peak reserves nothing, and many start at once.
           assertion = cfg.headroom == null || cfg.jobMemory != null;
           message = "services.calder.controller.headroom needs jobMemory, which sizes a task without a recorded peak";
@@ -731,9 +747,11 @@ in
           # Running actions finish what they started; give them time on restart.
           TimeoutStopSec = 120;
           LoadCredential = [
+            "promotion-token:${cfg.promotionTokenFile}"
+          ]
+          ++ lib.optionals (cfg.gitea != null) [
             "gitea-token:${cfg.gitea.tokenFile}"
             "webhook-secret:${cfg.gitea.webhookSecretFile}"
-            "promotion-token:${cfg.promotionTokenFile}"
           ]
           ++ lib.optionals (cfg.operator.tokenFile != null) [ "operator-token:${cfg.operator.tokenFile}" ]
           ++ lib.optionals (cfg.agentKeyFile != null) [ "agent-key:${cfg.agentKeyFile}" ]

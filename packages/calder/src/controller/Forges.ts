@@ -7,7 +7,7 @@ import * as Tangled from "./tangled/Forge.ts";
 import * as Knot from "./tangled/Knot.ts";
 
 // Both forges behind the ports while repositories move from one to the other. A controller without a knot has
-// Gitea's alone.
+// Gitea's alone, and one without a Gitea the knot's.
 
 const bothHosting = Layer.effect(Hosting)(
   Effect.gen(function* () {
@@ -57,13 +57,17 @@ const bothPulls = Layer.effect(Pulls)(
 );
 
 export const hosting = Layer.unwrap(
-  Effect.map(Config, ({ tangled }) =>
-    tangled === null ? Gitea.hosting : bothHosting.pipe(Layer.provide(Knot.layer)),
+  Effect.map(Config, ({ gitea, tangled }) =>
+    tangled === null
+      ? Gitea.hosting
+      : (gitea === null ? Tangled.hosting : bothHosting).pipe(Layer.provide(Knot.layer)),
   ),
 );
 
 export const pulls = Layer.unwrap(
-  Effect.map(Config, ({ tangled }) =>
-    tangled === null ? Gitea.pulls : bothPulls.pipe(Layer.provide(Knot.layer)),
+  Effect.map(Config, ({ gitea, tangled }) =>
+    tangled === null
+      ? Gitea.pulls
+      : (gitea === null ? Tangled.pulls : bothPulls).pipe(Layer.provide(Knot.layer)),
   ),
 );

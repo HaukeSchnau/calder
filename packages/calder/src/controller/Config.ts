@@ -71,11 +71,14 @@ export const ConfigSchema = Schema.Struct({
   /** argv that starts a worker in process mode, before the job id. */
   workerCommand: Schema.Array(Schema.String),
   system: Schema.String,
-  gitea: Schema.Struct({
-    url: Schema.String,
-    tokenFile: Schema.String,
-    webhookSecretFile: Schema.String,
-  }),
+  /** Null without one: then every project is on the knot, and what Calder enrolled from Gitea is none any more. */
+  gitea: Schema.NullOr(
+    Schema.Struct({
+      url: Schema.String,
+      tokenFile: Schema.String,
+      webhookSecretFile: Schema.String,
+    }),
+  ),
   /** The Tangled knot whose repositories Calder runs beside Gitea's. Null without one. */
   tangled: Schema.NullOr(
     Schema.Struct({
@@ -270,8 +273,8 @@ export const fromFile = (path: string) =>
 
       return {
         ...config,
-        giteaToken: readSecret(config.gitea.tokenFile),
-        webhookSecret: readSecret(config.gitea.webhookSecretFile),
+        giteaToken: config.gitea === null ? "" : readSecret(config.gitea.tokenFile),
+        webhookSecret: config.gitea === null ? "" : readSecret(config.gitea.webhookSecretFile),
         promotionToken: readSecret(config.promotion.tokenFile),
         operatorToken: config.operator === null ? null : readSecret(config.operator.tokenFile),
         placementKey:
