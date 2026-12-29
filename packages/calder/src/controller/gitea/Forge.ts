@@ -24,7 +24,9 @@ export const hosting = Layer.effect(Hosting)(
   Effect.gen(function* () {
     const gitea = yield* Gitea.Gitea;
     const config = yield* Config;
-    const base = config.gitea.url.replace(/\/$/, "");
+    // Forges.ts builds this only with a Gitea.
+    const url = config.gitea!.url;
+    const base = url.replace(/\/$/, "");
 
     const access = (repo: string) => ({
       url: `${base}/${repo}.git`,
@@ -83,7 +85,7 @@ export const hosting = Layer.effect(Hosting)(
           ],
         }),
       push: (repo) => Effect.succeed(access(repo)),
-      urls: (repo) => urls(config.gitea.url, repo),
+      urls: (repo) => urls(url, repo),
     };
   }),
 );

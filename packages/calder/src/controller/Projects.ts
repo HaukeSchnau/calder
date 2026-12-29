@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Config } from "./Config.ts";
-import { type Found, Hosting, type Repo } from "./Forge.ts";
+import { type Found, Hosting, isTangled, type Repo } from "./Forge.ts";
 import { Visibility } from "./Visibility.ts";
 
 export interface Project {
@@ -77,7 +77,10 @@ export const layer = Layer.effect(Projects)(
       default_branch: string;
     }>`select * from projects`.pipe(Effect.orDie);
 
-    for (const row of stored)
+    // Without a Gitea nothing answers for its repositories. Their rows and runs stay, for retention to prune.
+    const served = stored.filter((row) => config.gitea !== null || isTangled(row.repo));
+
+    for (const row of served)
       add({
         name: row.name,
         repo: row.repo,
@@ -294,7 +297,7 @@ export const layer = Layer.effect(Projects)(
       ),
     );
 
-    const enrolled = stored.flatMap((row) =>
+    const enrolled = served.flatMap((row) =>
       config.projects[row.name] === undefined ? [projects.get(row.name)!] : [],
     );
 

@@ -43,7 +43,7 @@ export const layer = Layer.unwrap(
     );
 
     const routes = Layer.mergeAll(
-      HttpRouter.add("POST", "/hooks/gitea", Webhook.handle),
+      config.gitea === null ? Layer.empty : HttpRouter.add("POST", "/hooks/gitea", Webhook.handle),
       HttpRouter.add("GET", "/health", HttpServerResponse.text("ok")),
       HttpRouter.add("GET", "/idle", Idle.handle),
       HttpRouter.add("GET", "/git/*", Remote.git),

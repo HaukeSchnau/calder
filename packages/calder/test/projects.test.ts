@@ -100,6 +100,31 @@ describe("Projects", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("serves no project of Gitea without one, and keeps its runs", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`insert into projects (name, repo, default_branch, created_at) values ('old', 'schnau/old', 'main', 0)`;
+      yield* insertRun("old-1", { at: 1 });
+      const repo = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+
+      const names = yield* Effect.gen(function* () {
+        return (yield* Projects.Projects).all().map((project) => project.name);
+      }).pipe(
+        Effect.provide(
+          Projects.layer.pipe(
+            Layer.provide([
+              gitea([]),
+              config({ gitea: null, projects: { ours: { repo, defaultBranch: "main" } } }),
+            ]),
+          ),
+        ),
+      );
+
+      expect(names).toEqual(["ours"]);
+      expect(yield* sql`select id from runs`).toHaveLength(1);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect(
     "keeps one project of a repository that enrolled before the configuration named it",
     () =>
