@@ -1,3 +1,4 @@
+import type { Domain } from "@calder-ci/api";
 import type { Calder } from "@calder-ci/core";
 import * as Effect from "effect/Effect";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -27,19 +28,25 @@ const urls = (lines: string) => [
   ),
 ];
 
-/** The remote whose URL ends in one of the controller's repositories (`owner/name`), and that repository. */
-export const target = (remotes: ReadonlyArray<string>, repos: ReadonlyArray<string>) => {
+/** The remote whose URL ends in one of the projects' repositories, by `repo` or `address`, and its `repo`. */
+export const target = (
+  remotes: ReadonlyArray<string>,
+  projects: ReadonlyArray<Pick<Domain.Project, "repo" | "address">>,
+) => {
   for (const remote of remotes) {
     const path = remote
       .replace(/\.git$/, "")
       .replace(/\/$/, "")
       .toLowerCase();
 
-    const repo = repos.find(
-      (r) => path.endsWith(`/${r.toLowerCase()}`) || path.endsWith(`:${r.toLowerCase()}`),
+    const ends = (name: string) =>
+      path.endsWith(`/${name.toLowerCase()}`) || path.endsWith(`:${name.toLowerCase()}`);
+
+    const project = projects.find(
+      ({ repo, address }) => ends(repo) || (address !== undefined && ends(address)),
     );
 
-    if (repo !== undefined) return { remote, repo };
+    if (project !== undefined) return { remote, repo: project.repo };
   }
 
   return undefined;
@@ -197,10 +204,7 @@ export const submit = (
     const copy = yield* workingCopy(dir, { snapshot: options.snapshot ?? true });
     const projects = (yield* client.overview()).projects;
 
-    const found = target(
-      copy.remotes,
-      projects.map((p) => p.repo),
-    );
+    const found = target(copy.remotes, projects);
 
     if (found === undefined)
       return yield* Effect.fail(

@@ -1,3 +1,4 @@
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { Config } from "./Config.ts";
@@ -11,8 +12,9 @@ import * as Knot from "./tangled/Knot.ts";
 
 const bothHosting = Layer.effect(Hosting)(
   Effect.gen(function* () {
-    const gitea = yield* Hosting.pipe(Effect.provide(Gitea.hosting));
-    const tangled = yield* Hosting.pipe(Effect.provide(Tangled.hosting));
+    // Built, not provided, since the knot's looks up handles in the background for as long as this layer lives.
+    const gitea = Context.get(yield* Layer.build(Gitea.hosting), Hosting);
+    const tangled = Context.get(yield* Layer.build(Tangled.hosting), Hosting);
     const of = (repo: string) => (isTangled(repo) ? tangled : gitea);
 
     /** One forge that is down hides none of the other's repositories. */
@@ -33,6 +35,7 @@ const bothHosting = Layer.effect(Hosting)(
       carriesPipeline: (repo, ref) => of(repo).carriesPipeline(repo, ref),
       remote: (repo) => of(repo).remote(repo),
       push: (repo) => of(repo).push(repo),
+      address: (repo) => of(repo).address(repo),
       urls: (repo) => of(repo).urls(repo),
     };
   }),

@@ -16,6 +16,9 @@ export const satori: TangledRepo = "did:plc:bbfob23g4aqt7fujg3ns2pd3";
 /** The organization that owns Satori. */
 export const org = "did:plc:ag65w6c6swluvb6vz6glno6s";
 
+/** What the organization is called in its DID document, which `make` answers for. */
+export const handle = "schnau.dev";
+
 /** A collaborator on Satori, who submitted pull request #1. */
 export const hauke = "did:plc:pess6j637ul5lal3i2lkeob2";
 export const stranger = "did:plc:strangerstrangerstranger";
@@ -156,6 +159,8 @@ export const make = () => {
    * `down` every one fails until a test clears it.
    */
   const failing = new Map<string, "busy" | "before" | "after" | "changed" | "down">();
+
+  const directory = { down: false };
 
   const find = (method: string, params: Answer["params"]) =>
     answers.find(
@@ -381,6 +386,8 @@ export const make = () => {
     wrote,
     comments,
     failing,
+    /** The directory of DIDs, which a test may take down. */
+    directory,
     logins: () => logins,
     /** The state of one of Satori's tickets. */
     state: (number: number) => written(collections.ticket, String(number)).value.state,
@@ -432,6 +439,14 @@ export const make = () => {
     client: Layer.succeed(HttpClient.HttpClient)(
       HttpClient.make((request, url) =>
         Effect.gen(function* () {
+          if (url.href === `https://plc.directory/${org}`)
+            return HttpClientResponse.fromWeb(
+              request,
+              directory.down
+                ? new Response(null, { status: 503 })
+                : Response.json({ id: org, alsoKnownAs: [`at://${handle}`] }),
+            );
+
           // The knot takes a connection for its key and says nothing.
           while (url.pathname === "/.well-known/did.json" && failing.has("did.json"))
             yield* Effect.sleep("5 millis");

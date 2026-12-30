@@ -127,6 +127,39 @@ describe("a repository Calder may make a project of", () => {
   });
 });
 
+describe("a repository's address", () => {
+  it.effect("is its owner's handle and its name, also after a rename", () => {
+    const knot = knots.make();
+
+    return Effect.gen(function* () {
+      const hosting = yield* Hosting;
+      yield* Effect.yieldNow;
+      expect(hosting.address(satori)).toBeUndefined();
+      yield* hosting.offered(satori);
+      expect(hosting.address(satori)).toBe("schnau.dev/Satori");
+
+      knot.settle(satori, { declaration: { owner: org, name: "Saturn" } });
+      yield* hosting.offered(satori);
+      expect(hosting.address(satori)).toBe("schnau.dev/Saturn");
+    }).pipe(Effect.provide(forge(knot)));
+  });
+
+  it.effect("holds nothing up while the owner's handle can't be had, and comes once it can", () => {
+    const knot = knots.make();
+    knot.directory.down = true;
+
+    return Effect.gen(function* () {
+      const hosting = yield* Hosting;
+      yield* hosting.offered(satori);
+      expect(hosting.address(satori)).toBeUndefined();
+
+      knot.directory.down = false;
+      yield* TestClock.adjust("5 minutes");
+      expect(hosting.address(satori)).toBe("schnau.dev/Satori");
+    }).pipe(Effect.provide(forge(knot)));
+  });
+});
+
 describe("a private repository", () => {
   const hidden = () => {
     const knot = knots.make();
@@ -488,6 +521,26 @@ describe("both forges", () => {
       ]);
     }).pipe(Effect.provide(both(knot, { tangled })));
   });
+
+  it.effect(
+    "know the address of either's repositories, also once a failed lookup is repeated",
+    () => {
+      const knot = knots.make();
+      knot.directory.down = true;
+
+      return Effect.gen(function* () {
+        const hosting = yield* Hosting;
+        yield* hosting.offered(satori);
+        yield* TestClock.adjust("1 minute");
+        expect(hosting.address("schnau/Satori")).toBe("schnau/Satori");
+        expect(hosting.address(satori)).toBeUndefined();
+
+        knot.directory.down = false;
+        yield* TestClock.adjust("5 minutes");
+        expect(hosting.address(satori)).toBe("schnau.dev/Satori");
+      }).pipe(Effect.provide(both(knot, { tangled })));
+    },
+  );
 
   it.effect("are Gitea alone without a knot in the configuration", () => {
     const knot = knots.make();

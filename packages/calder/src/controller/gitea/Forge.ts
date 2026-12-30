@@ -85,6 +85,7 @@ export const hosting = Layer.effect(Hosting)(
           ],
         }),
       push: (repo) => Effect.succeed(access(repo)),
+      address: (repo) => repo,
       urls: (repo) => urls(url, repo),
     };
   }),
