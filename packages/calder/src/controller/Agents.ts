@@ -1064,6 +1064,8 @@ export const make = (
   /** All waiters in turn, then the builds among them that found no build slot, which may run as jobs (`takesExtra`). */
   function* turns(at: number) {
     for (const waiter of inTurn(waiters, at)) yield { waiter, extra: false };
+
+    if (![...connections.values()].some((c) => c.extraBuildMemory !== null)) return;
     const builds = waiters.filter((w) => w.build !== null);
 
     for (const waiter of inTurn(builds, at)) yield { waiter, extra: true };
@@ -1423,13 +1425,24 @@ export const make = (
 
   /**
    * Whether the agent takes a build beyond `builds` now, at most as many again: as a job that needs
-   * `extraBuildMemory`, but never as its first whatever its host's memory, since `builds` go on anyway.
+   * `extraBuildMemory`, but never as its first whatever its host's memory, since `builds` go on anyway. None
+   * while a job waits for memory there: builds that keep coming would take what it waits for, and only the first
+   * waiting job keeps room, on one agent (`keep`).
    */
   const takesExtra = (c: Connection, drains: Drains) =>
     c.extraBuildMemory !== null &&
+    sampleOf(c) !== null &&
     building(c.name, true) < c.builds &&
     slotsLeft(c, false) > 0 &&
-    roomOn(c, drains) >= c.extraBuildMemory;
+    roomOn(c, drains) >= c.extraBuildMemory &&
+    !waiters.some(
+      (w) =>
+        w.build === null &&
+        w.host === null &&
+        !w.background &&
+        runsKind(c, w) &&
+        slotsLeft(c, w.evaluation) > 0,
+    );
 
   /**
    * How many evaluators at once the evaluation, which the agent takes now, gets room for there. One is what

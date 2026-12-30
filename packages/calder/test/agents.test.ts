@@ -4179,6 +4179,44 @@ describe("an agent that admits by its host's memory", () => {
       }),
     );
 
+    it.effect(
+      "don't pass a job that waits for memory there while another agent keeps the room",
+      () =>
+        Effect.gen(function* () {
+          const agents = Agents.make("key", 1);
+          const agent = yield* connect(agents, extra(12));
+          yield* connect(agents, { memory: 1 * GiB });
+          yield* builds(agents, "b1", "b2", "b3", "b4");
+          const push = { memory: 1 * GiB, rank: { project: "a", expected: 1, main: true, run: 1 } };
+
+          for (const id of ["push", "waits"])
+            yield* Effect.forkChild(agents.run({ id, token: id }, "aarch64-darwin", push));
+          yield* ticks;
+          yield* job(agents, "large", 9 * GiB);
+          yield* builds(agents, "b5", "b6");
+          yield* say(agents, 12);
+          yield* agents.exited(auth("builder"), "b3", 0);
+          yield* ticks;
+          expect(started(agent)).toEqual(["b1", "b2", "b3", "b4"]);
+          yield* say(agents, 12);
+          yield* agents.exited(auth("builder"), "b4", 0);
+          yield* ticks;
+          expect(started(agent)).toEqual(["b1", "b2", "b3", "b4", "large"]);
+        }),
+    );
+
+    it.effect(
+      "don't start while the host hasn't said its memory, though the agent has some of its own",
+      () =>
+        Effect.gen(function* () {
+          const agents = Agents.make("key", 1);
+          const { headroom: _, room: __, ...own } = extra(40);
+          const agent = yield* connect(agents, { ...own, memory: 40 * GiB });
+          yield* builds(agents, "b1", "b2", "b3");
+          expect(started(agent)).toEqual(["b1", "b2"]);
+        }),
+    );
+
     it.effect("keep their slot and memory through a restart and a reconnect", () =>
       Effect.gen(function* () {
         const before = Agents.make("key", 1);

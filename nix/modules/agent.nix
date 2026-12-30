@@ -301,7 +301,7 @@ in
       type = lib.types.nullOr lib.types.ints.positive;
       default = null;
       example = 6442450944;
-      description = "Runs up to twice `builds`: each build beyond them takes one of `slots` and holds this many bytes until it ends, as a job that needs them does (`--extra-build-memory`, which the agent gets as CALDER_EXTRA_BUILD_MEMORY, so an older Calder ignores it). Needs `memory` or `headroom`. Null runs none.";
+      description = "Runs up to twice `builds`: each build beyond them takes one of `slots` and holds this many bytes until it ends, as a job that needs them does (`--extra-build-memory`, which the agent gets as CALDER_EXTRA_BUILD_MEMORY, so an older Calder ignores it), but none while a job waits for memory there. Needs `headroom`. Null runs none.";
     };
     evaluationSlots = lib.mkOption {
       type = lib.types.ints.unsigned;
