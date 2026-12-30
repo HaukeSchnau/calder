@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 spec = importlib.util.spec_from_file_location(
@@ -188,7 +188,7 @@ class RetentionTests(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             self.assertEqual(self.cleanup(), [])
         self.assertIn(
-            f"Skipped {unusual}, unused for over a week: holds later-addition", output.getvalue()
+            f"Skipped {unusual}, unused for over a week: holds 'later-addition'", output.getvalue()
         )
         self.assertIn(
             f"Skipped {half}, unused for over a week: has no directory cache", output.getvalue()
@@ -200,12 +200,46 @@ class RetentionTests(unittest.TestCase):
     def test_an_unfinished_scan_keeps_the_last_number(self):
         self.metrics.write_text("calder_workspace_retention_skipped 7\n")
         self.slot(0)
-        with (
-            patch.object(retention, "BATCH_SECONDS", 0),
-            patch.object(retention, "resume_pending", return_value=[]),
-        ):
-            self.cleanup()
+        self.slot(1)
+        late = 0
+        look = retention.fault
+
+        def slow(*args):
+            nonlocal late
+            late += 2 * retention.BATCH_SECONDS
+            return look(*args)
+
+        clock = Mock(wraps=time)
+        clock.monotonic = lambda: time.monotonic() + late
+        with patch.object(retention, "time", clock), patch.object(retention, "fault", slow):
+            self.assertEqual(self.cleanup(), [])
+        self.assertEqual(late, 2 * retention.BATCH_SECONDS)
         self.assertEqual(self.skipped(), 7)
+
+    def test_an_odd_slot_does_not_stop_the_removal_of_the_others(self):
+        old = self.slot(0)
+        odd = self.slot(1)
+        (odd / "deps").symlink_to("/dev/null")
+        os.utime(odd, (OLD, OLD))
+        store = self.slot(2)
+        shutil.rmtree(store / ".pnpm-store")
+        (store / ".pnpm-store").symlink_to(self.state, target_is_directory=True)
+        os.utime(store, (OLD, OLD))
+        self.assertEqual(self.cleanup(), [old])
+        self.assertTrue(odd.exists() and store.exists())
+        self.assertEqual(self.skipped(), 2)
+
+    def test_snapshots_past_the_latest_two_stay_until_they_are_a_week_old(self):
+        recent = [self.snapshot(n, time.time() - n * 86400) for n in range(1, 5)]
+        old = self.snapshot(5)
+        self.assertEqual(self.cleanup(), [old])
+        self.assertTrue(all(path.exists() for path in recent))
+
+    def test_a_folder_that_can_not_be_removed_is_counted(self):
+        self.slot(0)
+        with patch.object(retention, "delete", return_value=False):
+            self.assertEqual(self.cleanup(), [])
+        self.assertEqual(self.skipped(), 1)
 
     def test_snapshots_keep_latest_two_and_recent_sets(self):
         old = self.snapshot(1, OLD - 10)

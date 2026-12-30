@@ -65,7 +65,8 @@ modification time, which the worker sets whenever a job opens a slot. It takes t
 without waiting and skips while workers are busy, so it tries every hour. A slot or snapshot over its
 age that holds anything Calder doesn't put there stays. The journal names it and why, and
 `retention.metricsFile` gets the number of them (`calder_workspace_retention_skipped`) as a Prometheus
-textfile.
+textfile. A run that fails or skips leaves the last number, so an alert on it should also watch the age of
+`calder_workspace_retention_scan_timestamp_seconds`.
 
 ## Agents follow the controller
 

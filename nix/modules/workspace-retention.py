@@ -74,7 +74,7 @@ def fault(path, key=None):
     # pnpm keeps its store beside the checkout, on the same subvolume, so that it can link from it.
     unexpected = entries - {"src", "cache", "deps", ".pnpm-store"}
     if unexpected:
-        return f"holds {', '.join(sorted(unexpected)[:3])}"
+        return f"holds {', '.join(ascii(name) for name in sorted(unexpected)[:3])}"
     for part in ("src", "cache", "src/.git"):
         if not directory(path / part):
             return f"has no directory {part}"
@@ -101,7 +101,11 @@ def scan(state, cutoff, deadline):
     def recognised(path, key=None):
         if time.monotonic() >= deadline:
             raise TimeoutError("scan unfinished")
-        why = fault(path, key)
+        try:
+            why = fault(path, key)
+        except OSError as error:
+            # A job can leave anything in its slot, such as a link as `deps`. It must not stop the others' removal.
+            why = f"can't be read: {error.strerror}"
         if why and path.stat(follow_symlinks=False).st_mtime < cutoff:
             skipped.append((path, why))
         return why is None
