@@ -624,12 +624,6 @@ export const Overview = Schema.Struct({
         waiting: Schema.Array(Schema.Struct({ what: Schema.String, bytes: Schema.Number })),
         /** How many of its slots jobs take, and of its evaluations' own. Older controllers send neither. */
         slots: Schema.optional(Schema.Struct({ taken: Schema.Number, of: Schema.Number })),
-        /** Its builds, and the bytes the next needs free, or 0; null without `--extra-builds`. */
-        builds: Schema.optional(
-          Schema.NullOr(
-            Schema.Struct({ taken: Schema.Number, of: Schema.Number, needs: Schema.Number }),
-          ),
-        ),
         evaluations: Schema.optional(
           Schema.NullOr(Schema.Struct({ taken: Schema.Number, of: Schema.Number })),
         ),

@@ -228,11 +228,6 @@ export const reservationLine = (r: NonNullable<Domain.Overview["reservations"]>[
     ...(typeof r.evaluations !== "object" || r.evaluations === null
       ? []
       : [`${r.evaluations.taken} of ${r.evaluations.of} evaluations, `]),
-    ...(typeof r.builds !== "object" || r.builds === null
-      ? []
-      : [
-          `${r.builds.taken} of ${r.builds.of} builds${r.builds.needs > 0 ? `, and the next needs ${gib(r.builds.needs)}` : ""}, `,
-        ]),
     `${memory}${next}, ${gib(total)} reserved`,
     ...(r.by.length === 0 ? [] : [` by ${list(r.by)}`]),
     ...(r.waiting.length === 0 ? [] : [`; keeps room for ${list(r.waiting)}`]),

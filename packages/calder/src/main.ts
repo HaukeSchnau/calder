@@ -207,12 +207,12 @@ const agent = Command.make(
       Flag.withFallbackConfig(Config.Int("CALDER_BUILDS")),
       Flag.withDefault(0),
     ),
-    extraBuilds: Flag.String("extra-builds").pipe(
+    extraBuildMemory: Flag.Int("extra-build-memory").pipe(
       Flag.withDescription(
-        "Builds to run beyond --builds: for each, the bytes the host needs free past --headroom and what its jobs keep, separated by commas (default $CALDER_EXTRA_BUILDS, else none)",
+        "Run up to twice --builds: each build beyond them takes one of --slots and holds this many bytes, as a job that needs them does (default $CALDER_EXTRA_BUILD_MEMORY)",
       ),
-      Flag.withFallbackConfig(Config.String("CALDER_EXTRA_BUILDS")),
-      Flag.withDefault(""),
+      Flag.withFallbackConfig(Config.Int("CALDER_EXTRA_BUILD_MEMORY")),
+      Flag.optional,
     ),
     evaluations: Flag.Int("evaluations").pipe(
       Flag.withDescription(
@@ -262,11 +262,6 @@ const agent = Command.make(
       if (reservedBuildMinFree >= buildMinFree)
         return Effect.die(new Error("--reserved-build-min-free must be below --build-min-free"));
     }
-
-    const extraBuilds = flags.extraBuilds.split(",").filter(Boolean).map(Number);
-
-    if (!extraBuilds.every((room) => Number.isSafeInteger(room) && room > 0))
-      return Effect.die(new Error("--extra-builds is bytes above 0, separated by commas"));
 
     return Option.isSome(flags.deploys) !== Option.isSome(flags.switch)
       ? Effect.die(new Error("--deploys and --switch go together"))
@@ -343,7 +338,7 @@ const agent = Command.make(
                                 units: Option.getOrNull(flags.units),
                                 sandbox: Option.getOrNull(flags.sandbox),
                                 publish: Option.getOrNull(flags.publish),
-                                extraBuilds,
+                                extraBuildMemory: Option.getOrNull(flags.extraBuildMemory),
                                 buildMinFree,
                                 reservedBuildMinFree: Option.getOrNull(flags.reservedBuildMinFree),
                                 pools,

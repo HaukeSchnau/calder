@@ -914,10 +914,8 @@ export class AgentRpcs extends RpcGroup.make(
        * binary cache. Older agents send none and build nothing.
        */
       builds: Schema.Int.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
-      /** The bytes its host needs free for each build beyond `builds`. Older agents send none, older controllers ignore it. */
-      extraBuilds: Schema.Array(Schema.Number).pipe(
-        Schema.withDecodingDefaultKey(Effect.succeed([])),
-      ),
+      /** The bytes a build beyond `builds` holds as a job (`calder agent --extra-build-memory`). */
+      extraBuildMemory: newer,
       /**
        * How many build evaluations it runs at once beside its `slots` (`calder agent --evaluations`). With 0, as from
        * older agents, they take its slots.
