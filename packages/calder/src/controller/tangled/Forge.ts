@@ -1,10 +1,13 @@
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { Config } from "#/controller/Config.ts";
 import { type Found, Hosting, isTangled, NoBranch, type Pull, Pulls } from "#/controller/Forge.ts";
 import { Mirror } from "#/controller/Mirror.ts";
 import { Projects } from "#/controller/Projects.ts";
-import { Knot, type Refs, type Ticket } from "./Knot.ts";
+import { Knot, type Manifest, type Refs, type Ticket } from "./Knot.ts";
 
 /**
  * Whether Calder may run a pull request: the repository's owner or a collaborator (`trusted`) submitted its
@@ -96,18 +99,62 @@ export const behind = (knot: Knot["Service"], repo: string) =>
     ),
   );
 
+const Identity = Schema.Struct({ alsoKnownAs: Schema.Array(Schema.String) });
+
+/** The handle an account has now, by its DID document. */
+const handleOf = (http: HttpClient.HttpClient, account: string) =>
+  http
+    .get(
+      account.startsWith("did:web:")
+        ? `https://${account.slice("did:web:".length)}/.well-known/did.json`
+        : `https://plc.directory/${account}`,
+    )
+    .pipe(
+      Effect.flatMap(HttpClientResponse.filterStatusOk),
+      Effect.flatMap(HttpClientResponse.schemaBodyJson(Identity)),
+      Effect.timeout("10 seconds"),
+      Effect.map(({ alsoKnownAs }) =>
+        alsoKnownAs.find((name) => name.startsWith("at://"))?.slice("at://".length),
+      ),
+    );
+
 export const hosting = Layer.effect(Hosting)(
   Effect.gen(function* () {
     const { tangled } = yield* Config;
 
     if (tangled === null) return yield* Effect.die(new Error("no knot is configured"));
     const knot = yield* Knot;
+    const http = yield* HttpClient.HttpClient;
     const base = tangled.knot.replace(/\/$/, "");
+    /** The owners' handles by their DIDs, and what each repository's manifest said last. */
+    const handles = new Map<string, string | undefined>();
+    const manifests = new Map<string, Manifest>();
+
+    // In the background, since the directory of DIDs is somebody else's and only `address` needs it.
+    yield* Effect.forEach(
+      tangled.owners,
+      (owner) =>
+        handleOf(http, owner).pipe(
+          Effect.tap((handle) => Effect.sync(() => handles.set(owner, handle))),
+          Effect.as("1 hour" as const),
+          Effect.catchCause((cause) =>
+            Effect.logWarning(`looking up the handle of ${owner} failed`, cause).pipe(
+              Effect.as("5 minutes" as const),
+            ),
+          ),
+          Effect.flatMap(Effect.sleep),
+          Effect.forever,
+          Effect.forkScoped,
+        ),
+      { discard: true },
+    );
 
     const offered = (repo: string): Effect.Effect<Found | undefined> =>
       Effect.gen(function* () {
         if (!isTangled(repo)) return undefined;
         const manifest = yield* knot.manifest(repo);
+
+        if (manifest !== undefined) manifests.set(repo, manifest);
 
         // Anyone may fork a repository or name one like it, and may name Calder as its spindle.
         if (
@@ -182,6 +229,12 @@ export const hosting = Layer.effect(Hosting)(
           Effect.orDie,
           Effect.map((token) => access(repo, token)),
         ),
+      address: (repo) => {
+        const { owner = "", name } = manifests.get(repo) ?? {};
+        const handle = handles.get(owner);
+
+        return handle === undefined ? undefined : `${handle}/${name}`;
+      },
       urls: (repo) => [`${base}/${repo}`],
     };
   }),

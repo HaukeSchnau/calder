@@ -57,6 +57,8 @@ export class Hosting extends Context.Service<
     readonly remote: (repo: Repo) => Effect.Effect<Remote>;
     /** How git pushes to the repository, once: on Tangled its token lasts a minute. */
     readonly push: (repo: Repo) => Effect.Effect<Pick<Remote, "url" | "env">>;
+    /** The `owner/name` that the URLs of people's checkouts end in, or undefined while Calder doesn't know it. */
+    readonly address: (repo: Repo) => string | undefined;
     /** Every URL a flake input may name the repository with. */
     readonly urls: (repo: Repo) => ReadonlyArray<string>;
   }

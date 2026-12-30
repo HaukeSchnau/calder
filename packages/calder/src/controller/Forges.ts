@@ -33,6 +33,7 @@ const bothHosting = Layer.effect(Hosting)(
       carriesPipeline: (repo, ref) => of(repo).carriesPipeline(repo, ref),
       remote: (repo) => of(repo).remote(repo),
       push: (repo) => of(repo).push(repo),
+      address: (repo) => of(repo).address(repo),
       urls: (repo) => of(repo).urls(repo),
     };
   }),

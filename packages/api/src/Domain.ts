@@ -473,6 +473,11 @@ export type Delivery = typeof Delivery.Type;
 export const Project = Schema.Struct({
   name: Schema.String,
   repo: Schema.String,
+  /**
+   * The `owner/name` that the URLs of a repository on Tangled end in, where `repo` is its DID. Absent while the
+   * controller doesn't know it. Older controllers send none.
+   */
+  address: Schema.optional(Schema.String),
   defaultBranch: Schema.String,
   /** Latest run on the default branch. */
   main: Schema.NullOr(Run),

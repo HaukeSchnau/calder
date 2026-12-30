@@ -349,6 +349,7 @@ export const handlers = UiRpcs.toLayer(
                 return {
                   name,
                   repo: project.repo,
+                  address: hosting.address(project.repo),
                   defaultBranch: project.defaultBranch,
                   main,
                   deployments: yield* deployments(project),

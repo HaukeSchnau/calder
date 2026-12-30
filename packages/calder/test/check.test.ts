@@ -28,7 +28,7 @@ const processes = BunChildProcessSpawner.layer.pipe(
 
 describe("calder check", () => {
   it("pushes to the remote of a repository the controller knows", () => {
-    const repos = ["schnau/t3code", "schnau/calder"];
+    const repos = [{ repo: "schnau/t3code" }, { repo: "schnau/calder" }];
     expect(
       target(
         ["git@github.com:HaukeSchnau/t3code.git", "git@git.schnau.dev:schnau/t3code.git"],
@@ -40,6 +40,16 @@ describe("calder check", () => {
       repo: "schnau/calder",
     });
     expect(target(["git@github.com:HaukeSchnau/t3code.git"], repos)).toBeUndefined();
+  });
+
+  it("knows a repository on a knot by its owner and name, and by its DID", () => {
+    const repo = "did:plc:bbfob23g4aqt7fujg3ns2pd3";
+    const knot = "ssh://git@knot.example:2223";
+    const known = [{ repo: "did:plc:other" }, { repo, address: "acme.example/App" }];
+
+    for (const remote of [`${knot}/acme.example/app`, `${knot}/${repo}`])
+      expect(target(["git@github.com:acme/app.git", remote], known)).toEqual({ remote, repo });
+    expect(target([`${knot}/other.example/app`], known)).toBeUndefined();
   });
 
   it.effect(
