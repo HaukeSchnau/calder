@@ -522,6 +522,26 @@ describe("both forges", () => {
     }).pipe(Effect.provide(both(knot, { tangled })));
   });
 
+  it.effect(
+    "know the address of either's repositories, also once a failed lookup is repeated",
+    () => {
+      const knot = knots.make();
+      knot.directory.down = true;
+
+      return Effect.gen(function* () {
+        const hosting = yield* Hosting;
+        yield* hosting.offered(satori);
+        yield* TestClock.adjust("1 minute");
+        expect(hosting.address("schnau/Satori")).toBe("schnau/Satori");
+        expect(hosting.address(satori)).toBeUndefined();
+
+        knot.directory.down = false;
+        yield* TestClock.adjust("5 minutes");
+        expect(hosting.address(satori)).toBe("schnau.dev/Satori");
+      }).pipe(Effect.provide(both(knot, { tangled })));
+    },
+  );
+
   it.effect("are Gitea alone without a knot in the configuration", () => {
     const knot = knots.make();
 
