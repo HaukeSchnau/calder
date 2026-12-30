@@ -152,6 +152,8 @@ export class RunsCore extends Context.Service<
   RunsCore,
   {
     readonly plan: (runId: string) => Effect.Effect<PlanSpec | null>;
+    /** Looks up the run each merge queue waits for, whose plan and builds go first; every `SpillEvery` by itself. */
+    readonly findHeads: Effect.Effect<void>;
     /** Audits a project's footprint records against a fresh evaluation of its default branch's head. */
     readonly audit: (project: string) => Effect.Effect<ReadonlyArray<Mismatch>>;
     /**
@@ -6956,7 +6958,7 @@ export const layerCore = Layer.effectContext(
       Effect.forkScoped,
     );
 
-    yield* Effect.gen(function* () {
+    const findHeads = Effect.gen(function* () {
       const queues = yield* db(
         sql<{
           project: string;
@@ -6972,6 +6974,9 @@ export const layerCore = Layer.effectContext(
       Effect.catchCause((cause) =>
         Effect.logWarning("looking up what the merge queues wait for failed", cause),
       ),
+    );
+
+    yield* findHeads.pipe(
       Effect.andThen(Effect.sleep(spillEvery)),
       Effect.forever,
       Effect.forkScoped,
@@ -7046,6 +7051,7 @@ export const layerCore = Layer.effectContext(
 
     return Context.make(RunsCore, {
       plan,
+      findHeads,
       step,
       built,
       settleAdopted,

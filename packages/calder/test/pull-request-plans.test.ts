@@ -189,6 +189,8 @@ describe("the plan of a pull request the merge queue brought up to date", () => 
             }),
             Effect.timeout("5 seconds"),
           );
+          // Its background lookup may not have read the merge queue yet.
+          yield* runs.findHeads;
           yield* Deferred.succeed(queued, undefined);
           yield* Fiber.join(both);
         }).pipe(Effect.orDie),
