@@ -67,6 +67,22 @@ describe("Workspace", () => {
     }),
   );
   it.effect(
+    "sets a slot up again that the host's retention removed while its job still waited to start",
+    () =>
+      Effect.gen(function* () {
+        const root = join(mkdtempSync(join(tmpdir(), "calder-slot-")), "slot-0");
+        yield* open(root, null);
+        writeFileSync(join(root, "deps"), "a\n");
+        expect((yield* open(root, "a")).fresh).toBe(false);
+
+        rmSync(root, { recursive: true });
+        const slot = yield* open(root, "a");
+        expect(slot.fresh).toBe(true);
+        expect(lstatSync(slot.src).isDirectory()).toBe(true);
+      }),
+  );
+
+  it.effect(
     "replaces a link a job left as the slot, its checkout or its cache, and leaves what it points at alone",
     () =>
       Effect.gen(function* () {
