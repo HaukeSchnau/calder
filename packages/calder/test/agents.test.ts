@@ -41,6 +41,7 @@ const connect = (
     reach = null,
     room = null,
     builds,
+    extraBuildMemory,
     evaluations,
     refusing = null,
     refusingBuilds = null,
@@ -49,6 +50,7 @@ const connect = (
   }: {
     records?: boolean;
     builds?: number;
+    extraBuildMemory?: number;
     evaluations?: number;
     refusing?: string | null;
     refusingBuilds?: string | null;
@@ -98,6 +100,7 @@ const connect = (
           reach,
           room,
           ...(builds === undefined ? {} : { builds }),
+          ...(extraBuildMemory === undefined ? {} : { extraBuildMemory }),
           ...(evaluations === undefined ? {} : { evaluations }),
           refusing,
           refusingBuilds,
@@ -3952,6 +3955,325 @@ describe("an agent that admits by its host's memory", () => {
       expect(agents.usage()[0]).toMatchObject({ free: 3, room: 0 });
     }),
   );
+
+  describe("builds beyond its places", () => {
+    /** Runs up to two builds as ever, and two more as jobs of 6 GiB. */
+    const extra = (free: number) => ({
+      ...devHauke({ free: free * GiB, pressure: 0 }),
+      name: "builder",
+      builds: 2,
+      extraBuildMemory: 6 * GiB,
+    });
+
+    const build = (
+      agents: Agents.Agents["Service"],
+      id: string,
+      options: Parameters<Agents.Agents["Service"]["run"]>[2] = {},
+    ) =>
+      Effect.forkChild(
+        agents.run({ id, token: id }, "x86_64-linux", {
+          build: `/nix/store/${id.repeat(16)}-check.drv`,
+          ...options,
+        }),
+      );
+
+    const builds = (agents: Agents.Agents["Service"], ...ids: ReadonlyArray<string>) =>
+      Effect.andThen(
+        Effect.forEach(ids, (id) => build(agents, id), { discard: true }),
+        ticks,
+      );
+
+    /** Its host says its memory again, as every 5 seconds. */
+    const say = (agents: Agents.Agents["Service"], free: number, pressure = 0) =>
+      Effect.andThen(agents.offer(auth("builder"), 4, { free: free * GiB, pressure }), ticks);
+
+    it.effect("are off by default, as for an agent from before the setting", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const { extraBuildMemory: _, ...before } = extra(40);
+        const agent = yield* connect(agents, before);
+        yield* builds(agents, "b1", "b2", "b3");
+        yield* say(agents, 40);
+        expect(started(agent)).toEqual(["b1", "b2"]);
+        expect((yield* agents.reservations)[0]).toMatchObject({ jobs: [], slots: { taken: 0 } });
+      }),
+    );
+
+    it.effect("start with room for them, and wait without, while the first ones need none", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const reasons: Array<string> = [];
+        const agent = yield* connect(agents, extra(1));
+        yield* builds(agents, "b1", "b2");
+        yield* build(agents, "b3", {
+          onWaiting: (reason) => Effect.sync(() => void reasons.push(reason)),
+        });
+        yield* say(agents, 5.9);
+        expect(started(agent)).toEqual(["b1", "b2"]);
+        expect(reasons).toEqual([
+          "an agent of x86_64-linux that builds to take it; beyond 2 builds, builder needs a slot and 6.0 GiB for one more",
+        ]);
+        expect((yield* agents.reservations)[0]).toMatchObject({ free: 5.9 * GiB, jobs: [] });
+        yield* say(agents, 6);
+        expect(started(agent)).toEqual(["b1", "b2", "b3"]);
+      }),
+    );
+
+    it.effect("hold a slot and their memory until they end, and are at most as many again", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const agent = yield* connect(agents, extra(11));
+        yield* builds(agents, "b1", "b2", "b3", "b4", "b5");
+        expect(started(agent)).toEqual(["b1", "b2", "b3"]);
+        yield* TestClock.adjust("20 minutes");
+        yield* say(agents, 11);
+        expect(started(agent)).toEqual(["b1", "b2", "b3"]);
+
+        expect((yield* agents.reservations)[0]).toMatchObject({
+          room: 5 * GiB,
+          jobs: [{ job: "b3", bytes: 6 * GiB }],
+          slots: { taken: 1, of: 4 },
+        });
+        yield* say(agents, 40);
+        expect(started(agent)).toEqual(["b1", "b2", "b3", "b4"]);
+        // The place of the first two is free again, whatever the host holds.
+        yield* say(agents, 0);
+        yield* agents.exited(auth("builder"), "b1", 0);
+        yield* ticks;
+        expect(started(agent)).toEqual(["b1", "b2", "b3", "b4", "b5"]);
+      }),
+    );
+
+    it.effect("don't start without a free slot, nor while the host takes no builds", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const agent = yield* connect(agents, { ...extra(40), slots: 1 });
+        const room = { free: 40 * GiB, pressure: 0 };
+        yield* job(agents, "a", 1 * GiB);
+        yield* builds(agents, "b1", "b2", "b3");
+        expect(started(agent)).toEqual(["a", "b1", "b2"]);
+        yield* agents.offer(auth("builder"), 2, room, null, "disk");
+        yield* ticks;
+        expect(started(agent)).toEqual(["a", "b1", "b2"]);
+        yield* agents.offer(auth("builder"), 2, room, null, null);
+        yield* ticks;
+        expect(started(agent)).toEqual(["a", "b1", "b2", "b3"]);
+      }),
+    );
+
+    it.effect("don't start on an old sample, nor while the host stalls on memory", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const agent = yield* connect(agents, extra(40));
+        yield* builds(agents, "b1", "b2");
+        yield* TestClock.adjust("31 seconds");
+        yield* builds(agents, "b3");
+        expect(started(agent)).toEqual(["b1", "b2"]);
+        yield* say(agents, 40, 50);
+        expect(started(agent)).toEqual(["b1", "b2"]);
+        yield* say(agents, 40);
+        expect(started(agent)).toEqual(["b1", "b2", "b3"]);
+      }),
+    );
+
+    it.effect("nor on a sample that grew old while a hold heard what it waits for", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const room = { free: GiB, pressure: 0 };
+        yield* connect(agents, { name: "other", memory: GiB, headroom: GiB, room });
+        yield* Effect.forkChild(agents.run({ id: "x", token: "x" }, "aarch64-darwin"));
+        yield* TestClock.adjust("10 seconds");
+        const agent = yield* connect(agents, { ...extra(40), slots: 1 });
+        yield* job(agents, "a", 1 * GiB);
+        yield* builds(agents, "b1", "b2", "b3");
+        yield* TestClock.adjust("5 seconds");
+        const told: Array<string> = [];
+        yield* Effect.forkChild(
+          Effect.scoped(
+            agents.hold("other", 9 * GiB, {
+              onWaiting: (reason) =>
+                told.push(reason) === 1 ? Effect.void : Effect.sleep("13 seconds"),
+            }),
+          ),
+        );
+        yield* ticks;
+        yield* TestClock.adjust("16 seconds");
+        // Frees b3's slot, 21 seconds after its agent said its memory, and `other` said nothing for 31.
+        yield* Effect.forkChild(agents.exited(auth("builder"), "a", 0));
+        yield* ticks;
+        expect(told[1]).toBe("9.0 GiB of other's host, which hasn't said its memory lately");
+        yield* TestClock.adjust("13 seconds");
+        yield* ticks;
+        expect(started(agent)).toEqual(["a", "b1", "b2"]);
+        yield* agents.offer(auth("builder"), 1, { free: 40 * GiB, pressure: 0 });
+        yield* ticks;
+        expect(started(agent)).toEqual(["a", "b1", "b2", "b3"]);
+      }),
+    );
+
+    it.effect("leave no hold and no evaluation the room they took", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const agent = yield* connect(agents, { ...extra(6), evaluates: true, evaluations: 2 });
+        yield* builds(agents, "b1", "b2", "b3");
+        expect(started(agent)).toEqual(["b1", "b2", "b3"]);
+        yield* Effect.forkChild(
+          agents.run({ id: "eval", token: "e" }, "x86_64-linux", {
+            evaluation: true,
+            memory: 6 * GiB,
+          }),
+        );
+        yield* ticks;
+        expect(started(agent)).toEqual(["b1", "b2", "b3"]);
+        let granted = false;
+        yield* Effect.forkChild(
+          Effect.scoped(
+            agents
+              .hold("builder", 5.5 * GiB, { label: "drill" })
+              .pipe(
+                Effect.andThen(Effect.sync(() => (granted = true))),
+                Effect.andThen(Effect.never),
+              ),
+          ),
+        );
+        yield* ticks;
+        expect(granted).toBe(false);
+      }),
+    );
+
+    it.effect("leave the room kept for a waiting job, and take none a job could use now", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const agent = yield* connect(agents, extra(10));
+        yield* builds(agents, "b1", "b2");
+        yield* job(agents, "small", 1 * GiB);
+        yield* ticks;
+        yield* job(agents, "big", 12 * GiB);
+        yield* builds(agents, "b3");
+        // 11 GiB beside `small` would hold b3, but the agent keeps them for `big`.
+        yield* say(agents, 12);
+        expect(started(agent)).toEqual(["b1", "b2", "small"]);
+        // Room for one of the two: the job goes first.
+        yield* say(agents, 14);
+        expect(started(agent)).toEqual(["b1", "b2", "small", "big"]);
+        yield* say(agents, 19);
+        expect(started(agent)).toEqual(["b1", "b2", "small", "big", "b3"]);
+      }),
+    );
+
+    it.effect("don't take the room a hold waits for", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const agent = yield* connect(agents, extra(8));
+        yield* builds(agents, "b1", "b2");
+        yield* job(agents, "a", 1 * GiB);
+        yield* ticks;
+        yield* Effect.forkChild(
+          Effect.scoped(
+            Effect.andThen(agents.hold("builder", 9 * GiB, { label: "drill" }), Effect.never),
+          ),
+        );
+        yield* builds(agents, "b3");
+        yield* say(agents, 9);
+        expect(started(agent)).toEqual(["b1", "b2", "a"]);
+      }),
+    );
+
+    it.effect(
+      "don't pass a job that waits for memory there while another agent keeps the room",
+      () =>
+        Effect.gen(function* () {
+          const agents = Agents.make("key", 1);
+          const agent = yield* connect(agents, extra(12));
+          yield* connect(agents, { memory: 1 * GiB });
+          yield* builds(agents, "b1", "b2", "b3", "b4");
+          const push = { memory: 1 * GiB, rank: { project: "a", expected: 1, main: true, run: 1 } };
+
+          for (const id of ["push", "waits"])
+            yield* Effect.forkChild(agents.run({ id, token: id }, "aarch64-darwin", push));
+          yield* ticks;
+          yield* job(agents, "large", 9 * GiB);
+          yield* builds(agents, "b5", "b6");
+          yield* say(agents, 12);
+          yield* agents.exited(auth("builder"), "b3", 0);
+          yield* ticks;
+          expect(started(agent)).toEqual(["b1", "b2", "b3", "b4"]);
+          yield* say(agents, 12);
+          yield* agents.exited(auth("builder"), "b4", 0);
+          yield* ticks;
+          expect(started(agent)).toEqual(["b1", "b2", "b3", "b4", "large"]);
+        }),
+    );
+
+    it.effect(
+      "don't start while the host hasn't said its memory, though the agent has some of its own",
+      () =>
+        Effect.gen(function* () {
+          const agents = Agents.make("key", 1);
+          const { headroom: _, room: __, ...own } = extra(40);
+          const agent = yield* connect(agents, { ...own, memory: 40 * GiB });
+          yield* builds(agents, "b1", "b2", "b3");
+          expect(started(agent)).toEqual(["b1", "b2"]);
+        }),
+    );
+
+    it.effect("keep their slot and memory through a restart and a reconnect", () =>
+      Effect.gen(function* () {
+        const before = Agents.make("key", 1);
+        const journal = new Map<string, Agents.Placement>();
+        yield* connect(before, extra(24));
+
+        for (const id of ["b1", "b2", "b3", "b4"])
+          yield* build(before, id, {
+            placing: (p) => Effect.sync(() => void journal.set(id, p)),
+          });
+        yield* ticks;
+        expect(journal.size).toBe(4);
+
+        const agents = Agents.make("key", 1);
+
+        yield* Effect.forEach(journal, ([id, p]) => agents.adopt(id, p), { discard: true });
+        const back = { ...extra(12), running: [...journal.keys()] };
+        yield* connect(agents, back);
+        const agent = yield* connect(agents, back);
+        const holding = Effect.map(agents.reservations, ([r]) => r?.jobs.map((j) => j.job));
+        expect(yield* holding).toEqual(["b3", "b4"]);
+        yield* say(agents, 11);
+        yield* agents.exited(auth("builder"), "b3", 0);
+        yield* builds(agents, "b5");
+        expect(started(agent)).toEqual([]);
+        yield* say(agents, 12);
+        expect(started(agent)).toEqual(["b5"]);
+        expect(yield* holding).toEqual(["b4", "b5"]);
+      }),
+    );
+
+    it.effect("don't change which builds go first where there are none, as on a Mac", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const agent = yield* connect(agents, { name: "m1", builds: 2, refusing: "disk" });
+
+        for (const [id, project, expected] of [
+          ["job", "A", 1],
+          ["short", "A", 2],
+          ["mid", "B", 200],
+          ["long", "C", 2000],
+        ] as const) {
+          yield* Effect.forkChild(
+            agents.run({ id, token: id }, "aarch64-darwin", {
+              ...(id === "job" ? {} : { build: `/nix/store/${id}.drv` }),
+              rank: { project, expected, run: 1 },
+            }),
+          );
+          yield* ticks;
+        }
+
+        yield* agents.offer(auth("m1"), 1, null, null);
+        yield* ticks;
+        expect(started(agent)).toEqual(["short", "mid", "job"]);
+      }),
+    );
+  });
 
   it.effect("starts no job beside others past the host's free memory", () =>
     Effect.gen(function* () {

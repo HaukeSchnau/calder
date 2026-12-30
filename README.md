@@ -49,7 +49,9 @@ that is a `Calder.project({ rules: [...] })` of the steps below (see `@calder-ci
   room for it; without it they take slots. An evaluation holds up to 5.25 GiB for minutes and one or two cores: on 25 Dec
   three of them held three of dev-hauke's four slots, while steps of seconds waited for 26 minutes.
   An agent with `--builds n` builds too: up to `n` builds of its platform at once, beside its `--slots`,
-  since its host's Nix daemon builds them outside the jobs' units and `--memory`. A build of another
+  since its host's Nix daemon builds them outside the jobs' units and `--memory`. With
+  `--extra-build-memory <bytes>` it runs up to `n` more, each as a job: once no waiting job goes first, while
+  one of its `--slots` is free and the bytes fit, both of which the build holds until it ends. A build of another
   system than the controller's waits for such an agent while one that takes its run's pool is connected,
   rather than for a slot here, from which Nix would send it to the same hosts through this host's store.
   One of the controller's system goes to such an agent while one has a free build slot, and waits here
@@ -1016,6 +1018,7 @@ calder agent --url <controller> --token-file <f> --name <n> --workspaces <dir> [
   [--units <dir> [--sandbox <cmd>] [--pools pr,trusted]]  # also pull requests' jobs, sandboxed
   [--deploys <host> --switch <cmd>]  # also this host's deploys (Deploy.host); --slots 0 only deploys
   [--builds <n> --publish <cmd>]     # also n builds of this platform at once, published to the cache
+  [--extra-build-memory <bytes>]     # and up to n more, each as a job that takes a slot and these bytes
                                      # runs the controller's jobs for this host's platform
 ```
 

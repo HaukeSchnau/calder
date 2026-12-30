@@ -297,6 +297,12 @@ in
       default = 0;
       description = "How many of the controller's builds of this platform it runs at once, beside `slots` (`--builds`, which the agent gets as CALDER_BUILDS): this host's Nix daemon builds them, outside the jobs' slice and `memory`, so this is how many `nix build`s the host takes from Calder. Needs `publish`.";
     };
+    extraBuildMemory = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      example = 6442450944;
+      description = "Runs up to twice `builds`: each build beyond them takes one of `slots` and holds this many bytes until it ends, as a job that needs them does (`--extra-build-memory`, which the agent gets as CALDER_EXTRA_BUILD_MEMORY, so an older Calder ignores it), but none while a job waits for memory there. Needs `headroom`. Null runs none.";
+    };
     evaluationSlots = lib.mkOption {
       type = lib.types.ints.unsigned;
       default = 0;
@@ -489,6 +495,9 @@ in
           // lib.optionalAttrs (cfg.builds > 0) {
             CALDER_BUILDS = toString cfg.builds;
             CALDER_PUBLISH_COMMAND = cfg.publish;
+          }
+          // lib.optionalAttrs (cfg.extraBuildMemory != null) {
+            CALDER_EXTRA_BUILD_MEMORY = toString cfg.extraBuildMemory;
           }
           // lib.optionalAttrs (cfg.builds > 0 && cfg.buildMinFree != null) {
             CALDER_BUILD_MIN_FREE = toString cfg.buildMinFree;
