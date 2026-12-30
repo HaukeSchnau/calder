@@ -16,8 +16,15 @@ let
   } (builtins.readFile ./workspace-retention.py);
 in
 {
-  options.services.calder.controller.retention.enable =
-    lib.mkEnableOption "hourly retention of leased Calder workspaces";
+  options.services.calder.controller.retention = {
+    enable = lib.mkEnableOption "hourly retention of leased Calder workspaces";
+    metricsFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/var/lib/node-exporter/textfile/calder-retention.prom";
+      description = "Prometheus textfile for the slots and snapshots that are over their age but were skipped (`calder_workspace_retention_skipped`), and for the last whole scan. The journal names each one and why.";
+    };
+  };
 
   config = lib.mkIf (cfg.enable && cfg.retention.enable) {
     systemd.tmpfiles.rules = [
@@ -35,7 +42,13 @@ in
       ];
       serviceConfig = {
         Type = "oneshot";
-        ExecStart = "${helper}";
+        ExecStart = lib.escapeShellArgs (
+          [ helper ]
+          ++ lib.optionals (cfg.retention.metricsFile != null) [
+            "--metrics"
+            cfg.retention.metricsFile
+          ]
+        );
         Nice = 19;
         IOSchedulingClass = "idle";
         MemoryMax = "256M";

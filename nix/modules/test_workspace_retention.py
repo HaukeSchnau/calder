@@ -1,9 +1,12 @@
+import contextlib
 import fcntl
 import fnmatch
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -30,6 +33,7 @@ class RetentionTests(unittest.TestCase):
         self.state = Path(self.tmp.name)
         self.lock = self.state / "workspaces.lock"
         self.lock.touch()
+        self.metrics = self.state / "retention.prom"
         self.project = self.state / "workspaces/pr/t3code"
         self.project.mkdir(parents=True)
         self.deleted = []
@@ -38,10 +42,15 @@ class RetentionTests(unittest.TestCase):
         self.interrupt_rm = False
         self.interrupted_path = None
 
-    def slot(self, index, at=OLD):
-        path = self.project / f"slot-{index}"
+    def checkout(self, path):
+        """The layout of a pnpm project: its store lies beside the checkout."""
         (path / "src/.git").mkdir(parents=True)
         (path / "cache").mkdir()
+        (path / ".pnpm-store/v10/files").mkdir(parents=True)
+
+    def slot(self, index, at=OLD):
+        path = self.project / f"slot-{index}"
+        self.checkout(path)
         (path / "src/result").write_text("generated output")
         os.utime(path, (at, at))
         return path
@@ -49,8 +58,7 @@ class RetentionTests(unittest.TestCase):
     def snapshot(self, number, at=OLD):
         key = f"{number:064x}"
         path = self.project / ".deps" / key
-        (path / "src/.git").mkdir(parents=True)
-        (path / "cache").mkdir()
+        self.checkout(path)
         (path / "deps").write_text(key + "\n")
         os.utime(path, (at, at))
         self.subvolumes.add(path)
@@ -101,7 +109,13 @@ class RetentionTests(unittest.TestCase):
             return actual_run(argv, **kwargs)
 
         with patch.object(subprocess, "run", side_effect=run):
-            return retention.cleanup(self.state, self.lock)
+            return retention.cleanup(self.state, self.lock, self.metrics)
+
+    def skipped(self):
+        values = re.findall(
+            r"^calder_workspace_retention_skipped (\d+)$", self.metrics.read_text(), re.M
+        )
+        return int(values[0])
 
     def test_shared_worker_lease_prevents_cleanup(self):
         slot = self.slot(0)
@@ -152,6 +166,46 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(self.deleted, [eligible])
         for path in [recent, unusual, outside]:
             self.assertTrue(path.exists())
+        self.assertEqual(self.skipped(), 1)
+
+    def test_a_slot_without_a_pnpm_store_goes_too(self):
+        slot = self.slot(0)
+        shutil.rmtree(slot / ".pnpm-store")
+        os.utime(slot, (OLD, OLD))
+        self.assertEqual(self.cleanup(), [slot])
+        self.assertEqual(self.skipped(), 0)
+
+    def test_what_is_skipped_is_named_with_the_reason_and_counted(self):
+        unusual = self.slot(0)
+        (unusual / "later-addition").mkdir()
+        os.utime(unusual, (OLD, OLD))
+        young = self.slot(1)
+        (young / "later-addition").mkdir()
+        half = self.snapshot(2)
+        shutil.rmtree(half / "cache")
+        os.utime(half, (OLD, OLD))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(self.cleanup(), [])
+        self.assertIn(
+            f"Skipped {unusual}, unused for over a week: holds later-addition", output.getvalue()
+        )
+        self.assertIn(
+            f"Skipped {half}, unused for over a week: has no directory cache", output.getvalue()
+        )
+        self.assertNotIn(str(young), output.getvalue())
+        self.assertEqual(self.skipped(), 2)
+        self.assertEqual(self.metrics.stat().st_mode & 0o777, 0o644)
+
+    def test_an_unfinished_scan_keeps_the_last_number(self):
+        self.metrics.write_text("calder_workspace_retention_skipped 7\n")
+        self.slot(0)
+        with (
+            patch.object(retention, "BATCH_SECONDS", 0),
+            patch.object(retention, "resume_pending", return_value=[]),
+        ):
+            self.cleanup()
+        self.assertEqual(self.skipped(), 7)
 
     def test_snapshots_keep_latest_two_and_recent_sets(self):
         old = self.snapshot(1, OLD - 10)
@@ -185,7 +239,7 @@ class RetentionTests(unittest.TestCase):
             "module = importlib.util.module_from_spec(spec)\n"
             "spec.loader.exec_module(module)\n"
             "with module.lease(pathlib.Path(sys.argv[2]), exclusive=True):\n"
-            "    print(module.generated(pathlib.Path(sys.argv[3])))\n"
+            "    print(module.fault(pathlib.Path(sys.argv[3])))\n"
         )
         result = subprocess.run(
             [sys.executable, "-B", "-c", script, retention.__file__, str(self.lock), str(slot)],
@@ -194,7 +248,7 @@ class RetentionTests(unittest.TestCase):
             timeout=2,
             check=True,
         )
-        self.assertEqual(result.stdout.strip(), "False")
+        self.assertEqual(result.stdout.strip(), "deps is not a file")
         with self.lock.open() as lease:
             fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
 

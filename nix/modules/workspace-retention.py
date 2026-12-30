@@ -66,57 +66,88 @@ def projects(state):
                     yield pool, Path(entry.path)
 
 
-def generated(path, key=None):
+def fault(path, key=None):
+    """Why a folder can't be told to be a slot or snapshot that Calder made, or None when it can."""
     if not directory(path):
-        return False
+        return "not a directory"
     entries = {entry.name for entry in path.iterdir()}
-    if not {"src", "cache"}.issubset(entries) or not entries.issubset({"src", "cache", "deps"}):
-        return False
-    if (
-        not directory(path / "src")
-        or not directory(path / "cache")
-        or not directory(path / "src/.git")
-    ):
-        return False
+    # pnpm keeps its store beside the checkout, on the same subvolume, so that it can link from it.
+    unexpected = entries - {"src", "cache", "deps", ".pnpm-store"}
+    if unexpected:
+        return f"holds {', '.join(sorted(unexpected)[:3])}"
+    for part in ("src", "cache", "src/.git"):
+        if not directory(path / part):
+            return f"has no directory {part}"
+    if ".pnpm-store" in entries and not directory(path / ".pnpm-store"):
+        return ".pnpm-store is not a directory"
     if "deps" not in entries:
-        return key is None
+        return None if key is None else "has no deps"
     fd = os.open(path / "deps", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return False
-        value = os.read(fd, 128).decode("utf-8").strip()
+            return "deps is not a file"
+        value = os.read(fd, 128).decode("utf-8", "replace").strip()
     finally:
         os.close(fd)
-    return bool(KEY.fullmatch(value)) and (key is None or value == key)
+    if not KEY.fullmatch(value) or (key is not None and value != key):
+        return "deps names another snapshot"
+    return None
 
 
-def candidates(state, cutoff, deadline):
+def scan(state, cutoff, deadline):
+    """What is unused since `cutoff`: the slots and snapshots to remove, and those it doesn't recognise, with why."""
+    remove, skipped = [], []
+
+    def recognised(path, key=None):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("scan unfinished")
+        why = fault(path, key)
+        if why and path.stat(follow_symlinks=False).st_mtime < cutoff:
+            skipped.append((path, why))
+        return why is None
+
     for pool, project in projects(state):
         current = set()
         for slot in project.iterdir():
-            if time.monotonic() >= deadline:
-                return
-            if not SLOT.fullmatch(slot.name) or not generated(slot):
+            if not SLOT.fullmatch(slot.name) or not recognised(slot):
                 continue
             deps = slot / "deps"
             if deps.exists():
                 current.add(deps.read_text().strip())
             # Calder's worker sets a slot's modification time whenever a job opens it.
             if slot.stat().st_mtime < cutoff:
-                yield slot, False
+                remove.append((slot, False))
         snapshots = project / ".deps"
         if not snapshots.exists() or not directory(snapshots):
             continue
         ready = []
         for snapshot in snapshots.iterdir():
-            if time.monotonic() >= deadline:
-                return
-            if KEY.fullmatch(snapshot.name) and generated(snapshot, snapshot.name):
+            if KEY.fullmatch(snapshot.name) and recognised(snapshot, snapshot.name):
                 ready.append(snapshot)
         ready.sort(key=lambda path: path.stat().st_mtime, reverse=True)
         for snapshot in ready[2:]:
             if snapshot.name not in current and snapshot.stat().st_mtime < cutoff:
-                yield snapshot, True
+                remove.append((snapshot, True))
+    return remove, skipped
+
+
+def report(skipped, metrics):
+    for path, why in skipped:
+        print(f"Skipped {path}, unused for over a week: {why}")
+    print(f"Skipped {len(skipped)} folders that are over their age")
+    if metrics is None:
+        return
+    temporary = metrics.with_name(f".{metrics.name}.new")
+    temporary.write_text(
+        "# HELP calder_workspace_retention_skipped Slots and snapshots over their age that the last scan did not recognise.\n"
+        "# TYPE calder_workspace_retention_skipped gauge\n"
+        f"calder_workspace_retention_skipped {len(skipped)}\n"
+        "# HELP calder_workspace_retention_scan_timestamp_seconds When the last whole scan ended.\n"
+        "# TYPE calder_workspace_retention_scan_timestamp_seconds gauge\n"
+        f"calder_workspace_retention_scan_timestamp_seconds {time.time():.0f}\n"
+    )
+    temporary.chmod(0o644)
+    temporary.replace(metrics)
 
 
 def command(argv, deadline, lock_fd):
@@ -259,8 +290,9 @@ def delete(state, path, snapshot, deadline, lock_fd):
     return True
 
 
-def cleanup(state, lock):
+def cleanup(state, lock, metrics=None):
     removed = []
+    skipped = None
     with lease(lock, exclusive=True) as lock_fd:
         if lock_fd is None:
             print("Calder workers hold the workspace lease; retention skipped")
@@ -293,14 +325,19 @@ def cleanup(state, lock):
             for original in resume_pending(state, deadline, lock_fd):
                 removed.append(original)
                 print(f"Finished pending removal for {original}")
-            for path, snapshot in candidates(state, time.time() - RETENTION, deadline):
+            remove, skipped = scan(state, time.time() - RETENTION, deadline)
+            for path, snapshot in remove:
                 if time.monotonic() >= deadline:
-                    break
+                    raise TimeoutError("cleanup batch finished")
                 if delete(state, path, snapshot, deadline, lock_fd):
                     removed.append(path)
                     print(f"Removed {path}")
+                else:
+                    skipped.append((path, "is not a subvolume, or holds one"))
         except (TimeoutError, subprocess.TimeoutExpired):
             print("Calder retention batch reached its five-second budget")
+        if skipped is not None:
+            report(skipped, metrics)
     return removed
 
 
@@ -308,8 +345,9 @@ def main():
     parser = argparse.ArgumentParser(description="Retain unused generated Calder workspaces")
     parser.add_argument("--state-dir", type=Path, default=Path("/var/lib/calder"))
     parser.add_argument("--lock", type=Path, default=Path("/run/lock/calder-workspaces.lock"))
+    parser.add_argument("--metrics", type=Path, help="Prometheus textfile for what was skipped")
     args = parser.parse_args()
-    cleanup(args.state_dir, args.lock)
+    cleanup(args.state_dir, args.lock, args.metrics)
 
 
 if __name__ == "__main__":
