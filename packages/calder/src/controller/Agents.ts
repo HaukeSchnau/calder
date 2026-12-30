@@ -69,6 +69,8 @@ interface Connection {
   live: { sample: HostMemory.Live | null; at: number } | null;
   /** Builds of its platform it runs at once, beside `slots` (`calder agent --builds`). */
   readonly builds: number;
+  /** The bytes it needs free for each build beyond `builds` (`buildsLeft`). */
+  readonly extraBuilds: ReadonlyArray<number>;
   /** Build evaluations it runs at once beside `slots` (`calder agent --evaluations`); with 0 they take slots. */
   readonly evaluations: number;
   /** Why its host admits no job now (`calder agent --admission`), or null: it then takes only deploys. */
@@ -97,7 +99,7 @@ export interface Placement {
   readonly background: boolean;
   /** A build evaluation, which a hold on the agent's host waits for (`grantHolds`). */
   readonly evaluation: boolean;
-  /** Bytes of the agent's `memory` the job holds a place for. */
+  /** Bytes of the agent's `memory` the job holds a place for, an extra build only at first (`settles`). */
   readonly reserves: number;
   /**
    * An evaluation's: the bytes its evaluators may hold together, which can be more than it reserves, and
@@ -260,6 +262,9 @@ const preferFor = "30 minutes";
  */
 export const awayBeforeWake = "1 minute";
 
+/** How long a new build's room stays counted: until it holds its memory, its host still says that is free. */
+const settleFor = "5 minutes";
+
 const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
 
 export interface AgentUsage {
@@ -347,6 +352,8 @@ export interface Reservations {
   readonly drain: { readonly job: string; readonly bytes: number } | null;
   /** The slots its jobs take, of those it has, and apart from them its evaluations', where they have their own. */
   readonly slots: { readonly taken: number; readonly of: number };
+  /** With `extraBuilds`: the builds it runs, of the most it may, and the bytes the next needs free. */
+  readonly builds: { readonly taken: number; readonly of: number; readonly needs: number } | null;
   readonly evaluations: { readonly taken: number; readonly of: number } | null;
   /** Whether its host stalls on memory, which keeps jobs from starting beside others however much is free. */
   readonly stalls: boolean;
@@ -593,6 +600,7 @@ export class Agents extends Context.Service<
         readonly reach?: number | null;
         readonly room?: HostMemory.Live | null;
         readonly builds?: number;
+        readonly extraBuilds?: ReadonlyArray<number>;
         readonly evaluations?: number;
         readonly refusing?: string | null;
         readonly refusingBuilds?: string | null;
@@ -1034,14 +1042,15 @@ export const make = (
    * The waiters in the order agents take them (Slots `fairly`), of the `foremost` runs' evaluations before all
    * others (`ahead`), since their builds wait for them and they take minutes, and background evaluations
    * last. Each is picked once those before it were placed or not, so a project's share counts the jobs placed
-   * just now. Host deploys, builds and the rest each have an order of their own.
+   * just now. Host deploys, builds and the rest each have an order of their own, builds last: an extra one takes
+   * only room no job keeps.
    */
   function* inTurn(list: ReadonlyArray<Waiter>, at: number) {
     // Each shares neither slots nor memory with the others.
     for (const left of [
       list.filter((w) => w.host !== null),
-      list.filter((w) => w.host === null && w.build !== null),
       list.filter((w) => w.host === null && w.build === null),
+      list.filter((w) => w.host === null && w.build !== null),
     ])
       while (left.length > 0) {
         const urgent = left.filter((w) => !w.background);
@@ -1058,6 +1067,18 @@ export const make = (
 
   /** The builds the agent runs, each in one of its build slots. */
   const building = (agent: string) => on(agent).filter((p) => p.build).length;
+
+  /** Whether it is a build that may not hold its memory yet (`settleFor`). */
+  const settles = (p: Placed) => p.build && clock - p.at < Duration.toMillis(settleFor);
+
+  const buildsOf = (c: Connection) => ({
+    taken: building(c.name),
+    of: c.builds + c.extraBuilds.length,
+    needs: nextBuild(c),
+  });
+
+  /** Bytes the agent's next build needs free (`extraBuilds`): 0 for one in `builds`, or where it runs all it may. */
+  const nextBuild = (c: Connection) => c.extraBuilds[building(c.name) - c.builds] ?? 0;
 
   /**
    * Whether an agent that takes the build is connected, or away for less than `reconnectGrace`: once none
@@ -1126,7 +1147,7 @@ export const make = (
    * to hold (fleet-751).
    */
   const jobsRest = (agent: string, sample: HostMemory.Live) => {
-    const jobs = new Set(slotted(agent));
+    const jobs = new Set([...slotted(agent), ...on(agent).filter(settles)]);
     const beside = holding(agent, true) + awaited(agent) > 0;
 
     const takes = (p: Placed) =>
@@ -1408,6 +1429,19 @@ export const make = (
   };
 
   /**
+   * How many more builds the agent takes now: what `builds` leaves, or one extra while its host's memory, said
+   * recently, has room for it and as much for each build in `builds` that just started, which reserves nothing.
+   */
+  const buildsLeft = (c: Connection, drains: Drains) => {
+    const needs = nextBuild(c);
+
+    if (needs === 0 || sampleOf(c) === null) return Math.max(0, c.builds - building(c.name));
+    const starting = on(c.name).filter((p) => settles(p) && p.reserves === 0).length;
+
+    return roomOn(c, drains) >= needs * (starting + 1) ? 1 : 0;
+  };
+
+  /**
    * How many evaluators at once the evaluation, which the agent takes now, gets room for there. One is what
    * it needs, since a new one goes on before it outgrows its share (Resolve.ts `evaluate`). More only make it
    * faster, so they take only room for all each may hold that no waiting job could use there.
@@ -1624,7 +1658,7 @@ export const make = (
         c.refusingBuilds === null &&
         runsKind(c, waiter) &&
         c.compatibility === version &&
-        building(c.name) < c.builds &&
+        buildsLeft(c, drains) > 0 &&
         !jobs.some((p) => p.stopping)
       );
 
@@ -1743,7 +1777,7 @@ export const make = (
 
     const slots = fit.some((c) => turning?.agent !== c.name && slotsLeft(c, w.evaluation) > 0);
 
-    return w.build === null && slots ? "memory" : "slot";
+    return (w.build === null ? slots : fit.some((c) => nextBuild(c) > 0)) ? "memory" : "slot";
   };
 
   /**
@@ -1809,7 +1843,9 @@ export const make = (
       const reserves =
         waiter.host === null && waiter.build === null
           ? reserve(agent, waiter.memory) * (evaluators ?? 1)
-          : 0;
+          : waiter.build !== null
+            ? nextBuild(agent)
+            : 0;
 
       const workspace = waiter.workspaces === null ? null : slotOn(agent.name, waiter.workspaces);
 
@@ -1843,8 +1879,8 @@ export const make = (
       Deferred.doneUnsafe(waiter.placed, Effect.succeed(p));
     }
 
-    // A job that still waits stops the background evaluations of an agent that would take it without them.
-    for (const w of waiters.filter((w) => !w.background)) {
+    // A job that still waits stops the background evaluations of an agent that would take it without them, a build none.
+    for (const w of waiters.filter((w) => !w.background && w.build === null)) {
       const freed = [...connections.values()].filter((c) => {
         if (!on(c.name).some((p) => p.background && !p.stopping)) return false;
         without = c.name;
@@ -2019,6 +2055,13 @@ export const make = (
     const whole = holders(w);
     const names = whole.length > 0 ? whole : ofKind(w, false);
 
+    // Not how many run now, since every waiting build would be told each change.
+    const extra = [...connections.values()].flatMap((c) =>
+      build && c.extraBuilds.length > 0 && runsKind(c, w)
+        ? `beyond ${c.builds} builds, ${c.name} needs ${c.extraBuilds.map(gib).join(", then ")} free`
+        : [],
+    );
+
     return [
       names.length === 0
         ? `an agent of ${systems.join(" or ")}${able} to take it${first}`
@@ -2030,6 +2073,7 @@ export const make = (
           ? []
           : [wake.failure ?? `waking ${s.name}`];
       }),
+      ...extra,
       ...unavailable(
         (a) => systems.includes(a.platform) && !a.evaluator && (!build || a.builds > 0),
         build,
@@ -2541,6 +2585,7 @@ export const make = (
                 host,
                 live,
                 builds,
+                extraBuilds: agent.extraBuilds ?? [],
                 evaluations,
                 refusing,
                 refusingBuilds,
@@ -2827,7 +2872,7 @@ export const make = (
           switching: turning?.agent === name,
           free: taking ? Math.max(0, slotsLeft({ ...a, name }, false)) : 0,
           freeBuilds:
-            taking && a.refusingBuilds === null ? Math.max(0, a.builds - building(name)) : 0,
+            taking && a.refusingBuilds === null ? buildsLeft(connections.get(name)!, drains) : 0,
           // As `fits` sees it: what the waiting holds and jobs keep is no job's room.
           room:
             a.memory === null && !a.live
@@ -2854,13 +2899,14 @@ export const make = (
               ? null
               : roomOn(c, drains),
           jobs: [...placed]
-            .filter(([, p]) => p.agent === c.name && p.reserves > 0)
+            .filter(([, p]) => p.agent === c.name && p.reserves > 0 && (!p.build || settles(p)))
             .map(([job, p]) => ({ job, bytes: p.reserves })),
           holds: holds
             .filter((h) => h.agent === c.name && holdSize(h) > 0)
             .map((h) => ({ label: h.label, bytes: holdSize(h), granted: since(h) !== null })),
           drain: drains.get(c.name) ?? null,
           slots: { taken: inSlots(c).length, of: c.slots },
+          builds: c.extraBuilds.length === 0 ? null : buildsOf(c),
           evaluations:
             c.evaluations === 0
               ? null

@@ -801,10 +801,11 @@ describe("a run's status for people", () => {
         ...line,
         slots: { taken: 0, of: 4 },
         evaluations: { taken: 1, of: 3 },
+        builds: { taken: 2, of: 4, needs: 6 * 1024 ** 3 },
         stalls: true,
       }),
     ).toBe(
-      "dev-hauke-tasks's jobs: 0 of 4 slots taken, 1 of 3 evaluations, 23.4 GiB free on its host past its headroom, 5.0 GiB reserved by fleet-3933 evaluation 5.0 GiB; starts no job beside others while its host stalls on memory",
+      "dev-hauke-tasks's jobs: 0 of 4 slots taken, 1 of 3 evaluations, 2 of 4 builds, and the next needs 6.0 GiB, 23.4 GiB free on its host past its headroom, 5.0 GiB reserved by fleet-3933 evaluation 5.0 GiB; starts no job beside others while its host stalls on memory",
     );
   });
 

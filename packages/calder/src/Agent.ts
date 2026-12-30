@@ -213,6 +213,8 @@ export interface Options {
    * outside the jobs' units, and `publish` puts their outputs in the binary cache. Needs `publish`.
    */
   readonly builds: number;
+  /** The bytes its host needs free, past `headroom`, for each build beyond `builds` (`calder agent --extra-builds`). */
+  readonly extraBuilds: ReadonlyArray<number>;
   /** Build evaluations it runs at once beside `slots` (`calder agent --evaluations`); with 0 they take slots. */
   readonly evaluations: number;
   /**
@@ -1028,6 +1030,7 @@ export const run = (options: Options) =>
           reach: options.reach,
           room: room(),
           builds,
+          extraBuilds: options.extraBuilds,
           evaluations: options.evaluations,
           refusing,
           ...buildDiskNow(),

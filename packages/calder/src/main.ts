@@ -207,6 +207,13 @@ const agent = Command.make(
       Flag.withFallbackConfig(Config.Int("CALDER_BUILDS")),
       Flag.withDefault(0),
     ),
+    extraBuilds: Flag.String("extra-builds").pipe(
+      Flag.withDescription(
+        "Builds to run beyond --builds: for each, the bytes the host needs free past --headroom and what its jobs keep, separated by commas (default $CALDER_EXTRA_BUILDS, else none)",
+      ),
+      Flag.withFallbackConfig(Config.String("CALDER_EXTRA_BUILDS")),
+      Flag.withDefault(""),
+    ),
     evaluations: Flag.Int("evaluations").pipe(
       Flag.withDescription(
         "How many build evaluations to run at once beside --slots, while the host's memory has room for each; with 0 they take slots (default $CALDER_EVALUATIONS, else 0)",
@@ -255,6 +262,11 @@ const agent = Command.make(
       if (reservedBuildMinFree >= buildMinFree)
         return Effect.die(new Error("--reserved-build-min-free must be below --build-min-free"));
     }
+
+    const extraBuilds = flags.extraBuilds.split(",").filter(Boolean).map(Number);
+
+    if (!extraBuilds.every((room) => Number.isSafeInteger(room) && room > 0))
+      return Effect.die(new Error("--extra-builds is bytes above 0, separated by commas"));
 
     return Option.isSome(flags.deploys) !== Option.isSome(flags.switch)
       ? Effect.die(new Error("--deploys and --switch go together"))
@@ -331,6 +343,7 @@ const agent = Command.make(
                                 units: Option.getOrNull(flags.units),
                                 sandbox: Option.getOrNull(flags.sandbox),
                                 publish: Option.getOrNull(flags.publish),
+                                extraBuilds,
                                 buildMinFree,
                                 reservedBuildMinFree: Option.getOrNull(flags.reservedBuildMinFree),
                                 pools,

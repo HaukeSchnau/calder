@@ -430,6 +430,7 @@ export const handlers = UiRpcs.toLayer(
               free: r.free,
               room: r.room,
               slots: r.slots,
+              builds: r.builds,
               evaluations: r.evaluations,
               stalls: r.stalls,
               by: [

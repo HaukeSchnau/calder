@@ -41,6 +41,7 @@ const connect = (
     reach = null,
     room = null,
     builds,
+    extraBuilds,
     evaluations,
     refusing = null,
     refusingBuilds = null,
@@ -49,6 +50,7 @@ const connect = (
   }: {
     records?: boolean;
     builds?: number;
+    extraBuilds?: ReadonlyArray<number> | undefined;
     evaluations?: number;
     refusing?: string | null;
     refusingBuilds?: string | null;
@@ -98,6 +100,7 @@ const connect = (
           reach,
           room,
           ...(builds === undefined ? {} : { builds }),
+          ...(extraBuilds === undefined ? {} : { extraBuilds }),
           ...(evaluations === undefined ? {} : { evaluations }),
           refusing,
           refusingBuilds,
@@ -1658,8 +1661,8 @@ describe("an agent whose host admits no jobs", () => {
         yield* agents.offer(auth("m1"), 2, null, null);
         yield* ticks;
         expect(m1.orders.slice(1)).toEqual([
-          { _tag: "Start", job: "build", token: "tb", pool: "trusted", build: "/nix/store/x.drv" },
           { _tag: "Start", job: "next", token: "tnext", pool: "trusted" },
+          { _tag: "Start", job: "build", token: "tb", pool: "trusted", build: "/nix/store/x.drv" },
         ]);
         expect(next.log).toContain("m1's host admits jobs again");
 
@@ -3953,6 +3956,166 @@ describe("an agent that admits by its host's memory", () => {
     }),
   );
 
+  describe("builds beyond its places", () => {
+    /** Runs up to two builds as ever, and two more with 6 GiB free for each. */
+    const extra = (free: number) => ({
+      ...devHauke({ free: free * GiB, pressure: 0 }),
+      name: "builder",
+      builds: 2,
+      extraBuilds: [6 * GiB, 6 * GiB],
+    });
+
+    const build = (
+      agents: Agents.Agents["Service"],
+      id: string,
+      onWaiting: (reason: string) => Effect.Effect<void> = () => Effect.void,
+    ) =>
+      Effect.forkChild(
+        agents.run({ id, token: id }, "x86_64-linux", {
+          build: `/nix/store/${id.repeat(16)}-check.drv`,
+          onWaiting,
+        }),
+      );
+
+    const builds = (agents: Agents.Agents["Service"], ...ids: ReadonlyArray<string>) =>
+      Effect.forEach(ids, (id) => build(agents, id), { discard: true });
+
+    const say = (agents: Agents.Agents["Service"], free: number, pressure = 0) =>
+      agents.offer(auth("builder"), 4, { free: free * GiB, pressure });
+
+    /** Its host says its memory again, as every 5 seconds, `minutes` later. */
+    const later = (agents: Agents.Agents["Service"], minutes: number, free: number) =>
+      TestClock.adjust(`${minutes} minutes`).pipe(
+        Effect.andThen(say(agents, free)),
+        Effect.andThen(ticks),
+      );
+
+    it.effect("are off by default, as for an agent from before the setting", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+
+        const agent = yield* connect(agents, {
+          ...extra(40),
+          extraBuilds: undefined,
+        });
+
+        yield* builds(agents, "b1", "b2", "b3");
+        yield* later(agents, 6, 40);
+        expect(started(agent)).toEqual(["b1", "b2"]);
+        expect((yield* agents.reservations)[0]).toMatchObject({ builds: null });
+      }),
+    );
+
+    it.effect("start with room, and wait without, while the first ones need none", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const reasons: Array<string> = [];
+        const agent = yield* connect(agents, extra(1));
+        yield* builds(agents, "b1", "b2");
+        yield* build(agents, "b3", (reason) => Effect.sync(() => void reasons.push(reason)));
+        yield* later(agents, 6, 5.9);
+        expect(started(agent)).toEqual(["b1", "b2"]);
+        expect(reasons).toEqual([
+          "an agent of x86_64-linux that builds to take it; beyond 2 builds, builder needs 6.0 GiB, then 6.0 GiB free",
+        ]);
+        expect((yield* agents.reservations)[0]?.builds).toEqual({
+          taken: 2,
+          of: 4,
+          needs: 6 * GiB,
+        });
+        expect(agents.usage()[0]).toMatchObject({ freeBuilds: 0 });
+
+        yield* later(agents, 0, 6);
+        expect(started(agent)).toEqual(["b1", "b2", "b3"]);
+      }),
+    );
+
+    it.effect("don't start on an old sample, nor while the host stalls on memory", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const agent = yield* connect(agents, extra(40));
+        yield* builds(agents, "b1", "b2");
+        yield* TestClock.adjust("6 minutes");
+        yield* builds(agents, "b3");
+        yield* ticks;
+        expect(started(agent)).toEqual(["b1", "b2"]);
+        yield* say(agents, 40, 50);
+        yield* ticks;
+        expect(started(agent)).toEqual(["b1", "b2"]);
+        yield* later(agents, 0, 40);
+        expect(started(agent)).toEqual(["b1", "b2", "b3"]);
+      }),
+    );
+
+    it.effect(
+      "don't count the same free memory twice, nor what the builds before them will take",
+      () =>
+        Effect.gen(function* () {
+          const agents = Agents.make("key", 1);
+          const agent = yield* connect(agents, extra(17));
+          yield* builds(agents, "b1", "b2", "b3", "b4");
+          yield* ticks;
+          // The first two just started and may take as much as b3.
+          expect(started(agent)).toEqual(["b1", "b2"]);
+
+          // They hold their memory now, and what is left has room for one of the two that wait.
+          yield* later(agents, 6, 11);
+          expect(started(agent)).toEqual(["b1", "b2", "b3"]);
+          expect(agents.usage()[0]).toMatchObject({ room: 5 * GiB, freeBuilds: 0 });
+          const reserving = Effect.map(agents.reservations, ([r]) => r?.jobs);
+          expect(yield* reserving).toEqual([{ job: "b3", bytes: 6 * GiB }]);
+
+          // The host's memory shows what b3 holds.
+          yield* later(agents, 6, 7);
+          expect(started(agent)).toEqual(["b1", "b2", "b3", "b4"]);
+          expect(yield* reserving).toEqual([{ job: "b4", bytes: 6 * GiB }]);
+          yield* builds(agents, "b5");
+          yield* later(agents, 6, 40);
+          expect(started(agent)).toHaveLength(4);
+        }),
+    );
+
+    it.effect("leave the room kept for a waiting job, and take none a job could use now", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const agent = yield* connect(agents, extra(20));
+        yield* builds(agents, "b1", "b2");
+        yield* job(agents, "small", 1 * GiB);
+        yield* later(agents, 6, 10);
+        yield* job(agents, "big", 12 * GiB);
+        yield* ticks;
+        yield* builds(agents, "b3");
+        yield* later(agents, 0, 12);
+        // 11 GiB beside `small` would hold b3, but the agent keeps them for `big`.
+        expect(started(agent)).toEqual(["b1", "b2", "small"]);
+        // Room for `big` and not for both: the job goes first, though b3 is a build.
+        yield* later(agents, 0, 14);
+        expect(started(agent)).toEqual(["b1", "b2", "small", "big"]);
+        yield* later(agents, 0, 19);
+        expect(started(agent)).toEqual(["b1", "b2", "small", "big", "b3"]);
+      }),
+    );
+
+    it.effect("don't take the room a hold waits for", () =>
+      Effect.gen(function* () {
+        const agents = Agents.make("key", 1);
+        const agent = yield* connect(agents, extra(8));
+        yield* builds(agents, "b1", "b2");
+        yield* job(agents, "a", 1 * GiB);
+        yield* ticks;
+        yield* Effect.forkChild(
+          Effect.scoped(
+            Effect.andThen(agents.hold("builder", 9 * GiB, { label: "drill" }), Effect.never),
+          ),
+        );
+        yield* later(agents, 6, 9);
+        yield* builds(agents, "b3");
+        yield* later(agents, 0, 9);
+        expect(started(agent)).toEqual(["b1", "b2", "a"]);
+      }),
+    );
+  });
+
   it.effect("starts no job beside others past the host's free memory", () =>
     Effect.gen(function* () {
       const agents = Agents.make("key", 1);
@@ -4202,6 +4365,7 @@ describe("an agent that admits by its host's memory", () => {
           holds: [],
           drain: { job: "b", bytes: 5 * GiB },
           slots: { taken: 1, of: 4 },
+          builds: null,
           evaluations: null,
           stalls: false,
         },
