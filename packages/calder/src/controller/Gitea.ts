@@ -131,9 +131,27 @@ export class Gitea extends Context.Service<
   }
 >()("calder/controller/Gitea") {}
 
+const absent = () => Effect.die(new Error("This Calder has no Gitea"));
+
+/** Statuses still queued for its repositories count as sent, so the journal drops them. */
+const without: Gitea["Service"] = {
+  status: () => Effect.void,
+  head: absent,
+  comment: absent,
+  repos: absent,
+  repo: absent,
+  hasFile: absent,
+  pull: absent,
+  mergePull: absent,
+  openPulls: absent,
+  closedPulls: absent,
+};
+
 export const layer = Layer.effect(Gitea)(
   Effect.gen(function* () {
     const config = yield* Config;
+
+    if (config.gitea === null) return without;
     const base = `${config.gitea.url.replace(/\/$/, "")}/api/v1`;
 
     const raw = (yield* HttpClient.HttpClient).pipe(

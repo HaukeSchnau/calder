@@ -207,6 +207,13 @@ const agent = Command.make(
       Flag.withFallbackConfig(Config.Int("CALDER_BUILDS")),
       Flag.withDefault(0),
     ),
+    extraBuildMemory: Flag.Int("extra-build-memory").pipe(
+      Flag.withDescription(
+        "Run up to twice --builds: each build beyond them takes one of --slots and holds this many bytes, as a job that needs them does (default $CALDER_EXTRA_BUILD_MEMORY)",
+      ),
+      Flag.withFallbackConfig(Config.Int("CALDER_EXTRA_BUILD_MEMORY")),
+      Flag.optional,
+    ),
     evaluations: Flag.Int("evaluations").pipe(
       Flag.withDescription(
         "How many build evaluations to run at once beside --slots, while the host's memory has room for each; with 0 they take slots (default $CALDER_EVALUATIONS, else 0)",
@@ -331,6 +338,7 @@ const agent = Command.make(
                                 units: Option.getOrNull(flags.units),
                                 sandbox: Option.getOrNull(flags.sandbox),
                                 publish: Option.getOrNull(flags.publish),
+                                extraBuildMemory: Option.getOrNull(flags.extraBuildMemory),
                                 buildMinFree,
                                 reservedBuildMinFree: Option.getOrNull(flags.reservedBuildMinFree),
                                 pools,

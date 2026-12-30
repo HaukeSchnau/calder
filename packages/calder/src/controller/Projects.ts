@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Config } from "./Config.ts";
-import { type Found, Hosting, type Repo } from "./Forge.ts";
+import { type Found, Hosting, isTangled, type Repo } from "./Forge.ts";
 import { Visibility } from "./Visibility.ts";
 
 export interface Project {
@@ -29,7 +29,8 @@ export interface Project {
 /**
  * Every repository of an allowed owner that carries `.calder/ci.ts` is a project; configuration only adds
  * overrides (another name, fixed targets, secrets). Enrolled projects that ran are kept, so their
- * history stays, until their forge calls their repository by another name (`moved`).
+ * history stays, until their forge calls their repository by another name (`moved`) or the configuration
+ * declares it under another one.
  */
 export class Projects extends Context.Service<
   Projects,
@@ -76,7 +77,10 @@ export const layer = Layer.effect(Projects)(
       default_branch: string;
     }>`select * from projects`.pipe(Effect.orDie);
 
-    for (const row of stored)
+    // Without a Gitea nothing answers for its repositories. Their rows and runs stay, for retention to prune.
+    const served = stored.filter((row) => config.gitea !== null || isTangled(row.repo));
+
+    for (const row of served)
       add({
         name: row.name,
         repo: row.repo,
@@ -220,6 +224,26 @@ export const layer = Layer.effect(Projects)(
         );
       });
 
+    /** Drops an enrolled project whose commits another project builds. */
+    const drop = (project: Project, why: string) =>
+      Effect.gen(function* () {
+        // Only while none of its runs is unfinished (Workflow.ts resumes those), decided in one statement: a run
+        // that ended outlives its project, one that still runs needs it. The map follows the row.
+        const gone = yield* Effect.uninterruptible(
+          sql`delete from projects where name = ${project.name} and not exists (select 1 from runs
+          where project = ${project.name}
+            and (status in ('queued', 'planning', 'running') or (status = 'cancelled' and finished_at is null)))
+          returning name`.pipe(
+            Effect.orDie,
+            Effect.tap((rows) =>
+              Effect.sync(() => rows.length > 0 && projects.delete(project.name)),
+            ),
+          ),
+        );
+
+        if (gone.length > 0) yield* Effect.logInfo(`dropped ${project.name}: ${why}`);
+      });
+
     /** Declared projects whose repository moved, which Calder logged. */
     const declaredMoved = new Set<string>();
 
@@ -235,24 +259,10 @@ export const layer = Layer.effect(Projects)(
           return false;
         }
 
-        // Only while none of its runs is unfinished (Workflow.ts resumes those), decided in one statement: a run
-        // that ended outlives its project, one that still runs needs it. The map follows the row.
-        const gone = yield* Effect.uninterruptible(
-          sql`delete from projects where name = ${project.name} and not exists (select 1 from runs
-          where project = ${project.name}
-            and (status in ('queued', 'planning', 'running') or (status = 'cancelled' and finished_at is null)))
-          returning name`.pipe(
-            Effect.orDie,
-            Effect.tap((rows) =>
-              Effect.sync(() => rows.length > 0 && projects.delete(project.name)),
-            ),
-          ),
+        yield* drop(
+          project,
+          `Gitea calls ${project.repo} ${to} now, whose project builds its commits`,
         );
-
-        if (gone.length > 0)
-          yield* Effect.logInfo(
-            `dropped ${project.name}: Gitea calls ${project.repo} ${to} now, whose project builds its commits`,
-          );
 
         return true;
       });
@@ -287,11 +297,19 @@ export const layer = Layer.effect(Projects)(
       ),
     );
 
-    const enrolled = stored.flatMap((row) =>
+    const enrolled = served.flatMap((row) =>
       config.projects[row.name] === undefined ? [projects.get(row.name)!] : [],
     );
 
-    yield* Effect.forEach(enrolled, forget, { concurrency: 4, discard: true }).pipe(
+    const tidy = (project: Project) => {
+      const declared = Object.entries(config.projects).find(([, p]) => same(p.repo, project.repo));
+
+      return declared === undefined
+        ? forget(project)
+        : drop(project, `the configuration declares ${project.repo} as ${declared[0]}`);
+    };
+
+    yield* Effect.forEach(enrolled, tidy, { concurrency: 4, discard: true }).pipe(
       Effect.andThen(scan),
       Effect.catchCause((cause) => Effect.logWarning("scanning for projects failed", cause)),
       Effect.forkScoped,
