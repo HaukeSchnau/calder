@@ -37,7 +37,7 @@ export interface Claim {
    * too, and agents take it with critical and overdue work (`fairly`). Asked each time a queue picks.
    */
   readonly head?: () => boolean;
-  /** Of a push to a default branch: agents take it before all others (`foremost`). */
+  /** Of a push to a default branch or of a release check: agents take it before all others (`foremost`). */
   readonly main?: boolean;
   /** When its job first asked for a slot, for one that asks again, such as a retry: its wait counts from then. */
   readonly since?: number;
@@ -271,17 +271,19 @@ export const overdue = 60 * 60_000;
 export const behindMain = 3 * 60 * 60_000;
 
 /**
- * The waiting claims an agent looks at first: those of a push to a default branch, its critical ones before
- * the rest, or all while none waits. What main last merged ships only once its run is through, and behind
- * older pull requests' steps it waited as long as they did. A push's claim that queued `behindMain` after
- * another waits for that one, so a busy default branch can't hold a pull request back for good.
+ * The waiting claims an agent looks at first: those of a push to a default branch or of a release check, the
+ * push's critical ones and all of the release's before the rest, or all while none waits. What main last
+ * merged ships only once its run is through, and behind older pull requests' steps it waited as long as they
+ * did. One that queued `behindMain` after another claim waits for that one, so a busy default branch can't
+ * hold a pull request back for good.
  */
 export const foremost = <W extends Queued>(waiting: ReadonlyArray<W>): ReadonlyArray<W> => {
   const main = waiting.filter((w) => w.main === true);
 
   if (main.length === 0) return waiting;
-  const critical = main.filter((w) => w.critical === true);
-  const next = critical.length > 0 ? critical : main;
+  // Only a release's claims are `main` and a `head` at once.
+  const ahead = main.filter((w) => w.critical === true || w.head?.() === true);
+  const next = ahead.length > 0 ? ahead : main;
   const others = waiting.filter((w) => w.main !== true);
   const until = Math.min(...others.map((w) => w.since)) + behindMain;
   const first = next.filter((w) => w.since <= until);

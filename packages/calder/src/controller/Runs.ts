@@ -1,4 +1,4 @@
-import type { Domain } from "@calder-ci/api";
+import { Domain } from "@calder-ci/api";
 import { Deploy, Event, Flake, On } from "@calder-ci/core";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -767,18 +767,26 @@ export const layerCore = Layer.effectContext(
         defaultBranchOf(run.project),
       ).key;
 
-    /** Whether a run is one of a push to its project's default branch. */
-    const pushOfMain = (run: Rows.RunRow) => {
+    const isRelease = (run: Rows.RunRow) => Domain.isRelease(JSON.parse(run.event) as Domain.Event);
+
+    /** Whether agents take a run's jobs first: a push to its project's default branch, or a release check. */
+    const goesFirst = (run: Rows.RunRow) => {
       const event = JSON.parse(run.event) as Domain.Event;
 
-      return event._tag === "Push" && event.branch === projects.get(run.project)?.defaultBranch;
+      return (
+        Domain.isRelease(event) ||
+        (event._tag === "Push" && event.branch === projects.get(run.project)?.defaultBranch)
+      );
     };
 
     /** The run each project's merge queue waits for (Rows `mergeHead`), looked up every `spillEvery` below. */
     const heads = new Map<string, string | null>();
 
-    /** Whether that is this run, asked each time a queue picks, since it changes while a job waits. */
-    const asHead = (run: Rows.RunRow) => () => heads.get(run.project) === run.id;
+    /**
+     * Whether that is this run, asked each time a queue picks, since it changes while a job waits. A release
+     * check counts as one always.
+     */
+    const asHead = (run: Rows.RunRow) => () => isRelease(run) || heads.get(run.project) === run.id;
 
     /** A background check's run: its jobs take only slots nothing else wants (Slots `background`). */
     const backgroundOf = (run: Rows.RunRow) => {
@@ -1166,9 +1174,8 @@ export const layerCore = Layer.effectContext(
           project: run.project,
           expected: 0,
           run: run.created_at,
-          // A push to the default branch goes before every plan that isn't one, so it waits for at most the
-          // plan that runs, which the timeout bounds.
-          critical: pushOfMain(run),
+          // One that goes first waits for at most the plan that runs, which the timeout bounds.
+          critical: goesFirst(run),
           head: asHead(run),
           label: `${run.id}'s plan`,
           owner: run.id,
@@ -2017,8 +2024,8 @@ export const layerCore = Layer.effectContext(
      * joins that queue at once, and waits for an agent that left up to `longPatience` ago. Which ones did is
      * unknown after a restart of the controller, so it waits for them to connect again (`refuseFrom`). A setup
      * another run's critical step waits for (`once`, `urgent`) waits no longer.
-     * A step of a push to the default branch joins that queue at once, since it goes before the others there
-     * (Slots `foremost`), and here it only gets what that queue leaves.
+     * A step of a push to the default branch or of a release check joins that queue at once, since it goes
+     * before the others there (Slots `foremost`), and here it only gets what that queue leaves.
      * One that runs on agents only (`agentsOnly`), such as a task that reaches hosts this host's egress proxy
      * doesn't admit (Task `reach`) or needs a toolchain only their hosts have (Task `offload: "always"`),
      * waits for one of them however long.
@@ -2179,7 +2186,7 @@ export const layerCore = Layer.effectContext(
             ? since
             : critical
               ? null
-              : since + (pushOfMain(run) ? 0 : Duration.toMillis(agentsFirst));
+              : since + (goesFirst(run) ? 0 : Duration.toMillis(agentsFirst));
 
         const runs = (first: Placement) =>
           Effect.gen(function* () {
@@ -2814,7 +2821,7 @@ export const layerCore = Layer.effectContext(
           background: backgroundOf(run),
           critical: options.critical ?? Rows.spec(row).critical === true,
           head: asHead(run),
-          main: pushOfMain(run),
+          main: goesFirst(run),
           // A task's: a build or evaluation that follows a deploy is shared with work that doesn't.
           follows:
             row.kind === "task" &&

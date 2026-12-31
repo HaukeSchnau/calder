@@ -1104,7 +1104,10 @@ describe("fairly", () => {
 });
 
 describe("foremost", () => {
-  const claim = (since: number, fields: { main?: boolean; critical?: boolean } = {}) => ({
+  const claim = (
+    since: number,
+    fields: { main?: boolean; critical?: boolean; head?: () => boolean } = {},
+  ) => ({
     project: "app",
     expected: 0,
     run: 0,
@@ -1124,6 +1127,20 @@ describe("foremost", () => {
     const preview = claim(300, { critical: true });
     expect(Slots.foremost([preview, checks, build])).toEqual([build]);
     expect(Slots.foremost([preview, checks])).toEqual([checks]);
+  });
+
+  it("puts a release check's claims level with a push's critical ones, before its others", () => {
+    const checks = claim(0, { main: true });
+    const deploy = claim(100, { main: true, critical: true });
+    const release = claim(200, { main: true, head: () => true });
+    expect(Slots.foremost([checks, deploy, release])).toEqual([deploy, release]);
+    expect(Slots.foremost([checks, release])).toEqual([release]);
+  });
+
+  it("puts a merge's head no further ahead than before", () => {
+    const checks = claim(100, { main: true });
+    const train = claim(0, { head: () => true });
+    expect(Slots.foremost([train, checks])).toEqual([checks]);
   });
 
   it("puts only claims that queued three hours before a push's ahead of it, however long it waits", () => {

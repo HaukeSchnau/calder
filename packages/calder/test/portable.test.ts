@@ -348,20 +348,37 @@ describe("a task that may run on another Linux system", () => {
     }),
   );
 
-  it.live.each([branchPush, { _tag: "Schedule", cron: "0 3 * * *" }] as const)(
-    "of no other run goes first ($_tag)",
-    (event) =>
-      Effect.gen(function* () {
-        const agents = () => [agent("other", "aarch64-linux", 1)];
+  it.live("of a release check waits there at once too, and before a push's other steps", () =>
+    Effect.gen(function* () {
+      const { status, placements, ranks } = yield* drive({
+        event: { _tag: "Check", ref: "calder/check/release", base: "main" },
+        steps: [task("test", ["aarch64-linux"])],
+        agents: () => [{ ...agent("other", "aarch64-linux", 1, false, ["pr"]), free: 0 }],
+      });
 
-        const { ranks } = yield* drive({
-          event,
-          steps: [task("test", ["aarch64-linux"])],
-          agents,
-        });
+      expect(status).toBe("passed");
+      expect(ranks.map((r) => [r.main, r.head?.()])).toEqual([[true, true]]);
+      expect(placements.get("test")).toMatchObject({ remote: true, offload: false });
+    }),
+  );
 
-        expect(ranks).toMatchObject([{ step: "test", main: false }]);
-      }),
+  it.live.each([
+    branchPush,
+    { _tag: "Schedule", cron: "0 3 * * *" },
+    { _tag: "Check", ref: "calder/check/other", base: "main" },
+    { _tag: "Check", ref: "calder/check/release", base: "main", background: true },
+  ] as const)("of no other run goes first ($_tag)", (event) =>
+    Effect.gen(function* () {
+      const agents = () => [agent("other", "aarch64-linux", 1, false, ["pr", "default-branch"])];
+
+      const { ranks } = yield* drive({
+        event,
+        steps: [task("test", ["aarch64-linux"])],
+        agents,
+      });
+
+      expect(ranks).toMatchObject([{ step: "test", main: false }]);
+    }),
   );
 
   it.live("counts as its merge queue's once the queue comes to wait for its run", () =>
