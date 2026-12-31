@@ -15,6 +15,7 @@ import {
   type Client,
   drop,
   gitRef,
+  keyOf,
   push,
   submit,
   target,
@@ -137,6 +138,24 @@ describe("calder check", () => {
         expect(yield* log).toBe(before);
       }).pipe(Effect.scoped, Effect.provide(processes)),
     { timeout: 60_000 },
+  );
+});
+
+describe("a check's key", () => {
+  it.effect(
+    "is the release's own with --release, which goes with no other key and not in the background",
+    () =>
+      Effect.gen(function* () {
+        expect(yield* keyOf({ key: undefined, release: true, background: false })).toBe("release");
+        expect(yield* keyOf({ key: "x", release: false, background: true })).toBe("x");
+        expect(yield* keyOf({ key: undefined, release: false, background: false })).toBeUndefined();
+
+        for (const flags of [
+          { key: "x", release: true, background: false },
+          { key: undefined, release: true, background: true },
+        ])
+          expect((yield* Effect.flip(keyOf(flags))).message).toContain("--release");
+      }),
   );
 });
 

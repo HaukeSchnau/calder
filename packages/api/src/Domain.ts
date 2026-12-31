@@ -77,6 +77,13 @@ export const Event = Schema.Union([
 
 export type Event = typeof Event.Type;
 
+/** What `calder check --release` pushes its working copy as, so a project has one release check at a time. */
+export const releaseRef = "calder/check/release";
+
+/** Whether the run is the full check of a release, which goes before other work (Slots `foremost`). */
+export const isRelease = (event: Event) =>
+  event._tag === "Check" && event.ref === releaseRef && event.background !== true;
+
 export const Commit = Schema.Struct({
   sha: Schema.String,
   /** jj change id from the commit's `change-id` header, when jj wrote it. */

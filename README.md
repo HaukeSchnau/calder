@@ -439,8 +439,8 @@ what it would build: `nix-store --realise --dry-run` counts the derivations, and
 step's usual time scaled by that count against the median count of its last ten builds, never above the
 usual time. So a pull request that changes one file and rebuilds six derivations of a host goes before an
 older run's rebuild of the whole host. A project plans one run at a time, so a long plan leaves the other plan slots to other projects and two
-large evaluations never share the jobs' memory. A push to the default branch goes before every plan that
-isn't one, so it waits for at most the plan that runs. A push to another branch that no push rule names,
+large evaluations never share the jobs' memory. A push to the default branch and a release check go before every
+other plan, so they wait for at most the plan that runs. A push to another branch that no push rule names,
 such as a pull request's branch, whose pull request has a run of its own, ends without waiting for a plan
 slot: the controller keeps which branches the push rules of each `.calder/` tree name from its trusted
 runs, and for a tree it hasn't seen, a job that only loads ci.ts tells it. So does the run of a closed pull
@@ -461,10 +461,15 @@ failed files or after an agent lost it, keeps the place its first job had. Among
 agent, those of a push to a default branch go first, however long the others waited, and among them the ones
 on the critical path: what the branch last merged ships only once its run is through. They take no slot a
 job already holds, and jobs that queued 3 hours before them go first, so a busy default branch can't hold a
-pull request back for good. After that, a run's build evaluation goes before all others, however long they
+pull request back for good. All steps of a release check (`calder check --release`) go
+with those on a push's critical path, under the same rules. So does another run's job while a release check waits
+for its result, such as a pull request's install of the same dependencies. The full check of a release then waits
+only for a push's critical steps, for jobs that already run and for ones that queued 3 hours earlier. A push's other
+steps go after both, however long they waited. In the controller's own slots a release check's steps go right after critical
+ones. A new release check replaces every older one of its project, whatever they check. After that, a run's build evaluation goes before all others, however long they
 waited, unless the run is a background check: it takes minutes, and every build of its run waits for it. The
 first of the waiting jobs that fits nowhere keeps free room on one agent. So does one of a push to a default
-branch on each agent, so small jobs that keep coming don't pass a push's larger one. A task's `gate`, steps it waits for like `after`, is on its critical path too, with what those
+branch or of a release check on each agent, so small jobs that keep coming don't pass its larger one. A task's `gate`, steps it waits for like `after`, is on its critical path too, with what those
 read: `Environments.project`'s `previews.after` gates the preview, such as on a smoke test of what it
 deploys. Checks a deploy only waits for (`after`, `afterEnded`) aren't on it, so a pull request's checks don't
 jump the queue, and `Project.alchemy`'s previews wait for their checks that way. A background check
@@ -579,7 +584,10 @@ changes nothing Nix read plans in about a second. A footprint includes what the 
 before it in the same `nix eval` read, so attributes evaluate after those their last derivations depended on:
 a lockfile's dependencies then keep their record while the app build that uses them changes. The plan
 evaluates only dev shells whose footprint changed, which task keys need, and leaves the builds whose
-footprint changed for later, so tasks start without waiting for them. The first of those builds to run
+footprint changed for later, so tasks start without waiting for them. The plan of a pull request or a check
+also evaluates the dev shells that a push to its base would enter, such as a Mac's for a release, and fails when
+one of them is broken: that push's run would stop at its plan, after the merge. One that this job can't download
+for or hasn't the memory for says nothing about the push, so the plan's log only names it. The first of those builds to run
 evaluates them all in an evaluation slot, in one evaluator while they fit its job's memory, and records their footprints; the
 others wait for it and then build like planned builds, on their system's builders, reused when their output
 exists. A build too large to evaluate fails. Where the evaluation fails twice, each build evaluates its own
@@ -966,7 +974,9 @@ calder plan [dir] --event push:main    # what push[:branch], pr[:n], check[:ref]
                                      # matches no file of the working copy (jj or git); --base is the
                                      # branch a pull request or check goes into (default main); --json
                                      # prints the steps with their kind and edges
-calder check [dir]                     # runs the working copy (jj or git) like a pull request, before pushing
+calder check [dir]                     # runs the working copy (jj or git) like a pull request, before pushing;
+                                     # --release is for the full check of a release: its steps go
+                                     # before nearly all that wait, and a newer one of the project replaces it
 calder trigger <project> [--branch b]  # runs a branch head on the controller, follows it, and exits 1 unless
   [--inputs '{"release":"ios"}']     # it passes; with --inputs a manual run of the On.manual rules they match
 calder runs [project] [--limit n]      # recent runs with their status (and failed steps, also of running runs,

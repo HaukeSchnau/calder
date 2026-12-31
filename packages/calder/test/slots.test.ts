@@ -1104,7 +1104,15 @@ describe("fairly", () => {
 });
 
 describe("foremost", () => {
-  const claim = (since: number, fields: { main?: boolean; critical?: boolean } = {}) => ({
+  const claim = (
+    since: number,
+    fields: {
+      main?: boolean;
+      critical?: boolean;
+      head?: () => boolean;
+      release?: () => boolean;
+    } = {},
+  ) => ({
     project: "app",
     expected: 0,
     run: 0,
@@ -1124,6 +1132,45 @@ describe("foremost", () => {
     const preview = claim(300, { critical: true });
     expect(Slots.foremost([preview, checks, build])).toEqual([build]);
     expect(Slots.foremost([preview, checks])).toEqual([checks]);
+  });
+
+  it("puts a release check's claims level with a push's critical ones, before its others", () => {
+    const checks = claim(0, { main: true });
+    const deploy = claim(100, { main: true, critical: true });
+    const release = claim(200, { release: () => true });
+    expect(Slots.foremost([checks, deploy, release])).toEqual([deploy, release]);
+    expect(Slots.foremost([checks, release])).toEqual([release]);
+  });
+
+  it("puts a deploy's step before a release check's that queued later", () => {
+    const deploy = claim(0, { main: true, critical: true });
+    const release = claim(50, { release: () => true });
+    expect(Slots.fairly([release, deploy], minutes(60), () => 0)).toBe(deploy);
+    expect(
+      Slots.fairly([{ ...release, since: minutes(-1) }, deploy], minutes(60), () => 0),
+    ).not.toBe(deploy);
+  });
+
+  it("puts a claim there only while a release check waits for it", () => {
+    let waits = false;
+    const install = claim(100, { release: () => waits });
+    const [older, checks] = [claim(0), claim(50, { main: true })];
+    expect(Slots.foremost([older, install, checks])).toEqual([checks]);
+    waits = true;
+    expect(Slots.foremost([older, install, checks])).toEqual([install]);
+  });
+
+  it("puts a release check's claims after critical ones in the controller's pools, before older others", () => {
+    const [older, preview] = [claim(0), claim(90, { critical: true })];
+    const build = { ...claim(45, { release: () => true }), expected: minutes(40) };
+    expect(Slots.first([older, build], minutes(91))).toBe(build);
+    expect(Slots.first([older, build, preview], minutes(91))).toBe(preview);
+  });
+
+  it("puts a merge's head no further ahead than before", () => {
+    const checks = claim(100, { main: true });
+    const train = claim(0, { head: () => true });
+    expect(Slots.foremost([train, checks])).toEqual([checks]);
   });
 
   it("puts only claims that queued three hours before a push's ahead of it, however long it waits", () => {

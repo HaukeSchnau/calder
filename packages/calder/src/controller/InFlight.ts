@@ -5,6 +5,8 @@ import * as Effect from "effect/Effect";
 interface Flight {
   readonly landed: Deferred.Deferred<void>;
   readonly raised?: Deferred.Deferred<void> | undefined;
+  /** Whose job holds it, where whoever took it said so (`takeNow`). */
+  readonly by?: string | undefined;
 }
 
 /** Keys a job holds until it lets go of them, each on its own or all at once. */
@@ -25,13 +27,13 @@ export const make = () => {
   const holders = new Map<string, number>();
 
   /** Holds the keys of `wanted` that nobody holds, at once: nothing runs between looking and taking. */
-  const hold = (wanted: ReadonlyArray<string>): Claim => {
+  const hold = (wanted: ReadonlyArray<string>, by?: string): Claim => {
     const raised = Deferred.makeUnsafe<void>();
     const mine = new Map<string, Flight>();
 
     for (const k of new Set(wanted)) {
       if (keys.has(k)) continue;
-      const flight = { landed: Deferred.makeUnsafe<void>(), raised };
+      const flight = { landed: Deferred.makeUnsafe<void>(), raised, by };
       keys.set(k, flight);
       mine.set(k, flight);
     }
@@ -106,6 +108,8 @@ export const make = () => {
 
   return {
     has: (key: string) => keys.has(key),
+    /** Whose jobs hold keys of `wanted` now, as they said (`takeNow`). */
+    holders: (wanted: ReadonlyArray<string>) => wanted.flatMap((k) => keys.get(k)?.by ?? []),
     /**
      * Holds `wanted` once no other job does, waiting for those that do. A run takes its keys before it
      * looks for their results, so another run that looks meanwhile waits instead of running them too. With
@@ -115,7 +119,7 @@ export const make = () => {
     claim,
     /** Holds those of `wanted` nobody holds, without waiting for the others: work that runs regardless. */
     take: (wanted: ReadonlyArray<string>) => Effect.sync(() => hold(wanted)),
-    /** `take`, at once, for a caller that has just looked whether the keys are free. */
+    /** `take`, at once, for a caller that has just looked whether the keys are free, and says whose job takes them. */
     takeNow: hold,
     /** Marks keys in flight once a job started, such as the derivation a build builds (`mark`). */
     mark,

@@ -39,6 +39,7 @@ class RetentionTests(unittest.TestCase):
         self.deleted = []
         self.subvolumes = set()
         self.units = ""
+        self.stuck = None
         self.interrupt_rm = False
         self.interrupted_path = None
 
@@ -86,6 +87,8 @@ class RetentionTests(unittest.TestCase):
         if argv[:3] == ["btrfs", "subvolume", "delete"]:
             path = Path(argv[-1])
             self.assertIn(path, self.subvolumes)
+            if path == self.stuck:
+                return subprocess.CompletedProcess(argv, 1, "", "Directory not empty")
             # A worker cannot acquire its shared lease during deletion.
             with self.lock.open() as lease:
                 with self.assertRaises(BlockingIOError):
@@ -124,7 +127,7 @@ class RetentionTests(unittest.TestCase):
             self.assertEqual(self.cleanup(), [])
         self.assertTrue(slot.exists())
 
-    def test_legacy_active_workers_prevent_cleanup(self):
+    def test_a_running_worker_without_the_lease_prevents_cleanup(self):
         slot = self.slot(0)
         for state in ["active", "activating", "deactivating"]:
             self.units = f"calder-job-pr@abcdef.service loaded {state} running Calder worker\n"
@@ -133,7 +136,9 @@ class RetentionTests(unittest.TestCase):
 
     def test_active_workers_of_every_pool_prevent_cleanup(self):
         slot = self.slot(0)
-        for unit in ["pr", "pr-large", "fork", "fork-large", "trusted", "default-branch"]:
+        pools = ["pr", "fork", "trusted", "default-branch"]
+        units = [f"{pool}{size}" for pool in pools for size in ("", "-large", "-uncapped")]
+        for unit in [*units, "default-branch-background"]:
             self.units = f"calder-job-{unit}@abcdef.service loaded active running Calder worker\n"
             self.assertEqual(self.cleanup(), [])
             self.assertTrue(slot.exists())
@@ -234,6 +239,14 @@ class RetentionTests(unittest.TestCase):
         old = self.snapshot(5)
         self.assertEqual(self.cleanup(), [old])
         self.assertTrue(all(path.exists() for path in recent))
+
+    def test_a_folder_whose_removal_fails_does_not_stop_the_others(self):
+        stuck, old = self.slot(0), self.slot(1)
+        self.subvolumes |= {stuck, old}
+        self.stuck = stuck
+        self.assertEqual(self.cleanup(), [old])
+        self.assertTrue(stuck.exists())
+        self.assertEqual(self.skipped(), 1)
 
     def test_a_folder_that_can_not_be_removed_is_counted(self):
         self.slot(0)

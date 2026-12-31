@@ -551,14 +551,21 @@ const check = Command.make(
       Flag.withDescription("Start the check and return; it only takes slots nothing else wants"),
       Flag.withDefault(false),
     ),
+    release: Flag.Boolean("release").pipe(
+      Flag.withDescription(
+        "The full check of a release: it goes before other waiting work, and a newer one replaces it",
+      ),
+      Flag.withDefault(false),
+    ),
     url,
   },
-  ({ dir, key, background, url }) =>
+  ({ dir, key, background, release, url }) =>
     Effect.gen(function* () {
+      const named = yield* Check.keyOf({ key: Option.getOrUndefined(key), release, background });
       const client = yield* Remote.client;
 
       const submitted = yield* Check.submit(client, resolve(dir), {
-        ...Option.match(key, { onNone: () => ({}), onSome: (k) => ({ key: k }) }),
+        ...(named === undefined ? {} : { key: named }),
         background,
       });
 
@@ -824,7 +831,7 @@ const status = Command.make("status", { run: runId, url }, ({ run, url }) =>
     const total = Cli.took((r.finishedAt ?? now) - r.createdAt);
     const steps = detail.steps;
     yield* Console.log(
-      `${r.project} #${r.number} ${(r.away?.length ?? 0) > 0 ? Cli.runStatus(r, Cli.failedSteps(steps), now) : r.status}${r.error ? `: ${r.error}` : ""}  ${r.commit.sha.slice(0, 12)} ${r.commit.title}`,
+      `${r.project} #${r.number} ${Cli.runStatus(r, (r.away?.length ?? 0) > 0 ? Cli.failedSteps(steps) : [], now)}${r.error ? `: ${r.error}` : ""}  ${r.commit.sha.slice(0, 12)} ${r.commit.title}`,
     );
 
     const critical = steps.filter(

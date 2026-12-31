@@ -916,8 +916,9 @@ describe("a push to the default branch", () => {
         event: { _tag: "Push", branch: "main" },
         branch: "main",
         pr: null,
+        number: 20,
         sha: "rev-20",
-        landing: { number: 20, head: true },
+        landing: { head: true },
       }),
       (older) => Landing.oldest(older, awaySince, has),
     );

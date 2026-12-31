@@ -2686,6 +2686,49 @@ const planAttrs = (plan: Calder.Plan, system: string) => {
   return { builds, shells, spares, attrs: [...new Set([...shells, ...spares, ...builds])] };
 };
 
+/**
+ * The dev shells a push to the base of a pull request or check would enter, with the base. A task key includes
+ * its shell, so one that doesn't evaluate would stop that push's run at its plan, after the merge.
+ */
+const pushShells = (project: Calder.Project, { event, system }: RunInfo) =>
+  Effect.gen(function* () {
+    if (event._tag !== "PullRequest" && event._tag !== "Check") return { base: "", shells: [] };
+    const plan = yield* Calder.plan(project, Event.push(event.base));
+
+    return { base: event.base, shells: planAttrs(plan, system).shells };
+  });
+
+/** Why a dev shell threw, in Nix's words: an evaluation of many attributes only sees that it did. */
+const whyThrew = (run: RunInfo, shell: string) =>
+  Effect.gen(function* () {
+    const { flake, env } = yield* inPlace(run.flake);
+
+    const { stderr } = yield* Exec.exec(["nix", "eval", "--raw", `${flake}#${shell}.drvPath`], {
+      env: { ...process.env, ...(yield* FetchEnv), ...env },
+    });
+
+    const lines = stderr.trim().split("\n");
+    const last = lines.findLastIndex((line) => line.trimStart().startsWith("error:"));
+
+    return last < 0
+      ? "it threw"
+      : lines
+          .slice(last, last + 5)
+          .map((line) => line.trim())
+          .join("\n");
+  }).pipe(
+    Effect.scoped,
+    Effect.timeout("2 minutes"),
+    Effect.orElseSucceed(() => "it threw"),
+  );
+
+/**
+ * Nix's words for a download that failed, such as one that only a push's job may make, or for a derivation it
+ * had to build to go on evaluating, which may be a download.
+ */
+const fetchFailed =
+  /unable to download|cannot build|(failed|failure) to fetch|(couldn't|could not) (connect|resolve)|HTTP error|timed out|connection (refused|reset)/i;
+
 /** Turns a plan into the wire format, resolving tree ids, dev shells and task keys at the revision. */
 export const resolve = (
   plan: Calder.Plan,
@@ -2701,7 +2744,11 @@ export const resolve = (
   Effect.gen(function* () {
     yield* checkFiles(project, repo);
     const shared = project.shared === undefined ? [] : yield* paths(repo, project.shared);
-    const { shells, spares, attrs } = planAttrs(plan, run.system);
+    const own = planAttrs(plan, run.system);
+    const { shells, spares } = own;
+    const onPush = yield* pushShells(project, run);
+    const pushOnly = onPush.shells.filter((shell) => !shells.includes(shell));
+    const attrs = [...new Set([...shells, ...spares, ...pushOnly, ...own.attrs])];
     const others = othersOf(run.system);
     const job = Option.getOrUndefined(yield* Effect.serviceOption(Job));
     const log: Log = (text) => (job === undefined ? Effect.void : job.log("calder", text));
@@ -2757,7 +2804,7 @@ export const resolve = (
     // records their footprints (see Runs.ts `evaluation`). The plan evaluates only dev shells, which task
     // keys need now.
     const unknown = attrs.filter(
-      (attr) => !known.has(attr) && (shells.includes(attr) || spares.includes(attr)),
+      (attr) => !known.has(attr) && [shells, spares, pushOnly].some((some) => some.includes(attr)),
     );
 
     const deferred = attrs.filter((attr) => !known.has(attr) && !unknown.includes(attr));
@@ -2789,14 +2836,16 @@ export const resolve = (
 
     // When the flake fails to load, builds evaluate on their own when they run, but keys need the dev
     // shells now. An attribute too large to evaluate would swap as much in its build.
+    const nothing = {
+      derivations: new Map<string, Derivation | null>(),
+      errors: new Map<string, string>(),
+      tooLarge: new Map<string, TooLarge>(),
+      recorded: undefined,
+    };
+
     const result =
       reused !== undefined && rest.length === 0
-        ? {
-            derivations: new Map<string, Derivation | null>(),
-            errors: new Map<string, string>(),
-            tooLarge: new Map<string, TooLarge>(),
-            recorded: undefined,
-          }
+        ? nothing
         : yield* derivations(run, rest, localCache(run.trust), log, undefined, {
             recorder: recording,
           }).pipe(
@@ -2825,6 +2874,11 @@ export const resolve = (
                   }),
                 ),
             ),
+            // None of its own tasks waits for these: a push's shells are `unsure` then.
+            Effect.catchIf(
+              () => !rest.some((attr) => shells.includes(attr)),
+              (e) => Effect.as(log(e.message), nothing),
+            ),
             Effect.mapError((e) =>
               Calder.PlanError.make({
                 message:
@@ -2839,25 +2893,61 @@ export const resolve = (
             ),
           );
 
-    // A spare shell too large to evaluate only keeps its tasks off that system.
-    const large = [...result.tooLarge].find(([attr]) => !spares.includes(attr));
+    // A spare shell too large to evaluate only keeps its tasks off that system, and a push's job may hold more.
+    const large = [...result.tooLarge].find(([attr]) => shells.includes(attr));
 
     if (large !== undefined) return yield* Calder.PlanError.make({ message: large[1].message });
     const evaluated = new Map([...known, ...result.derivations]);
     // Evaluated in the order a plan evaluates, so their footprints keep as much as the plan's would.
     const left = deferred.filter((attr) => !evaluated.has(attr));
     const order = left.length === 0 ? [] : yield* ordered(left);
+
+    /** Why the shells didn't evaluate, each. */
+    const reasons = (some: ReadonlyArray<string>) =>
+      Effect.map(
+        Effect.forEach(some, (shell) => {
+          const said = result.errors.get(shell);
+
+          return Effect.map(
+            said ? Effect.succeed(said) : whyThrew(run, shell),
+            (why) => `${shell}: ${why}`,
+          );
+        }),
+        (all) => all.join("; "),
+      );
+
     const broken = shells.filter((shell) => !evaluated.get(shell));
 
-    if (broken.length > 0) {
-      const why = broken
-        .map((shell) => `${shell}: ${result.errors.get(shell) || "it threw"}`)
-        .join("; ");
-
+    if (broken.length > 0)
       return yield* Calder.PlanError.make({
-        message: `A dev shell did not evaluate, and task keys include it. ${why}`,
+        message: `A dev shell did not evaluate, and task keys include it. ${yield* reasons(broken)}`,
       });
-    }
+
+    // Of a push's shells only a fault of their own fails the pull request: the push's job may reach hosts and
+    // hold memory that this one can't.
+    const unsure = pushOnly.filter(
+      (shell) =>
+        !evaluated.has(shell) &&
+        (!result.errors.has(shell) || fetchFailed.test(result.errors.get(shell)!)),
+    );
+
+    const brokenOnPush = pushOnly.filter(
+      (shell) => !evaluated.get(shell) && !unsure.includes(shell),
+    );
+
+    for (const shell of unsure)
+      yield* log(
+        `couldn't tell whether ${shell} evaluates, which a push to ${onPush.base} needs: ${
+          result.tooLarge.get(shell)?.message ??
+          result.errors.get(shell) ??
+          "the flake did not load"
+        }`,
+      );
+
+    if (brokenOnPush.length > 0)
+      return yield* Calder.PlanError.make({
+        message: `A dev shell did not evaluate, and a push to ${onPush.base} needs it: its run would stop at its plan, and does already if ${onPush.base} has the same fault. ${yield* reasons(brokenOnPush)}`,
+      });
 
     const toolchainOf = (shell: string | null) =>
       shell === null ? null : evaluated.get(shell)!.drv;
