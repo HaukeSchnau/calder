@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Calder, cmd, Event, Files, Flake, Nix, On, Setup, type Step, Task } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as PlatformError from "effect/PlatformError";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -540,13 +541,24 @@ describe("evaluation order", () => {
   });
 });
 
-/** Answers commands by their first two words; `nix eval` of the plan's expression reports `evaluate`'s derivations. */
+/** How loading the flake goes in an evaluation. */
+type Loading = "works" | "fails" | "is too large";
+
+/**
+ * Answers commands by their first two words; `nix eval` of the plan's expression reports `evaluate`'s derivations,
+ * up to the first that is an Error, whose message Nix then fails with, or none where the flake doesn't load (`loading`).
+ */
 const answering = (
   answers: Record<
     string,
-    { readonly code?: number; readonly stdout?: string | ((argv: ReadonlyArray<string>) => string) }
+    {
+      readonly code?: number;
+      readonly stdout?: string | ((argv: ReadonlyArray<string>) => string);
+      readonly stderr?: string;
+    }
   >,
   evaluate?: (attr: string) => unknown,
+  loading: Loading = "works",
 ) => {
   const evaluated: Array<string> = [];
   const line = (text: string) => new TextEncoder().encode(`${text}\n`);
@@ -565,28 +577,46 @@ const answering = (
       let code = 1;
       let stdout = "";
 
-      if (argv[1] === "eval" && reports.length > 0 && evaluate !== undefined) {
+      if (argv[1] === "eval" && reports.length > 0 && loading !== "works") {
+        stderr = Stream.make(line("error: cannot update unlocked flake input 'x' in pure mode"));
+      } else if (argv[1] === "eval" && reports.length > 0 && evaluate !== undefined) {
         evaluated.push(...reports.map((m) => m[2]!));
         const tag = reportTag(argv.at(-1) ?? "");
+        const values = reports.map((m) => evaluate(m[2]!));
+        const failed = values.findIndex((value) => value instanceof Error);
         stderr = Stream.make(
           line(`trace: calder-flake-${tag}`),
-          ...reports.map((m) =>
-            line(
-              `trace: calder-derivation-${tag} ${JSON.stringify([Number(m[1]), evaluate(m[2]!)])}`,
+          ...values
+            .slice(0, failed < 0 ? undefined : failed)
+            .map((value, i) =>
+              line(`trace: calder-derivation-${tag} ${JSON.stringify([i, value])}`),
             ),
-          ),
+          ...(failed < 0 ? [] : [line(`error: ${(values[failed] as Error).message}`)]),
         );
-        code = 0;
+        code = failed < 0 ? 0 : 1;
       } else {
         const answer = answers[argv.slice(0, 2).join(" ")];
         code = answer?.code ?? (answer === undefined ? 1 : 0);
+
+        if (answer?.stderr !== undefined) stderr = Stream.make(line(answer.stderr));
         stdout =
           typeof answer?.stdout === "function" ? answer.stdout(argv) : (answer?.stdout ?? "");
       }
 
       return ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(1),
-        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(code)),
+        exitCode:
+          reports.length > 0 && loading === "is too large"
+            ? Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Unknown",
+                  module: "ChildProcess",
+                  method: "exitCode",
+                  // The kernel's OOM killer.
+                  cause: new Error("Process interrupted due to receipt of signal: 'SIGKILL'"),
+                }),
+              )
+            : Effect.succeed(ChildProcessSpawner.ExitCode(code)),
         isRunning: Effect.succeed(false),
         kill: () => Effect.void,
         stdin: Sink.drain,
@@ -748,6 +778,168 @@ describe("a plan of tasks that may run on another Linux system", () => {
           pinned: undefined,
         });
       }),
+  );
+});
+
+describe("a pull request's plan", () => {
+  const flake = Flake.make({ devShells: ["ci"] });
+  const linux = Task.make("linux", { shell: flake.devShells.ci, offload: false, run: cmd`test` });
+  const portable = Task.make("portable", { shell: flake.devShells.ci, run: cmd`test` });
+
+  const on = (name: string, platform: Step.Platform) =>
+    Task.make(name, { platform, shell: flake.devShells.ci, run: cmd`upload` });
+
+  const project = Calder.project({
+    rules: [
+      On.pullRequest([linux, portable]),
+      On.push("main", [linux, on("mac", "aarch64-darwin"), on("arm", "aarch64-linux")]),
+    ],
+  });
+
+  /** The attributes a plan of `event` evaluates and its steps, where `broken` shells throw. */
+  const planned = (
+    event: Event.Event,
+    broken: ReadonlyArray<string> = [],
+    errors: Readonly<Record<string, string>> = {},
+    { project: planning, loading }: { project: Calder.Project; loading: Loading } = {
+      project,
+      loading: "works",
+    },
+  ) =>
+    Effect.gen(function* () {
+      const { spawner, evaluated } = answering(
+        {
+          "nix --version": { stdout: "nix (Nix) 2.34.9" },
+          "nix config": { stdout: "true" },
+          "nix-store --check-validity": {},
+          "nix eval": {
+            code: 1,
+            stderr:
+              "error:\n       … while evaluating\n\n       error: Package ‘strace’ is not available",
+          },
+        },
+        (attr) => {
+          const system = attr.split(".")[1]!;
+          const path = `/nix/store/${"s".repeat(32)}-shell-${system}`;
+
+          if (errors[attr] !== undefined) return new Error(errors[attr]);
+
+          return broken.includes(attr) ? null : { drv: `${path}.drv`, out: path, system };
+        },
+        loading,
+      );
+
+      const run = {
+        id: "app-1",
+        project: "app",
+        number: 1,
+        revision: "b",
+        branch: "topic",
+        trust: event._tag === "Push" ? "trusted" : "pr",
+        event,
+        flake: "git+file:///mirror",
+        mirror: "/mirror",
+        mirrors: {},
+        pipelineDir: "",
+        system: "x86_64-linux",
+      } satisfies RunInfo;
+
+      const spec = yield* resolve(
+        yield* Calder.plan(planning, event),
+        planning,
+        run,
+        memoryRepo({ "flake.nix": "{ }" }),
+      ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+
+      return {
+        shells: [...new Set(evaluated.flat())].toSorted(),
+        steps: spec.steps.map((s) => s.name).toSorted(),
+      };
+    });
+
+  const into = (base: string) =>
+    ({ _tag: "PullRequest", number: 7, base, head: "topic", fork: false }) as const;
+
+  const check = { _tag: "Check", ref: "calder/check/x", base: "main" } as const;
+  const shell = (system: string) => `devShells.${system}.ci`;
+  const all = ["aarch64-darwin", "aarch64-linux", "x86_64-linux"].map(shell);
+
+  it.effect("evaluates the dev shells a push to its base needs too, and gets no step from it", () =>
+    Effect.gen(function* () {
+      expect(yield* planned(into("main"))).toEqual({ shells: all, steps: ["linux", "portable"] });
+      expect((yield* planned(check)).shells).toEqual(all);
+      // No rule for a push there.
+      expect((yield* planned(into("next"))).shells).toEqual(all.slice(1));
+    }),
+  );
+
+  it.effect("fails on one that doesn't evaluate, and says who needs it and why it threw", () =>
+    Effect.gen(function* () {
+      // 26 Dec: a tool without a macOS build passed its pull request and stopped main's run at its plan.
+      const mac = yield* Effect.flip(planned(into("main"), [shell("aarch64-darwin")]));
+      expect(mac.message).toContain("a push to main needs it");
+      expect(mac.message).toContain("devShells.aarch64-darwin.ci");
+      expect(mac.message).toContain("Package ‘strace’ is not available");
+
+      // The pull request only spares its task another system without this one, but main can't do without it.
+      const arm = yield* Effect.flip(planned(into("main"), [shell("aarch64-linux")]));
+      expect(arm.message).toContain("devShells.aarch64-linux.ci");
+      expect((yield* planned(into("next"), [shell("aarch64-linux")])).steps).toHaveLength(2);
+    }),
+  );
+
+  it.live(
+    "fails on a fault that Nix stops at, not on a download only the push's job may be able to make",
+    () =>
+      Effect.gen(function* () {
+        const mac = shell("aarch64-darwin");
+        const gone = { [mac]: "attribute 'strace2' missing" };
+        const fault = yield* Effect.flip(planned(into("main"), [], gone));
+        expect(fault.message).toContain("a push to main needs it");
+        expect(fault.message).toContain("attribute 'strace2' missing");
+
+        const unreachable = {
+          [mac]: "unable to download 'https://private.test/x': Could not connect to server (7)",
+        };
+
+        expect((yield* planned(into("main"), [], unreachable)).steps).toEqual([
+          "linux",
+          "portable",
+        ]);
+      }),
+  );
+
+  it.live(
+    "goes on when a shell of the push imports what couldn't be built, such as a download",
+    () =>
+      Effect.gen(function* () {
+        const unbuilt = { [shell("aarch64-darwin")]: "Cannot build '/nix/store/x-src.nix.drv'." };
+        expect((yield* planned(into("main"), [], unbuilt)).steps).toEqual(["linux", "portable"]);
+      }),
+  );
+
+  it.live.each(["fails", "is too large"] as const)(
+    "goes on without the push's shells where it needs none itself and loading the flake %s",
+    (loading) =>
+      Effect.gen(function* () {
+        const bare = Calder.project({
+          rules: [
+            On.pullRequest([Task.make("bare", { offload: false, run: cmd`test` })]),
+            On.push("main", [on("mac", "aarch64-darwin")]),
+          ],
+        });
+
+        const without = { project: bare, loading };
+        expect((yield* planned(into("main"), [], {}, without)).steps).toEqual(["bare"]);
+      }),
+  );
+
+  it.effect("fails on its own as before", () =>
+    Effect.gen(function* () {
+      const own = yield* Effect.flip(planned(into("main"), [shell("x86_64-linux")]));
+      expect(own.message).toContain("task keys include it");
+      expect(own.message).not.toContain("a push to main");
+    }),
   );
 });
 
