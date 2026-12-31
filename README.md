@@ -465,7 +465,7 @@ pull request back for good. All steps of a release check (`calder check --releas
 with those on a push's critical path, under the same rules. So does another run's job while a release check waits
 for its result, such as a pull request's install of the same dependencies. The full check of a release then waits
 only for a push's critical steps, for jobs that already run and for ones that queued 3 hours earlier. A push's other
-steps have no such limit behind either. In the controller's own slots a release check's steps go right after critical
+steps go after both, however long they waited. In the controller's own slots a release check's steps go right after critical
 ones. A new release check replaces every older one of its project, whatever they check. After that, a run's build evaluation goes before all others, however long they
 waited, unless the run is a background check: it takes minutes, and every build of its run waits for it. The
 first of the waiting jobs that fits nowhere keeps free room on one agent. So does one of a push to a default
