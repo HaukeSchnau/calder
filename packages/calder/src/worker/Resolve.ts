@@ -2686,6 +2686,40 @@ const planAttrs = (plan: Calder.Plan, system: string) => {
   return { builds, shells, spares, attrs: [...new Set([...shells, ...spares, ...builds])] };
 };
 
+/**
+ * The dev shells a push to the base of a pull request or check would enter, with the base. A task key includes
+ * its shell, so one that doesn't evaluate would stop that push's run at its plan, after the merge.
+ */
+const pushShells = (project: Calder.Project, { event, system }: RunInfo) =>
+  Effect.gen(function* () {
+    if (event._tag !== "PullRequest" && event._tag !== "Check") return { base: "", shells: [] };
+    const plan = yield* Calder.plan(project, Event.push(event.base));
+
+    return { base: event.base, shells: planAttrs(plan, system).shells };
+  });
+
+/** Why a dev shell threw, in Nix's words: an evaluation of many attributes only sees that it did. */
+const whyThrew = (run: RunInfo, shell: string) =>
+  Effect.flatMap(FetchEnv, (fetching) =>
+    Exec.exec(["nix", "eval", "--raw", `${run.flake}#${shell}.drvPath`], {
+      env: { ...process.env, ...fetching },
+    }),
+  ).pipe(
+    Effect.timeout("2 minutes"),
+    Effect.map(({ stderr }) => {
+      const lines = stderr.trim().split("\n");
+      const last = lines.findLastIndex((line) => line.trimStart().startsWith("error:"));
+
+      return last < 0
+        ? "it threw"
+        : lines
+            .slice(last, last + 5)
+            .map((line) => line.trim())
+            .join("\n");
+    }),
+    Effect.orElseSucceed(() => "it threw"),
+  );
+
 /** Turns a plan into the wire format, resolving tree ids, dev shells and task keys at the revision. */
 export const resolve = (
   plan: Calder.Plan,
@@ -2701,7 +2735,11 @@ export const resolve = (
   Effect.gen(function* () {
     yield* checkFiles(project, repo);
     const shared = project.shared === undefined ? [] : yield* paths(repo, project.shared);
-    const { shells, spares, attrs } = planAttrs(plan, run.system);
+    const own = planAttrs(plan, run.system);
+    const { shells, spares } = own;
+    const onPush = yield* pushShells(project, run);
+    const pushOnly = onPush.shells.filter((shell) => !shells.includes(shell));
+    const attrs = [...new Set([...shells, ...spares, ...pushOnly, ...own.attrs])];
     const others = othersOf(run.system);
     const job = Option.getOrUndefined(yield* Effect.serviceOption(Job));
     const log: Log = (text) => (job === undefined ? Effect.void : job.log("calder", text));
@@ -2757,7 +2795,7 @@ export const resolve = (
     // records their footprints (see Runs.ts `evaluation`). The plan evaluates only dev shells, which task
     // keys need now.
     const unknown = attrs.filter(
-      (attr) => !known.has(attr) && (shells.includes(attr) || spares.includes(attr)),
+      (attr) => !known.has(attr) && [shells, spares, pushOnly].some((some) => some.includes(attr)),
     );
 
     const deferred = attrs.filter((attr) => !known.has(attr) && !unknown.includes(attr));
@@ -2813,7 +2851,7 @@ export const resolve = (
                   Effect.andThen(
                     derivations(
                       run,
-                      shells.filter((shell) => rest.includes(shell)),
+                      [...shells, ...pushOnly].filter((shell) => rest.includes(shell)),
                       localCache(run.trust),
                       log,
                     ),
@@ -2840,22 +2878,36 @@ export const resolve = (
           );
 
     // A spare shell too large to evaluate only keeps its tasks off that system.
-    const large = [...result.tooLarge].find(([attr]) => !spares.includes(attr));
+    const large = [...result.tooLarge].find(
+      ([attr]) => !spares.includes(attr) || pushOnly.includes(attr),
+    );
 
     if (large !== undefined) return yield* Calder.PlanError.make({ message: large[1].message });
     const evaluated = new Map([...known, ...result.derivations]);
     // Evaluated in the order a plan evaluates, so their footprints keep as much as the plan's would.
     const left = deferred.filter((attr) => !evaluated.has(attr));
     const order = left.length === 0 ? [] : yield* ordered(left);
-    const broken = shells.filter((shell) => !evaluated.get(shell));
+    const brokenOwn = shells.filter((shell) => !evaluated.get(shell));
+
+    const broken =
+      brokenOwn.length > 0 ? brokenOwn : pushOnly.filter((shell) => !evaluated.get(shell));
 
     if (broken.length > 0) {
-      const why = broken
-        .map((shell) => `${shell}: ${result.errors.get(shell) || "it threw"}`)
-        .join("; ");
+      const why = yield* Effect.forEach(broken, (shell) =>
+        Effect.map(
+          result.errors.get(shell)
+            ? Effect.succeed(result.errors.get(shell))
+            : whyThrew(run, shell),
+          (reason) => `${shell}: ${reason}`,
+        ),
+      );
 
       return yield* Calder.PlanError.make({
-        message: `A dev shell did not evaluate, and task keys include it. ${why}`,
+        message: `A dev shell did not evaluate, and ${
+          brokenOwn.length > 0
+            ? "task keys include it"
+            : `a push to ${onPush.base} needs it: its run would stop at its plan, and does already if ${onPush.base} has the same fault`
+        }. ${why.join("; ")}`,
       });
     }
 

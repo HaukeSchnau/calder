@@ -544,7 +544,11 @@ describe("evaluation order", () => {
 const answering = (
   answers: Record<
     string,
-    { readonly code?: number; readonly stdout?: string | ((argv: ReadonlyArray<string>) => string) }
+    {
+      readonly code?: number;
+      readonly stdout?: string | ((argv: ReadonlyArray<string>) => string);
+      readonly stderr?: string;
+    }
   >,
   evaluate?: (attr: string) => unknown,
 ) => {
@@ -580,6 +584,8 @@ const answering = (
       } else {
         const answer = answers[argv.slice(0, 2).join(" ")];
         code = answer?.code ?? (answer === undefined ? 1 : 0);
+
+        if (answer?.stderr !== undefined) stderr = Stream.make(line(answer.stderr));
         stdout =
           typeof answer?.stdout === "function" ? answer.stdout(argv) : (answer?.stdout ?? "");
       }
@@ -748,6 +754,111 @@ describe("a plan of tasks that may run on another Linux system", () => {
           pinned: undefined,
         });
       }),
+  );
+});
+
+describe("a pull request's plan", () => {
+  const flake = Flake.make({ devShells: ["ci"] });
+  const linux = Task.make("linux", { shell: flake.devShells.ci, offload: false, run: cmd`test` });
+  const portable = Task.make("portable", { shell: flake.devShells.ci, run: cmd`test` });
+
+  const on = (name: string, platform: Step.Platform) =>
+    Task.make(name, { platform, shell: flake.devShells.ci, run: cmd`upload` });
+
+  const project = Calder.project({
+    rules: [
+      On.pullRequest([linux, portable]),
+      On.push("main", [linux, on("mac", "aarch64-darwin"), on("arm", "aarch64-linux")]),
+    ],
+  });
+
+  /** The attributes a plan of `event` evaluates and its steps, where `broken` shells throw. */
+  const planned = (event: Event.Event, broken: ReadonlyArray<string> = []) =>
+    Effect.gen(function* () {
+      const { spawner, evaluated } = answering(
+        {
+          "nix --version": { stdout: "nix (Nix) 2.34.9" },
+          "nix config": { stdout: "true" },
+          "nix-store --check-validity": {},
+          "nix eval": {
+            code: 1,
+            stderr:
+              "error:\n       … while evaluating\n\n       error: Package ‘strace’ is not available",
+          },
+        },
+        (attr) => {
+          const system = attr.split(".")[1]!;
+          const path = `/nix/store/${"s".repeat(32)}-shell-${system}`;
+
+          return broken.includes(attr) ? null : { drv: `${path}.drv`, out: path, system };
+        },
+      );
+
+      const run = {
+        id: "app-1",
+        project: "app",
+        number: 1,
+        revision: "b",
+        branch: "topic",
+        trust: event._tag === "Push" ? "trusted" : "pr",
+        event,
+        flake: "git+file:///mirror",
+        mirror: "/mirror",
+        mirrors: {},
+        pipelineDir: "",
+        system: "x86_64-linux",
+      } satisfies RunInfo;
+
+      const spec = yield* resolve(
+        yield* Calder.plan(project, event),
+        project,
+        run,
+        memoryRepo({ "flake.nix": "{ }" }),
+      ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+
+      return {
+        shells: [...new Set(evaluated.flat())].toSorted(),
+        steps: spec.steps.map((s) => s.name).toSorted(),
+      };
+    });
+
+  const into = (base: string) =>
+    ({ _tag: "PullRequest", number: 7, base, head: "topic", fork: false }) as const;
+
+  const check = { _tag: "Check", ref: "calder/check/x", base: "main" } as const;
+  const shell = (system: string) => `devShells.${system}.ci`;
+  const all = ["aarch64-darwin", "aarch64-linux", "x86_64-linux"].map(shell);
+
+  it.effect("evaluates the dev shells a push to its base needs too, and gets no step from it", () =>
+    Effect.gen(function* () {
+      expect(yield* planned(into("main"))).toEqual({ shells: all, steps: ["linux", "portable"] });
+      expect((yield* planned(check)).shells).toEqual(all);
+      // No rule for a push there.
+      expect((yield* planned(into("next"))).shells).toEqual(all.slice(1));
+    }),
+  );
+
+  it.effect("fails on one that doesn't evaluate, and says who needs it and why it threw", () =>
+    Effect.gen(function* () {
+      // 26 Dec: a tool without a macOS build passed its pull request and stopped main's run at its plan.
+      const mac = yield* Effect.flip(planned(into("main"), [shell("aarch64-darwin")]));
+      expect(mac.message).toContain("a push to main needs it");
+      expect(mac.message).toContain("devShells.aarch64-darwin.ci");
+      expect(mac.message).toContain("Package ‘strace’ is not available");
+
+      // The pull request only spares its task another system without this one, but main can't do without it.
+      const arm = yield* Effect.flip(planned(into("main"), [shell("aarch64-linux")]));
+      expect(arm.message).toContain("devShells.aarch64-linux.ci");
+      expect((yield* planned(into("next"), [shell("aarch64-linux")])).steps).toHaveLength(2);
+    }),
+  );
+
+  it.effect("fails on its own as before", () =>
+    Effect.gen(function* () {
+      const own = yield* Effect.flip(planned(into("main"), [shell("x86_64-linux")]));
+      expect(own.message).toContain("task keys include it");
+      expect(own.message).not.toContain("a push to main");
+    }),
   );
 });
 
