@@ -37,8 +37,13 @@ export interface Claim {
    * too, and agents take it with critical and overdue work (`fairly`). Asked each time a queue picks.
    */
   readonly head?: () => boolean;
-  /** Of a push to a default branch or of a release check: agents take it before all others (`foremost`). */
+  /** Of a push to a default branch: agents take it before all others (`foremost`). */
   readonly main?: boolean;
+  /**
+   * Whether it is of a release check, or one waits for its job now: it goes level with a push's critical
+   * claims on agents (`foremost`), and right after critical ones elsewhere (`first`). Asked each time a queue picks.
+   */
+  readonly release?: () => boolean;
   /** When its job first asked for a slot, for one that asks again, such as a retry: its wait counts from then. */
   readonly since?: number;
   /** Who asks, such as `studienbuch-21 lint`, for the reason others wait. */
@@ -109,17 +114,21 @@ interface Gated {
   readonly waiting: () => ReadonlyArray<Waiter>;
 }
 
+/** Critical claims go first, then a release check's. */
+const level = (w: Pick<Queued, "critical" | "release">) =>
+  w.critical === true ? 0 : w.release?.() === true ? 1 : 2;
+
 /**
- * Whether waiting claim `a` goes before `b` among a host's pools: critical work first and background work
+ * Whether waiting claim `a` goes before `b` among a host's pools: by `level`, with background work
  * nothing waits for last, then the one that waited longest, then the one that queued first (`seq`, which
  * the host's pools count together).
  */
 const rank = (w: Waiter) =>
-  w.critical === true
-    ? 0
-    : w.background === true && (w.raised === undefined || !Deferred.isDoneUnsafe(w.raised))
-      ? 2
-      : 1;
+  level(w) === 2 &&
+  w.background === true &&
+  (w.raised === undefined || !Deferred.isDoneUnsafe(w.raised))
+    ? 3
+    : level(w);
 
 const ahead = (a: Waiter, b: Waiter) =>
   rank(a) !== rank(b) ? rank(a) < rank(b) : a.since !== b.since ? a.since < b.since : a.seq < b.seq;
@@ -196,6 +205,7 @@ export interface Queued {
   readonly follows?: boolean | undefined;
   readonly head?: (() => boolean) | undefined;
   readonly main?: boolean | undefined;
+  readonly release?: (() => boolean) | undefined;
   /** When it queued. */
   readonly since: number;
   /** Counts the claims as they queue: the last tie-break. */
@@ -205,7 +215,7 @@ export interface Queued {
 /** What a job tells a queue it doesn't wait in from the start, such as the agents', to be ordered there like a claim. */
 export type Rank = Pick<
   Queued,
-  "project" | "expected" | "run" | "critical" | "follows" | "head" | "main"
+  "project" | "expected" | "run" | "critical" | "follows" | "head" | "main" | "release"
 > &
   Pick<Claim, "background" | "since">;
 
@@ -223,7 +233,7 @@ const before = (a: Queued, b: Queued, at: number) =>
  * has waited as long as it is expected to take. Within a project that used to be run order, older runs
  * first, which kept infra's one-file pull requests behind whole-fleet rebuilds of older runs; between
  * claims that score the same, the older run still goes first. A project that `fits` its share goes before
- * one over it, and critical claims before all others. The controller's pools and the agents' queue
+ * one over it, and claims go by `level` before that. The controller's pools and the agents' queue
  * (Agents `assign`, Runs' spill to agents) both take their next claim here.
  */
 export const first = <W extends Queued>(
@@ -231,29 +241,25 @@ export const first = <W extends Queued>(
   at: number,
   fits: (project: string) => boolean = () => true,
 ): W | undefined => {
-  // Each project's front is its critical work first, then the claim that goes first by `before`.
+  // Each project's front is its claim that goes first by `level`, then by `before`.
   const fronts = new Map<string, W>();
 
   for (const waiter of waiting) {
     const front = fronts.get(waiter.project);
 
     const goes =
-      front === undefined ||
-      ((waiter.critical === true) !== (front.critical === true)
-        ? waiter.critical === true
-        : before(waiter, front, at) < 0);
+      front === undefined || (level(waiter) - level(front) || before(waiter, front, at)) < 0;
 
     if (goes) fronts.set(waiter.project, waiter);
   }
 
-  // A project over its share goes only when no other project's front fits; critical work goes first among those that do.
+  // A project over its share goes only when no other project's front fits; `level` decides among those that do.
   const fitting = [...fronts.values()].filter((w) => fits(w.project));
   const pool = fitting.length > 0 ? fitting : [...fronts.values()];
-  const critical = pool.filter((w) => w.critical === true);
-  const candidates = critical.length > 0 ? critical : pool;
 
-  return candidates.reduce<W | undefined>(
-    (best, w) => (best === undefined || before(w, best, at) < 0 ? w : best),
+  return pool.reduce<W | undefined>(
+    (best, w) =>
+      best === undefined || (level(w) - level(best) || before(w, best, at)) < 0 ? w : best,
     undefined,
   );
 };
@@ -270,6 +276,10 @@ export const overdue = 60 * 60_000;
  */
 export const behindMain = 3 * 60 * 60_000;
 
+/** Whether agents take the claim before all others (`foremost`). */
+export const goesFirst = (w: Pick<Queued, "main" | "release">) =>
+  w.main === true || w.release?.() === true;
+
 /**
  * The waiting claims an agent looks at first: those of a push to a default branch or of a release check, the
  * push's critical ones and all of the release's before the rest, or all while none waits. What main last
@@ -278,13 +288,12 @@ export const behindMain = 3 * 60 * 60_000;
  * hold a pull request back for good.
  */
 export const foremost = <W extends Queued>(waiting: ReadonlyArray<W>): ReadonlyArray<W> => {
-  const main = waiting.filter((w) => w.main === true);
+  const main = waiting.filter(goesFirst);
 
   if (main.length === 0) return waiting;
-  // Only a release's claims are `main` and a `head` at once.
-  const ahead = main.filter((w) => w.critical === true || w.head?.() === true);
-  const next = ahead.length > 0 ? ahead : main;
-  const others = waiting.filter((w) => w.main !== true);
+  const urgent = main.filter((w) => level(w) < 2);
+  const next = urgent.length > 0 ? urgent : main;
+  const others = waiting.filter((w) => !goesFirst(w));
   const until = Math.min(...others.map((w) => w.since)) + behindMain;
   const first = next.filter((w) => w.since <= until);
 
@@ -296,7 +305,7 @@ export const foremost = <W extends Queued>(waiting: ReadonlyArray<W>): ReadonlyA
 
 /**
  * The waiting claim that goes first where no project has a fixed share, as for agents' slots: of the
- * `foremost`, critical work, merges' heads and claims that waited `overdue` first, then the claims whose
+ * `foremost`, critical work, a release check's, merges' heads and claims that waited `overdue` first, then the claims whose
  * project runs the fewest jobs where they may go (`load`), then by `first`. A project with few jobs running goes before one that holds most
  * of the slots.
  */
@@ -307,7 +316,7 @@ export const fairly = <W extends Queued>(
 ): W | undefined => {
   const late = (w: W) => w.head?.() === true || at - w.since - w.expected > overdue;
   const claims = foremost(waiting);
-  const urgent = claims.filter((w) => w.critical === true || late(w));
+  const urgent = claims.filter((w) => level(w) < 2 || late(w));
   const from = urgent.length > 0 ? urgent : claims;
   const loads = new Map(from.map((w) => [w, load(w)]));
   const fewest = Math.min(...loads.values());
@@ -315,9 +324,9 @@ export const fairly = <W extends Queued>(
 
   if (urgent.length === 0) return first(fit, at);
 
-  // Critical and overdue claims go by score alike, so a stream of critical work can't hold an overdue claim back.
+  // They go by score alike, so a stream of critical work can't hold an overdue claim back.
   return first(
-    fit.map((w) => ({ ...w, critical: false, claim: w })),
+    fit.map((w) => ({ ...w, critical: false, release: undefined, claim: w })),
     at,
   )?.claim;
 };

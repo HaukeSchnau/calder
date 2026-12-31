@@ -767,26 +767,55 @@ export const layerCore = Layer.effectContext(
         defaultBranchOf(run.project),
       ).key;
 
-    const isRelease = (run: Rows.RunRow) => Domain.isRelease(JSON.parse(run.event) as Domain.Event);
-
-    /** Whether agents take a run's jobs first: a push to its project's default branch, or a release check. */
-    const goesFirst = (run: Rows.RunRow) => {
+    /** Whether a run is one of a push to its project's default branch. */
+    const pushOfMain = (run: Rows.RunRow) => {
       const event = JSON.parse(run.event) as Domain.Event;
 
-      return (
-        Domain.isRelease(event) ||
-        (event._tag === "Push" && event.branch === projects.get(run.project)?.defaultBranch)
-      );
+      return event._tag === "Push" && event.branch === projects.get(run.project)?.defaultBranch;
     };
+
+    const isRelease = (run: Rows.RunRow) => Domain.isRelease(JSON.parse(run.event) as Domain.Event);
+
+    /** The steps, as `<run>\0<step>`, whose jobs steps of release checks wait for (`awaiting`), by check. */
+    const awaited = new Set<{ readonly by: string; readonly steps: ReadonlyArray<string> }>();
+
+    /** Whether a step's jobs go as a release check's do (Slots `release`): it is one's, or one waits for them now. */
+    const asRelease = (run: Rows.RunRow, step: string) =>
+      isRelease(run) ||
+      [...awaited].some(
+        ({ by, steps }) =>
+          steps.includes(`${run.id}\0${step}`) &&
+          // One that was cancelled or replaced may still wait for a setup.
+          ![cancelSignal(by), supersedeSignal(by)].some(Deferred.isDoneUnsafe),
+      );
+
+    /**
+     * Has the jobs of `steps`, other runs', go as a release check's do while `run`, if it is one, waits for them
+     * with `wait`: behind a pull request's install of the same dependencies it would wait as long as that does.
+     */
+    const awaiting = <A, E, R>(
+      run: Rows.RunRow,
+      steps: ReadonlyArray<string>,
+      wait: Effect.Effect<A, E, R>,
+    ) =>
+      isRelease(run)
+        ? Effect.acquireUseRelease(
+            Effect.sync(() => {
+              const waits = { by: run.id, steps };
+              awaited.add(waits);
+
+              return waits;
+            }),
+            () => wait,
+            (waits) => Effect.sync(() => awaited.delete(waits)),
+          )
+        : wait;
 
     /** The run each project's merge queue waits for (Rows `mergeHead`), looked up every `spillEvery` below. */
     const heads = new Map<string, string | null>();
 
-    /**
-     * Whether that is this run, asked each time a queue picks, since it changes while a job waits. A release
-     * check counts as one always.
-     */
-    const asHead = (run: Rows.RunRow) => () => isRelease(run) || heads.get(run.project) === run.id;
+    /** Whether that is this run, asked each time a queue picks, since it changes while a job waits. */
+    const asHead = (run: Rows.RunRow) => () => heads.get(run.project) === run.id;
 
     /** A background check's run: its jobs take only slots nothing else wants (Slots `background`). */
     const backgroundOf = (run: Rows.RunRow) => {
@@ -1174,8 +1203,9 @@ export const layerCore = Layer.effectContext(
           project: run.project,
           expected: 0,
           run: run.created_at,
-          // One that goes first waits for at most the plan that runs, which the timeout bounds.
-          critical: goesFirst(run),
+          // A push to the default branch and a release check go before every other plan, so they wait for at
+          // most the plan that runs, which the timeout bounds.
+          critical: pushOfMain(run) || isRelease(run),
           head: asHead(run),
           label: `${run.id}'s plan`,
           owner: run.id,
@@ -2024,8 +2054,9 @@ export const layerCore = Layer.effectContext(
      * joins that queue at once, and waits for an agent that left up to `longPatience` ago. Which ones did is
      * unknown after a restart of the controller, so it waits for them to connect again (`refuseFrom`). A setup
      * another run's critical step waits for (`once`, `urgent`) waits no longer.
-     * A step of a push to the default branch or of a release check joins that queue at once, since it goes
-     * before the others there (Slots `foremost`), and here it only gets what that queue leaves.
+     * A step of a push to the default branch or of a release check, or that one waits for (`asRelease`), joins
+     * that queue at once, since it goes before the others there (Slots `foremost`), and here it only gets what
+     * that queue leaves.
      * One that runs on agents only (`agentsOnly`), such as a task that reaches hosts this host's egress proxy
      * doesn't admit (Task `reach`) or needs a toolchain only their hosts have (Task `offload: "always"`),
      * waits for one of them however long.
@@ -2038,7 +2069,7 @@ export const layerCore = Layer.effectContext(
       systems: ReadonlyArray<string> = [],
       offloads = true,
       memory: number | null = null,
-      until: number | null = null,
+      until: () => number | null = () => null,
       urgent?: Deferred.Deferred<void>,
       agentsOnly = false,
       long: number | null = null,
@@ -2058,7 +2089,7 @@ export const layerCore = Layer.effectContext(
 
       /** Whether it may wait for an agent on another host, connected or not yet past its grace. */
       const elsewhere = () =>
-        until !== null &&
+        until() !== null &&
         systems.length > 0 &&
         (urgent === undefined || !Deferred.isDoneUnsafe(urgent)) &&
         ((long !== null && Date.now() < refuseFrom) ||
@@ -2066,7 +2097,7 @@ export const layerCore = Layer.effectContext(
             (a) => a.platform !== config.system && a.host !== hostname(),
           ));
 
-      const joins = () => until !== null && Date.now() >= until && elsewhere();
+      const joins = () => Date.now() >= (until() ?? Infinity) && elsewhere();
       const joined = spills && !offload && joins();
       /** Whether it is larger than this host's jobs may hold, and an agent holds the whole of it. */
       const tooLarge = () => !fitsHere(memory) && heldWhole(memory, pool, to);
@@ -2181,12 +2212,14 @@ export const layerCore = Layer.effectContext(
 
         const critical = Rows.spec(row).critical === true;
 
-        const until =
+        const until = () =>
           long !== null
             ? since
             : critical
               ? null
-              : since + (goesFirst(run) ? 0 : Duration.toMillis(agentsFirst));
+              : pushOfMain(run) || asRelease(run, row.name)
+                ? since
+                : since + Duration.toMillis(agentsFirst);
 
         const runs = (first: Placement) =>
           Effect.gen(function* () {
@@ -2300,7 +2333,7 @@ export const layerCore = Layer.effectContext(
                 // For an agent, since the one that lost it is mostly back within seconds, as one that restarts is.
                 // The last attempt may run here at once, so an agent that keeps losing it can't end it, and a
                 // critical one that isn't long always may.
-                long !== null || (tries < lostAttempts && !critical) ? since : null,
+                long !== null || (tries < lostAttempts && !critical) ? () => since : undefined,
                 options.urgent,
                 options.agents,
                 long,
@@ -2381,6 +2414,8 @@ export const layerCore = Layer.effectContext(
         readonly done: Deferred.Deferred<Option.Option<Executed>>;
         readonly raised: Deferred.Deferred<void>;
         readonly urgent: Deferred.Deferred<void>;
+        /** The step whose jobs run it, as `<run>\0<step>`. */
+        readonly by: string;
         readonly run: string;
       }
     >();
@@ -2410,7 +2445,7 @@ export const layerCore = Layer.effectContext(
           if (critical) Deferred.doneUnsafe(running.urgent, Effect.void);
 
           return waiting(run.id, name, `${running.run}'s setup of the same dependencies`).pipe(
-            Effect.andThen(depending(Deferred.await(running.done))),
+            Effect.andThen(awaiting(run, [running.by], depending(Deferred.await(running.done)))),
             Effect.tap(() => waiting(run.id, name, null)),
             Effect.flatMap(
               Option.match({
@@ -2426,6 +2461,7 @@ export const layerCore = Layer.effectContext(
           raised: Deferred.makeUnsafe<void>(),
           urgent: Deferred.makeUnsafe<void>(),
           run: run.id,
+          by: `${run.id}\0${name}`,
         };
 
         preparing.set(key, entry);
@@ -2821,7 +2857,8 @@ export const layerCore = Layer.effectContext(
           background: backgroundOf(run),
           critical: options.critical ?? Rows.spec(row).critical === true,
           head: asHead(run),
-          main: goesFirst(run),
+          main: pushOfMain(run),
+          release: () => asRelease(run, row.name),
           // A task's: a build or evaluation that follows a deploy is shared with work that doesn't.
           follows:
             row.kind === "task" &&
@@ -4014,12 +4051,18 @@ export const layerCore = Layer.effectContext(
      * work; false once the run is cancelled or superseded meanwhile.
      */
     const landed = (run: Rows.RunRow, keys: ReadonlyArray<string>) =>
-      Effect.raceFirst(
-        flightsOf(run.project)
-          .landing(keys, { raise: !backgroundOf(run) })
-          .pipe(Effect.as(true)),
-        stopping(run).pipe(Effect.as(false)),
-      );
+      Effect.suspend(() => {
+        const flights = flightsOf(run.project);
+
+        return Effect.raceFirst(
+          awaiting(
+            run,
+            flights.holders(keys),
+            flights.landing(keys, { raise: !backgroundOf(run) }),
+          ).pipe(Effect.as(true)),
+          stopping(run).pipe(Effect.as(false)),
+        );
+      });
 
     /**
      * Takes `keys` for a step's jobs, waiting while other jobs hold them unless the step runs whatever
@@ -4046,7 +4089,9 @@ export const layerCore = Layer.effectContext(
                 return adopted;
               }
 
-              return wait && keys.some((k) => flights.has(k)) ? undefined : flights.takeNow(keys);
+              return wait && keys.some((k) => flights.has(k))
+                ? undefined
+                : flights.takeNow(keys, at);
             }),
             (c) => c?.release() ?? Effect.void,
           );

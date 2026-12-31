@@ -1,4 +1,4 @@
-import type { Domain } from "@calder-ci/api";
+import { Domain } from "@calder-ci/api";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -808,7 +808,7 @@ describe("a new run", () => {
         });
         yield* insert("infra-585", { status: "passed", sha: "z" });
         yield* insert("infra-590", { status: "queued", sha: "c" });
-        const push = { project: "infra", branch: "main", pr: null, sha: "c" };
+        const push = { project: "infra", number: 592, branch: "main", pr: null, sha: "c" };
         expect(
           [
             ...(yield* Rows.replaced({ ...push, event: { _tag: "Push", branch: "main" } })),
@@ -821,5 +821,16 @@ describe("a new run", () => {
           yield* Rows.replaced({ ...push, event: { _tag: "Push", branch: "main" } }),
         ).not.toContain("infra-591");
       }).pipe(Effect.provide(sqlite)),
+  );
+
+  it.effect("replaces every older release check of its project, whatever each checks", () =>
+    Effect.gen(function* () {
+      const event: Domain.Event = { _tag: "Check", ref: Domain.releaseRef, base: "main" };
+      yield* insert("infra-601", { status: "running", sha: "a", event });
+      yield* insert("infra-602", { status: "running", sha: "b", event });
+      yield* insert("infra-603", { status: "queued", sha: "a", event });
+      const third = { project: "infra", number: 603, event, branch: "main", pr: null, sha: "a" };
+      expect(yield* Rows.replaced(third)).toEqual(["infra-601", "infra-602"]);
+    }).pipe(Effect.provide(sqlite)),
   );
 });

@@ -461,9 +461,12 @@ failed files or after an agent lost it, keeps the place its first job had. Among
 agent, those of a push to a default branch go first, however long the others waited, and among them the ones
 on the critical path: what the branch last merged ships only once its run is through. They take no slot a
 job already holds, and jobs that queued 3 hours before them go first, so a busy default branch can't hold a
-pull request back for good. All steps of a release check (`calder check --release`) go with those on a push's
-critical path, under the same rules, so the full check of a release waits only for those, for jobs that already
-run and for ones that queued 3 hours earlier. After that, a run's build evaluation goes before all others, however long they
+pull request back for good. All steps of a release check (`calder check --release`) go
+with those on a push's critical path, under the same rules. So does another run's job while a release check waits
+for its result, such as a pull request's install of the same dependencies. The full check of a release then waits
+only for a push's critical steps, for jobs that already run and for ones that queued 3 hours earlier. A push's other
+steps have no such limit behind either. In the controller's own slots a release check's steps go right after critical
+ones. A new release check replaces every older one of its project, whatever they check. After that, a run's build evaluation goes before all others, however long they
 waited, unless the run is a background check: it takes minutes, and every build of its run waits for it. The
 first of the waiting jobs that fits nowhere keeps free room on one agent. So does one of a push to a default
 branch or of a release check on each agent, so small jobs that keep coming don't pass its larger one. A task's `gate`, steps it waits for like `after`, is on its critical path too, with what those
