@@ -2722,9 +2722,12 @@ const whyThrew = (run: RunInfo, shell: string) =>
     Effect.orElseSucceed(() => "it threw"),
   );
 
-/** Nix's words for a download that failed, such as one that only a push's job may make. */
+/**
+ * Nix's words for a download that failed, such as one that only a push's job may make, or for a derivation it
+ * had to build to go on evaluating, which may be a download.
+ */
 const fetchFailed =
-  /unable to download|(failed|failure) to fetch|cannot fetch|(couldn't|could not) (connect|resolve)|HTTP error|timed out|connection (refused|reset)/i;
+  /unable to download|cannot build|(failed|failure) to fetch|(couldn't|could not) (connect|resolve)|HTTP error|timed out|connection (refused|reset)/i;
 
 /** Turns a plan into the wire format, resolving tree ids, dev shells and task keys at the revision. */
 export const resolve = (
@@ -2833,14 +2836,16 @@ export const resolve = (
 
     // When the flake fails to load, builds evaluate on their own when they run, but keys need the dev
     // shells now. An attribute too large to evaluate would swap as much in its build.
+    const nothing = {
+      derivations: new Map<string, Derivation | null>(),
+      errors: new Map<string, string>(),
+      tooLarge: new Map<string, TooLarge>(),
+      recorded: undefined,
+    };
+
     const result =
       reused !== undefined && rest.length === 0
-        ? {
-            derivations: new Map<string, Derivation | null>(),
-            errors: new Map<string, string>(),
-            tooLarge: new Map<string, TooLarge>(),
-            recorded: undefined,
-          }
+        ? nothing
         : yield* derivations(run, rest, localCache(run.trust), log, undefined, {
             recorder: recording,
           }).pipe(
@@ -2868,6 +2873,11 @@ export const resolve = (
                     while: (e) => e._tag !== "TooLarge",
                   }),
                 ),
+            ),
+            // None of its own tasks waits for these: a push's shells are `unsure` then.
+            Effect.catchIf(
+              () => !rest.some((attr) => shells.includes(attr)),
+              (e) => Effect.as(log(e.message), nothing),
             ),
             Effect.mapError((e) =>
               Calder.PlanError.make({

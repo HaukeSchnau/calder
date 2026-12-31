@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Calder, cmd, Event, Files, Flake, Nix, On, Setup, type Step, Task } from "@calder-ci/core";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as PlatformError from "effect/PlatformError";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -540,9 +541,12 @@ describe("evaluation order", () => {
   });
 });
 
+/** How loading the flake goes in an evaluation. */
+type Loading = "works" | "fails" | "is too large";
+
 /**
  * Answers commands by their first two words; `nix eval` of the plan's expression reports `evaluate`'s derivations,
- * up to the first that is an Error, whose message Nix then fails with.
+ * up to the first that is an Error, whose message Nix then fails with, or none where the flake doesn't load (`loading`).
  */
 const answering = (
   answers: Record<
@@ -554,6 +558,7 @@ const answering = (
     }
   >,
   evaluate?: (attr: string) => unknown,
+  loading: Loading = "works",
 ) => {
   const evaluated: Array<string> = [];
   const line = (text: string) => new TextEncoder().encode(`${text}\n`);
@@ -572,7 +577,9 @@ const answering = (
       let code = 1;
       let stdout = "";
 
-      if (argv[1] === "eval" && reports.length > 0 && evaluate !== undefined) {
+      if (argv[1] === "eval" && reports.length > 0 && loading !== "works") {
+        stderr = Stream.make(line("error: cannot update unlocked flake input 'x' in pure mode"));
+      } else if (argv[1] === "eval" && reports.length > 0 && evaluate !== undefined) {
         evaluated.push(...reports.map((m) => m[2]!));
         const tag = reportTag(argv.at(-1) ?? "");
         const values = reports.map((m) => evaluate(m[2]!));
@@ -598,7 +605,18 @@ const answering = (
 
       return ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(1),
-        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(code)),
+        exitCode:
+          reports.length > 0 && loading === "is too large"
+            ? Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Unknown",
+                  module: "ChildProcess",
+                  method: "exitCode",
+                  // The kernel's OOM killer.
+                  cause: new Error("Process interrupted due to receipt of signal: 'SIGKILL'"),
+                }),
+              )
+            : Effect.succeed(ChildProcessSpawner.ExitCode(code)),
         isRunning: Effect.succeed(false),
         kill: () => Effect.void,
         stdin: Sink.drain,
@@ -783,6 +801,10 @@ describe("a pull request's plan", () => {
     event: Event.Event,
     broken: ReadonlyArray<string> = [],
     errors: Readonly<Record<string, string>> = {},
+    { project: planning, loading }: { project: Calder.Project; loading: Loading } = {
+      project,
+      loading: "works",
+    },
   ) =>
     Effect.gen(function* () {
       const { spawner, evaluated } = answering(
@@ -804,6 +826,7 @@ describe("a pull request's plan", () => {
 
           return broken.includes(attr) ? null : { drv: `${path}.drv`, out: path, system };
         },
+        loading,
       );
 
       const run = {
@@ -822,8 +845,8 @@ describe("a pull request's plan", () => {
       } satisfies RunInfo;
 
       const spec = yield* resolve(
-        yield* Calder.plan(project, event),
-        project,
+        yield* Calder.plan(planning, event),
+        planning,
         run,
         memoryRepo({ "flake.nix": "{ }" }),
       ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
@@ -883,6 +906,31 @@ describe("a pull request's plan", () => {
           "linux",
           "portable",
         ]);
+      }),
+  );
+
+  it.live(
+    "goes on when a shell of the push imports what couldn't be built, such as a download",
+    () =>
+      Effect.gen(function* () {
+        const unbuilt = { [shell("aarch64-darwin")]: "Cannot build '/nix/store/x-src.nix.drv'." };
+        expect((yield* planned(into("main"), [], unbuilt)).steps).toEqual(["linux", "portable"]);
+      }),
+  );
+
+  it.live.each(["fails", "is too large"] as const)(
+    "goes on without the push's shells where it needs none itself and loading the flake %s",
+    (loading) =>
+      Effect.gen(function* () {
+        const bare = Calder.project({
+          rules: [
+            On.pullRequest([Task.make("bare", { offload: false, run: cmd`test` })]),
+            On.push("main", [on("mac", "aarch64-darwin")]),
+          ],
+        });
+
+        const without = { project: bare, loading };
+        expect((yield* planned(into("main"), [], {}, without)).steps).toEqual(["bare"]);
       }),
   );
 
