@@ -1220,6 +1220,7 @@ export const layer = Layer.effect(Jobs)(
               ...(options.host === undefined ? {} : { host: options.host }),
               ...(options.build === undefined ? {} : { build: options.build }),
               ...((options.reach?.length ?? 0) === 0 ? {} : { reach: options.reach }),
+              secretless: job.spec._tag === "Step" && Object.keys(job.spec.secrets).length === 0,
               memory: options.memory ?? null,
               evaluators: Evaluators.most(attributes(job.spec)),
               prefer: options.prefer ?? [],

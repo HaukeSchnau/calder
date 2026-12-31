@@ -7036,6 +7036,7 @@ export const layerCore = Layer.effectContext(
             evaluation: false,
             build: null,
             reach: [],
+            secretless: false,
             host: null,
           });
 
