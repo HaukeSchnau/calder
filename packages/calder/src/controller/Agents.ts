@@ -1719,11 +1719,11 @@ export const make = (
 
   /**
    * Keeps room for a job no agent takes (`drainFor`): for the first in turn, and for those of a default
-   * branch's push, one on each agent. Otherwise small jobs, which keep coming, pass a push's larger one on
+   * branch's push or a release check, one on each agent. Otherwise small jobs, which keep coming, pass its larger one on
    * its agent for as long as another agent keeps the room.
    */
   const keep = (drains: Map<string, Drain>, w: Waiter) => {
-    if (w.background || w.build !== null || (drains.size > 0 && w.main !== true)) return;
+    if (w.background || w.build !== null || (drains.size > 0 && !Slots.goesFirst(w))) return;
     const kept = drainFor(w, drains);
 
     if (kept !== null) drains.set(kept.agent, kept.drain);
@@ -1733,13 +1733,13 @@ export const make = (
   const drained = (): Drains => {
     const drains = new Map<string, Drain>();
     const waiting = waiters.filter((w) => !w.background && w.build === null);
-    let pushes = waiting.filter((w) => w.main === true).length;
+    let foremost = waiting.filter(Slots.goesFirst).length;
 
     for (const w of inTurn(waiting, clock)) {
-      // After the first, only a push's keep any.
-      if (drains.size > 0 && pushes === 0) break;
+      // After the first, only those that go first keep any.
+      if (drains.size > 0 && foremost === 0) break;
 
-      if (w.main === true) pushes--;
+      if (Slots.goesFirst(w)) foremost--;
 
       if (pick(candidates(w, drains), w) === undefined) keep(drains, w);
     }
@@ -2248,6 +2248,7 @@ export const make = (
             follows: options?.rank?.follows,
             head: options?.rank?.head,
             main: options?.rank?.main,
+            release: options?.rank?.release,
           };
 
           waiters.push(waiter);

@@ -303,6 +303,8 @@ def cleanup(state, lock, metrics=None):
             return removed
         deadline = time.monotonic() + BATCH_SECONDS
         try:
+            # The lease alone isn't enough: a worker runs its project's ci.ts, which can close the lease's descriptor
+            # and go on. It could then put a link in its slot's place, which the deletion as root would follow.
             units = command(
                 [
                     "systemctl",
@@ -311,18 +313,13 @@ def cleanup(state, lock, metrics=None):
                     "--plain",
                     "--no-legend",
                     "--state=active,activating,deactivating",
-                    "calder-job-pr@*.service",
-                    "calder-job-pr-large@*.service",
-                    "calder-job-fork@*.service",
-                    "calder-job-fork-large@*.service",
-                    "calder-job-trusted@*.service",
-                    "calder-job-default-branch@*.service",
+                    "calder-job-*.service",
                 ],
                 deadline,
                 lock_fd,
             )
             if units.returncode != 0:
-                raise RuntimeError("could not check legacy Calder workers")
+                raise RuntimeError("could not check for running Calder workers")
             if units.stdout.strip():
                 print("Calder worker units are still active; retention skipped")
                 return removed
@@ -333,7 +330,12 @@ def cleanup(state, lock, metrics=None):
             for path, snapshot in remove:
                 if time.monotonic() >= deadline:
                     raise TimeoutError("cleanup batch finished")
-                if delete(state, path, snapshot, deadline, lock_fd):
+                try:
+                    gone = delete(state, path, snapshot, deadline, lock_fd)
+                except RuntimeError as error:
+                    skipped.append((path, ascii(str(error))))
+                    continue
+                if gone:
                     removed.append(path)
                     print(f"Removed {path}")
                 else:

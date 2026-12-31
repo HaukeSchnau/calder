@@ -560,11 +560,12 @@ export const layer = Layer.effect(Runs)(
             const older = yield* db(
               Rows.replaced({
                 project: input.project,
+                number,
                 event,
                 branch,
                 pr,
                 sha: input.sha,
-                ...(head === null ? {} : { landing: { number, head: head === 1 } }),
+                ...(head === null ? {} : { landing: { head: head === 1 } }),
               }),
             );
 

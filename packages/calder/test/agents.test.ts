@@ -2598,7 +2598,7 @@ describe("an agent with memory", () => {
 
       const job = (
         id: string,
-        rank: { readonly main?: boolean; readonly critical?: boolean } = {},
+        rank: Partial<Pick<Slots.Rank, "main" | "critical" | "head" | "release">> = {},
       ) =>
         Effect.forkChild(
           agents.run({ id, token: id }, "x86_64-linux", {
@@ -2632,6 +2632,33 @@ describe("an agent with memory", () => {
         for (const id of ["running", "build", "checks", "pr"]) yield* ends(id);
         expect(started()).toEqual(["running", "build", "checks", "pr", "preview"]);
       }),
+    );
+
+    it.effect(
+      "goes after a release check's steps, but for those a deploy needs, which go level with them",
+      () =>
+        Effect.gen(function* () {
+          const { job, started, ends } = yield* oneSlot;
+          const release = { release: () => true };
+          yield* job("train", { head: () => true });
+          yield* job("checks", { main: true });
+          yield* later("10 minutes");
+          yield* job("release-1", release);
+          yield* job("release-2", release);
+          yield* later("10 minutes");
+          yield* job("build", { main: true, critical: true });
+
+          for (const id of ["running", "release-1", "release-2", "build", "checks"])
+            yield* ends(id);
+          expect(started()).toEqual([
+            "running",
+            "release-1",
+            "release-2",
+            "build",
+            "checks",
+            "train",
+          ]);
+        }),
     );
 
     it.effect("gets the next free room, not an older evaluation of a pull request", () =>

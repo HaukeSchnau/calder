@@ -1,4 +1,4 @@
-import type { Domain } from "@calder-ci/api";
+import { Domain } from "@calder-ci/api";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -867,21 +867,23 @@ export const builtInstead = (run: RunRow, name: string, key: string) =>
  * revisions of the same pull request, or of the same branch for a push or a check. A push also replaces
  * scheduled runs of older revisions of its branch. Their deploys would skip anyway once the branch moved on,
  * and infra-589's hourly run built srv-1's old closure for hours next to the push that replaced it. A
- * revision is as old as its first run there, so a rerun or a trigger of an older one replaces nothing. On the
+ * revision is as old as its first run there, so a rerun or a trigger of an older one replaces nothing. A release
+ * check replaces every other one of its project, whatever it checks, since they go before all other work. On the
  * default branch, a run of its head (`landing`) replaces those of other revisions with a lower number, and one
  * of an older revision, such as of a push the forge told late, none.
  */
 export const replaced = (run: {
   readonly project: string;
+  readonly number: number;
   readonly event: Domain.Event;
   readonly branch: string | null;
   readonly pr: number | null;
   readonly sha: string;
-  readonly landing?: { readonly number: number; readonly head: boolean };
+  readonly landing?: { readonly head: boolean };
 }) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const { project, event, branch, pr, sha, landing } = run;
+    const { project, number, event, branch, pr, sha, landing } = run;
     const tag = (name: string) => sql`event like ${`{"_tag":"${name}"%`}`;
 
     const same =
@@ -895,11 +897,12 @@ export const replaced = (run: {
 
     if (same === null || landing?.head === false) return [];
 
-    const before =
-      landing === undefined
+    const before = Domain.isRelease(event)
+      ? sql`number < ${number}`
+      : landing === undefined
         ? sql`sha in (select sha from runs where project = ${project} and ${same} and created_at < (
             select min(created_at) from runs where project = ${project} and ${same} and sha = ${sha}))`
-        : sql`sha != ${sha} and number < ${landing.number}`;
+        : sql`sha != ${sha} and number < ${number}`;
 
     const older = yield* sql<{ readonly id: string }>`select id from runs
       where project = ${project} and ${same} and status in ('queued', 'planning', 'running') and ${before}

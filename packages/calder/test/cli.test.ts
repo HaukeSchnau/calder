@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import type { Domain } from "@calder-ci/api";
+import { Domain } from "@calder-ci/api";
 import { Event } from "@calder-ci/core";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -704,6 +704,19 @@ describe("a run's status for people", () => {
       "failed: publish-kit",
     );
     expect(Cli.runStatus(running, [], now)).toBe("running");
+  });
+
+  it("says that a release check goes first while it hasn't ended", () => {
+    const release: Domain.Run = {
+      ...running,
+      event: { _tag: "Check", ref: Domain.releaseRef, base: "main" },
+    };
+
+    expect(Cli.runStatus(release, [], now)).toBe("running (goes first)");
+    expect(Cli.runStatus(release, ["test"], now)).toBe("running (goes first): test");
+    expect(Cli.runStatus({ ...release, status: "passed", finishedAt: now }, [], now)).toBe(
+      "passed",
+    );
   });
 
   it("says which away hosts a run only waits for, since when, and how the rest went", () => {

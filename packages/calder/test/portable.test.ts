@@ -8,6 +8,7 @@ import { vi } from "vite-plus/test";
 import type { AgentUsage } from "#/controller/Agents.ts";
 import * as Rows from "#/controller/Rows.ts";
 import { RunsCore } from "#/controller/Runs.ts";
+import type * as Slots from "#/controller/Slots.ts";
 import { portable } from "#/worker/Resolve.ts";
 import { compatibility, type PlannedStep } from "#/Protocol.ts";
 import { drive, step } from "./drive.ts";
@@ -348,20 +349,38 @@ describe("a task that may run on another Linux system", () => {
     }),
   );
 
-  it.live.each([branchPush, { _tag: "Schedule", cron: "0 3 * * *" }] as const)(
-    "of no other run goes first ($_tag)",
-    (event) =>
-      Effect.gen(function* () {
-        const agents = () => [agent("other", "aarch64-linux", 1)];
+  it.live("of a release check waits there at once too, and before a push's other steps", () =>
+    Effect.gen(function* () {
+      const { status, placements, ranks } = yield* drive({
+        event: { _tag: "Check", ref: "calder/check/release", base: "main" },
+        steps: [task("test", ["aarch64-linux"])],
+        agents: () => [{ ...agent("other", "aarch64-linux", 1, false, ["pr"]), free: 0 }],
+      });
 
-        const { ranks } = yield* drive({
-          event,
-          steps: [task("test", ["aarch64-linux"])],
-          agents,
-        });
+      expect(status).toBe("passed");
+      expect(ranks.map((r) => [r.main, r.release?.()])).toEqual([[false, true]]);
+      expect(placements.get("test")).toMatchObject({ remote: true, offload: false });
+    }),
+  );
 
-        expect(ranks).toMatchObject([{ step: "test", main: false }]);
-      }),
+  it.live.each([
+    branchPush,
+    { _tag: "Schedule", cron: "0 3 * * *" },
+    { _tag: "Check", ref: "calder/check/other", base: "main" },
+    { _tag: "Check", ref: "calder/check/release", base: "main", background: true },
+  ] as const)("of no other run goes first ($_tag)", (event) =>
+    Effect.gen(function* () {
+      const agents = () => [agent("other", "aarch64-linux", 1, false, ["pr", "default-branch"])];
+
+      const { ranks } = yield* drive({
+        event,
+        steps: [task("test", ["aarch64-linux"])],
+        agents,
+      });
+
+      expect(ranks).toMatchObject([{ step: "test", main: false }]);
+      expect(ranks[0]?.release?.()).toBe(false);
+    }),
   );
 
   it.live("counts as its merge queue's once the queue comes to wait for its run", () =>
@@ -961,6 +980,60 @@ describe("a setup whose tasks may run on another Linux system", () => {
   };
 
   const value = (name: string) => (name === "install" ? { fresh: true } : null);
+
+  it.live.each(["install", "lint"])(
+    "goes as a release check's while one waits for it, like a task of the same key (%s)",
+    (shared) =>
+      Effect.gen(function* () {
+        const steps =
+          shared === "install"
+            ? [install, { ...task("test", ["aarch64-linux"]), needs: ["install"] }]
+            : [task("lint", ["aarch64-linux"])];
+
+        const seen: Array<boolean | undefined> = [];
+        let rank: Partial<Slots.Rank> | undefined;
+
+        const { jobs } = yield* drive({
+          event: { _tag: "PullRequest", number: 7, base: "main", head: "f", fork: false },
+          steps,
+          agents: () => [{ ...agent("other", "aarch64-linux", 1, false, ["pr"]), free: 0 }],
+          queues: true,
+          placed: () => false,
+          ranked: (r) => (rank = r),
+          meanwhile: Effect.gen(function* () {
+            const core = yield* RunsCore;
+            const sql = yield* SqlClient.SqlClient;
+
+            const waits = Rows.loadStep("app-2", shared).pipe(
+              Effect.map((row) => (row?.waiting ?? "").startsWith("a task slot")),
+              Effect.repeat({ until: (w) => w, schedule: Schedule.spaced("10 millis") }),
+            );
+
+            // It has 20 minutes to wait here before it joins the agents' queue.
+            yield* waits;
+            expect(rank).toBeUndefined();
+
+            yield* sql`insert into runs (id, project, number, event, sha, branch, commit_title, author, commit_time, trust, status, created_at, started_at, trace_id, span_id, fork)
+              values ('app-3', 'app', 3, ${JSON.stringify({ _tag: "Check", ref: "calder/check/release", base: "main" })}, 'c', 'calder/check/release', 't', 'h', 3, 'pr', 'running', 3, 3, 't', 's', 0)`;
+            yield* sql`insert into run_plans (run_id, plan) values ('app-3', ${JSON.stringify({ version: 1, app: null, trust: "pr", reuse: "all", schedules: [], steps })})`;
+            yield* sql`insert into steps (run_id, name, kind, status, spec, position, span_id)
+              select 'app-3', name, kind, 'pending', spec, position, span_id from steps where run_id = 'app-2'`;
+
+            for (const { name } of steps) yield* Effect.forkChild(core.step("app-3", name));
+
+            yield* until(() => rank !== undefined);
+            seen.push(rank?.release?.());
+            yield* core.cancel("app-3", "cancelled from the UI");
+            yield* until(() => rank?.release?.() === false);
+            seen.push(rank?.release?.());
+            yield* core.cancel("app-2", "cancelled from the UI");
+          }).pipe(Effect.orDie),
+        });
+
+        // The release check started none of its own.
+        expect([jobs.length <= 1, seen]).toEqual([true, [true, false]]);
+      }),
+  );
 
   it.live("goes to a free agent of that system, and its tasks prefer that agent", () =>
     Effect.gen(function* () {
