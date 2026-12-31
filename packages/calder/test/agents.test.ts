@@ -1322,6 +1322,71 @@ describe("host deploys", () => {
         }),
     );
 
+    it.effect(
+      "that are tasks without a secret also go to an agent for other systems' tasks, once no other has room",
+      () =>
+        Effect.gen(function* () {
+          const agents = Agents.make("key", 1);
+          const on = { platform: "x86_64-linux", slots: 2 };
+
+          const dev = yield* connect(agents, {
+            ...on,
+            name: "dev-hauke-tasks",
+            portableOnly: true,
+          });
+
+          const tower = yield* connect(agents, { ...on, name: "tower", slots: 1 });
+
+          const run = (id: string, options: Parameters<typeof agents.run>[2] = {}) =>
+            Effect.forkChild(agents.run({ id, token: id }, "x86_64-linux", options)).pipe(
+              Effect.andThen(ticks),
+            );
+
+          yield* run("first", { secretless: true });
+          expect([started(tower.orders), started(dev.orders)]).toEqual([["first"], []]);
+
+          yield* run("play", { secretless: false });
+          yield* run("unknown");
+          yield* run("ota-export", { secretless: true });
+          expect([started(tower.orders), started(dev.orders)]).toEqual([["first"], ["ota-export"]]);
+
+          // An older or later one doesn't change where those with a secret may go.
+          yield* agents.exited(auth("tower"), "first", 0);
+          yield* ticks;
+          yield* agents.exited(auth("tower"), "play", 0);
+          yield* ticks;
+          expect([started(tower.orders), started(dev.orders)]).toEqual([
+            ["first", "play", "unknown"],
+            ["ota-export"],
+          ]);
+        }),
+    );
+
+    it.effect.each([{ prefer: ["dev-hauke-tasks"] }, { prefer: ["tower", "dev-hauke-tasks"] }])(
+      "that are tasks without a secret go to a plain agent with room, also if another has their workspace ($prefer)",
+      ({ prefer }) =>
+        Effect.gen(function* () {
+          const agents = Agents.make("key", 1);
+          const on = { platform: "x86_64-linux", slots: 1 };
+
+          const dev = yield* connect(agents, {
+            ...on,
+            name: "dev-hauke-tasks",
+            portableOnly: true,
+          });
+
+          const tower = yield* connect(agents, { ...on, name: "tower" });
+
+          for (const id of ["first", "second"])
+            yield* Effect.forkChild(
+              agents.run({ id, token: id }, "x86_64-linux", { secretless: true, prefer }),
+            );
+
+          yield* ticks;
+          expect([started(tower.orders), started(dev.orders)]).toEqual([["first"], ["second"]]);
+        }),
+    );
+
     it.effect("go only to an agent of their system and pool, and wait for a busy one", () =>
       Effect.gen(function* () {
         const agents = Agents.make("key", 1);

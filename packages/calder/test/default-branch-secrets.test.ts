@@ -76,6 +76,27 @@ const granted = (
   });
 
 describe("a default-branch secret", () => {
+  it.live("aren't handed to the setup of a task that has them", () =>
+    Effect.gen(function* () {
+      const install: PlannedStep = {
+        ...step,
+        name: "install",
+        kind: "setup",
+        needs: [],
+        target: false,
+        detail: "install",
+        setup: { deps: "deps", platform: null },
+      };
+
+      const play = { ...task("play", ["app-store-connect"]), needs: ["install"] };
+      const { handed } = yield* granted({ _tag: "Push", branch: "main" }, [install, play]);
+      expect(Object.fromEntries(handed)).toEqual({
+        install: {},
+        play: { "app-store-connect": "store-key" },
+      });
+    }),
+  );
+
   it.live("goes to a push to the default branch", () =>
     Effect.gen(function* () {
       const { status, handed } = yield* granted({ _tag: "Push", branch: "main" }, [

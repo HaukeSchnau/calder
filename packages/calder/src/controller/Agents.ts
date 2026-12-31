@@ -44,8 +44,8 @@ interface Connection {
    */
   readonly evaluates: boolean;
   /**
-   * Takes only jobs of other platforms that may run on its own (`also`), and those of its own that every
-   * plain agent of it is too small for (`outgrows`).
+   * Takes only jobs of other platforms that may run on its own (`also`), and of its own platform those that get
+   * no secret or that every plain agent of it is too small for (`outgrows`).
    */
   readonly portableOnly: boolean;
   /** Its egress proxies admit a job's `reach`; older agents' don't, and get no job that reaches hosts. */
@@ -168,6 +168,8 @@ interface Waiter extends Slots.Queued {
   readonly build: string | null;
   /** Hosts a sandboxed job reaches beside the controller's allowlist (EgressPolicy `reach`). */
   readonly reach: ReadonlyArray<string>;
+  /** It gets no secret, so an agent of its platform may run it that otherwise takes only other systems' tasks. */
+  readonly secretless: boolean;
   /**
    * Bytes it is expected to hold at most, for an evaluation each of its evaluators, or null when its step has
    * no recorded peak.
@@ -200,7 +202,7 @@ interface Waiter extends Slots.Queued {
 /** What decides which agents run a waiter's kind of job (`runsKind`). */
 export type Kind = Pick<
   Waiter,
-  "platform" | "also" | "evaluation" | "pool" | "build" | "reach" | "memory" | "host"
+  "platform" | "also" | "evaluation" | "pool" | "build" | "reach" | "secretless" | "memory" | "host"
 >;
 
 /** Memory held on an agent for work outside its jobs (`hold`). */
@@ -280,7 +282,7 @@ export interface AgentUsage {
   readonly evaluator: boolean;
   /** Whether it takes evaluation jobs beside its others (`calder agent --evaluation-store`). */
   readonly evaluates: boolean;
-  /** Whether it takes only jobs of other platforms that may run on its own (`calder agent --portable-only`). */
+  /** Whether it takes little but jobs of other platforms that may run on its own (`calder agent --portable-only`). */
   readonly portableOnly: boolean;
   /** Whose jobs it runs (`calder agent --units`). */
   readonly pools: ReadonlyArray<Pool>;
@@ -525,6 +527,8 @@ export class Agents extends Context.Service<
         readonly build?: string;
         /** Hosts a sandboxed job reaches beside the controller's allowlist (EgressPolicy `reach`). */
         readonly reach?: ReadonlyArray<string>;
+        /** The job gets no secret. One that doesn't say so counts as getting one. */
+        readonly secretless?: boolean;
         /**
          * Records where the job goes before its agent hears of it (Jobs' journal), so a controller that dies
          * once the worker runs knows it and takes it over (`adopt`).
@@ -1195,7 +1199,7 @@ export const make = (
           (waiter.reach.length === 0 || c.reachesHosts) &&
           (c.portableOnly
             ? waiter.also.includes(c.platform) ||
-              (c.platform === waiter.platform && outgrows(waiter))
+              (c.platform === waiter.platform && (waiter.secretless || outgrows(waiter)))
             : [waiter.platform, ...waiter.also].includes(c.platform));
 
   /**
@@ -1243,16 +1247,26 @@ export const make = (
 
   /**
    * The agent the job goes to first among `cs`: one it prefers, such as the one that holds its prepared
-   * workspace, then one that takes only other systems' tasks, since other jobs can't use its slot, then one
-   * of the job's own platform.
+   * workspace, then one that takes only other systems' tasks, since most other jobs can't use its slot, then
+   * one of the job's own platform. Only where no plain agent takes a task of its own platform does it go to
+   * one that otherwise takes other systems', prepared workspace or not.
    */
-  const pick = (cs: ReadonlyArray<Connection>, w: Waiter) =>
-    w.evaluation
-      ? pickEvaluator(cs, w)
-      : (cs.find((c) => w.prefer.includes(c.name)) ??
-        cs.find((c) => c.portableOnly) ??
-        cs.find((c) => c.platform === w.platform) ??
-        cs[0]);
+  const pick = (cs: ReadonlyArray<Connection>, w: Waiter) => {
+    if (w.evaluation) return pickEvaluator(cs, w);
+
+    const plain = cs.filter(
+      (c) => !c.portableOnly || w.build !== null || w.also.includes(c.platform),
+    );
+
+    const from = plain.length > 0 ? plain : cs;
+
+    return (
+      from.find((c) => w.prefer.includes(c.name)) ??
+      from.find((c) => c.portableOnly) ??
+      from.find((c) => c.platform === w.platform) ??
+      from[0]
+    );
+  };
 
   /**
    * The agent an evaluation goes to first among `cs`: one with room for the whole of what it is expected to
@@ -1643,6 +1657,7 @@ export const make = (
       | "order"
       | "build"
       | "reach"
+      | "secretless"
     >,
     drains: Drains = new Map(),
     extra = false,
@@ -2221,6 +2236,7 @@ export const make = (
             host: options?.host ?? null,
             build: options?.build ?? null,
             reach: options?.reach ?? [],
+            secretless: options?.secretless === true,
             memory: options?.memory ?? null,
             evaluators: options?.evaluators ?? 1,
             prefer: options?.prefer ?? [],

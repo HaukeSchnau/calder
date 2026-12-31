@@ -284,6 +284,7 @@ const testServer = {
   run: { id: "t3code-1949", project: "t3code", trust: "trusted", system: "x86_64-linux" },
   step: "test-server",
   shard: null,
+  secrets: {},
 } as unknown as Job;
 
 describe("a job on an agent", () => {
@@ -1001,6 +1002,51 @@ describe("a job that waits for an agent that holds it whole", () => {
         expect(tasks.map((o) => o._tag)).toEqual(["Stop", "Start"]);
         expect(tower).toEqual([]);
       }).pipe(Effect.scoped),
+  );
+});
+
+describe("a job of a platform whose only free agent takes other systems' tasks", () => {
+  it.effect("goes there without a secret, and waits with one", () =>
+    Effect.gen(function* () {
+      const { jobs, agents } = yield* controller();
+      const orders: Array<AgentOrder> = [];
+
+      yield* agents
+        .connect(
+          { token: agentToken("key", "dev-hauke-tasks"), name: "dev-hauke-tasks" },
+          {
+            platform: "x86_64-linux",
+            slots: 2,
+            running: [],
+            build: "b1",
+            compatibility: 1,
+            portableOnly: true,
+          },
+          0,
+        )
+        .pipe(
+          Stream.runForEach((order) => Effect.sync(() => orders.push(order))),
+          Effect.forkChild,
+        );
+
+      yield* ticks;
+
+      const run = (step: string, secrets: Record<string, string>) =>
+        Effect.forkChild(
+          jobs.run({ ...testServer, step, secrets } as Job, {
+            pool: "trusted",
+            agent: true,
+            platform: "x86_64-linux",
+            onEvent: () => Effect.void,
+          }),
+        ).pipe(Effect.andThen(ticks));
+
+      yield* run("play", { "play-upload-keystore": "key" });
+      expect(orders).toEqual([]);
+      yield* run("ota-export", {});
+      const started = orders.flatMap((o) => (o._tag === "Start" ? [jobs.get(o.job)?.spec] : []));
+      expect(started).toMatchObject([{ step: "ota-export" }]);
+    }).pipe(Effect.scoped),
   );
 });
 
