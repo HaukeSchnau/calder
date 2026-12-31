@@ -1,7 +1,20 @@
 import { describe, expect, it } from "@effect/vitest";
-import { cmd, Deploy, Files, Flake, Nix, Task } from "#/index.ts";
+import { cmd, Deploy, Files, Flake, Nix, Secret, Setup, Task } from "#/index.ts";
 
 const flake = Flake.make({ packages: ["system"], checks: [], devShells: [] });
+
+describe("a setup", () => {
+  it("takes no secret, since its tasks start from what it leaves and run where a secret may not go", () => {
+    expect(() =>
+      Setup.make("install", {
+        inputs: Files.of("package.json"),
+        run: cmd`install`,
+        // @ts-expect-error: only tasks and actions have secrets
+        secrets: { TOKEN: Secret.file("token") },
+      }),
+    ).toThrow(`Setup.make("install"): this Calder doesn't know the option "secrets"`);
+  });
+});
 
 describe("an option inside an option", () => {
   it("fails where a ci.ts misspells it, naming it", () => {

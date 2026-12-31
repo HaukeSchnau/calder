@@ -592,7 +592,7 @@ export const Overview = Schema.Struct({
       evaluator: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
       /** Takes evaluation jobs beside its others (`calder agent --evaluation-store`). */
       evaluates: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
-      /** Takes only other systems' tasks that may run on its own (`calder agent --portable-only`). */
+      /** Takes little but other systems' tasks that may run on its own (`calder agent --portable-only`). */
       portableOnly: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
       /** Why its host admits no job now (`calder agent --admission`), or null; it then takes only deploys. */
       refusing: Schema.NullOr(Schema.String).pipe(

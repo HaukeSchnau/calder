@@ -1863,8 +1863,9 @@ export const layerCore = Layer.effectContext(
         return false;
       const pool = poolOf(run);
 
-      // As Agents `takes` places it: a portable-only agent takes a job of its own platform only where a
-      // plain agent of it runs the pool (`outgrows`), and one of another compatibility version none at all.
+      // As Agents `takes` places it, but for a job without a secret, which a portable-only agent of its platform
+      // takes too: here it counts only beside a plain agent of it that runs the pool, as for a job that is too
+      // large (`outgrows`). One of another compatibility version takes none at all.
       const theirs = agents
         .usage()
         .filter((a) => a.platform === platform && a.current && !a.evaluator && !a.portableOnly);
@@ -1920,7 +1921,7 @@ export const layerCore = Layer.effectContext(
 
     /**
      * Whether an agent runs a job of `pool` that may run on the systems `to`, its own first: one that takes
-     * only other systems' tasks runs none of the first.
+     * little but other systems' tasks counts for none of the first, though it may take one (Agents `runsKind`).
      */
     const kin = (a: AgentUsage, pool: Pool, to: ReadonlyArray<string>) =>
       a.current &&

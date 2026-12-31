@@ -282,7 +282,7 @@ export interface AgentUsage {
   readonly evaluator: boolean;
   /** Whether it takes evaluation jobs beside its others (`calder agent --evaluation-store`). */
   readonly evaluates: boolean;
-  /** Whether it takes only jobs of other platforms that may run on its own (`calder agent --portable-only`). */
+  /** Whether it takes little but jobs of other platforms that may run on its own (`calder agent --portable-only`). */
   readonly portableOnly: boolean;
   /** Whose jobs it runs (`calder agent --units`). */
   readonly pools: ReadonlyArray<Pool>;
@@ -1247,16 +1247,26 @@ export const make = (
 
   /**
    * The agent the job goes to first among `cs`: one it prefers, such as the one that holds its prepared
-   * workspace, then one that takes little but other systems' tasks, since most other jobs can't use its slot,
-   * then one of the job's own platform. A task of that agent's own platform goes to a plain one before it.
+   * workspace, then one that takes only other systems' tasks, since most other jobs can't use its slot, then
+   * one of the job's own platform. Only where no plain agent takes a task of its own platform does it go to
+   * one that otherwise takes other systems', prepared workspace or not.
    */
-  const pick = (cs: ReadonlyArray<Connection>, w: Waiter) =>
-    w.evaluation
-      ? pickEvaluator(cs, w)
-      : (cs.find((c) => w.prefer.includes(c.name)) ??
-        cs.find((c) => c.portableOnly && (w.build !== null || w.also.includes(c.platform))) ??
-        cs.find((c) => !c.portableOnly && c.platform === w.platform) ??
-        cs[0]);
+  const pick = (cs: ReadonlyArray<Connection>, w: Waiter) => {
+    if (w.evaluation) return pickEvaluator(cs, w);
+
+    const plain = cs.filter(
+      (c) => !c.portableOnly || w.build !== null || w.also.includes(c.platform),
+    );
+
+    const from = plain.length > 0 ? plain : cs;
+
+    return (
+      from.find((c) => w.prefer.includes(c.name)) ??
+      from.find((c) => c.portableOnly) ??
+      from.find((c) => c.platform === w.platform) ??
+      from[0]
+    );
+  };
 
   /**
    * The agent an evaluation goes to first among `cs`: one with room for the whole of what it is expected to
