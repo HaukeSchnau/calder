@@ -540,7 +540,10 @@ describe("evaluation order", () => {
   });
 });
 
-/** Answers commands by their first two words; `nix eval` of the plan's expression reports `evaluate`'s derivations. */
+/**
+ * Answers commands by their first two words; `nix eval` of the plan's expression reports `evaluate`'s derivations,
+ * up to the first that is an Error, whose message Nix then fails with.
+ */
 const answering = (
   answers: Record<
     string,
@@ -572,15 +575,18 @@ const answering = (
       if (argv[1] === "eval" && reports.length > 0 && evaluate !== undefined) {
         evaluated.push(...reports.map((m) => m[2]!));
         const tag = reportTag(argv.at(-1) ?? "");
+        const values = reports.map((m) => evaluate(m[2]!));
+        const failed = values.findIndex((value) => value instanceof Error);
         stderr = Stream.make(
           line(`trace: calder-flake-${tag}`),
-          ...reports.map((m) =>
-            line(
-              `trace: calder-derivation-${tag} ${JSON.stringify([Number(m[1]), evaluate(m[2]!)])}`,
+          ...values
+            .slice(0, failed < 0 ? undefined : failed)
+            .map((value, i) =>
+              line(`trace: calder-derivation-${tag} ${JSON.stringify([i, value])}`),
             ),
-          ),
+          ...(failed < 0 ? [] : [line(`error: ${(values[failed] as Error).message}`)]),
         );
-        code = 0;
+        code = failed < 0 ? 0 : 1;
       } else {
         const answer = answers[argv.slice(0, 2).join(" ")];
         code = answer?.code ?? (answer === undefined ? 1 : 0);
@@ -773,7 +779,11 @@ describe("a pull request's plan", () => {
   });
 
   /** The attributes a plan of `event` evaluates and its steps, where `broken` shells throw. */
-  const planned = (event: Event.Event, broken: ReadonlyArray<string> = []) =>
+  const planned = (
+    event: Event.Event,
+    broken: ReadonlyArray<string> = [],
+    errors: Readonly<Record<string, string>> = {},
+  ) =>
     Effect.gen(function* () {
       const { spawner, evaluated } = answering(
         {
@@ -789,6 +799,8 @@ describe("a pull request's plan", () => {
         (attr) => {
           const system = attr.split(".")[1]!;
           const path = `/nix/store/${"s".repeat(32)}-shell-${system}`;
+
+          if (errors[attr] !== undefined) return new Error(errors[attr]);
 
           return broken.includes(attr) ? null : { drv: `${path}.drv`, out: path, system };
         },
@@ -851,6 +863,27 @@ describe("a pull request's plan", () => {
       expect(arm.message).toContain("devShells.aarch64-linux.ci");
       expect((yield* planned(into("next"), [shell("aarch64-linux")])).steps).toHaveLength(2);
     }),
+  );
+
+  it.live(
+    "fails on a fault that Nix stops at, not on a download only the push's job may be able to make",
+    () =>
+      Effect.gen(function* () {
+        const mac = shell("aarch64-darwin");
+        const gone = { [mac]: "attribute 'strace2' missing" };
+        const fault = yield* Effect.flip(planned(into("main"), [], gone));
+        expect(fault.message).toContain("a push to main needs it");
+        expect(fault.message).toContain("attribute 'strace2' missing");
+
+        const unreachable = {
+          [mac]: "unable to download 'https://private.test/x': Could not connect to server (7)",
+        };
+
+        expect((yield* planned(into("main"), [], unreachable)).steps).toEqual([
+          "linux",
+          "portable",
+        ]);
+      }),
   );
 
   it.effect("fails on its own as before", () =>
