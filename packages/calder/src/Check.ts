@@ -1,4 +1,4 @@
-import type { Domain } from "@calder-ci/api";
+import { Domain } from "@calder-ci/api";
 import type { Calder } from "@calder-ci/core";
 import * as Effect from "effect/Effect";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -186,6 +186,18 @@ export const drop = (copy: WorkingCopy, remote: string, ref: string) =>
   pushFromScratch(copy, [`--force-with-lease=${ref}:${copy.sha}`, remote, `:${ref}`]).pipe(
     Effect.ignore,
   );
+
+/** The key `calder check`'s flags give a check, for `submit`. */
+export const keyOf = (flags: {
+  readonly key: string | undefined;
+  readonly release: boolean;
+  readonly background: boolean;
+}) =>
+  !flags.release
+    ? Effect.succeed(flags.key)
+    : flags.key !== undefined || flags.background
+      ? Effect.fail(new Error("--release goes with neither --key nor --background"))
+      : Effect.succeed(Domain.releaseRef.slice("calder/check/".length));
 
 /**
  * Pushes `dir`'s working copy and starts its check run. `key` names the ref (`calder/check/<key>`), so a

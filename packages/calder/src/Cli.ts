@@ -126,14 +126,18 @@ export const clock = (at: number, now: number) => {
 export const runStatus = (run: Domain.Run, failed: ReadonlyArray<string>, now: number) => {
   const away = run.away ?? [];
 
-  if (away.length === 0)
-    return failed.length > 0 ? `${run.status}: ${failed.join(", ")}` : run.status;
+  const status =
+    run.finishedAt === null && Domain.isRelease(run.event)
+      ? `${run.status} (goes first)`
+      : run.status;
+
+  if (away.length === 0) return failed.length > 0 ? `${status}: ${failed.join(", ")}` : status;
 
   const hosts = [...new Map(away.map((a) => [a.host, a])).values()]
     .map((a) => `${a.host} (offline since ${a.left ? "" : "at least "}${clock(a.since, now)})`)
     .join(", ");
 
-  return `${run.status}: waits for ${hosts}; ${failed.length === 0 ? "nothing else failed" : `${failed.join(", ")} failed`}`;
+  return `${status}: waits for ${hosts}; ${failed.length === 0 ? "nothing else failed" : `${failed.join(", ")} failed`}`;
 };
 
 /** Where a project's deploys stand, for people: `deployed`, or how far behind and when Calder retries. */
