@@ -474,7 +474,9 @@ export const throughAgent = (run: RunInfo, url: string): RunInfo => ({
 const job = (id: string, token: string, remote: Client.Remote | null, bridged: boolean) =>
   Effect.gen(function* () {
     const connected = yield* Client.make(id, token, remote);
-    const fetched = yield* Client.reconnecting(connected.client.job({ job: id, token }));
+    const fetched = yield* Client.fetchJob(connected.client, { job: id, token });
+
+    if (fetched === null) return;
 
     // An apply reads no repository, so it has no run.
     const spec =
