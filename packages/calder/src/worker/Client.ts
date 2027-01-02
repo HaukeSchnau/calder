@@ -202,13 +202,15 @@ export const fetchJob = (
       if (why === undefined) return Effect.fail(error);
       const message = `the worker can't read its job: ${why.message}: ${String(why.cause)}`;
 
-      // The rest of what it can't read still arrives, and fails each call meanwhile.
+      // What it can't read fails every call in flight until the last of it arrived, this one's answer too: it
+      // is asked again, and refused once the first report ended the job.
       return reconnecting(client.finish({ ...auth, result: { _tag: "Died", message } })).pipe(
         Effect.retry({
           while: (e) => unreadable(e) !== undefined,
           schedule: Schedule.spaced("250 millis"),
           times: 40,
         }),
+        Effect.catchTags({ Unauthorized: () => Effect.void }),
         Effect.as(null),
       );
     }),

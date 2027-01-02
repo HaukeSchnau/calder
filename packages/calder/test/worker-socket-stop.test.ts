@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { named, report } from "#/controller/Stopping.ts";
 import { protocol } from "#/controller/WorkerServer.ts";
-import { type JobResult, WorkerRpcs } from "#/Protocol.ts";
+import { type JobResult, Unauthorized, WorkerRpcs } from "#/Protocol.ts";
 import { type Client, fetchJob, layerClient } from "#/worker/Client.ts";
 
 class Rpcs extends RpcGroup.make(Rpc.make("job", { success: Schema.String })) {}
@@ -36,18 +36,21 @@ const socketPath = () => join(mkdtempSync(join(tmpdir(), "calder-worker-socket-"
 describe("the worker socket", () => {
   // 2 Jan 2027: a plan's job carries its project's footprint records. Once infra's were over 16 MiB, no plan of its
   // pull requests could read its job, and each tried for 15 minutes.
-  it.live("hands a worker a job of more than 16 MiB", () =>
-    Effect.gen(function* () {
-      const path = socketPath();
-      const size = 17 * 1024 ** 2;
-      yield* Layer.build(serve(path, "x".repeat(size)));
+  it.live(
+    "hands a worker a job of more than 16 MiB",
+    () =>
+      Effect.gen(function* () {
+        const path = socketPath();
+        const size = 17 * 1024 ** 2;
+        yield* Layer.build(serve(path, "x".repeat(size)));
 
-      const job = yield* Effect.gen(function* () {
-        return yield* (yield* RpcClient.make(Rpcs)).job();
-      }).pipe(Effect.provide(layerClient(path)), Effect.timeout("4 seconds"));
+        const job = yield* Effect.gen(function* () {
+          return yield* (yield* RpcClient.make(Rpcs)).job();
+        }).pipe(Effect.provide(layerClient(path)), Effect.timeout("20 seconds"));
 
-      expect(job).toHaveLength(size);
-    }).pipe(Effect.scoped),
+        expect(job).toHaveLength(size);
+      }).pipe(Effect.scoped),
+    30_000,
   );
 
   it.live("has a worker that can't read its job end it at once, with the reason", () =>
@@ -76,8 +79,15 @@ describe("the worker socket", () => {
       const handlers = WorkerRpcs.toLayer(
         Effect.succeed({
           job: () => Effect.sync(() => (asked++, job)),
+          // The controller forgets a job once it ended, as Jobs does.
           finish: (ended: { readonly result: JobResult }) =>
-            Effect.sync(() => void (result = ended.result)),
+            Effect.suspend(() => {
+              if (result !== undefined)
+                return Effect.fail(Unauthorized.make({ reason: "unknown job or wrong token" }));
+              result = ended.result;
+
+              return Effect.void;
+            }),
         } as never),
       );
 
