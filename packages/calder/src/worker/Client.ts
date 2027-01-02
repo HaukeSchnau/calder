@@ -14,6 +14,7 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as RpcClient from "effect/rpc/RpcClient";
+import * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import { type JobEvent, WorkerRpcs } from "#/Protocol.ts";
 import * as Repo from "./Repo.ts";
@@ -37,6 +38,12 @@ const patience = "15 minutes";
 
 /** A try that lasted this long was taken by a controller, such as a wait for the deploy lease; a failure after it starts a new wait. */
 const taken = "1 minute";
+
+/** What kept the client from reading what the controller sent, such as a message over its limit, which a retry gets again. */
+const unreadable = (error: unknown) =>
+  error instanceof RpcClientError.RpcClientError && error.reason._tag === "RpcClientDefect"
+    ? error.reason
+    : undefined;
 
 /**
  * Retries a call that a lost connection or a stopping controller cut short; the client reconnects on
@@ -65,8 +72,9 @@ export const reconnecting = <A, E, R>(call: Effect.Effect<A, E, R>): Effect.Effe
         while: (error) =>
           Effect.gen(function* () {
             if (
-              !Predicate.isTagged(error, "RpcClientError") &&
-              !(error instanceof ControllerStopped)
+              unreadable(error) !== undefined ||
+              (!Predicate.isTagged(error, "RpcClientError") &&
+                !(error instanceof ControllerStopped))
             )
               return false;
             const now = yield* Clock.currentTimeMillis;
@@ -167,10 +175,45 @@ export class Job extends Context.Service<
   }
 >()("calder/worker/Job") {}
 
-export const layerClient = (socket: string) =>
+/**
+ * By default without the 16 MiB a message may have otherwise: a plan's job carries the project's footprint
+ * records, which grow with the project. The controller keeps that limit for what workers send it.
+ */
+export const layerClient = (
+  socket: string,
+  options: RpcSerialization.StreamOptions = { maxBufferSize: "unbounded" },
+) =>
   RpcClient.layerProtocolSocket().pipe(
     Layer.provide(BunSocket.layerNet({ path: socket })),
-    Layer.provide(RpcSerialization.layerNdjson),
+    Layer.provide(
+      Layer.succeed(RpcSerialization.RpcSerialization)(RpcSerialization.makeNdjson(options)),
+    ),
+  );
+
+/** The worker's job, or null where it can't read it, which it then reports as the job's end. */
+export const fetchJob = (
+  client: Pick<Client, "job" | "finish">,
+  auth: { readonly job: string; readonly token: string },
+) =>
+  reconnecting(client.job(auth)).pipe(
+    Effect.catch((error) => {
+      const why = unreadable(error);
+
+      if (why === undefined) return Effect.fail(error);
+      const message = `the worker can't read its job: ${why.message}: ${String(why.cause)}`;
+
+      // What it can't read fails every call in flight until the last of it arrived, this one's answer too: it
+      // is asked again, and refused once the first report ended the job.
+      return reconnecting(client.finish({ ...auth, result: { _tag: "Died", message } })).pipe(
+        Effect.retry({
+          while: (e) => unreadable(e) !== undefined,
+          schedule: Schedule.spaced("250 millis"),
+          times: 40,
+        }),
+        Effect.catchTags({ Unauthorized: () => Effect.void }),
+        Effect.as(null),
+      );
+    }),
   );
 
 export const layerClientRemote = (remote: Remote) =>
